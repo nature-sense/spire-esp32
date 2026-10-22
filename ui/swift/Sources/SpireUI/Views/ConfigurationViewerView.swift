@@ -1,13 +1,20 @@
 import SwiftUI
 import AppKit
 
-/// The **configuration** screen: every board and chip the graph holds, and every fact declared about
-/// it — identity, wiring, capabilities, companions, build facts, device, hints.
+/// The **configuration** screen: every board — or every chip — the graph holds, and every fact
+/// declared about it: identity, wiring, capabilities, companions, build facts, device, hints.
+///
+/// Boards and chips are **two screens, not two headings**: a board names the silicon it carries and
+/// a chip is what is left, so "what may I build for" and "what silicon do I have" are asked apart.
+/// The view is the same for both; `section` is what it lists.
 ///
 /// The source is the **graph** (`platforms/config`), not the registry YAML. The files are only the
 /// seed; the graph is what a build resolves against, and a screen reading the seed could disagree
 /// with it.
 struct ConfigurationViewerView: View {
+    /// The screen this is: `.boards` lists boards, `.chips` lists chips.
+    let section: FoundationSection
+
     @Environment(SpireBridge.self) private var bridge
     @Environment(AppTheme.self) private var theme
     @State private var platforms: [Platform] = []
@@ -15,10 +22,13 @@ struct ConfigurationViewerView: View {
     @State private var search = ""
     @State private var loading = true
 
+    /// The one kind this screen lists. Derived from the section, so the header, the list and the
+    /// empty state can never disagree about which screen they are.
+    private var kind: PlatformKind { section == .boards ? .board : .chip }
+
     var body: some View {
         VStack(spacing: 0) {
-            FoundationHeader(FoundationSection.boards.rawValue,
-                             subtitle: FoundationSection.boards.summary)
+            FoundationHeader(section.rawValue, subtitle: section.summary)
             Divider().overlay(theme.divider)
             HStack(spacing: 0) {
                 sidebar
@@ -32,7 +42,11 @@ struct ConfigurationViewerView: View {
     private func reload() async {
         loading = true
         platforms = await bridge.fetchPlatformConfigs()
-        if selected == nil { selected = platforms.first?.id }
+        // The first *listed* entry, not the first payload entry: the payload holds both kinds, and
+        // landing the Chips screen on a board would select nothing in its own list.
+        if selected == nil || !platforms.contains(where: { $0.id == selected }) {
+            selected = platforms.first { $0.resolvedKind == kind }?.id
+        }
         loading = false
     }
 
@@ -45,12 +59,7 @@ struct ConfigurationViewerView: View {
             Divider().overlay(theme.divider)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: ControlMetrics.spacing) {
-                    ForEach(groups, id: \.kind) { group in
-                        SectionHeading(group.title)
-                            .padding(.horizontal, ControlMetrics.rowHorizontalPadding)
-                            .padding(.top, 6)
-                        ForEach(group.items) { platformRow($0) }
-                    }
+                    ForEach(items) { platformRow($0) }
                 }
                 .padding(8)
             }
@@ -59,22 +68,18 @@ struct ConfigurationViewerView: View {
         .background(theme.surface)
     }
 
-    /// Boards, then chips. The registry holds two kinds of entry and they are *not* interchangeable
-    /// — a board names the silicon it carries, a chip names the processor — so they are sectioned
-    /// rather than shown as one list. `kind` is **sent by the core**; the fallback covers only a
-    /// payload from an older core, which carried `embedded` alone.
-    private var groups: [(kind: String, title: String, items: [Platform])] {
-        let matches = platforms.filter { p in
-            search.isEmpty
-                || p.name.localizedCaseInsensitiveContains(search)
-                || p.id.localizedCaseInsensitiveContains(search)
-                || (p.chip?.localizedCaseInsensitiveContains(search) ?? false)
+    /// This screen's entries, in payload order, filtered by the search field.
+    ///
+    /// The kind comes from `resolvedKind` — the core's own rule — rather than the sent `kind`
+    /// string, so an entry can never appear on one screen and be *described* as the other.
+    private var items: [Platform] {
+        platforms.filter { p in
+            p.resolvedKind == kind
+                && (search.isEmpty
+                    || p.name.localizedCaseInsensitiveContains(search)
+                    || p.id.localizedCaseInsensitiveContains(search)
+                    || (p.chip?.localizedCaseInsensitiveContains(search) ?? false))
         }
-        return [("board", "Boards"), ("chip", "Chips")]
-            .compactMap { kind, title in
-                let items = matches.filter { ($0.kind ?? ($0.embedded ? "chip" : "board")) == kind }
-                return items.isEmpty ? nil : (kind, title, items)
-            }
     }
 
     /// One board or chip.
@@ -111,8 +116,8 @@ struct ConfigurationViewerView: View {
         } else if loading {
             ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            ContentUnavailableView("Select a board or chip", systemImage: "cpu",
-                description: Text("No configuration in the graph"))
+            ContentUnavailableView("Select a \(kind.rawValue)", systemImage: section.icon,
+                description: Text("No \(kind.rawValue) configuration in the graph"))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
@@ -196,7 +201,7 @@ struct ConfigurationViewerView: View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
                 Text(p.name).font(.appTitle2.weight(.bold))
-                Text("\(p.kind ?? (p.embedded ? "chip" : "board")) · \(p.id)")
+                Text("\(p.resolvedKind.rawValue) · \(p.id)")
                     .font(.appSmall).foregroundStyle(theme.textSecondary)
             }
             Spacer()

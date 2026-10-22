@@ -605,10 +605,13 @@ The split is now top-level, in the constant shell rather than in state a project
 - **`Workspace`** (`.foundation`, `.project`) is the one top-level choice, rendered as a segmented
   `[ Foundation | Project ]` bar above the pane area. It is deliberately *not* a `SpireMode`: Foundation
   is browsable with no project open at all, and the choice survives opening or closing one.
-- **`FoundationSection`** (`.boards`, `.tools`, `.library`, `.knowledge`) is Foundation's own labeled
-  navigation — the names are the point, so a 48px rail could not carry them. `FoundationView` lists the
-  four sections beside the content and hosts the same views the portals used to open:
-  `ConfigurationViewerView`, `ToolsOverviewView`, `LibraryViewer` and `RagView`.
+- **`FoundationSection`** (`.boards`, `.chips`, `.library`, `.knowledge`, `.tools`) is Foundation's own
+  labeled navigation — the names are the point, so a 48px rail could not carry them. `FoundationView`
+  lists the five sections beside the content and hosts the same views the portals used to open:
+  `ConfigurationViewerView`, `ToolsOverviewView`, `LibraryViewer` and `RagView`. `ConfigurationViewerView`
+  is hosted **twice**, once per kind: a board names the silicon it carries and a chip is what is left
+  (`Platform.resolvedKind`), so "Boards" and "Chips" are separate screens rather than two headings in
+  one list.
 - **`LibraryViewer`** is new and **read-only**: it reads the whole list through one
   `project/componentStatus` call and stores nothing, so opening the screen cannot decide a contract
   nobody asked for. Editing is the Project workspace's work — its header has one honest button,

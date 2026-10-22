@@ -1,9 +1,9 @@
 import SwiftUI
 
-/// The **Foundation** workspace: the boards, the tools, the component library and the knowledge
-/// corpus, as sections of one place rather than four floating windows.
+/// The **Foundation** workspace: the boards and the chips, the component library, the knowledge
+/// corpus and the tools, as sections of one place rather than five floating windows.
 ///
-/// It has its own labeled navigation because the four questions differ in kind, and the section
+/// It has its own labeled navigation because the questions differ in kind, and the section
 /// names are the point. The sections are the same views the portals used to host — what changed is
 /// that they render in the content area, where the workspace bar and status bar frame them, and
 /// that they are browsable with no project open.
@@ -72,7 +72,9 @@ struct FoundationView: View {
     private var content: some View {
         switch section {
         case .boards:
-            ConfigurationViewerView()
+            ConfigurationViewerView(section: .boards)
+        case .chips:
+            ConfigurationViewerView(section: .chips)
         case .tools:
             ToolsOverviewView()
         case .library:

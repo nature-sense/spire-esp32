@@ -65,6 +65,22 @@ struct Platform: Identifiable, Codable, Hashable {
     }
 }
 
+/// Which kind of entry a [`Platform`] names — the axis Foundation's two platform screens split on.
+///
+/// The rule is the core's own (`Platform::kind`, the value `platforms/config` sends as `kind`): **a
+/// board declares the silicon it carries, a chip is what is left**. It is read off `chip` rather
+/// than the decoded string so the screen and the core cannot disagree — and so an entry is still
+/// classified when a payload omits `kind`.
+enum PlatformKind: String {
+    case board
+    case chip
+}
+
+extension Platform {
+    /// The kind this entry is, resolved to the core's rule rather than the sent `kind` string.
+    var resolvedKind: PlatformKind { chip != nil ? .board : .chip }
+}
+
 /// A platform's board (`device:` in `~/.spire/platforms/<id>.yaml`).
 struct PlatformDevice: Codable, Hashable {
     let mcp: PlatformDeviceMcp?
