@@ -1,30 +1,6 @@
 import SwiftUI
 import AppKit
 
-/// Opens the tool overview as a floating window dialog — same pattern as
-/// `ConfigurationPortal` / `RagPortal` so the Tools button behaves like the other
-/// icon-rail items instead of replacing the main workspace.
-enum ToolsPortal {
-    private static var windows: [NSWindow] = []
-
-    @MainActor static func open(bridge: SpireBridge, theme: AppTheme) {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 600),
-                         styleMask: [.titled, .closable, .resizable, .miniaturizable],
-                         backing: .buffered, defer: false)
-        w.title = "Tools"; w.isReleasedWhenClosed = false
-        // Floating windows don't inherit the main window's SwiftUI environment.
-        let view = ToolsOverviewView().environment(bridge).environment(theme)
-        w.contentViewController = NSHostingController(rootView: view)
-        w.setContentSize(NSSize(width: 1000, height: 600))
-        if let m = NSApp.mainWindow?.frame { w.setFrameOrigin(NSPoint(x: m.midX - 500, y: m.midY - 300)) } else { w.center() }
-        w.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
-        windows.append(w)
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { _ in
-            windows.removeAll { $0 === w }
-        }
-    }
-}
-
 /// Full-screen overview of all available tools: core built-in tools, build-system
 /// tools (grouped by build type), and general-purpose MCP servers — each in its
 /// own scrollable column, all tools expanded and visible.

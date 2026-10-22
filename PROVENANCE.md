@@ -592,3 +592,44 @@ Gates at Phase 8:
 | `swift build --package-path ui/swift` | Build complete |
 | `swift test --package-path ui/swift` | 58/58 |
 
+### Two worlds in one window: Foundation and Project (Phase 9)
+
+The window had four floating portals behind the icon rail — Configuration, Tools, RAG Knowledge and
+the Component Library (which opened the library as a *project*) — beside the project workspace. That
+made the rail a mix of two different kinds of thing: the application's own furniture (what the boards
+and chips **are**) and the project you are building with them. A rail of glyphs also cannot say which
+glyph asks which question, and "Tools" had drifted into `SpireMode` as if it were a mode of a project.
+
+The split is now top-level, in the constant shell rather than in state a project owns:
+
+- **`Workspace`** (`.foundation`, `.project`) is the one top-level choice, rendered as a segmented
+  `[ Foundation | Project ]` bar above the pane area. It is deliberately *not* a `SpireMode`: Foundation
+  is browsable with no project open at all, and the choice survives opening or closing one.
+- **`FoundationSection`** (`.boards`, `.tools`, `.library`, `.knowledge`) is Foundation's own labeled
+  navigation — the names are the point, so a 48px rail could not carry them. `FoundationView` lists the
+  four sections beside the content and hosts the same views the portals used to open:
+  `ConfigurationViewerView`, `ToolsOverviewView`, `LibraryViewer` and `RagView`.
+- **`LibraryViewer`** is new and **read-only**: it reads the whole list through one
+  `project/componentStatus` call and stores nothing, so opening the screen cannot decide a contract
+  nobody asked for. Editing is the Project workspace's work — its header has one honest button,
+  "Open in Project", which runs the same `project/open` on the library root that the rail used to.
+- The **icon rail is chrome only** now: Terminal, LLM Settings, Appearance. The three floating portals
+  (`ConfigurationPortal`, `RagPortal`, `ToolsPortal`) and their rail buttons are gone; `TerminalPortal`
+  and `SpecDesignPortal` remain the only window portals. `SpireMode.tools` is gone with the rail button.
+
+`SpireBridge` gains `workspace` and `foundationSection`, held on the bridge rather than in
+`FoundationView` so a round trip to Project returns to the section the user left. `openProject` sets
+`workspace = .project`, because opening a project is a Project-world act — that is what "Open in
+Project" means. The watcher's component-dot refresh is gated on `workspace == .project`: Foundation's
+library view is read-only, so an analyzer scan there would be work without a reader. The status bar
+names the world it is describing, because the same bar frames both and Foundation has no project to
+name.
+
+Gates at Phase 9:
+
+| Gate | Result |
+| --- | --- |
+| `swift build --package-path ui/swift` | Build complete |
+| `swift test --package-path ui/swift` | 70/70 |
+
+

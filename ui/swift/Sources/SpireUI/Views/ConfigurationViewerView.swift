@@ -1,33 +1,6 @@
 import SwiftUI
 import AppKit
 
-/// Opens the configuration viewer as a floating window (same pattern as the other portals).
-enum ConfigurationPortal {
-    private static var windows: [NSWindow] = []
-
-    @MainActor static func open(bridge: SpireBridge, theme: AppTheme) {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1040, height: 660),
-                         styleMask: [.titled, .closable, .resizable, .miniaturizable],
-                         backing: .buffered, defer: false)
-        w.title = "Configuration"
-        w.isReleasedWhenClosed = false
-        // Floating windows don't inherit the main window's SwiftUI environment.
-        let view = ConfigurationViewerView().environment(bridge).environment(theme)
-        w.contentViewController = NSHostingController(rootView: view)
-        // Enforce size AFTER assigning the hosting controller (AppKit shrinks to the controller's
-        // preferred size otherwise).
-        w.setContentSize(NSSize(width: 1040, height: 660))
-        if let m = NSApp.mainWindow?.frame {
-            w.setFrameOrigin(NSPoint(x: m.midX - 520, y: m.midY - 330))
-        } else { w.center() }
-        w.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
-        windows.append(w)
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { _ in
-            windows.removeAll { $0 === w }
-        }
-    }
-}
-
 /// The **configuration** screen: every board and chip the graph holds, and every fact declared about
 /// it — identity, wiring, capabilities, companions, build facts, device, hints.
 ///

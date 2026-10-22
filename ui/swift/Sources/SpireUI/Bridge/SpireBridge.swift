@@ -70,6 +70,12 @@ final class SpireBridge {
     /// so they describe the state after the run rather than before it.
     var componentStatusTick: Int = 0
     var currentMode: SpireMode = .project
+    /// Which world the window is showing. Not a project mode: Foundation is browsable with no
+    /// project open at all, and the choice survives opening or closing one.
+    var workspace: Workspace = .project
+    /// The Foundation section last shown. Held here rather than in `FoundationView` so toggling to
+    /// Project and back returns to the section the user left, the way a tab remembers.
+    var foundationSection: FoundationSection = .boards
     var showChat: Bool = false
     /// The directory of the currently opened project.
     var projectRoot: String?
@@ -325,6 +331,9 @@ final class SpireBridge {
             await MainActor.run {
                 self.projectRoot = decoded.root
                 currentMode = .project
+                // Opening a project is a Project-world act: the workspace pane lives there, and it
+                // is what "Open in Project" on the library viewer means.
+                workspace = .project
                 // A freshly opened project starts with nothing selected. Without
                 // this, a subproject selected in the PREVIOUS project stays
                 // selected, and the right pane — which gates per-structure

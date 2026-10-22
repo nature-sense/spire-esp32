@@ -3,7 +3,7 @@ import AppKit
 import UniformTypeIdentifiers
 
 /// Opens the AppSpec design session as a large, resizable floating window.
-/// Mirrors the RagPortal / TerminalPortal pattern.
+/// Mirrors the TerminalPortal pattern.
 enum SpecDesignPortal {
     private static var windows: [NSWindow] = []
     @MainActor static func open(bridge: SpireBridge, theme: AppTheme, projectName: String, goal: String = "") {

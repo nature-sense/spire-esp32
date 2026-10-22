@@ -2,16 +2,24 @@ import SwiftUI
 import AppKit
 import Combine
 
-/// Root content view: a CONSTANT window shell. Only the pane *content* changes
-/// with state — the shell (icon sidebar, dividers, right action pane, bottom
-/// status bar) always stays the same.
+/// Root content view: a CONSTANT window shell around two worlds.
 ///
-///   ┌──────┬────────────────┬──────┬──────────────────────┐
-///   │ icons│  workspace     │ ▍ |  │ actions (ContextPane) │
-///   └──────┴────────────────┴──────┴──────────────────────┘
-///   │ status bar                        │
+///   ┌──────────────────────────────────────────────────────────┐
+///   │   [ Foundation | Project ]                               │  ← workspace bar
+///   ├──────┬──────────────────┬──────┬────────────────────────┤
+///   │ icons│  workspace       │ ▍ |  │ actions (ContextPane)   │
+///   └──────┴──────────────────┴──────┴────────────────────────┘
+///   │ status bar                                               │
 ///
-/// Left pane content is a pure function of `bridge.state` + `bridge.currentMode`.
+/// **Foundation** is what the boards and chips *are*: the configuration viewer, the tools, the
+/// component library (read-only) and the knowledge corpus, as labeled sections of one workspace.
+/// **Project** is what you are building with them: the workspace pane, its divider and the
+/// contextual actions beside it — a pure function of `bridge.state` + `bridge.currentMode`.
+///
+/// Only the content area changes with the world. The workspace bar, the icon rail and the status
+/// bar are the application's own chrome and stay put. The rail is chrome only — Settings,
+/// Terminal, Appearance — because the Foundation sections have names, and a rail of glyphs cannot
+/// say which glyph asks which question.
 struct ContentView: View {
     /// The bridge is owned by ContentView as @State so SwiftUI's observation
     /// wiring is guaranteed. This is the SAME singleton instance that menu
@@ -25,11 +33,6 @@ struct ContentView: View {
     /// The fraction committed when a drag ends; drags are offsets from this.
     @State private var committedLeftFrac: CGFloat = 0.5
 
-    /// Why the embedded component library could not be opened, shown as an alert.
-    /// The icon bar is available with no project open, so "the library is missing"
-    /// has to be sayable without turning the window into an error pane.
-    @State private var libraryOpenError: String?
-
     /// The pending coalesced re-analysis for component rows, held so a burst of watcher
     /// events replaces the previous one instead of stacking scans.
     @State private var componentRescanTask: Task<Void, Never>?
@@ -38,6 +41,11 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            // ── Workspace bar (constant shell) ──
+            // The one top-level choice: what the window is *about* right now.
+            workspaceBar
+            Divider().overlay(theme.divider)
+
             GeometryReader { geo in
                 let totalW = geo.size.width
                 // Pane AREA = window minus the icon sidebar + its divider.
@@ -51,31 +59,41 @@ struct ContentView: View {
                     iconSidebar
                     Divider().overlay(theme.divider)
 
-                    if case .unconnected = bridge.state {
-                        // The welcome screen is **one pane**. Nothing on it is about a project, so
-                        // there is no workspace to split and no project actions to offer beside it —
-                        // Open and New are both right there, side by side. The icon bar stays: it is
-                        // the application's own navigation, and it is not going anywhere.
-                        WelcomeView()
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                        // ── Left pane: project details / workspace (state-driven) ──
-                        workspacePane
-                            .frame(width: leftW)
-                            .frame(maxHeight: .infinity)
+                    switch bridge.workspace {
+                    case .foundation:
+                        // ── Foundation: its own labeled sections, project-independent ──
+                        FoundationView(section: Binding(
+                            get: { bridge.foundationSection },
+                            set: { bridge.foundationSection = $0 }
+                        ))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                        // Draggable vertical divider.
-                        divider
-                            .frame(width: dividerWidth)
-                            .gesture(dragDivider(totalW: totalW))
+                    case .project:
+                        if case .unconnected = bridge.state {
+                            // The welcome screen is **one pane**. Nothing on it is about a project,
+                            // so there is no workspace to split and no project actions to offer
+                            // beside it — Open and New are both right there, side by side.
+                            WelcomeView()
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            // ── Left pane: project details / workspace (state-driven) ──
+                            workspacePane
+                                .frame(width: leftW)
+                                .frame(maxHeight: .infinity)
 
-                        // ── Right pane: contextual actions (state-driven) ──
-                        ContextActionPane(
-                            selectedSubproject: bridge.selectedSubproject,
-                            selectedBuildTarget: bridge.selectedBuildTarget
-                        )
-                            .frame(width: rightW)
-                            .frame(maxHeight: .infinity)
+                            // Draggable vertical divider.
+                            divider
+                                .frame(width: dividerWidth)
+                                .gesture(dragDivider(totalW: totalW))
+
+                            // ── Right pane: contextual actions (state-driven) ──
+                            ContextActionPane(
+                                selectedSubproject: bridge.selectedSubproject,
+                                selectedBuildTarget: bridge.selectedBuildTarget
+                            )
+                                .frame(width: rightW)
+                                .frame(maxHeight: .infinity)
+                        }
                     }
                 }
             }
@@ -115,7 +133,10 @@ struct ContentView: View {
                     // however it was issued — the pane's Write, a chat/MCP edit, or a hand
                     // edit on disk — and every one of those touches disk and fires this
                     // watcher. Re-read them; the navigator keys its read on the tick.
-                    if info.isComponentPath(event.path) {
+                    // Dots and re-analysis belong to the Project world. Foundation's library view
+                    // is read-only, so spending an analyzer scan on a tree nobody is editing is
+                    // work without a reader; the tree itself still patches in place above.
+                    if bridge.workspace == .project, info.isComponentPath(event.path) {
                         bridge.componentStatusTick &+= 1
 
                         // Only a component *directory* appearing or disappearing changes the
@@ -140,16 +161,6 @@ struct ContentView: View {
             LLMSettingsView()
                 .environment(bridge)
         }
-        // A library that is not on disk is not an error state for the window — the
-        // current project is still open — so it is reported and dismissed here.
-        .alert("Component Library", isPresented: Binding(
-            get: { libraryOpenError != nil },
-            set: { if !$0 { libraryOpenError = nil } }
-        )) {
-            Button("OK", role: .cancel) { libraryOpenError = nil }
-        } message: {
-            Text(libraryOpenError ?? "")
-        }
         // Open-project AppSpec design session (scaffold-first: the design
         // persists into the project graph of the already-open project). It is
         // opened as a large resizable floating window — a sheet is capped at
@@ -160,6 +171,34 @@ struct ContentView: View {
                 SpecDesignPortal.open(bridge: bridge, theme: theme, projectName: name)
             }
         }
+    }
+
+    // MARK: - Workspace bar (constant shell)
+
+    /// The top-level toggle between the two worlds.
+    ///
+    /// A segmented control rather than two rail buttons: the choice is not one of the Foundation
+    /// sections, and it is not a project mode — it is the frame around both.
+    private var workspaceBar: some View {
+        HStack(spacing: 10) {
+            Picker("Workspace", selection: Binding(
+                get: { bridge.workspace },
+                set: { bridge.workspace = $0 }
+            )) {
+                ForEach(Workspace.allCases) { workspace in
+                    Text(workspace.rawValue).tag(workspace)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 240)
+            .help("Foundation is what the boards and chips are; Project is what you are building with them.")
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 38)
+        .background(theme.surface)
     }
 
     // MARK: - Left pane: state-driven content
@@ -186,9 +225,6 @@ struct ContentView: View {
                 switch bridge.currentMode {
                 case .explorer:
                     FileExplorerView(project: project)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                case .tools:
-                    ToolsOverviewView()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 case .project, .planning:
                     // The full project workspace: Analysis (top-left of the
@@ -271,15 +307,14 @@ struct ContentView: View {
 
     // MARK: - Icon sidebar (constant shell)
 
-    /// Narrow left-edge icon rail: Platforms / Tools / RAG / LLM Settings / Appearance.
+    /// The application's own chrome, in a 48px rail: a shell in the open project's root, the LLM
+    /// settings sheet, and the appearance menu.
+    ///
+    /// The Foundation sections are **not** here. They are the Foundation workspace's navigation,
+    /// and they are labeled there — four glyphs on a rail could only say "there are four", which
+    /// is the thing the sections exist to say better.
     private var iconSidebar: some View {
         VStack(spacing: 6) {
-            sidebarButton(icon: "cpu", title: "Configuration") {
-                ConfigurationPortal.open(bridge: bridge, theme: theme)
-            }
-            sidebarButton(icon: "wrench.and.screwdriver", title: "Tools") {
-                ToolsPortal.open(bridge: bridge, theme: theme)
-            }
             // Interactive shell in the open project's root (or home if none).
             sidebarButton(icon: "terminal", title: "Terminal") {
                 let cwd: String? = {
@@ -289,21 +324,6 @@ struct ContentView: View {
                     return nil
                 }()
                 TerminalPortal.open(cwd: cwd)
-            }
-            // The vendored component library, opened as a project of its own. Its
-            // components become subprojects, so its build/test/lint/modify flows —
-            // and the edits that feed the `spire-idf` corpus — are reachable here
-            // rather than only from its dependents.
-            sidebarButton(icon: "shippingbox", title: "Component Library") {
-                let root = SpireCorePaths.libraryRoot
-                guard FileManager.default.fileExists(atPath: root) else {
-                    libraryOpenError = "The embedded component library was not found at \(root)."
-                    return
-                }
-                Task { await bridge.openProject(root: root) }
-            }
-            sidebarButton(icon: "books.vertical", title: "RAG Knowledge") {
-                RagPortal.open(bridge: bridge, theme: theme)
             }
             sidebarButton(icon: "gearshape", title: "LLM Settings") {
                 bridge.showSettings = true
@@ -359,22 +379,30 @@ struct ContentView: View {
 
     private var statusBar: some View {
         HStack(spacing: 10) {
-            switch bridge.state {
-            case .unconnected:
-                Label("No project", systemImage: "tray")
-            case .opening:
-                Label("Opening…", systemImage: "arrow.down.circle")
-            case .creating, .scaffolding, .filling:
-                Label("New project", systemImage: "hammer.badge.plus")
-            case .error:
-                Label("Connection error", systemImage: "exclamationmark.triangle")
-            case .idle(let project):
-                Label(project.name, systemImage: "folder")
-                if let sub = bridge.selectedSubproject {
-                    Text("• \(sub.name)").foregroundStyle(theme.textSecondary)
-                }
-                if let target = bridge.selectedBuildTarget {
-                    Text("• \(target)").foregroundStyle(theme.textSecondary)
+            if bridge.workspace == .foundation {
+                // The status bar says which world it is describing, because the same rail and the
+                // same bar are around both — and in Foundation there is no project to name.
+                Label("Foundation", systemImage: "square.stack.3d.up")
+                Text("• \(bridge.foundationSection.rawValue)")
+                    .foregroundStyle(theme.textSecondary)
+            } else {
+                switch bridge.state {
+                case .unconnected:
+                    Label("No project", systemImage: "tray")
+                case .opening:
+                    Label("Opening…", systemImage: "arrow.down.circle")
+                case .creating, .scaffolding, .filling:
+                    Label("New project", systemImage: "hammer.badge.plus")
+                case .error:
+                    Label("Connection error", systemImage: "exclamationmark.triangle")
+                case .idle(let project):
+                    Label(project.name, systemImage: "folder")
+                    if let sub = bridge.selectedSubproject {
+                        Text("• \(sub.name)").foregroundStyle(theme.textSecondary)
+                    }
+                    if let target = bridge.selectedBuildTarget {
+                        Text("• \(target)").foregroundStyle(theme.textSecondary)
+                    }
                 }
             }
             Spacer()

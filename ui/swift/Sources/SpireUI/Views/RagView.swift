@@ -1,27 +1,6 @@
 import SwiftUI
 import AppKit
 
-/// Opens the RAG panel as a floating window (same pattern as `ConfigurationPortal`).
-enum RagPortal {
-    private static var windows: [NSWindow] = []
-    @MainActor static func open(bridge: SpireBridge, theme: AppTheme) {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 940, height: 640),
-                         styleMask: [.titled, .closable, .resizable, .miniaturizable],
-                         backing: .buffered, defer: false)
-        w.title = "RAG Knowledge"; w.isReleasedWhenClosed = false
-        // Floating windows don't inherit the main window's SwiftUI environment.
-        let view = RagView().environment(bridge).environment(theme)
-        w.contentViewController = NSHostingController(rootView: view)
-        w.setContentSize(NSSize(width: 940, height: 640))
-        if let m = NSApp.mainWindow?.frame { w.setFrameOrigin(NSPoint(x: m.midX - 470, y: m.midY - 320)) } else { w.center() }
-        w.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
-        windows.append(w)
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { _ in
-            windows.removeAll { $0 === w }
-        }
-    }
-}
-
 /// A row in the Corpora pane: an ingested domain, or a corpus declared by an
 /// ingest script that hasn't been ingested yet.
 private struct CorpusEntry: Identifiable {

@@ -31,8 +31,8 @@ struct TerminalView: NSViewRepresentable {
     }
 }
 
-/// Opens an embedded terminal in a floating window (same pattern as
-/// `ConfigurationPortal`/`RagPortal`). `cwd` defaults to the open project's root.
+/// Opens an embedded terminal in a floating window — the rail's one window-portal now that the
+/// Foundation sections render in the content area. `cwd` defaults to the open project's root.
 enum TerminalPortal {
     private static var windows: [NSWindow] = []
 
