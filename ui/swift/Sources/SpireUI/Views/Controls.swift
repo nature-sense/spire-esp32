@@ -93,6 +93,78 @@ struct Pill: View {
     }
 }
 
+// MARK: - Screen header
+
+/// The one header every Foundation screen wears: the screen's name, an optional line beneath it, and
+/// whatever the screen does from there — a spinner while it reads, the actions it offers.
+///
+/// The name is set in the same 24pt the workspace bar gives "Foundation" and "Project", so a pane
+/// announces what it is in the voice the bar above already uses, and it is white on the `surface`
+/// bar rather than the theme's text colour: the header is chrome that belongs to the window, not a
+/// card inside the pane. Library's path and the Boards/Tools/Knowledge one-liners are the subtitle,
+/// so every screen opens with the same shape — a name, a fact under it, and its actions at the right.
+struct FoundationHeader<Trailing: View>: View {
+    @Environment(AppTheme.self) private var theme
+
+    private let title: String
+    private let subtitle: String?
+    private let subtitleIsSelectable: Bool
+    private let trailing: Trailing
+
+    init(_ title: String,
+         subtitle: String? = nil,
+         subtitleIsSelectable: Bool = false,
+         @ViewBuilder trailing: () -> Trailing) {
+        self.title = title
+        self.subtitle = subtitle
+        self.subtitleIsSelectable = subtitleIsSelectable
+        self.trailing = trailing()
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.appTitle2)
+                    .foregroundStyle(.white)
+                if let subtitle {
+                    subtitleLine(subtitle)
+                }
+            }
+
+            Spacer(minLength: 0)
+
+            trailing
+        }
+        .padding(.horizontal, ControlMetrics.cardPadding)
+        .padding(.vertical, 10)
+        .background(theme.surface)
+    }
+
+    /// The line under the name. Only a fact worth copying — the library's path — is selectable; a
+    /// one-line description of the pane is not.
+    @ViewBuilder
+    private func subtitleLine(_ subtitle: String) -> some View {
+        let line = Text(subtitle)
+            .font(.appMicro)
+            .foregroundStyle(theme.textTertiary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+        if subtitleIsSelectable {
+            line.textSelection(.enabled)
+        } else {
+            line
+        }
+    }
+}
+
+extension FoundationHeader where Trailing == EmptyView {
+    /// A screen that offers nothing from its title row — no spinner, no button.
+    init(_ title: String, subtitle: String? = nil) {
+        self.init(title, subtitle: subtitle) { EmptyView() }
+    }
+}
+
 // MARK: - Search field
 
 /// The pane's filter box: magnifier, bare text field, and a clear button once there is something to

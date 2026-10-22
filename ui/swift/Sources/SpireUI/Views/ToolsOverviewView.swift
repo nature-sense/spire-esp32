@@ -57,6 +57,29 @@ struct ToolsOverviewView: View {
     // MARK: - View
 
     var body: some View {
+        VStack(spacing: 0) {
+            FoundationHeader(FoundationSection.tools.rawValue,
+                             subtitle: FoundationSection.tools.summary)
+            Divider().overlay(theme.divider)
+            panes
+        }
+        .background(theme.background)
+        .task {
+            // Fetch all tools regardless of server count
+            await bridge.fetchAllTools()
+            // Retry servers a few times since MCP servers start asynchronously
+            for _ in 0..<3 {
+                await bridge.fetchMcpServers()
+                if !bridge.mcpServers.isEmpty { break }
+                if bridge.mcpServersError != nil { break }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+            await bridge.fetchAllTools()
+        }
+    }
+
+    /// The three columns side by side — the screen's whole content, with the header as chrome above.
+    private var panes: some View {
         HStack(spacing: 0) {
             column("Core", icon: "wrench.and.screwdriver", count: coreTools.count) {
                 if bridge.allToolsLoading && coreTools.isEmpty {
@@ -106,19 +129,6 @@ struct ToolsOverviewView: View {
                     }
                 }
             }
-        }
-        .background(theme.background)
-        .task {
-            // Fetch all tools regardless of server count
-            await bridge.fetchAllTools()
-            // Retry servers a few times since MCP servers start asynchronously
-            for _ in 0..<3 {
-                await bridge.fetchMcpServers()
-                if !bridge.mcpServers.isEmpty { break }
-                if bridge.mcpServersError != nil { break }
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-            }
-            await bridge.fetchAllTools()
         }
     }
 

@@ -16,10 +16,15 @@ struct ConfigurationViewerView: View {
     @State private var loading = true
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebar
+        VStack(spacing: 0) {
+            FoundationHeader(FoundationSection.boards.rawValue,
+                             subtitle: FoundationSection.boards.summary)
             Divider().overlay(theme.divider)
-            detailPane
+            HStack(spacing: 0) {
+                sidebar
+                Divider().overlay(theme.divider)
+                detailPane
+            }
         }
         .task { await reload() }
     }

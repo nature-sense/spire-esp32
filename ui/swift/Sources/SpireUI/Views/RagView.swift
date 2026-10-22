@@ -34,22 +34,28 @@ struct RagView: View {
     @State private var sourcesByDomain: [String: [RagSourceStatus]] = [:]
 
     var body: some View {
-        HStack(spacing: 0) {
-            // ── Left: corpora (from ingested domains + ingest scripts) ──
-            corpusList
-                .frame(width: 245)
-
+        VStack(spacing: 0) {
+            FoundationHeader(FoundationSection.knowledge.rawValue,
+                             subtitle: FoundationSection.knowledge.summary)
             Divider().overlay(theme.divider)
 
-            // ── Center: manifests + ingest control ──
-            manifestPane
-                .frame(width: 340)
+            HStack(spacing: 0) {
+                // ── Left: corpora (from ingested domains + ingest scripts) ──
+                corpusList
+                    .frame(width: 245)
 
-            Divider().overlay(theme.divider)
+                Divider().overlay(theme.divider)
 
-            // ── Right: state + search ──
-            detailPane
-                .frame(maxWidth: .infinity)
+                // ── Center: manifests + ingest control ──
+                manifestPane
+                    .frame(width: 340)
+
+                Divider().overlay(theme.divider)
+
+                // ── Right: state + search ──
+                detailPane
+                    .frame(maxWidth: .infinity)
+            }
         }
         .background(theme.background)
         .task { await load() }

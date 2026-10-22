@@ -57,21 +57,12 @@ struct LibraryViewer: View {
 
     // MARK: - Header
 
+    /// The screen's own name and the path it reads, plus the one action a read-only view can honestly
+    /// offer — hand the library to the Project workspace, the only place it can be edited.
     private var header: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Component Library")
-                    .font(.appHeading)
-                Text(exists ? root : "not found at \(root)")
-                    .font(.appMicro)
-                    .foregroundStyle(theme.textTertiary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .textSelection(.enabled)
-            }
-
-            Spacer(minLength: 0)
-
+        FoundationHeader(FoundationSection.library.rawValue,
+                         subtitle: exists ? root : "not found at \(root)",
+                         subtitleIsSelectable: true) {
             if loading {
                 ProgressView().controlSize(.small)
             }
@@ -85,9 +76,6 @@ struct LibraryViewer: View {
             .disabled(!exists || opening)
             .help("Open the library as the live project, where its components can be built and edited.")
         }
-        .padding(.horizontal, ControlMetrics.cardPadding)
-        .padding(.vertical, 10)
-        .background(theme.surface)
     }
 
     /// Open the library as the live project. This is the same flow the icon rail used to run — the
