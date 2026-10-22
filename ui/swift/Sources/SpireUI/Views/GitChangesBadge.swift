@@ -24,18 +24,16 @@ struct GitChangesBadge: View {
         Button {
             showSheet = true
         } label: {
-            HStack(spacing: 4) {
-                if loading && summary == nil {
-                    ProgressView().controlSize(.mini)
-                } else {
-                    Image(systemName: icon).font(.caption2).foregroundStyle(color)
-                    Text(label).font(.caption2).foregroundStyle(color)
-                }
+            if loading && summary == nil {
+                // Facts aren't in yet: show the spinner alone rather than a chip
+                // that would have to invent a state ("no git") before git answered.
+                ProgressView().controlSize(.mini)
+            } else {
+                // The glyph + "54 uncommitted" chip is the `.state` pill: the tone
+                // *is* the fact here (dirty / clean / git unavailable), while the
+                // capsule, padding and type size stay `Pill`'s business.
+                Pill(label, systemImage: icon, tone: .state(color))
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
-            .background(RoundedRectangle(cornerRadius: 5).fill(theme.buttonBackground))
-            .overlay(RoundedRectangle(cornerRadius: 5).stroke(theme.border, lineWidth: 0.5))
         }
         .buttonStyle(.plain)
         .help(help)

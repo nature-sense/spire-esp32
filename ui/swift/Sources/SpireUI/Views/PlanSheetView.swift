@@ -21,23 +21,24 @@ struct PlanSheetView: View {
     private var scopePath: String? { selectedSubproject?.path }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: ControlMetrics.cardSpacing) {
             scopeBadge
             goalEditor
             if let err = errorMessage {
-                Text(err).font(.caption).foregroundStyle(.red)
+                Text(err).font(.appSmall).foregroundStyle(.red)
             }
             generateButton
             if let p = plan {
                 Divider()
-                Text("Plan: \(p.goal)").font(.subheadline.weight(.semibold))
+                    .overlay(theme.divider)
+                Text("Plan: \(p.goal)").font(.appSubheading.weight(.semibold))
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: ControlMetrics.spacing) {
                         ForEach(Array(p.steps.enumerated()), id: \.element.id) { _, step in
-                            HStack(spacing: 6) {
+                            HStack(spacing: ControlMetrics.spacing) {
                                 Image(systemName: step.status == "completed" ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(step.status == "completed" ? Color.green : Color.secondary)
-                                Text("\(step.order). \(step.description)").font(.callout)
+                                    .foregroundStyle(step.status == "completed" ? Color.green : theme.textSecondary)
+                                Text("\(step.order). \(step.description)").font(.appBody)
                             }
                         }
                     }.padding(.vertical, 4)
@@ -49,6 +50,7 @@ struct PlanSheetView: View {
                         goalText = ""
                         errorMessage = nil
                     }
+                    .buttonStyle(SecondaryButtonStyle(theme: theme, tone: .destructive))
                     Spacer()
                     Button("Approve & Execute") {
                         guard let p = plan else { return }
@@ -65,7 +67,7 @@ struct PlanSheetView: View {
                             }
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(PrimaryButtonStyle(theme: theme))
                     .disabled(isExecuting)
                     if isExecuting {
                         ProgressView().controlSize(.small)
@@ -74,30 +76,26 @@ struct PlanSheetView: View {
             }
             Spacer()
         }
-        .padding(8)
+        .padding(ControlMetrics.cardPadding)
     }
 
     private var scopeBadge: some View {
-        Text(scopeTitle)
-            .font(.caption.weight(.semibold))
-            .foregroundColor(.white)
-            .padding(.horizontal, 8).padding(.vertical, 3)
-            .background(theme.accent).cornerRadius(4)
+        // The scope is a fact about the sheet, so it wears the app's badge rather than a
+        // white-on-accent rectangle of its own.
+        Pill(scopeTitle, tone: .accent)
             .help(scopePath ?? "Project scope")
     }
 
     private var goalEditor: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text("Goal")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .font(.appSmall.weight(.semibold))
+                .foregroundStyle(theme.textSecondary)
             TextEditor(text: $goalText)
                 .frame(height: 80)
-                .font(.body)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(theme.border, lineWidth: 1)
-                )
+                .font(.appBody)
+                .scrollContentBackground(.hidden)
+                .fieldWell()
         }
     }
 
@@ -139,7 +137,7 @@ struct PlanSheetView: View {
                 Label("Generate Plan", systemImage: "sparkles")
             }
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(PrimaryButtonStyle(theme: theme))
         .disabled(goalText.trimmingCharacters(in: .whitespaces).isEmpty || isGenerating)
     }
 }

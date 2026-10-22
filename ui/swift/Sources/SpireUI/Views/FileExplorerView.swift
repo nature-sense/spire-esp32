@@ -47,9 +47,9 @@ struct FileTreeSidebar: View {
             // Project name header
             HStack(spacing: 6) {
                 Image(systemName: "square.grid.2x2")
-                    .font(.body.weight(.medium))
+                    .font(.appBody.weight(.medium))
                 Text(projectName)
-                    .font(.body.weight(.semibold))
+                    .font(.appBody.weight(.semibold))
             }
             .padding(.bottom, 4)
 
@@ -60,11 +60,11 @@ struct FileTreeSidebar: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "folder.fill")
-                            .foregroundStyle(.secondary)
-                            .font(.body)
+                            .foregroundStyle(theme.textSecondary)
+                            .font(.appBody)
                         Text(subdir.name)
-                            .font(.body)
-                            .foregroundStyle(.secondary)
+                            .font(.appBody)
+                            .foregroundStyle(theme.textSecondary)
                     }
                 }
             }
@@ -81,9 +81,9 @@ struct FileTreeSidebar: View {
         HStack(spacing: 6) {
             Image(systemName: icon(for: file.`extension`))
                 .foregroundStyle(theme.fileIconColor(for: file.`extension`))
-                .font(.body)
+                .font(.appBody)
             Text(file.name)
-                .font(.body)
+                .font(.appBody)
                 .fontWeight(selectedPath == file.path ? .semibold : .regular)
                 .lineLimit(1)
         }
@@ -120,11 +120,11 @@ struct FileTreeSection: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "folder.fill")
-                        .foregroundStyle(.secondary)
-                        .font(.body)
+                        .foregroundStyle(theme.textSecondary)
+                        .font(.appBody)
                     Text(subdir.name)
-                        .font(.body)
-                        .foregroundStyle(.secondary)
+                        .font(.appBody)
+                        .foregroundStyle(theme.textSecondary)
                 }
             }
         }
@@ -133,9 +133,9 @@ struct FileTreeSection: View {
             HStack(spacing: 6) {
                 Image(systemName: icon(for: file.`extension`))
                     .foregroundStyle(theme.fileIconColor(for: file.`extension`))
-                    .font(.body)
+                    .font(.appBody)
                 Text(file.name)
-                    .font(.body)
+                    .font(.appBody)
                     .fontWeight(selectedPath == file.path ? .semibold : .regular)
                     .lineLimit(1)
             }
@@ -172,7 +172,7 @@ struct FileViewerPanel: View {
         ScrollView([.horizontal, .vertical]) {
             if let content {
             Text(SyntaxHighlighter.highlight(content, language: SyntaxLanguage.detect(from: filePath)))
-                .font(.system(.body, design: .monospaced))
+                .font(.appBody.monospaced())
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(12)

@@ -37,20 +37,21 @@ struct RagView: View {
         HStack(spacing: 0) {
             // ── Left: corpora (from ingested domains + ingest scripts) ──
             corpusList
-                .frame(width: 220)
+                .frame(width: 245)
 
-            Divider()
+            Divider().overlay(theme.divider)
 
             // ── Center: manifests + ingest control ──
             manifestPane
-                .frame(width: 300)
+                .frame(width: 340)
 
-            Divider()
+            Divider().overlay(theme.divider)
 
             // ── Right: state + search ──
             detailPane
                 .frame(maxWidth: .infinity)
         }
+        .background(theme.background)
         .task { await load() }
     }
 
@@ -98,32 +99,37 @@ struct RagView: View {
     }
 
     private var corpusList: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Corpora")
-                .font(.subheadline.weight(.semibold))
-                .padding(.horizontal, 10)
-                .padding(.top, 10)
-            Text("domains produced by the ingest scripts")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 10)
+        VStack(alignment: .leading, spacing: ControlMetrics.spacing) {
+            VStack(alignment: .leading, spacing: 2) {
+                SectionHeading("Corpora")
+                Text("domains produced by the ingest scripts")
+                    .font(.appMicro)
+                    .foregroundStyle(theme.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            // The rows' own inset — the list's 8 plus a row's 10 — so the heading sits over the row's
+            // text rather than over the row's card edge.
+            .padding(.horizontal, ControlMetrics.spacing + ControlMetrics.rowHorizontalPadding)
 
             if loading {
-                ProgressView().padding()
-                Spacer()
+                ProgressView().controlSize(.small)
+                    .frame(maxWidth: .infinity)
             } else if corpusEntries.isEmpty {
                 ContentUnavailableView("No knowledge yet", systemImage: "books.vertical",
                     description: Text("Install or place an ingest script, then run Ingest to build the corpus."))
-                Spacer()
             } else {
-                List {
-                    ForEach(corpusEntries) { entry in
-                        corpusRow(entry)
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: ControlMetrics.spacing) {
+                        ForEach(corpusEntries) { entry in
+                            corpusRow(entry)
+                        }
                     }
+                    .padding(ControlMetrics.spacing)
                 }
-                .scrollContentBackground(.hidden)
             }
         }
+        .padding(.top, ControlMetrics.cardPadding)
+        .frame(maxHeight: .infinity, alignment: .top)
         .background(theme.surface)
     }
 
@@ -131,6 +137,7 @@ struct RagView: View {
     private func corpusRow(_ entry: CorpusEntry) -> some View {
         let domain = entry.domain
         let chunked = (domain?.chunkCount ?? 0) > 0
+        let active = selectedCorpusId == entry.id
         return Button {
             selectedCorpusId = entry.id
             Task { await bridge.setRagDomain(domain: entry.id) }
@@ -138,21 +145,25 @@ struct RagView: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
                     Image(systemName: chunked ? "checkmark.circle.fill" : "circle.dashed")
-                        .font(.caption)
-                        .foregroundStyle(chunked ? theme.accent : .secondary)
-                    Text(domain?.name ?? entry.id).font(.callout.weight(.medium))
-                        .foregroundStyle(selectedCorpusId == entry.id ? theme.accent : theme.textPrimary)
+                        .font(.appSmall)
+                        .foregroundStyle(chunked ? theme.accent : theme.textTertiary)
+                    Text(domain?.name ?? entry.id)
+                        .font(.appBody.weight(.medium))
+                        .foregroundStyle(active ? theme.accent : theme.textPrimary)
+                        .lineLimit(1)
                 }
                 Text(summaryLine(domain))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .font(.appMicro)
+                    .foregroundStyle(theme.textSecondary)
                     .lineLimit(1)
             }
+            .padding(.horizontal, ControlMetrics.rowHorizontalPadding)
+            .padding(.vertical, ControlMetrics.rowVerticalPadding)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .rowStyle(selected: active, theme: theme)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .listRowBackground(selectedCorpusId == entry.id ? theme.accentBackground : Color.clear)
     }
 
     private func summaryLine(_ d: RagDomainInfo?) -> String {
@@ -164,37 +175,36 @@ struct RagView: View {
     // MARK: - Ingest manifests (the "scripts")
 
     private var manifestPane: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Ingest Scripts")
-                .font(.subheadline.weight(.semibold))
-                .padding(.horizontal, 10)
-                .padding(.top, 10)
-
-            Text("ingest.yaml scripts — each builds its named corpus")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 10)
+        VStack(alignment: .leading, spacing: ControlMetrics.spacing) {
+            VStack(alignment: .leading, spacing: 2) {
+                SectionHeading("Ingest Scripts")
+                Text("ingest.yaml scripts — each builds its named corpus")
+                    .font(.appMicro)
+                    .foregroundStyle(theme.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             Button {
                 Task { await installDocsManifests() }
             } label: {
-                if installingDocs {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.small)
-                        Text("Installing…")
+                Group {
+                    if installingDocs {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("Installing…")
+                        }
+                    } else {
+                        Label("Install bundled Spire docs manifests", systemImage: "square.and.arrow.down")
                     }
-                } else {
-                    Label("Install bundled Spire docs manifests", systemImage: "square.and.arrow.down")
                 }
+                .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .padding(.horizontal, 10)
+            .buttonStyle(SecondaryButtonStyle(theme: theme))
             .disabled(installingDocs)
             Text("Install the spire-idf doc corpus (application wisdom), then press Ingest on it.")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 10)
+                .font(.appMicro)
+                .foregroundStyle(theme.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
 
             if manifests.isEmpty {
                 ContentUnavailableView("No manifests", systemImage: "doc.text.magnifyingglass",
@@ -202,32 +212,30 @@ struct RagView: View {
                     .frame(maxHeight: .infinity)
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: ControlMetrics.spacing) {
                         ForEach(manifests) { m in
                             manifestCard(m)
                         }
                     }
-                    .padding(10)
                 }
             }
 
             if let msg = lastIngestMessage {
                 Text(msg)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 8)
+                    .font(.appMicro)
+                    .foregroundStyle(theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Button {
                 Task { await load() }
             } label: {
                 Label("Refresh", systemImage: "arrow.clockwise")
-                    .font(.caption.weight(.medium))
+                    .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.bordered)
-            .padding(10)
+            .buttonStyle(SecondaryButtonStyle(theme: theme))
         }
+        .padding(ControlMetrics.cardPadding)
         .background(theme.surface)
     }
 
@@ -242,42 +250,38 @@ struct RagView: View {
                 Image(systemName: "doc.badge.gearshape")
                     .foregroundStyle(theme.accent)
                 Text(m.domain)
-                    .font(.callout.weight(.semibold))
+                    .font(.appBody.weight(.semibold))
                 if let srcs = sourcesByDomain[m.domain], !srcs.isEmpty {
-                    Text("\(srcs.count) sources")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(theme.accent)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
-                        .background(Capsule().fill(theme.accentBackground))
+                    Pill("\(srcs.count) sources", tone: .accent)
                 }
+                Spacer(minLength: 0)
             }
             Text((m.path as NSString).lastPathComponent)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+                .font(.appMicro)
+                .foregroundStyle(theme.textTertiary)
                 .lineLimit(1)
             if !m.description.isEmpty && m.description != m.domain {
                 Text(m.description)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.appSmall)
+                    .foregroundStyle(theme.textSecondary)
                     .lineLimit(1)
             }
             Text("corpus \(m.corpusVersion.prefix(8))")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
+                .font(.appMicro)
+                .foregroundStyle(theme.textTertiary)
                 .monospaced()
 
             HStack(spacing: 8) {
                 if isIngesting {
                     ProgressView().controlSize(.small)
-                    Text("Ingesting…").font(.caption).foregroundStyle(.secondary)
+                    Text("Ingesting…").font(.appSmall).foregroundStyle(theme.textSecondary)
                 } else if ingested {
                     Label("Ingested", systemImage: "checkmark.circle.fill")
-                        .font(.caption.weight(.medium))
+                        .font(.appSmall.weight(.medium))
                         .foregroundStyle(theme.accent)
                 } else if stale {
                     Label("Stale", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption.weight(.medium))
+                        .font(.appSmall.weight(.medium))
                         .foregroundStyle(.orange)
                 }
                 Spacer()
@@ -285,19 +289,15 @@ struct RagView: View {
                     Task { await ingest(m) }
                 } label: {
                     Label("Ingest", systemImage: "play.fill")
-                        .font(.caption.weight(.medium))
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .buttonStyle(PrimaryButtonStyle(theme: theme))
                 .disabled(isIngesting)
                 Button {
                     Task { await reingest(m) }
                 } label: {
                     Label("Reingest", systemImage: "arrow.clockwise")
-                        .font(.caption.weight(.medium))
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(SecondaryButtonStyle(theme: theme))
                 .disabled(isIngesting)
                 .help("Clear the corpus, then re-ingest from scratch (replaces stale content)")
             }
@@ -306,16 +306,16 @@ struct RagView: View {
                     ForEach(sources) { src in
                         HStack(spacing: 4) {
                             Image(systemName: src.status == "ok" ? "checkmark.circle" : "exclamationmark.triangle")
-                                .font(.caption2)
+                                .font(.appMicro)
                                 .foregroundStyle(src.status == "ok" ? theme.accent : .orange)
                             Text(src.id)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                                .font(.appMicro)
+                                .foregroundStyle(theme.textSecondary)
                                 .lineLimit(1)
                             Spacer()
                             Text(src.status == "ok" ? "\(src.chunks) chunks" : src.reason)
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
+                                .font(.appMicro)
+                                .foregroundStyle(theme.textTertiary)
                                 .lineLimit(1)
                         }
                     }
@@ -323,9 +323,8 @@ struct RagView: View {
                 .padding(.top, 4)
             }
         }
-        .padding(8)
-        .background(RoundedRectangle(cornerRadius: 8).fill(theme.nodeBackground))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.border, lineWidth: 0.5))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cardStyle(theme: theme)
     }
 
     @MainActor
@@ -381,49 +380,43 @@ struct RagView: View {
     // MARK: - State + search
 
     private var detailPane: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Corpus State")
-                .font(.subheadline.weight(.semibold))
+        ScrollView {
+            VStack(alignment: .leading, spacing: ControlMetrics.cardSpacing) {
+                SectionHeading("Corpus State")
 
-            if let selected = selectedDomain {
-                domainDetail(selected)
-            } else {
-                Text("Select a corpus")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Divider()
-
-            Text("Search")
-                .font(.subheadline.weight(.semibold))
-
-            HStack(spacing: 6) {
-                TextField("Query the corpus…", text: $searchQuery)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit { Task { await runSearch() } }
-                Button {
-                    Task { await runSearch() }
-                } label: {
-                    Image(systemName: "magnifyingglass")
+                if let selected = selectedDomain {
+                    domainDetail(selected)
+                } else {
+                    Text("Select a corpus")
+                        .font(.appSmall)
+                        .foregroundStyle(theme.textSecondary)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(searching || searchQuery.trimmingCharacters(in: .whitespaces).isEmpty)
-            }
 
-            if searching {
-                ProgressView().frame(maxWidth: .infinity)
-            } else if selectedDomain != nil, searchResults.isEmpty, !searchQuery.isEmpty {
-                Text("No results")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                resultsList
-            }
+                Divider().overlay(theme.divider)
 
-            Spacer()
+                SectionHeading("Search")
+
+                // Return asks the corpus. There is no button beside it: a search field is already a
+                // control, and a second one only repeated it — the field's `onSubmit` is that button.
+                SearchField("Query the corpus…", text: $searchQuery) {
+                    Task { await runSearch() }
+                }
+                .help("Press Return to search the selected corpus.")
+
+                if searching {
+                    ProgressView().controlSize(.small)
+                        .frame(maxWidth: .infinity)
+                } else if selectedDomain != nil, searchResults.isEmpty, !searchQuery.isEmpty {
+                    Text("No results")
+                        .font(.appSmall)
+                        .foregroundStyle(theme.textSecondary)
+                } else {
+                    resultsList
+                }
+            }
+            .padding(ControlMetrics.cardPadding)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(12)
     }
 
     private var selectedDomain: RagDomainInfo? {
@@ -435,24 +428,30 @@ struct RagView: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Image(systemName: d.chunkCount > 0 ? "checkmark.circle.fill" : "circle.dashed")
-                    .foregroundStyle(d.chunkCount > 0 ? theme.accent : .secondary)
-                Text(d.id).font(.callout.weight(.semibold))
+                    .foregroundStyle(d.chunkCount > 0 ? theme.accent : theme.textTertiary)
+                Text(d.id).font(.appBody.weight(.semibold))
+                Spacer(minLength: 0)
             }
             statsRow("Chunks", "\(d.chunkCount)")
             statsRow("Sources", "\(d.sourceCount)")
             statsRow("Tokens", "\(d.tokenCount)")
             statsRow("Corpus version", d.corpusVersion.isEmpty ? "—" : d.corpusVersion)
             if !d.description.isEmpty {
-                Text(d.description).font(.caption).foregroundStyle(.secondary)
+                Text(d.description)
+                    .font(.appSmall)
+                    .foregroundStyle(theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cardStyle(theme: theme)
     }
 
     private func statsRow(_ key: String, _ value: String) -> some View {
         HStack {
-            Text(key).font(.caption).foregroundStyle(.secondary)
+            Text(key).font(.appSmall).foregroundStyle(theme.textSecondary)
             Spacer()
-            Text(value).font(.caption.monospaced())
+            Text(value).font(.appSmall.monospaced()).foregroundStyle(theme.textPrimary)
         }
     }
 
@@ -460,16 +459,14 @@ struct RagView: View {
     private var resultsList: some View {
         if searchResults.isEmpty {
             Text("Results appear here.")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
+                .font(.appSmall)
+                .foregroundStyle(theme.textTertiary)
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(searchResults) { r in
-                        resultCard(r)
-                    }
-                }
+            // No scroll of their own: the pane scrolls, so a second one would trap the results in a
+            // box inside the box.
+            ForEach(searchResults) { r in
+                resultCard(r)
             }
         }
     }
@@ -477,25 +474,27 @@ struct RagView: View {
     private func resultCard(_ r: RagChunkResult) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 4) {
-                Text(r.sourcePath).font(.caption.weight(.medium))
+                Text(r.sourcePath).font(.appSmall.weight(.medium))
                     .foregroundStyle(theme.accent)
                     .lineLimit(1)
                 Spacer()
                 Text(String(format: "%.2f", r.score))
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
+                    .font(.appMicro.monospaced())
+                    .foregroundStyle(theme.textTertiary)
             }
             Text(r.text)
-                .font(.caption)
+                .font(.appSmall)
                 .foregroundStyle(theme.textPrimary)
                 .lineLimit(4)
         }
-        .padding(6)
-        .background(RoundedRectangle(cornerRadius: 6).fill(theme.nodeBackground))
-        .overlay(RoundedRectangle(cornerRadius: 6).stroke(theme.border, lineWidth: 0.5))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cardStyle(theme: theme)
     }
 
     private func runSearch() async {
+        // Return is the search button now, so it carries the button's disabled state: a second
+        // Return while the first answer is still on its way is ignored, not queued.
+        guard !searching else { return }
         guard let domainId = selectedCorpusId, !domainId.isEmpty else { return }
         let q = searchQuery.trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty else { return }
@@ -507,5 +506,5 @@ struct RagView: View {
 
 #Preview {
     RagView()
-        .frame(width: 940, height: 640)
+        .frame(width: 1020, height: 700)
 }

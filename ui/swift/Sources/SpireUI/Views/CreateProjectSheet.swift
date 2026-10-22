@@ -170,8 +170,8 @@ struct CreateProjectSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(type.title).font(.title3.weight(.semibold))
-                Text(type.subtitle).font(.caption).foregroundStyle(theme.textSecondary)
+                Text(type.title).font(.appTitle3.weight(.semibold))
+                Text(type.subtitle).font(.appSmall).foregroundStyle(theme.textSecondary)
             }
 
             switch stage {
@@ -187,7 +187,7 @@ struct CreateProjectSheet: View {
                     if fixedLocation == nil { locationField }
                     if let root = resolvedRoot, nameIsValid {
                         Text("Creates \(root)")
-                            .font(.caption2)
+                            .font(.appMicro)
                             .foregroundStyle(theme.textTertiary)
                             .lineLimit(2)
                             .truncationMode(.middle)
@@ -202,7 +202,7 @@ struct CreateProjectSheet: View {
                 libraryField
                 if let root = resolvedRoot, nameIsValid {
                     Text("Creates \(root)")
-                        .font(.caption2)
+                        .font(.appMicro)
                         .foregroundStyle(theme.textTertiary)
                         .lineLimit(2)
                         .truncationMode(.middle)
@@ -211,7 +211,7 @@ struct CreateProjectSheet: View {
                 // it arrived through — that file is the thing to edit if they disagree with any of it.
                 if let loadedComposition {
                     Text("Opened from \(loadedComposition) — the design below is that file's.")
-                        .font(.caption2)
+                        .font(.appMicro)
                         .foregroundStyle(theme.textTertiary)
                         .lineLimit(2)
                         .truncationMode(.middle)
@@ -229,14 +229,14 @@ struct CreateProjectSheet: View {
                             + ": \(design.componentsToWrite.map(\.id).joined(separator: ", ")). "
                             + "Choose the library above — this design's components are written into it."
                     )
-                    .font(.caption2)
+                    .font(.appMicro)
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
                 }
             case .creating:
                 if let root = resolvedRoot, nameIsValid {
                     Text("Creates \(root)")
-                        .font(.caption2)
+                        .font(.appMicro)
                         .foregroundStyle(theme.textTertiary)
                         .lineLimit(2)
                         .truncationMode(.middle)
@@ -244,7 +244,7 @@ struct CreateProjectSheet: View {
                 HStack(spacing: 8) {
                     if isCreating { ProgressView().controlSize(.small) }
                     Text(progress ?? "Creating…")
-                        .font(.caption)
+                        .font(.appSmall)
                         .foregroundStyle(theme.textSecondary)
                 }
                 // **Why the wait is long, and what it is doing right now.** A first ESP-IDF build
@@ -255,13 +255,13 @@ struct CreateProjectSheet: View {
                 // and naming a BSP it never pulled is the kind of note a person stops believing.
                 if firstBuild, let firstBuildNote {
                     Text(firstBuildNote)
-                        .font(.caption2)
+                        .font(.appMicro)
                         .foregroundStyle(theme.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if let liveBuildLine {
                     Text(liveBuildLine)
-                        .font(.system(.caption2, design: .monospaced))
+                        .font(.appMicro.monospaced())
                         .foregroundStyle(theme.textTertiary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -275,7 +275,7 @@ struct CreateProjectSheet: View {
 
             if let failure {
                 Text(failure)
-                    .font(.caption)
+                    .font(.appSmall)
                     .foregroundStyle(.red)
                     // A build failure carries the toolchain's own text, and the note that names its fix
                     // — `make run-idf` — sits at the *end* of it, so the cap has to leave room for the
@@ -292,7 +292,7 @@ struct CreateProjectSheet: View {
             // selectable so it can be read and quoted rather than only glanced at.
             if let designWarning {
                 Text(designWarning)
-                    .font(.caption2)
+                    .font(.appMicro)
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
@@ -318,7 +318,7 @@ struct CreateProjectSheet: View {
             }
         }
         .padding(20)
-        .frame(width: isApplication ? 560 : 460)
+        .frame(width: isApplication ? 620 : 510)
         .background(theme.background)
     }
 
@@ -341,7 +341,7 @@ struct CreateProjectSheet: View {
             SectionHeading("Location")
             HStack(spacing: 8) {
                 Text(location ?? "Not chosen")
-                    .font(.caption)
+                    .font(.appSmall)
                     .foregroundStyle(location == nil ? theme.textTertiary : theme.textSecondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -349,7 +349,7 @@ struct CreateProjectSheet: View {
                 Button("Choose…") { chooseLocation() }
             }
             Text("Required: the project is written there, as <location>/<name>.")
-                .font(.caption2)
+                .font(.appMicro)
                 .foregroundStyle(theme.textTertiary)
         }
     }
@@ -359,7 +359,7 @@ struct CreateProjectSheet: View {
             SectionHeading("Component library")
             HStack(spacing: 8) {
                 Text(library ?? "None — this application grows its own components")
-                    .font(.caption)
+                    .font(.appSmall)
                     .foregroundStyle(library == nil ? theme.textTertiary : theme.textSecondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -384,7 +384,7 @@ struct CreateProjectSheet: View {
             SectionHeading("Composition")
             HStack(spacing: 8) {
                 Text("None opened — open the `composition.spire` that states this application's design")
-                    .font(.caption)
+                    .font(.appSmall)
                     .foregroundStyle(theme.textTertiary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -400,7 +400,7 @@ struct CreateProjectSheet: View {
                     + "Opening one goes straight to its review, where the project is named and "
                     + "given a place before any of it is written."
             )
-            .font(.caption2)
+            .font(.appMicro)
             .foregroundStyle(theme.textTertiary)
             .fixedSize(horizontal: false, vertical: true)
         }
@@ -421,7 +421,7 @@ struct CreateProjectSheet: View {
                     VStack(alignment: .leading, spacing: 1) {
                         ForEach(creationLog) { line in
                             Text(line.rendered)
-                                .font(.system(.caption2, design: .monospaced))
+                                .font(.appMicro.monospaced())
                                 .foregroundStyle(colour(for: line.kind))
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -431,10 +431,9 @@ struct CreateProjectSheet: View {
                     .padding(8)
                 }
                 .frame(height: 180)
-                .background(
-                    RoundedRectangle(cornerRadius: 4)
-                        .fill(theme.textTertiary.opacity(0.06))
-                )
+                // The creation log is text to read: the same well as a search field, not a
+                // tint of the text colour mistaken for a surface.
+                .fieldWell()
                 .onChange(of: creationLog.last?.id) { _, _ in
                     // Keyed on the newest line's identity, not the count: once the log is at its cap
                     // the count stops changing and a count-keyed scroll would stop following it.

@@ -76,10 +76,14 @@ final class AppTheme {
         }
     }
 
-    /// Global text scale: bump Dynamic Type so all semantic text
-    /// (caption/body/headline/etc.) grows ~20% app-wide. Two steps
-    /// (.extraExtraLarge) raises body ~23% while macOS's dampened caption
-    /// styles grow ~18% — the closest uniform match to +20%.
+    /// The Dynamic Type setting the app runs at, used by the parts SwiftUI draws itself — menu items,
+    /// alerts, pickers, text fields and their labels — which take no font from us.
+    ///
+    /// The app's own text does **not** go through this: it uses the fixed scale in `AppTypography`,
+    /// because macOS damps caption styles hard enough that `.caption2` at `.extraExtraLarge` still
+    /// renders at roughly 11pt, which is why the small labels stayed unreadable. The two are kept
+    /// together so system-drawn controls grow with the rest of the interface rather than shrinking
+    /// next to it.
     var textScale: ContentSizeCategory { .extraExtraLarge }
 
     // MARK: - Semantic colors

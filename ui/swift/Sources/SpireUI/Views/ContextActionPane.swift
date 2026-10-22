@@ -79,7 +79,7 @@ struct ContextActionPane: View {
                     }
                 }
             }
-            .padding(12)
+            .padding(ControlMetrics.cardPadding)
         }
         .background(theme.background)
         .task {
@@ -139,18 +139,18 @@ struct ContextActionPane: View {
     private func designHeader(_ project: ProjectInfo) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "ruler")
-                .font(.caption)
+                .font(.appSmall)
                 .foregroundStyle(theme.accent)
             Text("Application design")
-                .font(.headline)
+                .font(.appHeading)
             Spacer(minLength: 0)
             Button {
                 CompositionViewerPortal.open(bridge: bridge, theme: theme, root: project.root)
             } label: {
                 Label("View design", systemImage: "doc.text.magnifyingglass")
+                    .font(.appSmall)
             }
-            .buttonStyle(.borderless)
-            .controlSize(.small)
+            .buttonStyle(QuietButtonStyle())
             .help("The composition this application is written from — read-only")
         }
     }
@@ -162,12 +162,12 @@ struct ContextActionPane: View {
     /// needs a name. That is why "Structure Project…" is gone: it led to a wizard, and this is the
     /// same decision without one.
     private func emptyProjectActions(_ project: ProjectInfo) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: ControlMetrics.spacing) {
             Text("Set Up Project")
-                .font(.headline)
+                .font(.appHeading)
             Text("This folder has no project in it. Choose what it should be.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.appSmall)
+                .foregroundStyle(theme.textSecondary)
             ProjectTypePicker(fixedLocation: project.root)
                 .padding(.top, 2)
         }
@@ -215,41 +215,39 @@ struct ContextActionPane: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Label("Components", systemImage: "shippingbox")
-                    .font(.callout.weight(.semibold))
+                    .font(.appBody.weight(.semibold))
                 Spacer(minLength: 0)
                 Button {
                     addFailure = nil
                     addOutcome = nil
                     addingComponent = true
                 } label: {
-                    Label("Add", systemImage: "plus").font(.caption)
+                    Label("Add", systemImage: "plus")
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(SecondaryButtonStyle(theme: theme))
                 .help("Add a driver or a library component")
             }
             Text("A driver is one device on one bus, and its protocol is written from what you know "
                  + "about the device. A library component is pure code, written from what you say "
                  + "it should do. Either way its host test is the gate.")
-                .font(.caption)
+                .font(.appSmall)
                 .foregroundStyle(theme.textTertiary)
             if let addFailure {
                 Text(addFailure)
-                    .font(.caption)
+                    .font(.appSmall)
                     .foregroundStyle(.red)
                     .textSelection(.enabled)
             }
             if let addOutcome {
                 Text(addOutcome)
-                    .font(.caption2)
+                    .font(.appMicro)
                     .foregroundStyle(theme.textSecondary)
                     .textSelection(.enabled)
                     .lineLimit(20)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: 8).fill(theme.surface))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.border, lineWidth: 0.5))
+        .cardStyle(theme: theme)
     }
 
     private func finishAdding(_ result: ComponentSheet.Result) {
@@ -269,36 +267,36 @@ struct ContextActionPane: View {
     private var dependencyCard: some View {
         card(title: "Dependencies", icon: "shippingbox") {
             Text("Use the Dependencies tab in the detail views.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.appSmall)
+                .foregroundStyle(theme.textSecondary)
         }
     }
 
     // MARK: - Status helpers
 
     private func statusPad(_ text: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: ControlMetrics.spacing) {
             Text("Actions")
-                .font(.headline)
+                .font(.appHeading)
             ProgressView()
                 .controlSize(.small)
             Text(text)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.appSmall)
+                .foregroundStyle(theme.textSecondary)
         }
     }
 
     private func errorPad(_ message: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: ControlMetrics.spacing) {
             Text("Connection Error")
-                .font(.headline)
+                .font(.appHeading)
             Text(message)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.appSmall)
+                .foregroundStyle(theme.textSecondary)
             Button("Retry") {
                 Task { await bridge.checkConnection() }
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(PrimaryButtonStyle(theme: theme))
         }
     }
 
@@ -308,11 +306,9 @@ struct ContextActionPane: View {
                                      @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Label(title, systemImage: icon)
-                .font(.callout.weight(.semibold))
+                .font(.appBody.weight(.semibold))
             content()
         }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: 8).fill(theme.surface))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.border, lineWidth: 0.5))
+        .cardStyle(theme: theme)
     }
 }

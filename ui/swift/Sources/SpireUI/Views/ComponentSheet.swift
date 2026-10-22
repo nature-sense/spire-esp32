@@ -88,10 +88,10 @@ struct ComponentSheet: View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Add a component")
-                    .font(.title3.weight(.semibold))
+                    .font(.appTitle3.weight(.semibold))
                 Text("The skeleton follows from the kind; the code is written from what you say "
                      + "here, and then its host test has to pass.")
-                    .font(.caption)
+                    .font(.appSmall)
                     .foregroundStyle(theme.textSecondary)
             }
 
@@ -104,7 +104,7 @@ struct ComponentSheet: View {
                 .labelsHidden()
                 .disabled(running)
                 Text(kind.hint)
-                    .font(.caption2)
+                    .font(.appMicro)
                     .foregroundStyle(theme.textTertiary)
             }
             VStack(alignment: .leading, spacing: 6) {
@@ -144,7 +144,7 @@ struct ComponentSheet: View {
                 Text("The part number is the key its facts are looked up by — often the same word as "
                      + "the component, and not always. Both are optional: a driver whose datasheet "
                      + "you do not have yet is still a driver.")
-                    .font(.caption2)
+                    .font(.appMicro)
                     .foregroundStyle(theme.textTertiary)
             }
 
@@ -156,7 +156,7 @@ struct ComponentSheet: View {
                 Text("The capability paths this component provides, comma-separated, from the shared "
                      + "vocabulary. Left empty, it claims none — which is honest for a component "
                      + "whose role is not settled.")
-                    .font(.caption2)
+                    .font(.appMicro)
                     .foregroundStyle(theme.textTertiary)
             }
 
@@ -175,27 +175,26 @@ struct ComponentSheet: View {
                        + "not compile the component against the real driver."
                      : "Adds `idf.py build` for \(chip) as a second gate. It catches what a host "
                        + "test cannot — a wrong REQUIRES, a link error against the IDF driver.")
-                    .font(.caption2)
+                    .font(.appMicro)
                     .foregroundStyle(theme.textTertiary)
             }
 
             VStack(alignment: .leading, spacing: 6) {
                 SectionHeading(boxHeading)
                 TextEditor(text: $described)
-                    .font(.system(.body, design: .monospaced))
+                    .font(.appBody.monospaced())
                     .frame(height: 140)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6).stroke(theme.border, lineWidth: 1)
-                    )
+                    .scrollContentBackground(.hidden)
+                    .fieldWell()
                     .disabled(running)
                 Text(descriptionHint)
-                    .font(.caption2)
+                    .font(.appMicro)
                     .foregroundStyle(theme.textTertiary)
             }
 
             if let failure {
                 Text(failure)
-                    .font(.caption)
+                    .font(.appSmall)
                     .foregroundStyle(.red)
                     .textSelection(.enabled)
                     .lineLimit(8)
@@ -203,7 +202,7 @@ struct ComponentSheet: View {
             if running {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text(step).font(.caption).foregroundStyle(theme.textSecondary)
+                    Text(step).font(.appSmall).foregroundStyle(theme.textSecondary)
                 }
             }
 
@@ -220,7 +219,7 @@ struct ComponentSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 520)
+        .frame(width: 560)
         .background(theme.background)
         .task { await loadChips() }
     }

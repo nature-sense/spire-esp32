@@ -1422,8 +1422,8 @@ final class SpireBridge {
     // MARK: - Knowledge graph (project/queryGraph, project/getRelationships)
 
     /// Query the knowledge graph directly (`project/queryGraph`): nodes by type / subtype / name, and —
-    /// with `includeRelationships` — the edges between them. This is what `ProjectGraphView` renders in
-    /// knowledge mode; the graph is the core's own record, not the in-memory project tree.
+    /// with `includeRelationships` — the edges between them. The graph is the core's own record, not the
+    /// in-memory project tree.
     func queryGraph(
         nodeType: String? = nil,
         subtype: String? = nil,

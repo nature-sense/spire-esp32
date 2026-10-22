@@ -123,22 +123,22 @@ struct MainView: View {
                 .foregroundStyle(theme.accent)
             if let sub = selectedSubproject {
                 Text(project.name)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .font(.appSubheading)
+                    .foregroundStyle(theme.textSecondary)
                 Image(systemName: "chevron.right")
-                    .font(.caption2).foregroundStyle(.tertiary)
+                    .font(.appMicro).foregroundStyle(theme.textTertiary)
                 Text(sub.name)
-                    .font(.headline)
+                    .font(.appHeading)
                 if let target = selectedBuildTarget {
                     Image(systemName: "chevron.right")
-                        .font(.caption2).foregroundStyle(.tertiary)
+                        .font(.appMicro).foregroundStyle(theme.textTertiary)
                     Text(target)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .font(.appSubheading)
+                        .foregroundStyle(theme.textSecondary)
                 }
             } else {
                 Text(project.name)
-                    .font(.headline)
+                    .font(.appHeading)
             }
             Spacer()
             // Uncommitted-changes safety net: always visible in the header and
@@ -204,7 +204,7 @@ struct MainView: View {
     private func paneHeader(_ title: String) -> some View {
         VStack(spacing: 0) {
             Text(title)
-                .font(.subheadline.weight(.semibold))
+                .font(.appSubheading.weight(.semibold))
                 .foregroundStyle(theme.textSecondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 8)
@@ -247,14 +247,14 @@ struct MainView: View {
                             ForEach(deps) { dep in
                                 HStack(spacing: 6) {
                                     Image(systemName: "shippingbox")
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(theme.textTertiary)
                                     Text(dep.name)
-                                        .font(.callout)
+                                        .font(.appBody)
                                     Spacer()
                                     if let v = dep.version, !v.isEmpty {
                                         Text(v)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
+                                            .font(.appSmall)
+                                            .foregroundStyle(theme.textSecondary)
                                     }
                                 }
                                 .padding(.horizontal, 8)
@@ -266,13 +266,13 @@ struct MainView: View {
             } else {
                 VStack(spacing: 8) {
                     Image(systemName: "shippingbox")
-                        .font(.system(size: 28))
-                        .foregroundStyle(.tertiary)
+                        .font(.appSize(28))
+                        .foregroundStyle(theme.textTertiary)
                     Text(selectedSubproject == nil
                          ? "No subproject selected"
                          : "No dependencies")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .font(.appBody)
+                        .foregroundStyle(theme.textSecondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -380,7 +380,7 @@ struct MainView: View {
     /// Open a source file in a separate, large, NON-modal popup window so the
     /// workspace keeps showing the target's tabs instead of being replaced.
     private func openFileInPopup(_ path: String) {
-        FilePortal.open(path, projectRoot: project.root, bridge: bridge)
+        FilePortal.open(path, projectRoot: project.root, bridge: bridge, theme: theme)
     }
 
     private var divider: some View {
@@ -405,7 +405,7 @@ private enum FilePortal {
     private static var windows: [NSWindow] = []
 
     @MainActor
-    static func open(_ path: String, projectRoot: String?, bridge: SpireBridge) {
+    static func open(_ path: String, projectRoot: String?, bridge: SpireBridge, theme: AppTheme) {
         // Resolve the absolute path the same way FileDetailPanel does.
         let abs: String
         if path.hasPrefix("/") {
@@ -439,13 +439,17 @@ private enum FilePortal {
         window.isReleasedWhenClosed = false
         window.setFrameAutosaveName("FilePopup-\(abs)")
 
-        // Build the pane, injecting the bridge environment (a separate NSWindow
-        // does NOT inherit the main window's SwiftUI environment).
+        // Build the pane, injecting BOTH environments it reads — a separate NSWindow
+        // does NOT inherit the main window's SwiftUI environment. `FileDetailPanel`
+        // reads `AppTheme` unconditionally, so a bridge-only injection crashes the
+        // moment the panel is sized ("No Observable object of type AppTheme found").
         let panel = FileDetailPanel(filePath: abs, projectRoot: projectRoot) {
             window.close()
         }
         .environment(bridge)
-        .frame(minWidth: 900, minHeight: 600)
+        .environment(theme)
+        .tint(theme.accent)
+        .frame(minWidth: 980, minHeight: 660)
         window.contentViewController = NSHostingController(rootView: panel)
         // Force the large initial size AFTER assigning the hosting controller —
         // otherwise AppKit sizes the window to the controller's preferred size
@@ -478,6 +482,7 @@ private enum FilePortal {
 /// Placeholder detail panel for a selected file.
 private struct FileDetailPanel: View {
     @Environment(SpireBridge.self) private var bridge
+    @Environment(AppTheme.self) private var theme
     let filePath: String
     /// The open project's absolute root (passed synchronously so relative
     /// tree paths resolve even if bridge.projectRoot isn't set yet).
@@ -501,33 +506,33 @@ private struct FileDetailPanel: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text((filePath as NSString).lastPathComponent)
-                    .font(.headline)
+                    .font(.appHeading)
                     .lineLimit(1)
                 Spacer()
                 Button(action: onClose) {
                     Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.textTertiary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(QuietButtonStyle())
                 .help("Close file viewer")
             }
-            .padding(8)
+            .padding(ControlMetrics.spacing)
             Divider()
             if loading {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let content, !content.isEmpty {
                 ScrollView([.horizontal, .vertical]) {
                     Text(SyntaxHighlighter.highlight(content, language: SyntaxLanguage.detect(from: filePath)))
-                        .font(.system(.body, design: .monospaced))
+                        .font(.appBody.monospaced())
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(12)
                 }
             } else {
                 Text("Unable to read file")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.textSecondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(8)
+                    .padding(ControlMetrics.spacing)
             }
         }
         .task(id: filePath) {
@@ -741,11 +746,11 @@ struct ActionPanelView: View {
                 Image(systemName: "cpu")
                     .foregroundStyle(online ? Color.green : theme.textSecondary)
                 Text("Device · \(platform)")
-                    .font(.caption.weight(.semibold))
+                    .font(.appSmall.weight(.semibold))
                     .foregroundStyle(theme.textSecondary)
                 Spacer()
                 Text(online ? "connected" : "offline")
-                    .font(.caption2)
+                    .font(.appMicro)
                     .foregroundStyle(online ? Color.green : theme.textSecondary)
             }
 
@@ -819,7 +824,7 @@ struct ActionPanelView: View {
 
             if let deviceNote {
                 Text(deviceNote)
-                    .font(.caption2)
+                    .font(.appMicro)
                     .foregroundStyle(theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -832,7 +837,7 @@ struct ActionPanelView: View {
             // ── Pane header ──
             VStack(spacing: 0) {
                 Text("Actions")
-                    .font(.subheadline.weight(.semibold))
+                    .font(.appSubheading.weight(.semibold))
                     .foregroundStyle(theme.textSecondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 8)
@@ -850,16 +855,16 @@ struct ActionPanelView: View {
                     showingStructurePicker = true
                 } label: {
                     Label("Structure Project…", systemImage: "wand.and.stars")
-                        .font(.headline)
+                        .font(.appHeading)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 4)
                 }
-                .buttonStyle(.borderedProminent)
-                .padding(8)
+                .buttonStyle(PrimaryButtonStyle(theme: theme))
+                .padding(ControlMetrics.spacing)
                 .sheet(isPresented: $showingStructurePicker) {
                     ProjectTypePicker(fixedLocation: project.root)
                         .padding(20)
-                        .frame(width: 460)
+                        .frame(width: 500)
                         .background(theme.background)
                 }
             } else if selectedSubproject != nil && isBuildableSelection {
@@ -924,20 +929,34 @@ struct ActionPanelView: View {
     // MARK: - Chat input box
 
     /// Prompt input row: TextField + Send, wired to the bridge chat.
+    ///
+    /// The same well the panes' search fields sit in, so "type here" looks the same whether the text
+    /// filters a list or asks a question — the composer is not a second kind of input.
     private var chatInputBox: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: ControlMetrics.spacing) {
             TextField("Send a prompt to the assistant…", text: $chatInput)
-                .textFieldStyle(.roundedBorder)
+                .textFieldStyle(.plain)
                 .onSubmit { sendChat() }
             Button {
                 sendChat()
             } label: {
-                Image(systemName: "paperplane.fill")
+                Image(systemName: "arrow.up.circle.fill")
+                    .font(.appTitle2)
+                    .foregroundStyle(canSendChat ? theme.accent : theme.textTertiary)
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(chatInput.trimmingCharacters(in: .whitespaces).isEmpty || bridge.isProcessing)
+            .buttonStyle(QuietButtonStyle())
+            .disabled(!canSendChat)
+            .help("Send")
         }
-        .padding(8)
+        .fieldWell()
+        .padding(.horizontal, ControlMetrics.cardPadding)
+        .padding(.vertical, ControlMetrics.spacing)
+    }
+
+    /// Whether the send arrow should be the accent: only when pressing it can actually send —
+    /// something typed, and nothing already in flight.
+    private var canSendChat: Bool {
+        !chatInput.trimmingCharacters(in: .whitespaces).isEmpty && !bridge.isProcessing
     }
 
     private func sendChat() {
@@ -959,7 +978,7 @@ struct ActionPanelView: View {
                             Image(systemName: statusIcon(step.status))
                                 .foregroundStyle(statusColor(step.status))
                             Text("\(step.order). \(step.description)")
-                                .font(.callout)
+                                .font(.appBody)
                                 .lineLimit(2)
                                 .textSelection(.enabled)
                         }
@@ -973,12 +992,12 @@ struct ActionPanelView: View {
                 Image(systemName: "checklist")
                     .foregroundStyle(theme.accent)
                 Text("Tasks")
-                    .font(.subheadline.weight(.semibold))
+                    .font(.appSubheading.weight(.semibold))
                 Spacer()
                 if let plan = bridge.activePlan {
                     Text("\(plan.completedSteps)/\(plan.totalSteps)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.appSmall)
+                        .foregroundStyle(theme.textSecondary)
                 }
             }
             .contentShape(Rectangle())
@@ -1001,22 +1020,25 @@ struct ActionPanelView: View {
         case "completed": return .green
         case "failed": return .red
         case "running", "executing": return .orange
-        default: return .secondary
+        default: return theme.textTertiary
         }
     }
 
     // MARK: - Live build log
 
+    /// Whether a tool is running right now — the same read the log's header and its ring both use.
+    private var isRunning: Bool { buildViewModel?.isRunning ?? bridge.buildRunning }
+
     private var buildLogView: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                if buildViewModel?.isRunning ?? bridge.buildRunning {
+                if isRunning {
                     ProgressView().controlSize(.small)
-                    Text("\(actionVerb)…").font(.caption.weight(.semibold))
+                    Text("\(actionVerb)…").font(.appSmall.weight(.semibold))
                 } else {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(.green)
-                    Text("\(lastActionVerb) complete").font(.caption.weight(.semibold))
+                    Text("\(lastActionVerb) complete").font(.appSmall.weight(.semibold))
                 }
                 Spacer()
                 Button {
@@ -1025,9 +1047,9 @@ struct ActionPanelView: View {
                     bridge.buildEvents = []
                 } label: {
                     Image(systemName: "trash")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.textTertiary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(QuietButtonStyle())
                 .help("Clear build log")
             }
             ScrollViewReader { proxy in
@@ -1058,13 +1080,12 @@ struct ActionPanelView: View {
                 }
             }
         }
-        .padding(8)
-        .background(theme.surface, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(theme.accent.opacity(0.45), lineWidth: 1)
-        )
-        .padding(8)
+        // The accent ring is the one thing this panel says that its header does not: a run is live.
+        // Everything else is the shared card.
+        .cardStyle(theme: theme,
+                   border: isRunning ? theme.accent.opacity(0.45) : theme.border,
+                   borderWidth: isRunning ? 1 : 0.5)
+        .padding(ControlMetrics.spacing)
     }
 
     @ViewBuilder
@@ -1076,16 +1097,16 @@ struct ActionPanelView: View {
             structuredBlockRow(ev, icon: "exclamationmark.triangle.fill", color: .yellow)
         case "compiling":
             HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Image(systemName: "hammer.fill").font(.system(size: 8)).foregroundStyle(.secondary)
-                Text(ev.line).font(.caption2.monospaced()).foregroundStyle(.primary).textSelection(.enabled)
+                Image(systemName: "hammer.fill").font(.appSize(8)).foregroundStyle(theme.textTertiary)
+                Text(ev.line).font(.appMicro.monospaced()).foregroundStyle(theme.textPrimary).textSelection(.enabled)
             }
         case "finished":
             HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Image(systemName: "checkmark.circle.fill").font(.system(size: 8)).foregroundStyle(.green)
-                Text(ev.line).font(.caption2).foregroundStyle(.green).textSelection(.enabled)
+                Image(systemName: "checkmark.circle.fill").font(.appSize(8)).foregroundStyle(.green)
+                Text(ev.line).font(.appMicro).foregroundStyle(.green).textSelection(.enabled)
             }
         default:
-            Text(ev.line).font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+            Text(ev.line).font(.appMicro.monospaced()).foregroundStyle(theme.textSecondary).textSelection(.enabled)
         }
     }
 
@@ -1096,10 +1117,10 @@ struct ActionPanelView: View {
                                     icon: String, color: Color) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Image(systemName: icon).font(.system(size: 8)).foregroundStyle(color)
+                Image(systemName: icon).font(.appSize(8)).foregroundStyle(color)
                 // Compact: show the extracted message; fall back to raw line.
                 Text(ev.message ?? ev.line)
-                    .font(.caption2)
+                    .font(.appMicro)
                     .foregroundStyle(color)
                     .textSelection(.enabled)
                     .lineLimit(3)
@@ -1114,10 +1135,10 @@ struct ActionPanelView: View {
                     onOpenFile?(abs)
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: "doc.text").font(.system(size: 7)).foregroundStyle(.secondary)
+                        Image(systemName: "doc.text").font(.appSize(7)).foregroundStyle(theme.textTertiary)
                         Text("\(file)\(ev.lineNumber.map { ":\($0)" } ?? "")")
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.secondary)
+                            .font(.appMicro.monospaced())
+                            .foregroundStyle(theme.textSecondary)
                     }
                     .contentShape(Rectangle())
                 }
@@ -1218,9 +1239,7 @@ struct ActionPanelView: View {
                 deviceActions(devicePlatform)
             }
         }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: 8).fill(theme.surface))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.border, lineWidth: 0.5))
+        .cardStyle(theme: theme)
         // Refresh the build readout on selection change and after every action.
         .task(id: "\(project.root)|\(selectedBuildTarget ?? "")|\(bridge.buildCompletionTick)") {
             await loadLastBuild()
@@ -1236,11 +1255,11 @@ struct ActionPanelView: View {
                     flashResult("Copied \(path)")
                 }
             } label: {
-                actionLabel("Copy Path", systemImage: "doc.on.doc")
+                Label("Copy Path", systemImage: "doc.on.doc")
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SecondaryButtonStyle(theme: theme))
         }
-        .padding(8)
+        .padding(ControlMetrics.spacing)
     }
 
     /// Free-text request for `modify_code`.
@@ -1249,36 +1268,35 @@ struct ActionPanelView: View {
     /// a whole. The note under the field says what "verified" will mean, because the
     /// answer differs depending on whether a board is connected.
     private var modifySheet: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: ControlMetrics.cardSpacing) {
             Text("Modify code")
-                .font(.headline)
+                .font(.appHeading)
             Text("Describe the change in your own words. It is applied as one change and kept only if the project still builds and the tests that can run still pass — otherwise it is rolled back. Target tests run when a board is connected.")
-                .font(.caption)
+                .font(.appSmall)
                 .foregroundStyle(theme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
             TextEditor(text: $modifyPrompt)
-                .font(.system(.body, design: .monospaced))
+                .font(.appBody.monospaced())
                 .frame(minHeight: 130)
-                .padding(4)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(theme.border, lineWidth: 0.5)
-                )
+                .scrollContentBackground(.hidden)
+                .fieldWell()
             HStack {
                 Spacer()
                 Button("Cancel") { showModify = false }
+                    .buttonStyle(SecondaryButtonStyle(theme: theme))
                 Button("Modify") {
                     let request = modifyPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !request.isEmpty else { return }
                     showModify = false
                     runTool("modify_code", prompt: request)
                 }
+                .buttonStyle(PrimaryButtonStyle(theme: theme))
                 .keyboardShortcut(.defaultAction)
                 .disabled(modifyPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
-        .padding(16)
-        .frame(minWidth: 460)
+        .padding(ControlMetrics.cardPadding)
+        .frame(minWidth: 500)
     }
 
 
@@ -1289,9 +1307,9 @@ struct ActionPanelView: View {
         Button {
             runTool(tool)
         } label: {
-            actionLabel(title, systemImage: systemImage)
+            Label(title, systemImage: systemImage)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SecondaryButtonStyle(theme: theme))
         .disabled(runningAction != nil)
     }
 
@@ -1322,14 +1340,14 @@ struct ActionPanelView: View {
     private var appCardHeader: some View {
         HStack(spacing: 6) {
             Image(systemName: "hammer.fill").foregroundStyle(theme.accent)
-            Text("App").font(.callout.weight(.semibold))
+            Text("App").font(.appBody.weight(.semibold))
             if let target = selectedBuildTarget {
-                Text(target).font(.caption).foregroundStyle(theme.textSecondary)
+                Text(target).font(.appSmall).foregroundStyle(theme.textSecondary)
             }
             Spacer()
             if let text = lastBuildText {
                 Text(text)
-                    .font(.caption2)
+                    .font(.appMicro)
                     .foregroundStyle(lastBuildColor)
             }
         }
@@ -1394,19 +1412,21 @@ struct ActionPanelView: View {
         } label: {
             VStack(spacing: 4) {
                 Image(systemName: systemImage)
-                    .font(.system(size: prominent ? 18 : 15, weight: .medium))
+                    .font(.appSize(prominent ? 18 : 15).weight(.medium))
                 Text(title)
-                    .font(.caption2.weight(prominent ? .semibold : .medium))
+                    .font(.appMicro.weight(prominent ? .semibold : .medium))
                     .lineLimit(1)
             }
-            .frame(width: prominent ? 96 : 64, height: prominent ? 56 : 50)
+            .frame(width: prominent ? 104 : 72, height: prominent ? 60 : 54)
             .foregroundStyle(theme.textPrimary)
+            // A tile is a button, not a row: it keeps the button fill (`surface` rows would vanish into
+            // the card it sits on) and takes the shared corner so it lines up with everything else.
             .background(
-                RoundedRectangle(cornerRadius: 8)
+                RoundedRectangle(cornerRadius: ControlMetrics.cornerRadius)
                     .fill(prominent ? theme.accentBackground : theme.buttonBackground)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 8)
+                RoundedRectangle(cornerRadius: ControlMetrics.cornerRadius)
                     .stroke(prominent ? theme.accent : theme.border,
                             lineWidth: prominent ? 1 : 0.5)
             )
@@ -1420,26 +1440,10 @@ struct ActionPanelView: View {
         Button {
             showPlanSheet = true
         } label: {
-            actionLabel("Plan", systemImage: "map.fill")
+            Label("Plan", systemImage: "map.fill")
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SecondaryButtonStyle(theme: theme))
         .help("Generate an LLM modification plan")
-    }
-
-    private func actionLabel(_ title: String, systemImage: String) -> some View {
-        Label(title, systemImage: systemImage)
-            .font(.caption.weight(.medium))
-            .foregroundStyle(theme.textPrimary)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(theme.buttonBackground)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6)
-                    .stroke(theme.border, lineWidth: 0.5)
-            )
     }
 
     private func runTool(_ tool: String, prompt: String? = nil) {

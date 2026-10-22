@@ -16,19 +16,20 @@ struct PlanView: View {
                         Image(systemName: "map.fill")
                             .foregroundStyle(.orange)
                         Text("Creation Plan")
-                            .font(.headline)
+                            .font(.appHeading)
                         Spacer()
                         BuildTypeBadge(buildType: plan.language)
                     }
                     Text("Root: \(plan.rootDir)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.appSmall)
+                        .foregroundStyle(theme.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Divider()
+                        .overlay(theme.divider)
                 }
-                .padding(.horizontal)
-                .padding(.vertical, 8)
+                .padding(.horizontal, ControlMetrics.cardPadding)
+                .padding(.vertical, ControlMetrics.spacing)
                 .background(theme.surface)
 
                 // Step list
@@ -43,7 +44,7 @@ struct PlanView: View {
                 HStack {
                     if let err = errorMessage {
                         Text(err)
-                            .font(.caption)
+                            .font(.appSmall)
                             .foregroundStyle(.red)
                             .lineLimit(2)
                         Spacer()
@@ -59,10 +60,10 @@ struct PlanView: View {
                             Label("Execute Plan", systemImage: "play.fill")
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(PrimaryButtonStyle(theme: theme))
                     .disabled(bridge.creationExecuting)
                 }
-                .padding()
+                .padding(ControlMetrics.cardPadding)
             } else {
                 ContentUnavailableView(
                     "No Plan",
@@ -109,6 +110,8 @@ struct PlanView: View {
 
 /// A single row showing step icon, name, status, and result message.
 private struct StepRow: View {
+    @Environment(AppTheme.self) private var theme
+
     let step: CreationStep
     let result: StepExecutionResult?
 
@@ -120,7 +123,7 @@ private struct StepRow: View {
         case .completed: return .green
         case .failed: return .red
         case .executing: return .orange
-        case .pending: return .secondary
+        case .pending: return theme.textSecondary
         }
     }
 
@@ -140,18 +143,18 @@ private struct StepRow: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 Image(systemName: step.stepType.systemImage)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.textTertiary)
                     .frame(width: 22)
                 Text(step.description)
-                    .font(.body)
+                    .font(.appBody)
                 Spacer()
                 Image(systemName: statusIcon)
                     .foregroundStyle(statusColor)
             }
             if let result {
                 Text(result.message)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.appSmall)
+                    .foregroundStyle(theme.textSecondary)
                     .lineLimit(2)
             }
         }

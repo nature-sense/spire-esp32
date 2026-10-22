@@ -3,6 +3,7 @@ import SwiftUI
 /// Modal sheet for configuring LLM settings (API key + planning/coding models).
 struct LLMSettingsView: View {
     @Environment(SpireBridge.self) private var bridge
+    @Environment(AppTheme.self) private var theme
     @Environment(\.dismiss) private var dismiss
 
     @State private var apiUrl = "https://api.deepseek.com/v1/chat/completions"
@@ -18,7 +19,7 @@ struct LLMSettingsView: View {
             // Header
             HStack {
                 Image(systemName: "key.horizontal")
-                Text("LLM Settings").font(.title2.bold())
+                Text("LLM Settings").font(.appTitle2.bold())
             }
 
             ScrollView {
@@ -33,8 +34,8 @@ struct LLMSettingsView: View {
                         )
                         .textFieldStyle(.roundedBorder)
                         Text("Any OpenAI-compatible endpoint, e.g. http://10.0.10.131:8000/v1/chat/completions")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(.appSmall)
+                            .foregroundStyle(theme.textSecondary)
                     }
 
                     // API key — DeepSeek's real key, or any non-empty
@@ -68,12 +69,12 @@ struct LLMSettingsView: View {
                 Button(saving ? "Saving…" : "Save") {
                     save()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(PrimaryButtonStyle(theme: theme))
                 .disabled(saving || apiKey.isEmpty)
             }
         }
         .padding(24)
-        .frame(width: 540, height: 620)
+        .frame(width: 590, height: 680)
         .onAppear { load() }
     }
 
@@ -84,7 +85,7 @@ struct LLMSettingsView: View {
         @ViewBuilder content: () -> Content
     ) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.headline)
+            Text(title).font(.appHeading)
             content()
         }
     }

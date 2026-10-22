@@ -83,13 +83,13 @@ extension DeviceProcessesSection {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Text("Board processes").font(.callout.weight(.semibold))
+                Text("Board processes").font(.appBody.weight(.semibold))
                 Button {
                     Task { await refresh() }
                 } label: {
                     Label(busy ? "Working…" : "Refresh", systemImage: "arrow.clockwise")
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(QuietButtonStyle())
                 .disabled(busy)
                 Spacer()
                 if let artifactPath {
@@ -98,7 +98,7 @@ extension DeviceProcessesSection {
                     } label: {
                         Label("Start binary", systemImage: "play.circle")
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(QuietButtonStyle())
                     .disabled(busy)
                     .help("Run \(artifactPath) on the board in the background, logging its output")
                 }
@@ -106,38 +106,40 @@ extension DeviceProcessesSection {
 
             if processes.isEmpty {
                 Text("Nothing started by Spire is running on \(platform).")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.appSmall).foregroundStyle(theme.textSecondary)
             } else {
                 ForEach(processes) { process in
                     HStack(spacing: 8) {
                         Circle()
-                            .fill(process.alive ? Color.green : Color.secondary)
+                            .fill(process.alive ? Color.green : theme.textTertiary)
                             .frame(width: 7, height: 7)
-                        Text(process.label).font(.caption.monospaced())
+                        Text(process.label).font(.appSmall.monospaced())
                         Spacer(minLength: 0)
                         Button("Logs") { Task { await showLogs(process) } }
-                            .buttonStyle(.borderless)
+                            .buttonStyle(QuietButtonStyle())
                             .disabled(busy)
                         Button("Stop") { Task { await stop(process) } }
-                            .buttonStyle(.borderless)
+                            .buttonStyle(QuietButtonStyle())
                             .disabled(busy)
                     }
                     if logFor == process.name {
                         ScrollView {
                             Text(processLog.isEmpty ? "(no output yet)" : processLog)
-                                .font(.caption2.monospaced())
+                                .font(.appMicro.monospaced())
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .textSelection(.enabled)
                         }
                         .frame(maxHeight: 140)
-                        .padding(6)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(theme.surface))
+                        .padding(ControlMetrics.spacing)
+                        // A log is text to read, so it sits in the same well as the search field and the
+                        // chat composer rather than in another card.
+                        .fieldWell()
                     }
                 }
             }
 
             if let note {
-                Text(note).font(.caption2).foregroundStyle(.secondary)
+                Text(note).font(.appMicro).foregroundStyle(theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }

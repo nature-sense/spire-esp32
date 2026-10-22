@@ -5,7 +5,7 @@ import Combine
 /// Root content view: a CONSTANT window shell around two worlds.
 ///
 ///   ┌──────────────────────────────────────────────────────────┐
-///   │   [ Foundation | Project ]                               │  ← workspace bar
+///   │   Foundation  Project                    Spire ESP-IDF ⚒ │  ← workspace bar
 ///   ├──────┬──────────────────┬──────┬────────────────────────┤
 ///   │ icons│  workspace       │ ▍ |  │ actions (ContextPane)   │
 ///   └──────┴──────────────────┴──────┴────────────────────────┘
@@ -36,6 +36,11 @@ struct ContentView: View {
     /// The pending coalesced re-analysis for component rows, held so a burst of watcher
     /// events replaces the previous one instead of stacking scans.
     @State private var componentRescanTask: Task<Void, Never>?
+
+    /// Which workspace word the pointer is over, so the inactive one can brighten.
+    ///
+    /// Only the inactive word uses it: the current world is already the loudest thing in the bar.
+    @State private var hoveringWorkspace: Workspace?
 
     private let dividerWidth: CGFloat = 4
 
@@ -175,30 +180,82 @@ struct ContentView: View {
 
     // MARK: - Workspace bar (constant shell)
 
-    /// The top-level toggle between the two worlds.
+    /// The top-level switch between the two worlds.
     ///
-    /// A segmented control rather than two rail buttons: the choice is not one of the Foundation
-    /// sections, and it is not a project mode — it is the frame around both.
+    /// Two words rather than a segmented control: the choice is not one of the Foundation sections,
+    /// and it is not a project mode — it is the frame around both, so the bar itself should say
+    /// which frame you are in. Both words are the same size; the current world is the green one and
+    /// the other is muted until you reach for it, so a glance answers "which world is this?" without
+    /// reading a control's selection.
+    ///
+    /// The far right end carries the application's own name: the wordmark and its orange hammer,
+    /// which used to sit as a masthead on the welcome screen. It belongs here rather than on one
+    /// screen because it names the *application*, not a project — the same reason the icon rail and
+    /// the status bar never move with the world. It stays quiet so the two worlds remain the loudest
+    /// thing in the bar.
     private var workspaceBar: some View {
-        HStack(spacing: 10) {
-            Picker("Workspace", selection: Binding(
-                get: { bridge.workspace },
-                set: { bridge.workspace = $0 }
-            )) {
-                ForEach(Workspace.allCases) { workspace in
-                    Text(workspace.rawValue).tag(workspace)
-                }
+        HStack(spacing: 16) {
+            ForEach(Workspace.allCases) { workspace in
+                workspaceWord(workspace)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 240)
-            .help("Foundation is what the boards and chips are; Project is what you are building with them.")
 
             Spacer(minLength: 0)
+
+            brandLockup
         }
-        .padding(.horizontal, 10)
-        .frame(height: 38)
+        .padding(.horizontal, 14)
+        .frame(height: 44)
         .background(theme.surface)
+    }
+
+    /// The app's name in the right end of the bar: "Spire ESP-IDF" and the orange hammer.
+    ///
+    /// Sized to sit inside the existing 44 pt bar rather than to enlarge it — a tool mark, not a
+    /// title. The world words stay larger, so the bar still reads as two choices with a signature
+    /// at the end instead of as a title bar.
+    private var brandLockup: some View {
+        HStack(spacing: 6) {
+            Text("Spire ESP-IDF")
+                .font(.appBody.weight(.semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .fixedSize()
+            Image(systemName: "hammer.fill")
+                .font(.appHeading)
+                .foregroundStyle(.orange)
+        }
+        .help("Spire ESP-IDF")
+    }
+
+    /// One world's word in the bar.
+    ///
+    /// Plain text, no chrome: the whole word is the hit target, and colour alone carries the state —
+    /// green for the world you are in, muted for the one you are not. Both words are the same size
+    /// and weight, so the bar reads as two names rather than as a control with a selection. A
+    /// mouse-over brightens the muted word, so dimming the option you are *not* in reads as "the
+    /// other choice" rather than as a disabled label.
+    private func workspaceWord(_ workspace: Workspace) -> some View {
+        let active = workspace == bridge.workspace
+        let hovering = hoveringWorkspace == workspace
+        return Button {
+            bridge.workspace = workspace
+        } label: {
+            Text(workspace.rawValue)
+                .font(.appTitle2)
+                .foregroundStyle(active ? theme.accent : (hovering ? theme.textSecondary : theme.textTertiary))
+                .lineLimit(1)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in
+            if inside {
+                hoveringWorkspace = workspace
+            } else if hoveringWorkspace == workspace {
+                hoveringWorkspace = nil
+            }
+        }
+        .help(workspace.summary)
     }
 
     // MARK: - Left pane: state-driven content
@@ -259,13 +316,13 @@ struct ContentView: View {
     private var emptyDetailsPane: some View {
         VStack(spacing: 12) {
             Image(systemName: "hammer")
-                .font(.system(size: 44))
+                .font(.appSize(44))
                 .foregroundStyle(theme.divider)
             Text("No project loaded")
-                .font(.title3.weight(.semibold))
+                .font(.appTitle3.weight(.semibold))
                 .foregroundStyle(theme.textSecondary)
             Text("Open or create a project from the Actions pane.")
-                .font(.caption)
+                .font(.appSmall)
                 .foregroundStyle(theme.textTertiary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -277,7 +334,7 @@ struct ContentView: View {
             ProgressView()
                 .scaleEffect(1.2)
             Text(text)
-                .font(.subheadline)
+                .font(.appSubheading)
                 .foregroundStyle(theme.textSecondary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -287,19 +344,19 @@ struct ContentView: View {
     private func errorPane(_ message: String) -> some View {
         VStack(spacing: 12) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 36))
+                .font(.appSize(36))
                 .foregroundStyle(.orange)
             Text("Connection Error")
-                .font(.headline)
+                .font(.appHeading)
             Text(message)
-                .font(.caption)
+                .font(.appSmall)
                 .foregroundStyle(theme.textSecondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 20)
             Button("Retry") {
                 Task { await bridge.checkConnection() }
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(PrimaryButtonStyle(theme: theme))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.background)
@@ -314,7 +371,7 @@ struct ContentView: View {
     /// and they are labeled there — four glyphs on a rail could only say "there are four", which
     /// is the thing the sections exist to say better.
     private var iconSidebar: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: ControlMetrics.spacing) {
             // Interactive shell in the open project's root (or home if none).
             sidebarButton(icon: "terminal", title: "Terminal") {
                 let cwd: String? = {
@@ -341,11 +398,13 @@ struct ContentView: View {
                 .labelsHidden()
             } label: {
                 Image(systemName: theme.effectiveTier.systemImage)
-                    .font(.system(size: 18))
+                    .font(.appSize(18))
                     .foregroundStyle(theme.textPrimary)
                     .frame(width: 34, height: 34)
-                    .background(RoundedRectangle(cornerRadius: 7).fill(theme.buttonBackground))
-                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(theme.border, lineWidth: 0.5))
+                    .background(RoundedRectangle(cornerRadius: ControlMetrics.cornerRadius)
+                        .fill(theme.buttonBackground))
+                    .overlay(RoundedRectangle(cornerRadius: ControlMetrics.cornerRadius)
+                        .stroke(theme.border, lineWidth: 0.5))
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
@@ -363,12 +422,12 @@ struct ContentView: View {
                                action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 18))
+                .font(.appSize(18))
                 .foregroundStyle(active ? theme.accent : theme.textPrimary)
                 .frame(width: 34, height: 34)
-                .background(RoundedRectangle(cornerRadius: 7)
+                .background(RoundedRectangle(cornerRadius: ControlMetrics.cornerRadius)
                     .fill(active ? theme.accentBackground : theme.buttonBackground))
-                .overlay(RoundedRectangle(cornerRadius: 7)
+                .overlay(RoundedRectangle(cornerRadius: ControlMetrics.cornerRadius)
                     .stroke(theme.border, lineWidth: active ? 1 : 0.5))
         }
         .buttonStyle(.plain)
@@ -410,9 +469,9 @@ struct ContentView: View {
                 ProgressView().controlSize(.small)
             }
         }
-        .font(.caption)
+        .font(.appSmall)
         .padding(.horizontal, 10)
-        .frame(height: 24)
+        .frame(height: 28)
         .background(theme.surface)
     }
 

@@ -20,11 +20,12 @@ import SwiftUI
 /// pane goes back to the project's own actions. Nothing is listed in two places: the navigator
 /// is the only selection surface, and the right pane is the only place a component is changed.
 ///
-/// The held group is what keeps that promise honest: those rows are **not selectable**, because
-/// neither has a pane. A shipped component arrives complete — nothing writes or removes it — and
-/// one that states no kind has no `SPIRE_COMPONENT_KIND` line for a spec to be implied from or an
-/// edit to be shaped by. Listed together with the library's own they read as one list of things to
-/// work on, half of which opens a pane with nothing in it; grouped apart, each list says what it is.
+/// The held group is what keeps that promise honest in a different way: its rows **do** open, but the
+/// pane behind them describes rather than offers a door. A shipped component arrives complete —
+/// nothing writes or removes it — and one that states no kind has no `SPIRE_COMPONENT_KIND` line for a
+/// spec to be implied from or an edit to be shaped by. Listed together with the library's own they
+/// read as one list of things to work on, half of which turns out to have nothing to work on; grouped
+/// apart, each list says what it is.
 struct ProjectNavigator: View {
     let project: ProjectInfo
     @Binding var selectedSubproject: SubprojectInfo?
@@ -43,9 +44,9 @@ struct ProjectNavigator: View {
     /// moves the gate just as a kept one does, so the tick is bumped for both.
     private var statusKey: String { "\(project.root)|\(bridge.componentStatusTick)" }
 
-    /// The list is the analyzer's (`project.components`), split by what the library owns: its own work
-    /// is selectable, and what the tree merely holds — the framework's, and anything stating no kind —
-    /// is listed apart and opens nothing (see `ProjectInfo.ownComponents`).
+    /// The list is the analyzer's (`project.components`), split by what the library owns: its own work,
+    /// and what the tree merely holds — the framework's, and anything stating no kind — which is listed
+    /// apart and opens a describing pane (see `ProjectInfo.ownComponents`).
 
     /// Subprojects with a real build system, in the analyzer's order. Components are their
     /// own section, so they are not repeated here.
@@ -67,7 +68,7 @@ struct ProjectNavigator: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: ControlMetrics.spacing) {
                 projectRow
 
                 if isIDFProject {
@@ -91,7 +92,7 @@ struct ProjectNavigator: View {
                     .cardStyle(theme: theme)
                 }
             }
-            .padding(12)
+            .padding(ControlMetrics.cardPadding)
         }
         .background(theme.background)
         // The rows' dots, read once for the list. Keyed on the root and the component tick so a write
@@ -116,36 +117,29 @@ struct ProjectNavigator: View {
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: "square.grid.2x2")
-                    .font(.body.weight(.medium))
+                    .font(.appBody.weight(.medium))
                     .foregroundStyle(theme.accent)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(project.name)
-                        .font(.callout.weight(.semibold))
+                        .font(.appBody.weight(.semibold))
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Text(projectSubtitle)
-                        .font(.caption2)
+                        .font(.appMicro)
                         .foregroundStyle(theme.textTertiary)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
                 if isProjectSelected {
                     Image(systemName: "checkmark.circle.fill")
-                        .font(.caption)
+                        .font(.appSmall)
                         .foregroundStyle(theme.accent)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .padding(.horizontal, ControlMetrics.rowHorizontalPadding)
+            .padding(.vertical, ControlMetrics.rowVerticalPadding)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(isProjectSelected ? theme.accentBackground : theme.surface)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(isProjectSelected ? theme.accent : theme.border, lineWidth: 1)
-            )
+            .rowStyle(selected: isProjectSelected, theme: theme)
         }
         .buttonStyle(.plain)
         .help("The project as a whole — its actions, not any one component's")
@@ -172,21 +166,21 @@ struct ProjectNavigator: View {
     /// The count beside "Components" is the first group's: it is how many things this library adds,
     /// and it would stop meaning that if the framework's arrived in it.
     private var componentsSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: ControlMetrics.spacing) {
             HStack(spacing: 8) {
-                Text("Components").font(.headline)
+                Text("Components").font(.appHeading)
                 Spacer(minLength: 0)
                 Text("\(project.ownComponents.count)")
-                    .font(.caption)
+                    .font(.appSmall)
                     .foregroundStyle(theme.textTertiary)
             }
 
             if project.ownComponents.isEmpty {
                 Text(emptyComponentsHint)
-                    .font(.caption)
+                    .font(.appSmall)
                     .foregroundStyle(theme.textTertiary)
             } else {
-                VStack(spacing: 6) {
+                VStack(spacing: ControlMetrics.spacing) {
                     ForEach(project.ownComponents) { component in
                         componentRow(component)
                     }
@@ -201,36 +195,37 @@ struct ProjectNavigator: View {
 
     /// **The components the tree holds but this library does not own.**
     ///
-    /// Two kinds of row land here for one reason: neither opens anything. A framework component is
-    /// shipped complete — nothing writes it and nothing removes it — and a component that states no
-    /// kind has no line for a spec to be implied from or an edit to be shaped by (`components/lvgl`,
-    /// whose real sources are the `upstream/` tree beside it, reads exactly like this).
+    /// Two kinds of row land here: a framework component that arrives complete — nothing writes it and
+    /// nothing removes it — and a component whose manifest states no kind, so there is no line for a
+    /// spec to be implied from or an edit to be shaped by (`components/lvgl`, whose real sources are
+    /// the `upstream/` tree beside it, reads exactly like this).
     ///
-    /// Listed anyway, because they *are* in the tree and a reader who sees `components/lvgl` on disk
-    /// should find it here rather than wonder where it went — but with no press behind the row, because
-    /// a click that opened a pane with nothing in it is the thing this group exists to stop.
+    /// They **open** like any other row, and that is the point: what the pane shows is not a box that
+    /// would refuse, but the one thing this list can honestly say about them — what they are, where
+    /// their sources are, and what they require. A row that listed a component and then did nothing
+    /// when pressed could not answer "so what is in it?".
     private var heldComponentsGroup: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: ControlMetrics.spacing) {
             HStack(spacing: 8) {
-                Text("Shipped or unstated").font(.headline)
+                Text("Shipped or unstated").font(.appHeading)
                 Spacer(minLength: 0)
                 Text("\(project.heldComponents.count)")
-                    .font(.caption)
+                    .font(.appSmall)
                     .foregroundStyle(theme.textTertiary)
             }
             Text("Part of the library's framework, or a component whose own CMakeLists.txt states no "
-                 + "kind. Neither is yours to change — and neither opens: no spec can be read from "
-                 + "them and no edit can be written into them.")
-                .font(.caption2)
+                 + "kind. Neither is yours to change: open one to see what it is, where its sources "
+                 + "are, and what it requires.")
+                .font(.appMicro)
                 .foregroundStyle(theme.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
-            VStack(spacing: 6) {
+            VStack(spacing: ControlMetrics.spacing) {
                 ForEach(project.heldComponents) { component in
-                    ComponentRow(component: component, selected: false, openable: false)
+                    componentRow(component)
                 }
             }
         }
-        .padding(.top, 10)
+        .padding(.top, ControlMetrics.spacing)
     }
 
     private var emptyComponentsHint: String {
@@ -263,23 +258,23 @@ struct ProjectNavigator: View {
     // MARK: - Subprojects (everything that is not ESP-IDF)
 
     private var subprojectsSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: ControlMetrics.spacing) {
             HStack(spacing: 8) {
-                Text("Subprojects").font(.headline)
+                Text("Subprojects").font(.appHeading)
                 Spacer(minLength: 0)
                 if !subprojects.isEmpty {
                     Text("\(subprojects.count)")
-                        .font(.caption)
+                        .font(.appSmall)
                         .foregroundStyle(theme.textTertiary)
                 }
             }
 
             if subprojects.isEmpty {
                 Text("Not detected yet")
-                    .font(.caption)
+                    .font(.appSmall)
                     .foregroundStyle(theme.textTertiary)
             } else {
-                VStack(spacing: 6) {
+                VStack(spacing: ControlMetrics.spacing) {
                     ForEach(subprojects) { sub in
                         subprojectRow(sub)
                     }
@@ -294,23 +289,21 @@ struct ProjectNavigator: View {
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: subprojectIcon(sub.buildSystem))
-                    .foregroundStyle(subprojectColor(sub.buildSystem))
+                    .foregroundStyle(theme.accent)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(sub.name).font(.callout.weight(.medium))
+                    Text(sub.name).font(.appBody.weight(.medium))
                     if !sub.description.isEmpty {
                         Text(sub.description)
-                            .font(.caption)
+                            .font(.appSmall)
                             .foregroundStyle(theme.textSecondary)
                             .lineLimit(2)
                     }
                 }
                 Spacer(minLength: 0)
-                Text(sub.buildSystem)
-                    .font(.caption2)
-                    .foregroundStyle(theme.textSecondary)
+                Pill(sub.buildSystem)
             }
-            .padding(.vertical, 8)
-            .padding(.horizontal, 8)
+            .padding(.horizontal, ControlMetrics.rowHorizontalPadding)
+            .padding(.vertical, ControlMetrics.rowVerticalPadding)
             .frame(maxWidth: .infinity, alignment: .leading)
             .rowStyle(selected: selectedSubproject?.id == sub.id, theme: theme)
         }
@@ -346,15 +339,6 @@ struct ProjectNavigator: View {
         default: return "folder.fill"
         }
     }
-
-    private func subprojectColor(_ bs: String) -> Color {
-        switch bs {
-        case "Cargo": return Color(red: 0.70, green: 0.25, blue: 0.15)
-        case "SwiftPM", "Xcode": return .orange
-        case "npm", "pnpm", "yarn": return .green
-        default: return .gray
-        }
-    }
 }
 
 /// One component, as a line: its name, what it says it is, and whether it is the selected one — with,
@@ -365,9 +349,10 @@ struct ProjectNavigator: View {
 /// row is selected — never in how the row itself reads. The framework badge is the same in
 /// both: a shipped component is not the caller's to change.
 ///
-/// **A row that opens nothing says so by doing nothing**: no chevron, no dots, no press. The held
-/// group (shipped, or stating no kind) renders through this same shape, so the two lists cannot drift
-/// into two vocabularies — the only difference is that one has a pane behind it.
+/// **Every row opens**, so the shape has no "closed" variant: a shipped component and one that states
+/// no kind render through this same row as the library's own, with the same dots and the same chevron.
+/// What differs is the pane behind them, not the promise the row makes — the held group's pane
+/// describes instead of offering a Write.
 struct ComponentRow: View {
     @Environment(AppTheme.self) private var theme
 
@@ -376,65 +361,53 @@ struct ComponentRow: View {
     /// What the core says about it — `nil` before the read answers, or when it could not. The row then
     /// reads exactly as it did before the dots existed.
     var status: ComponentStatus?
-    /// Whether a click opens this component. `false` for the held group: those rows are listed to be
-    /// seen, and a chevron on one would promise a pane that does not exist.
-    var openable: Bool = true
 
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: component.componentIcon)
-                .font(.caption)
-                .foregroundStyle(openable ? theme.accent : theme.textTertiary)
+                .font(.appSmall)
+                .foregroundStyle(theme.accent)
             VStack(alignment: .leading, spacing: 1) {
                 Text(component.name)
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(openable ? theme.textPrimary : theme.textSecondary)
+                    .font(.appBody.weight(.semibold))
+                    .foregroundStyle(theme.textPrimary)
                 Text(component.componentSummary)
-                    .font(.caption2)
+                    .font(.appMicro)
                     .foregroundStyle(theme.textTertiary)
                     .lineLimit(2)
             }
             Spacer(minLength: 0)
-            if let status, openable {
+            if let status {
                 // Two facts, two glyphs: how much of the contract exists, and what the last write's
                 // gate decided. Each one's sentence is in its tooltip — a row is a place to glance at,
                 // and a glyph with a sentence behind it is what stays readable at this size.
                 HStack(spacing: 3) {
                     Image(systemName: status.specSymbol)
                         .foregroundStyle(status.specColor(theme))
-                        .help(status.specSummary)
+                        .help(status.specRowSummary)
                     Image(systemName: status.gateSymbol)
                         .foregroundStyle(status.gateColor(theme))
                         .help(status.gateSummary)
                 }
-                .font(.system(size: 8))
+                .font(.appSize(8))
                 .accessibilityElement(children: .combine)
-                .accessibilityLabel("\(status.specSummary) \(status.gateSummary)")
+                .accessibilityLabel("\(status.specRowSummary) \(status.gateSummary)")
             }
             if component.componentFramework != nil {
                 Label("shipped", systemImage: "lock")
-                    .font(.caption2)
+                    .font(.appMicro)
                     .foregroundStyle(theme.textTertiary)
                     .help("Part of the library's framework: it comes with every library, and "
                           + "neither its code nor its place is yours to change here.")
             }
-            if openable {
-                Image(systemName: "chevron.right")
-                    .font(.caption2)
-                    .foregroundStyle(theme.textTertiary)
-            }
+            Image(systemName: "chevron.right")
+                .font(.appMicro)
+                .foregroundStyle(theme.textTertiary)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(.horizontal, ControlMetrics.rowHorizontalPadding)
+        .padding(.vertical, ControlMetrics.rowVerticalPadding)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(selected ? theme.accentBackground : theme.surface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(selected ? theme.accent : theme.border, lineWidth: 1)
-        )
+        .rowStyle(selected: selected, theme: theme)
     }
 }
 

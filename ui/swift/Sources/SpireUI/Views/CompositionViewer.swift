@@ -55,19 +55,19 @@ struct CompositionViewer: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Application design").font(.title3.weight(.semibold))
+                Text("Application design").font(.appTitle3.weight(.semibold))
                 Text("The composition this application is written from — read-only.")
-                    .font(.caption)
+                    .font(.appSmall)
                     .foregroundStyle(theme.textSecondary)
             }
 
             if loading {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("Reading the design…").font(.caption).foregroundStyle(theme.textSecondary)
+                    Text("Reading the design…").font(.appSmall).foregroundStyle(theme.textSecondary)
                 }
             } else if let failure {
-                Text(failure).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+                Text(failure).font(.appSmall).foregroundStyle(.red).textSelection(.enabled)
             } else if let design {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
@@ -79,13 +79,13 @@ struct CompositionViewer: View {
             } else {
                 Text("No design yet. Nothing in this tree states a composition, so there is no design the "
                      + "units are written from — the application has not been designed.")
-                    .font(.caption)
+                    .font(.appSmall)
                     .foregroundStyle(theme.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(20)
-        .frame(minWidth: 520, minHeight: 460, alignment: .topLeading)
+        .frame(minWidth: 560, minHeight: 500, alignment: .topLeading)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(theme.background)
         .task { await load() }
@@ -96,14 +96,14 @@ struct CompositionViewer: View {
         VStack(alignment: .leading, spacing: 4) {
             SectionHeading("Composition (\(file ?? "the file"))")
             Text(text)
-                .font(.system(.caption, design: .monospaced))
+                .font(.appSmall.monospaced())
                 .foregroundStyle(theme.textSecondary)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(10)
-                .background(RoundedRectangle(cornerRadius: 8).fill(theme.surface))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.border, lineWidth: 1))
+                // The composition as it stands in the file: text to read, in the app's one well.
+                .padding(ControlMetrics.cardPadding)
+                .fieldWell()
         }
     }
 

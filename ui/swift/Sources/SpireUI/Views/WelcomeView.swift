@@ -3,9 +3,10 @@ import AppKit
 
 /// The welcome screen — **one pane**, beside the icon bar.
 ///
-/// Open on the left, new on the right. The project types are a flat list rather than a wizard: the
-/// shape of a project is one of a handful of things, and a tree of questions to arrive at one of them
-/// is a tree of questions to get past.
+/// One list: **Open project** and its children, then **New project** and its children, read top to
+/// bottom. The project types are a flat list rather than a wizard: the shape of a project is one of a
+/// handful of things, and a tree of questions to arrive at one of them is a tree of questions to get
+/// past.
 ///
 /// The icon bar stays. It is the application's own navigation, and nothing here is about a project —
 /// there is not one open yet.
@@ -15,89 +16,77 @@ struct WelcomeView: View {
     @State private var isOpening = false
 
     var body: some View {
-        VStack(spacing: 32) {
-            masthead
-            HStack(alignment: .top, spacing: 28) {
-                openColumn
-                Divider().overlay(theme.divider)
-                newColumn
-            }
-            .frame(maxWidth: 960)
-            Spacer(minLength: 0)
-        }
-        .padding(.top, 44)
-        .padding(.horizontal, 28)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(theme.background)
-        .onAppear { bridge.loadRecentProjects() }
-    }
-
-    // MARK: - Masthead
-
-    private var masthead: some View {
-        VStack(spacing: 6) {
-            Image(systemName: "hammer.fill")
-                .font(.system(size: 50))
-                .foregroundStyle(.orange)
-            Text("Spire")
-                .font(.system(size: 32, weight: .bold))
-            Text("Project intelligence for your codebase")
-                .font(.title3)
-                .foregroundStyle(theme.textSecondary)
-        }
-    }
-
-    // MARK: - Left: open
-
-    private var openColumn: some View {
+        // No masthead: the app's name and hammer now live at the right end of the workspace bar,
+        // which is above every screen. One list, not two columns: "Open project" and its children,
+        // then "New project" and its children — two ways to begin, read top to bottom.
         VStack(alignment: .leading, spacing: ProjectListMetrics.columnSpacing) {
             columnHeading("Open project")
-            // The right column spends a line on its first group sub-heading ("Native") before its
-            // first row. This is that same line, empty, so the Open button and the first project
-            // type share a top edge — a line of the sub-heading's own font rather than a fixed
-            // offset, so the two columns stay level when the app's text scale changes.
-            VStack(alignment: .leading, spacing: ProjectListMetrics.groupSpacing) {
-                SectionHeading(" ")
-                openButton
-            }
-            // The list is a named section too, so the left column has the same shape as the right —
-            // heading, then sub-headings over their cards — rather than a button with a loose tail.
+            openButton
+
             VStack(alignment: .leading, spacing: ProjectListMetrics.groupSpacing) {
                 SectionHeading("Recently Opened Projects")
                 recentList
             }
+
+            // More air above this section than between a heading and its cards: "New project" is
+            // the second of two ways to begin, not another child of the first.
+            columnHeading("New project")
+                .padding(.top, 24)
+            ProjectTypePicker()
+
             Spacer(minLength: 0)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.top, 64)
+        .padding(.horizontal, 28)
+        // One column, not two: the width that used to be split across the columns now holds the
+        // whole list, so the rows keep the density a column had instead of stretching across the
+        // window.
+        .frame(maxWidth: 560)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        // A faint accent glow at the top, fading into the window background by mid-height: a flat
+        // grey field was what made dark mode read as "dark on dark". It is derived from the accent
+        // rather than a hard-coded grey ramp, so it warms up in both light and dark.
+        .background(
+            LinearGradient(
+                colors: [theme.accent.opacity(0.12), theme.accent.opacity(0)],
+                startPoint: .top,
+                endPoint: UnitPoint(x: 0.5, y: 0.45)
+            )
+            .background(theme.background)
+        )
+        .onAppear { bridge.loadRecentProjects() }
     }
 
-    /// Metrics match `typeRow` exactly — same fonts, same padding, same corner radius — so the two
-    /// columns' first cards are the same height. The accent fill is what marks this as the primary
-    /// action, not the size; a bigger card was doing a job the highlight already does.
+    // MARK: - Open
+
+    /// Metrics match `ProjectTypeRow` exactly — same fonts, same padding, same corner radius from
+    /// `ControlMetrics` — so the Open card and the project-type rows read as siblings in one list. The
+    /// solid accent fill is what marks this as the primary action: a tint of it was not enough of a
+    /// focal point on a dark field, so this card is the one place the accent runs at full strength.
     private var openButton: some View {
         Button { chooseProjectFolder() } label: {
             HStack(spacing: 10) {
                 if isOpening {
-                    ProgressView().controlSize(.small)
+                    ProgressView().controlSize(.small).tint(.white)
                 } else {
-                    Image(systemName: "folder").font(.title3)
+                    Image(systemName: "folder")
+                        .font(.appTitle3)
+                        .foregroundStyle(.white)
                 }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Open project…").font(.callout.weight(.semibold))
+                    Text("Open project…")
+                        .font(.appBody.weight(.semibold))
+                        .foregroundStyle(.white)
                     Text("Choose an existing project folder")
-                        .font(.caption)
-                        .foregroundStyle(theme.textSecondary)
+                        .font(.appSmall)
+                        .foregroundStyle(.white.opacity(0.85))
                 }
                 Spacer(minLength: 8)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 8).fill(theme.accentBackground))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(theme.accent.opacity(0.45), lineWidth: 1)
-            )
+            .background(RoundedRectangle(cornerRadius: ControlMetrics.cornerRadius).fill(theme.accent))
         }
         .buttonStyle(.plain)
         .disabled(isOpening)
@@ -107,11 +96,11 @@ struct WelcomeView: View {
     private var recentList: some View {
         if bridge.recentProjects.isEmpty {
             Text("No projects opened yet")
-                .font(.callout)
+                .font(.appBody)
                 .foregroundStyle(theme.textTertiary)
                 .padding(.vertical, 6)
         } else {
-            VStack(spacing: 6) {
+            VStack(spacing: ProjectListMetrics.groupSpacing) {
                 ForEach(bridge.recentProjects) { project in
                     recentRow(project)
                 }
@@ -123,11 +112,11 @@ struct WelcomeView: View {
         HStack(spacing: 0) {
             Button { open(path: project.path) } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: "folder").foregroundStyle(.blue)
+                    Image(systemName: "folder").foregroundStyle(theme.accent)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(project.name).font(.callout.weight(.medium))
+                        Text(project.name).font(.appBody.weight(.medium))
                         Text(project.path)
-                            .font(.caption)
+                            .font(.appSmall)
                             .foregroundStyle(theme.textSecondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -140,31 +129,25 @@ struct WelcomeView: View {
             // A sibling of the open button, so the X never opens the project by accident.
             Button { bridge.removeRecentProject(path: project.path) } label: {
                 Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 13))
+                    .font(.appSize(13))
                     .foregroundStyle(theme.textTertiary)
             }
             .buttonStyle(.plain)
             .help("Remove from recent projects")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(RoundedRectangle(cornerRadius: 8).fill(theme.surface))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        // A recent project is a row in a list of rows, so it wears the shared row surface — the same
+        // `surface` + hairline `ProjectTypeRow` carries. Without it the two card styles in this one
+        // list disagree about whether they are cards at all.
+        .rowStyle(selected: false, theme: theme)
     }
 
-    // MARK: - Right: new
-
-    private var newColumn: some View {
-        VStack(alignment: .leading, spacing: ProjectListMetrics.columnSpacing) {
-            columnHeading("New project")
-            ProjectTypePicker()
-            Spacer(minLength: 0)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
+    // MARK: - Shared
 
     private func columnHeading(_ title: String) -> some View {
         Text(title)
-            .font(.title3.weight(.semibold))
+            .font(.appTitle3.weight(.semibold))
     }
 
     // MARK: - Actions

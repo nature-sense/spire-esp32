@@ -7,7 +7,8 @@ import SwiftUI
 /// than written three times, because a row that means the same thing in three places should not be
 /// three rows that can drift apart.
 ///
-/// A flat list, deliberately. The shape of a project is one of a handful of things, and a tree of
+/// A flat list, deliberately — and drawn flat too: the rows stand on their own, with no group
+/// sub-heading over them. The shape of a project is one of a handful of things, and a tree of
 /// questions to arrive at one of them is a tree of questions to get past.
 struct ProjectTypePicker: View {
     @Environment(SpireBridge.self) private var bridge
@@ -22,15 +23,13 @@ struct ProjectTypePicker: View {
     @State private var creating: ProjectType?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: ProjectListMetrics.columnSpacing) {
+        // No group sub-heading: the visible list is flat. "Embedded" named the only group there is,
+        // over two rows that already say what they make — a label that costs a line and decides
+        // nothing. The grouping stays in the model for ordering, not in the drawing.
+        VStack(alignment: .leading, spacing: ProjectListMetrics.groupSpacing) {
             ForEach(ProjectTypeGroup.all) { group in
-                VStack(alignment: .leading, spacing: ProjectListMetrics.groupSpacing) {
-                    SectionHeading(group.title)
-                    VStack(spacing: ProjectListMetrics.groupSpacing) {
-                        ForEach(group.types) { type in
-                            ProjectTypeRow(type: type) { choose(type) }
-                        }
-                    }
+                ForEach(group.types) { type in
+                    ProjectTypeRow(type: type) { choose(type) }
                 }
             }
         }
@@ -53,11 +52,10 @@ struct ProjectTypePicker: View {
     }
 }
 
-/// A sub-heading over a group of cards — "Native", "Embedded", "Recently Opened Projects".
+/// A sub-heading over a group of cards — "Recently Opened Projects", "Board".
 ///
-/// Shared so the welcome screen's two columns can measure themselves against the same line: the left
-/// column passes a blank string to reserve the line the right column spends on "Native", and that is
-/// what keeps the Open button and the first project type level with each other.
+/// A line of the sub-heading's own font rather than a fixed offset, so a heading and the cards under
+/// it stay level when the app's text scale changes.
 struct SectionHeading: View {
     @Environment(AppTheme.self) private var theme
 
@@ -67,7 +65,7 @@ struct SectionHeading: View {
 
     var body: some View {
         Text(text)
-            .font(.subheadline.weight(.semibold))
+            .font(.appSubheading.weight(.semibold))
             .foregroundStyle(theme.textSecondary)
     }
 }
@@ -75,12 +73,12 @@ struct SectionHeading: View {
 /// The vertical rhythm these lists are laid out on.
 ///
 /// Named once because the welcome screen's columns have to agree on it: the agreement *is* the
-/// alignment, and two columns that each spell `14` and `6` are two columns that can drift.
+/// alignment, and two columns that each spell `16` and `8` are two columns that can drift.
 enum ProjectListMetrics {
     /// Between a heading and the first card under it.
-    static let columnSpacing: CGFloat = 14
+    static let columnSpacing: CGFloat = 16
     /// Between a section's sub-heading and its cards, and between the cards themselves.
-    static let groupSpacing: CGFloat = 6
+    static let groupSpacing: CGFloat = 8
 }
 
 /// One project type. The whole card is the target, and its shape is the one both columns' first
@@ -96,21 +94,19 @@ struct ProjectTypeRow: View {
         Button(action: action) {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(type.title).font(.callout.weight(.semibold))
-                    Text(type.subtitle).font(.caption).foregroundStyle(theme.textSecondary)
+                    Text(type.title).font(.appBody.weight(.semibold))
+                    Text(type.subtitle).font(.appSmall).foregroundStyle(theme.textSecondary)
                 }
                 Spacer(minLength: 8)
                 Image(systemName: "chevron.right")
-                    .font(.caption2)
+                    .font(.appMicro)
                     .foregroundStyle(theme.textTertiary)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 8).fill(theme.surface))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8).stroke(theme.border, lineWidth: 1)
-            )
+            // The welcome screen's list is a list of rows, so its rows are the app's rows.
+            .rowStyle(selected: false, theme: theme)
         }
         .buttonStyle(.plain)
         // A row with no structure key has nothing to scaffold yet. It says so on hover rather than
@@ -124,5 +120,5 @@ struct ProjectTypeRow: View {
         .environment(SpireBridge.shared)
         .environment(AppTheme())
         .padding(20)
-        .frame(width: 460)
+        .frame(width: 500)
 }

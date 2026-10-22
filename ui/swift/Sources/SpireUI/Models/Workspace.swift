@@ -14,11 +14,21 @@ enum Workspace: String, CaseIterable, Identifiable, Hashable {
 
     var id: String { rawValue }
 
-    /// The glyph beside the segment, where there is room for one.
+    /// The glyph for the world, where there is room for one.
     var icon: String {
         switch self {
         case .foundation: return "square.stack.3d.up"
         case .project: return "hammer"
+        }
+    }
+
+    /// What the world is, in one line — the tooltip on its word in the workspace bar.
+    var summary: String {
+        switch self {
+        case .foundation:
+            return "What the boards and chips are: the boards, the tools, the component library and the knowledge corpus."
+        case .project:
+            return "What you are building with them: the open project's workspace."
         }
     }
 }

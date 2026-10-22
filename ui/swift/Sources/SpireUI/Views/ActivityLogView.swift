@@ -40,7 +40,7 @@ struct ActivityLogView: View {
             if expanded {
                 if model.lines.isEmpty {
                     Text("Waiting for activity — a build, a test, or a write shows up here.")
-                        .font(.caption2)
+                        .font(.appMicro)
                         .foregroundStyle(theme.textTertiary)
                         .padding(.vertical, 6)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -49,12 +49,7 @@ struct ActivityLogView: View {
                 }
             }
         }
-        .padding(8)
-        .background(theme.surface, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(theme.border, lineWidth: 0.5)
-        )
+        .cardStyle(theme: theme)
     }
 
     private var header: some View {
@@ -63,17 +58,17 @@ struct ActivityLogView: View {
                 expanded.toggle()
             } label: {
                 Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.appSize(9).weight(.semibold))
                     .foregroundStyle(theme.textSecondary)
             }
             .buttonStyle(.plain)
             .help(expanded ? "Hide the activity log" : "Show the activity log")
 
             Image(systemName: "text.alignleft")
-                .font(.system(size: 10))
+                .font(.appSize(10))
                 .foregroundStyle(theme.accent)
             Text("Activity")
-                .font(.caption.weight(.semibold))
+                .font(.appSmall.weight(.semibold))
                 .foregroundStyle(theme.textSecondary)
 
             if model.isActive {
@@ -82,13 +77,13 @@ struct ActivityLogView: View {
             Spacer(minLength: 0)
             if !model.lines.isEmpty {
                 Text("\(model.lines.count)")
-                    .font(.caption2.monospacedDigit())
+                    .font(.appMicro.monospacedDigit())
                     .foregroundStyle(theme.textTertiary)
                 Button {
                     model.clear()
                 } label: {
                     Image(systemName: "trash")
-                        .font(.system(size: 10))
+                        .font(.appSize(10))
                         .foregroundStyle(theme.textSecondary)
                 }
                 .buttonStyle(.plain)
@@ -167,7 +162,7 @@ struct ActivityLogView: View {
     private var workingRow: some View {
         HStack(spacing: 4) {
             // The rows' icon column, kept so the dots start where their text does.
-            Color.clear.frame(width: 10, height: 8)
+            Color.clear.frame(width: 16, height: 10)
             BreathingEllipsis()
         }
         .accessibilityLabel("Still working")
@@ -176,11 +171,11 @@ struct ActivityLogView: View {
     private func row(_ event: SpireBridge.BuildEventLine) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 4) {
             Image(systemName: icon(for: event))
-                .font(.system(size: 8))
+                .font(.appSize(8))
                 .foregroundStyle(color(for: event))
-                .frame(width: 10, alignment: .center)
+                .frame(width: 16, alignment: .center)
             Text(event.line)
-                .font(.caption2.monospaced())
+                .font(.appMicro.monospaced())
                 .foregroundStyle(textColor(for: event))
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)

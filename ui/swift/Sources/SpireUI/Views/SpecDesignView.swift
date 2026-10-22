@@ -65,12 +65,18 @@ struct SpecDesignView: View {
         VStack(spacing: 0) {
             header
             Divider()
+                .overlay(theme.divider)
             HSplitView {
                 freeformPane
                 generatedPane
             }
         }
         .frame(minWidth: 1000, minHeight: 700)
+        .background(theme.background)
+        // This window is hosted outside the main scene, so it does not inherit the app's appearance
+        // modifier: without this it would take its colour tokens from one theme and its system chrome
+        // (scroll bars, text cursor, split divider) from another.
+        .preferredColorScheme(theme.colorScheme)
         .task {
             let (state, error) = await bridge.specDesignStart(projectName: projectName, goal: goal)
             apply(state: state, error: error)
@@ -82,33 +88,33 @@ struct SpecDesignView: View {
     private var header: some View {
         HStack(spacing: 12) {
             Label("Design AppSpec", systemImage: "doc.text.magnifyingglass")
-                .font(.title3.weight(.semibold))
+                .font(.appTitle3.weight(.semibold))
             Text(projectName)
-                .font(.callout)
-                .foregroundStyle(.secondary)
+                .font(.appBody)
+                .foregroundStyle(theme.textSecondary)
             Spacer()
             if isDecided {
                 Label("AppSpec accepted", systemImage: "checkmark.seal.fill")
-                    .font(.caption)
+                    .font(.appSmall)
                     .foregroundStyle(.green)
-                Text("v\(acceptedCount)").font(.caption).foregroundStyle(.secondary)
+                Text("v\(acceptedCount)").font(.appSmall).foregroundStyle(theme.textSecondary)
                 Button("Revise") {
                     Task { await reopen() }
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(SecondaryButtonStyle(theme: theme))
                 .disabled(busy)
                 .help("Back to editing: change the freeform spec and convert again")
                 Button("Done") {
                     onClose()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(PrimaryButtonStyle(theme: theme))
             } else {
                 Text("Freeform spec → AppSpec → Accept")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
+                    .font(.appSmall)
+                    .foregroundStyle(theme.textTertiary)
             }
         }
-        .padding(12)
+        .padding(ControlMetrics.cardPadding)
     }
 
     // MARK: - Left: freeform spec
@@ -117,13 +123,12 @@ struct SpecDesignView: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Label("1. Freeform spec", systemImage: "doc.text")
-                    .font(.headline)
+                    .font(.appHeading)
                 Spacer()
                 Button("Load from file…") {
                     loadFreeformFromFile()
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(SecondaryButtonStyle(theme: theme))
                 .disabled(busy || isDecided)
                 Button {
                     Task { await convert() }
@@ -134,55 +139,51 @@ struct SpecDesignView: View {
                         Label("Convert", systemImage: "arrow.triangle.2.circlepath")
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
+                .buttonStyle(PrimaryButtonStyle(theme: theme))
                 .disabled(freeform.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy || isDecided)
                 .help("Convert this freeform spec into the textual AppSpec")
             }
-            .padding(10)
+            .padding(ControlMetrics.cardPadding)
 
             TextEditor(text: $freeform)
-                .font(.system(.body, design: .monospaced))
+                .font(.appBody.monospaced())
                 .scrollContentBackground(.hidden)
                 .textSelection(.enabled)
                 .padding(6)
-                .background(RoundedRectangle(cornerRadius: 6).fill(theme.nodeBackground))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(theme.border, lineWidth: 0.5))
+                .fieldWell()
                 .overlay(alignment: .topLeading) {
                     if freeform.isEmpty {
                         Text("Paste or write the freeform spec here…\n\nExample:\nA map UI to view GIS features that live in the memory graph. Users can list, select and edit feature attributes; changes are saved back to the feature store.")
-                            .font(.callout)
-                            .foregroundStyle(.tertiary)
+                            .font(.appBody)
+                            .foregroundStyle(theme.textTertiary)
                             .padding(10)
                             .allowsHitTesting(false)
                     }
                 }
                 .disabled(busy || isDecided)
-                .padding([.horizontal, .bottom], 10)
+                .padding([.horizontal, .bottom], ControlMetrics.cardPadding)
         }
-        .frame(minWidth: 380)
+        .frame(minWidth: 400)
     }
 
     // MARK: - Right: generated AppSpec
 
     private var generatedPane: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: ControlMetrics.spacing) {
             HStack(spacing: 8) {
                 Label("2. Generated AppSpec", systemImage: "doc.richtext")
-                    .font(.headline)
+                    .font(.appHeading)
                 Spacer()
                 if let specMd, !specMd.isEmpty {
                     Button { copySpec() } label: {
-                        Label("Copy", systemImage: "doc.on.doc").font(.caption.weight(.medium))
+                        Label("Copy", systemImage: "doc.on.doc")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(SecondaryButtonStyle(theme: theme))
                     .help("Copy the AppSpec markdown to the clipboard")
                     Button { exportSpec() } label: {
-                        Label("Export…", systemImage: "square.and.arrow.up").font(.caption.weight(.medium))
+                        Label("Export…", systemImage: "square.and.arrow.up")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(SecondaryButtonStyle(theme: theme))
                     .help("Save the AppSpec to a .md file")
                 }
             }
@@ -197,12 +198,12 @@ struct SpecDesignView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(8)
-                .background(RoundedRectangle(cornerRadius: 8).fill(.quaternary.opacity(0.35)))
+                .fieldWell()
 
                 HStack {
                     if isDecided {
                         Label("AppSpec accepted — code generation started.", systemImage: "checkmark.circle.fill")
-                            .font(.callout)
+                            .font(.appBody)
                             .foregroundStyle(.green)
                     } else {
                         Button {
@@ -214,15 +215,14 @@ struct SpecDesignView: View {
                                 Label("Accept AppSpec", systemImage: "checkmark.seal")
                             }
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
+                        .buttonStyle(PrimaryButtonStyle(theme: theme))
                         .disabled(busy || hasErrors || specMd.isEmpty)
                         .help(hasErrors
                             ? "Resolve the validation errors in the freeform spec, then Convert again"
                             : "Accept this AppSpec and start code generation")
                         Text(hasErrors ? "Fix the errors below, then Convert again." : "Review, then accept to persist and generate.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(.appSmall)
+                            .foregroundStyle(theme.textSecondary)
                     }
                     Spacer()
                 }
@@ -230,21 +230,21 @@ struct SpecDesignView: View {
             } else {
                 VStack(spacing: 10) {
                     Image(systemName: "doc.richtext")
-                        .font(.system(size: 36))
-                        .foregroundStyle(.tertiary)
+                        .font(.appSize(36))
+                        .foregroundStyle(theme.textTertiary)
                     Text("No AppSpec yet")
-                        .font(.headline)
-                        .foregroundStyle(.secondary)
+                        .font(.appHeading)
+                        .foregroundStyle(theme.textSecondary)
                     Text("Write or paste a freeform spec on the left, then press Convert.")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
+                        .font(.appSmall)
+                        .foregroundStyle(theme.textTertiary)
                         .multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .padding(12)
-        .frame(minWidth: 400, maxWidth: .infinity)
+        .padding(ControlMetrics.cardPadding)
+        .frame(minWidth: 430, maxWidth: .infinity)
     }
 
     @ViewBuilder
@@ -256,17 +256,20 @@ struct SpecDesignView: View {
                         Image(systemName: issue.isError ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
                             .foregroundStyle(issue.isError ? .red : .orange)
                         Text("\(issue.message)")
-                            .font(.caption)
+                            .font(.appSmall)
                         Spacer()
                     }
                 }
             }
             .padding(6)
-            .background(RoundedRectangle(cornerRadius: 6).fill(.orange.opacity(0.08)))
+            .background(
+                RoundedRectangle(cornerRadius: ControlMetrics.cornerRadius)
+                    .fill(.orange.opacity(0.08))
+            )
         }
         if let errorMessage {
             Text(errorMessage)
-                .font(.caption)
+                .font(.appSmall)
                 .foregroundStyle(.red)
         }
     }
@@ -382,5 +385,5 @@ struct SpecDesignView: View {
     SpecDesignView(projectName: "spire-gis", goal: "view and edit map layers", onDecided: { _ in })
         .environment(SpireBridge.shared)
         .environment(AppTheme())
-        .frame(width: 1100, height: 700)
+        .frame(width: 1180, height: 760)
 }

@@ -45,7 +45,7 @@ struct PlatformBuildStatusList: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Text("Platform builds")
-                    .font(.caption.weight(.semibold))
+                    .font(.appSmall.weight(.semibold))
                     .foregroundStyle(theme.textSecondary)
                 if loading {
                     ProgressView().controlSize(.mini)
@@ -66,12 +66,12 @@ struct PlatformBuildStatusList: View {
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: dotSymbol(target))
-                    .font(.caption)
+                    .font(.appSmall)
                     .foregroundStyle(dotColor(target))
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(target.name).font(.callout)
+                    Text(target.name).font(.appBody)
                     Text(subtitle(target))
-                        .font(.caption2)
+                        .font(.appMicro)
                         .foregroundStyle(theme.textSecondary)
                     if let l = lintStatuses[target.name] { badge("lint", l) }
                     if let t = testStatuses[target.name] { badge("test", t) }
@@ -79,7 +79,7 @@ struct PlatformBuildStatusList: View {
                 Spacer()
                 if target.platform != "host" {
                     Text(target.platform)
-                        .font(.caption2)
+                        .font(.appMicro)
                         .foregroundStyle(theme.textSecondary)
                 }
             }
@@ -98,9 +98,9 @@ struct PlatformBuildStatusList: View {
     private func badge(_ label: String, _ s: BuildStatus) -> some View {
         HStack(spacing: 2) {
             Image(systemName: s.success == true ? "checkmark.circle.fill" : "xmark.circle.fill")
-                .font(.system(size: 8))
+                .font(.appSize(8))
                 .foregroundStyle(s.success == true ? Color.green : Color.red)
-            Text(label).font(.system(size: 9))
+            Text(label).font(.appSize(9))
         }
         .foregroundStyle(theme.textSecondary)
     }

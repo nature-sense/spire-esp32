@@ -28,7 +28,7 @@ struct GitChangesSheet: View {
             Divider()
             commitBar
         }
-        .frame(width: 780, height: 580)
+        .frame(width: 850, height: 640)
         .background(theme.background)
         .task { await reload() }
     }
@@ -36,16 +36,16 @@ struct GitChangesSheet: View {
     private var header: some View {
         HStack(spacing: 8) {
             Image(systemName: "arrow.triangle.branch").foregroundStyle(theme.accent)
-            Text("Uncommitted changes").font(.headline)
+            Text("Uncommitted changes").font(.appHeading)
             if let s = status, s.isDirty {
                 Text("\(s.changedCount) file\(s.changedCount == 1 ? "" : "s")")
-                    .font(.caption)
+                    .font(.appSmall)
                     .foregroundStyle(theme.textSecondary)
             }
             Spacer()
             Button("Refresh") { Task { await reload() } }
                 .buttonStyle(.plain)
-                .font(.caption)
+                .font(.appSmall)
             Button("Done") { dismiss() }
                 .keyboardShortcut(.cancelAction)
         }
@@ -57,13 +57,13 @@ struct GitChangesSheet: View {
         ScrollView([.vertical, .horizontal]) {
             if let diff, !diff.isEmpty {
                 Text(diff)
-                    .font(.system(.caption, design: .monospaced))
+                    .font(.appSmall.monospaced())
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
             } else {
                 Text("No unstaged diff. Untracked files appear in the change count but not in `git diff`.")
-                    .font(.caption)
+                    .font(.appSmall)
                     .foregroundStyle(theme.textSecondary)
                     .padding(12)
             }
@@ -75,7 +75,7 @@ struct GitChangesSheet: View {
         VStack(alignment: .leading, spacing: 6) {
             if let resultText {
                 Text(resultText)
-                    .font(.caption)
+                    .font(.appSmall)
                     .foregroundStyle(theme.textSecondary)
                     .textSelection(.enabled)
             }

@@ -1629,8 +1629,9 @@ impl CoordinatorActor {
 
     /// `idf-component/history` — the recorded edits of one component, newest first.
     ///
-    /// Read-only, and answered here because the record lives in the memory graph this actor owns
-    /// (`memory_graph_tx`) — the same store `idf-component/edit` writes to. That tool's response
+    /// Read-only, and answered here because the record lives in a memory graph this actor reaches —
+    /// the library's own store for the library root (`component_graph_for`), the project graph for an
+    /// application. That is the same store `idf-component/edit` writes to. That tool's response
     /// already embeds the last few records; this method is the on-demand read behind a history pane, so
     /// a caller can ask for more than the inline window shows, or read the record with no edit in flight.
     async fn handle_idf_component_history(&self, args: &serde_json::Value) -> serde_json::Value {
@@ -1659,13 +1660,13 @@ impl CoordinatorActor {
             .and_then(|v| v.as_u64())
             .unwrap_or(50)
             .clamp(1, 200) as u32;
-        let history = crate::build::edit_history::component_edit_history(
-            &self.memory_graph_tx,
-            &root,
-            &component,
-            limit,
-        )
-        .await;
+        // The library's edit history is in the library's own store; a project's in the open
+        // project's graph.
+        let root_path = std::path::PathBuf::from(&root);
+        let graph = self.component_graph_for(&root_path).await;
+        let history =
+            crate::build::edit_history::component_edit_history(&graph, &root, &component, limit)
+                .await;
         serde_json::json!({
             "success": true,
             "component": component,
@@ -2504,7 +2505,8 @@ impl CoordinatorActor {
             return self.handle_idf_component_edit(&args).await;
         }
 
-        // `idf-component/history` — a component's recorded edits, read straight from the memory graph.
+        // `idf-component/history` — a component's recorded edits, read straight from the graph that
+        // holds them: the library's own store for the library root, the project graph otherwise.
         // It lives here (and not in the build manager) because the record does, and it needs no model:
         // the graph is the whole answer.
         if method == "idf-component/history"
@@ -4758,6 +4760,93 @@ impl CoordinatorActor {
         }
     }
 
+    /// Whether two roots name the same directory — canonicalised when they exist, compared
+    /// literally otherwise (a root that has not been created yet has nothing to resolve).
+    fn same_root(a: &std::path::Path, b: &std::path::Path) -> bool {
+        let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        canon(a) == canon(b)
+    }
+
+    /// The graph that holds `root`'s component specs and edit history.
+    ///
+    /// The library keeps its own store (`<libraryRoot>/.spire/data`), so Foundation can show
+    /// contract state, the last edit and the gate **before any project is open**; every other root
+    /// is the open project's graph. The two are exclusive when the library itself is the open
+    /// project: `project/open` takes that store for the project graph (after releasing the library
+    /// graph, since a SeleneDB store has one writer lock), and while it holds it the project graph
+    /// is the only handle allowed on that store — so routing follows the open project rather than
+    /// assuming one store per screen.
+    ///
+    /// The library store is opened **lazily**, on the first read that needs it, and `Initialize`
+    /// is a no-op for a directory this actor already holds, so repeated reads cost one message
+    /// rather than one recovery. A store that cannot be opened falls back to the project graph,
+    /// which is the pre-library-graph behaviour (the tree still fills the list; the record is
+    /// simply absent) rather than a read that refuses to answer.
+    async fn component_graph_for(
+        &self,
+        root: &std::path::Path,
+    ) -> mpsc::Sender<MemoryGraphMessage> {
+        let library_root = crate::library::library_root();
+        if !Self::same_root(root, &library_root) {
+            return self.memory_graph_tx.clone();
+        }
+        let open_project = self
+            .ffi_state
+            .as_ref()
+            .and_then(|state| state.project_root.lock().ok().and_then(|root| root.clone()));
+        if let Some(open) = open_project {
+            if Self::same_root(&open, root) {
+                return self.memory_graph_tx.clone();
+            }
+        }
+        let Some(library_graph) = self
+            .registry
+            .as_ref()
+            .and_then(|registry| registry.get::<MemoryGraphMessage>("library_graph"))
+        else {
+            return self.memory_graph_tx.clone();
+        };
+        // A missing library has no `components/` to describe and no store to read; creating the
+        // store under it would invent the library directory itself.
+        if !root.is_dir() {
+            return self.memory_graph_tx.clone();
+        }
+        let data_dir = root.join(".spire").join("data");
+        if std::fs::create_dir_all(&data_dir).is_err() {
+            return self.memory_graph_tx.clone();
+        }
+        let (t, r) = tokio::sync::oneshot::channel();
+        if library_graph
+            .send(MemoryGraphMessage::Initialize {
+                data_dir: data_dir.clone(),
+                reply_to: t,
+            })
+            .await
+            .is_err()
+        {
+            return self.memory_graph_tx.clone();
+        }
+        match r.await {
+            Ok(Ok(())) => library_graph,
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    "[COORDINATOR] library graph unavailable at {} ({}); reading the project graph instead",
+                    data_dir.display(),
+                    e
+                );
+                self.memory_graph_tx.clone()
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "[COORDINATOR] library graph init lost at {} ({}); reading the project graph instead",
+                    data_dir.display(),
+                    e
+                );
+                self.memory_graph_tx.clone()
+            }
+        }
+    }
+
     /// Open + analyze a project directory. Sets the shared project root and
     /// analysis, bootstraps per-project graph/MCP/project actors, and returns
     /// the Swift-shaped ProjectInfo.
@@ -4811,6 +4900,25 @@ impl CoordinatorActor {
         }
 
         let result: Result<ProjectAnalysis, String> = async {
+            // A SeleneDB store takes one exclusive writer lock, and the library graph may already
+            // hold the library's own store (Foundation reads it before any project is open).
+            // Opening the library itself as a project therefore releases that handle first; the
+            // lazy open in `component_graph_for` brings it back the next time the library is
+            // browsed while some other project is open.
+            if Self::same_root(&root, &crate::library::library_root()) {
+                if let Some(library_graph) = registry.get::<MemoryGraphMessage>("library_graph") {
+                    let (t, r) = tokio::sync::oneshot::channel();
+                    let _ = library_graph
+                        .send(MemoryGraphMessage::Release { reply_to: t })
+                        .await;
+                    if let Err(e) = r.await {
+                        tracing::warn!(
+                            "[COORDINATOR] project/open: library graph release lost: {}",
+                            e
+                        );
+                    }
+                }
+            }
             let (t, r) = tokio::sync::oneshot::channel();
             let _ = registry
                 .get::<MemoryGraphMessage>("memory_graph")
@@ -6948,11 +7056,12 @@ impl CoordinatorActor {
         }
         let root = std::path::PathBuf::from(root);
         let library = crate::build::edit_history::library_name(&root.to_string_lossy());
+        // The library's specs live in the library's own store; an application's in the open
+        // project's graph.
+        let graph = self.component_graph_for(&root).await;
 
         let (spec, stored) =
-            match component_persist::load_component_spec(&self.memory_graph_tx, &library, &name)
-                .await
-            {
+            match component_persist::load_component_spec(&graph, &library, &name).await {
                 Ok(Some(spec)) => (Some(spec), true),
                 Ok(None) => {
                     let dir = root
@@ -6990,16 +7099,12 @@ impl CoordinatorActor {
 
         let record = match &spec {
             None => None,
-            Some(_) => match component_persist::load_component_record(
-                &self.memory_graph_tx,
-                &library,
-                &name,
-            )
-            .await
-            {
-                Ok(record) => record,
-                Err(e) => return serde_json::json!({ "error": e }),
-            },
+            Some(_) => {
+                match component_persist::load_component_record(&graph, &library, &name).await {
+                    Ok(record) => record,
+                    Err(e) => return serde_json::json!({ "error": e }),
+                }
+            }
         };
         let freshness = match &spec {
             Some(spec) => component_spec::freshness(record.as_ref(), spec),
@@ -7058,11 +7163,10 @@ impl CoordinatorActor {
                 "error": "project/componentStatus needs 'root' (the library whose components to read)"
             });
         }
-        match crate::subsystems::project::component_status::component_statuses(
-            &self.memory_graph_tx,
-            &std::path::PathBuf::from(root),
-        )
-        .await
+        // The library's own store: read-only, and open even with no project open.
+        let root = std::path::PathBuf::from(root);
+        let graph = self.component_graph_for(&root).await;
+        match crate::subsystems::project::component_status::component_statuses(&graph, &root).await
         {
             Ok(components) => serde_json::json!({ "components": components }),
             Err(error) => serde_json::json!({ "error": error }),

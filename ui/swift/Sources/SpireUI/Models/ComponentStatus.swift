@@ -8,6 +8,11 @@ import Foundation
 /// file's — `filled` is a spec that says more than the component's own `CMakeLists.txt`, `implied` is
 /// one nobody has described yet, and `noKind` is a component whose manifest states no kind at all,
 /// which are the same three cases `project/componentSpec` tells apart.
+///
+/// Beside them rides `framework`: the tool names the components it **ships** (its own list, the one
+/// that refuses to edit them), so a row reads that answer rather than keeping a second list that could
+/// drift. Shipped or kind-less, a component is one the tree **holds** — `isHeldByTheTree` — which is
+/// the split both the Foundation viewer and the Project navigator group their lists by.
 struct ComponentStatus: Decodable, Equatable, Identifiable {
     /// How much of the contract exists, as the core decided it.
     enum Fill: String, Decodable {
@@ -68,6 +73,13 @@ struct ComponentStatus: Decodable, Equatable, Identifiable {
     var name: String
     /// What its manifest says, or the kind its stored spec states for a silent manifest.
     var kind: String?
+    /// The **framework** component this is — `"toolkit"`, `"ramen"` or `"actors"` — and `nil` for
+    /// everything the library grows itself.
+    ///
+    /// Sent by the core from the tool's own list, the same answer `SubprojectInfo.componentFramework`
+    /// carries: a navigator that drew its own copy of the split could only disagree with the tool that
+    /// refuses to edit these.
+    var framework: String?
     var fill: Fill
     var freshness: ComponentSpec.Freshness
     var gate: Gate?
@@ -77,13 +89,14 @@ struct ComponentStatus: Decodable, Equatable, Identifiable {
     var id: String { name }
 
     enum CodingKeys: String, CodingKey {
-        case name, kind, fill, freshness, gate
+        case name, kind, framework, fill, freshness, gate
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         name = (try? c.decode(String.self, forKey: .name)) ?? ""
         kind = try? c.decode(String.self, forKey: .kind)
+        framework = try? c.decode(String.self, forKey: .framework)
         fill = (try? c.decode(Fill.self, forKey: .fill)) ?? .implied
         freshness = (try? c.decode(ComponentSpec.Freshness.self, forKey: .freshness)) ?? .absent
         gate = try? c.decode(Gate.self, forKey: .gate)
@@ -91,6 +104,37 @@ struct ComponentStatus: Decodable, Equatable, Identifiable {
 }
 
 extension ComponentStatus {
+    /// Whether the **tree holds** this component rather than the library owning it — shipped with the
+    /// framework, or stating no kind of its own.
+    ///
+    /// The same split `ProjectInfo` draws between `ownComponents` and `heldComponents`, from the same
+    /// two facts: `framework` decides shipment, and `fill == .noKind` is a manifest with no
+    /// `SPIRE_COMPONENT_KIND` line for a spec to be implied from. Both are listed apart under the same
+    /// heading in both views, so a component is grouped the same wherever it is listed.
+    var isHeldByTheTree: Bool { framework != nil || fill == .noKind }
+
+    /// **What a held component is**, in one paragraph — the descriptive text its pane shows instead of
+    /// the two contract facts, which describe a door this library cannot open for it.
+    ///
+    /// A shipped component is the framework's promise: it arrives complete. One that states no kind is
+    /// the tree's silence, and `specSummary` already words that answer — reused rather than repeated,
+    /// so the pane and the tooltip cannot describe one file two ways. A shipped component that also
+    /// states nothing reads as shipped: the framework is the stronger fact. `nil` for a component the
+    /// library owns, whose facts are the contract and the last run.
+    var heldSummary: String? {
+        if let framework {
+            return "\(name) ships with the \(framework) framework: it arrives complete, so there is "
+                 + "nothing to write in it and nothing to remove from it."
+        }
+        if fill == .noKind { return specSummary }
+        return nil
+    }
+
+    /// What the row's **contract dot** says, in one sentence: the held paragraph when the tree holds the
+    /// component, because "its first edit is what decides one" is not true of a component nobody can
+    /// edit (a shipped one) — and, for a kind-less one, the held paragraph is the same sentence anyway.
+    var specRowSummary: String { heldSummary ?? specSummary }
+
     /// The contract dot in one sentence — what exists, and whether the record still ratifies it.
     ///
     /// A `stale` spec is *filled* and not current: both are true, and saying only one of them would be

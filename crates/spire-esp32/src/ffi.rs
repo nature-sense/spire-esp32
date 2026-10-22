@@ -286,6 +286,31 @@ fn init_actor_system() {
             let _ = r.await;
         }
 
+        // ── LibraryGraph: the component library's own store (`<libraryRoot>/.spire/data`) ──
+        // Foundation shows the library's components — contract state, last edit, gate — before any
+        // project is open, so their specs need a handle of their own: the project graph is only
+        // initialised by `project/open`, and the library's specs + edit history live in the
+        // library's own store rather than in any application's. Read-only in practice (the
+        // coordinator only sends reads through it) and opened **lazily** by the coordinator (see
+        // `CoordinatorActor::component_graph_for`): a SeleneDB store takes one exclusive writer
+        // lock, so opening it here would collide with `project/open` on the library itself.
+        let (library_graph_tx, _) = system.spawn(MemoryGraphActor::new());
+        {
+            use spire_core::actors::MemoryGraphMessage as MgMsg;
+            // The embedder does not depend on the store, and reading component records needs no
+            // real one; setting it now keeps the lazy open down to a single `Initialize`.
+            let (t, r) = tokio::sync::oneshot::channel();
+            let _ = library_graph_tx
+                .send(MgMsg::InitializeEmbedder {
+                    model_path: None,
+                    embedder: Some(std::sync::Arc::new(spire_core::embedder::NoopEmbedder)
+                        as std::sync::Arc<dyn spire_core::models::embedding::Embedder>),
+                    reply_to: t,
+                })
+                .await;
+            let _ = r.await;
+        }
+
         // ── Seed the platform + capability graph ──
         // The registry (boards + chips) is user-level, so it belongs in the shared knowledge store
         // rather than a project graph. The CLI runs this through `PlatformBootstrapPhase`; the FFI
@@ -341,6 +366,8 @@ fn init_actor_system() {
         }
 
         let _ = registry.register::<MemoryGraphMessage>("knowledge_graph", knowledge_graph_tx.clone());
+        // The library's own store, opened lazily by the coordinator's component reads.
+        let _ = registry.register::<MemoryGraphMessage>("library_graph", library_graph_tx.clone());
         // RagActor data plane → KnowledgeStore; project store kept for provenance.
         let (rag_tx, _) = system.spawn(RagActor::from_registry(
             knowledge_graph_tx,
@@ -366,6 +393,10 @@ fn init_actor_system() {
 
         // NOTE: MemoryGraph is initialized per-project via `project/open`
         // (it creates <root>/.spire/data and sends Initialize + InitializeEmbedder).
+        // `library_graph` above is NOT initialized here: the coordinator opens
+        // <libraryRoot>/.spire/data on the first component read (a store takes one
+        // writer lock, and `project/open` on the library itself needs that store),
+        // and releases it again for exactly that case.
 
         // ── Load persisted global LLM config from ~/.spire/llm-config.json ──
         // Shared across all projects — independent of any project's graph.
@@ -1360,7 +1391,7 @@ pub(crate) fn serialize_analysis(
             // library and cannot be written or removed, which is a different thing from a generated
             // stub however alike the two look. The tool knows the three names (`FRAMEWORK_COMPONENTS`),
             // so the UI does not have to keep a second list that could drift from it.
-            let (component_kind, component_framework) = if is_component {
+            let (component_kind, component_framework, component_requires) = if is_component {
                 let component = rel_path0.rsplit('/').next();
                 let kind = component
                     .and_then(|name| {
@@ -1373,9 +1404,22 @@ pub(crate) fn serialize_analysis(
                 let framework = component
                     .filter(|name| crate::build::idf_projects::is_framework_component(name))
                     .map(|name| name.to_string());
-                (kind, framework)
+                // **What the component requires**, from the same manifest: `idf_component_register(…
+                // REQUIRES …)`. The build module's `CMakeLists.txt` read carries no dependency list,
+                // so this is the one place a component's own requirements are read — for both groups
+                // of rows, because a shipped component's requirements (and a vendored wrapper's) are
+                // just as much a fact about the tree as a generated stub's.
+                let requires = component
+                    .map(|name| {
+                        crate::build::idf_projects::component_requires(
+                            std::path::Path::new(&analysis.project_root),
+                            name,
+                        )
+                    })
+                    .unwrap_or_default();
+                (kind, framework, requires)
             } else {
-                (None, None)
+                (None, None, Vec::new())
             };
             let files_json: Vec<serde_json::Value> = {
                 let sp_path = bs.project_path.as_deref().unwrap_or("");
@@ -1401,6 +1445,25 @@ pub(crate) fn serialize_analysis(
                     })
                 })
                 .collect();
+            // A **component's** dependencies are the components its manifest requires; everything else
+            // keeps the build module's own reading. IDF names a component rather than a released
+            // version, so `version` is stated empty rather than invented.
+            let dependencies_json: Vec<serde_json::Value> = if is_component {
+                component_requires
+                    .iter()
+                    .map(|name| serde_json::json!({ "name": name, "version": "" }))
+                    .collect()
+            } else {
+                bs.dependencies
+                    .iter()
+                    .map(|d| {
+                        serde_json::json!({
+                            "name": d.name.clone(),
+                            "version": d.version_req.clone().unwrap_or_else(|| "".to_string())
+                        })
+                    })
+                    .collect()
+            };
             Some(serde_json::json!({
                 "name": name,
                 "kind": kind,
@@ -1415,10 +1478,7 @@ pub(crate) fn serialize_analysis(
                 "structure": bs.structure,
                 "domains": bs.domains,
                 "buildTargets": targets_json,
-                "dependencies": bs.dependencies.iter().map(|d| serde_json::json!({
-                    "name": d.name.clone(),
-                    "version": d.version_req.clone().unwrap_or_else(|| "".to_string())
-                })).collect::<Vec<_>>(),
+                "dependencies": dependencies_json,
                 "files": files_json
             }))
         })
@@ -2437,6 +2497,97 @@ mod serialize_analysis_tests {
         }
         assert_eq!(framework_of(""), Some(serde_json::Value::Null), "{json}");
     }
+    /// **What a component requires** reaches the UI on `dependencies`, the key its `Dependencies` card
+    /// reads — taken from the manifest's own `REQUIRES`/`PRIV_REQUIRES`, which the build module's
+    /// `CMakeLists.txt` analysis does not carry.
+    ///
+    /// A component the tree merely **holds** is why it matters: a shipped `actors` and a vendored
+    /// `lvgl` have no Write button, so "what it is built on" is most of what their pane can honestly
+    /// say. A missing key would draw an empty list, which reads as "requires nothing".
+    #[test]
+    fn a_components_requirements_travel_on_the_dependency_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (name, register) in [
+            (
+                "sps30",
+                "idf_component_register(SRCS \"src/sps30.cpp\" INCLUDE_DIRS \"include\" \
+                 REQUIRES esp_driver_i2c PRIV_REQUIRES log)\n",
+            ),
+            (
+                "standalone",
+                "idf_component_register(SRCS \"src/x.cpp\" INCLUDE_DIRS \"include\")\n",
+            ),
+        ] {
+            let component = root.join("components").join(name);
+            std::fs::create_dir_all(&component).unwrap();
+            std::fs::write(
+                component.join("CMakeLists.txt"),
+                format!("set(SPIRE_COMPONENT_KIND library)\n{register}"),
+            )
+            .unwrap();
+        }
+        let analysis = ProjectAnalysis {
+            project_root: root.display().to_string(),
+            project_name: "sensors".to_string(),
+            build_systems: vec![
+                meta(
+                    "CMake",
+                    None,
+                    "",
+                    false,
+                    vec![],
+                    ProjectStructure::IdfLibrary,
+                ),
+                meta(
+                    "CMake",
+                    Some("sps30"),
+                    "components/sps30",
+                    false,
+                    vec![],
+                    ProjectStructure::Native,
+                ),
+                meta(
+                    "CMake",
+                    Some("standalone"),
+                    "components/standalone",
+                    false,
+                    vec![],
+                    ProjectStructure::Native,
+                ),
+            ],
+            ..spire_gis_analysis()
+        };
+
+        let json = serialize_analysis(&analysis);
+        let sp = json
+            .get("subprojects")
+            .and_then(serde_json::Value::as_array)
+            .unwrap();
+        let dependencies_of = |path: &str| {
+            sp.iter()
+                .find(|s| s.get("path").and_then(|v| v.as_str()) == Some(path))
+                .and_then(|s| s.get("dependencies"))
+                .cloned()
+        };
+
+        assert_eq!(
+            dependencies_of("components/sps30"),
+            Some(serde_json::json!([
+                { "name": "esp_driver_i2c", "version": "" },
+                { "name": "log", "version": "" }
+            ])),
+            "a public and a private requirement, in the manifest's order: {json}"
+        );
+        // A component that requires nothing answers with an empty list rather than a missing key: the
+        // card reads `[]` as "built on nothing else in the tree", and `null` as "not known".
+        assert_eq!(
+            dependencies_of("components/standalone"),
+            Some(serde_json::json!([])),
+            "{json}"
+        );
+    }
+
     /// A component's own `test/` harness is **not** a subproject.
     ///
     /// Every component ships one (`components/<name>/test/CMakeLists.txt`), and a nested file is named

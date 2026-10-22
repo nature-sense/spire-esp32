@@ -4010,7 +4010,119 @@ pub fn component_kind(root: &Path, name: &str) -> Option<ComponentKind> {
     .find(|kind| declares(&cmake, &component_kind_line(*kind)))
 }
 
-/// The refusal an application's **unit** gets from the paths that write a *library's* components.
+/// **What a component's own manifest requires**, in the order it names them.
+///
+/// `idf_component_register(… REQUIRES a b …)` is where an IDF component states its dependencies, and
+/// nothing in this tree read it before: the build module's `CMakeLists.txt` analysis carries a name
+/// and a version (`parse_key_value`), so a component's `Dependencies` had nothing to show even when
+/// its manifest named one. Read here rather than inferred, and `Vec::new()` for a manifest that names
+/// none — the honest answer for a component that stands alone.
+///
+/// Only the component's own register calls are read, and its name is the directory's (the analyzer's
+/// identity for it), so a path that is not a component answers empty rather than reading something
+/// else's manifest.
+pub fn component_requires(root: &Path, name: &str) -> Vec<String> {
+    let ident = ident_of(name);
+    let Ok(cmake) =
+        std::fs::read_to_string(root.join("components").join(&ident).join("CMakeLists.txt"))
+    else {
+        return Vec::new();
+    };
+    requires_in_cmake(&cmake)
+}
+
+/// The dependency list `requires_in_cmake` reads — split out so the reading itself can be tested
+/// without a tree to write.
+///
+/// `#` comments are dropped first: these manifests explain their `REQUIRES` in prose right beside the
+/// call (`components/sps30/CMakeLists.txt` begins *"REQUIRES names the IDF driver…"*), and a comment is
+/// not an argument.
+fn requires_in_cmake(cmake: &str) -> Vec<String> {
+    // The arguments `idf_component_register` accepts that take a value of their own. One of these ends
+    // the list being collected, which is what keeps `SRCS "src/x.cpp" REQUIRES a INCLUDE_DIRS "inc"`
+    // from reading `INCLUDE_DIRS` and `inc` as requirements.
+    const KEYWORDS: [&str; 14] = [
+        "SRCS",
+        "SRC_DIRS",
+        "EXCLUDE_SRCS",
+        "INCLUDE_DIRS",
+        "PRIV_INCLUDE_DIRS",
+        "REQUIRES",
+        "PRIV_REQUIRES",
+        "LDFRAGMENTS",
+        "REQUIRED_IDF_TARGETS",
+        "WHOLE_ARCHIVE",
+        "EMBED_FILES",
+        "EMBED_TXTFILES",
+        "KCONFIG",
+        "KCONFIG_PROJBUILD",
+    ];
+
+    let uncommented: String = cmake
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut requires: Vec<String> = Vec::new();
+    for call in register_calls(&uncommented) {
+        let mut collecting = false;
+        for token in call.split(|c: char| c.is_whitespace() || c == '"') {
+            if token.is_empty() {
+                continue;
+            }
+            if KEYWORDS.contains(&token) {
+                collecting = matches!(token, "REQUIRES" | "PRIV_REQUIRES");
+                continue;
+            }
+            // A CMake variable is not a component name until the build resolves it, and a name is
+            // listed once however often the manifest names it (`lvgl` registers twice, once per
+            // branch of its submodule check).
+            if collecting && !token.contains("${") && !requires.iter().any(|held| held == token) {
+                requires.push(token.to_string());
+            }
+        }
+    }
+    requires
+}
+
+/// The argument text of every `idf_component_register(…)` call in `text`.
+///
+/// Balanced parentheses, because a call's arguments may name a directory per line and `lvgl`'s wrapper
+/// registers inside an `if(EXISTS …)` block: everything between the call's own opening and closing
+/// paren is its arguments, and nothing outside it is.
+fn register_calls(text: &str) -> Vec<&str> {
+    const CALL: &str = "idf_component_register";
+    let mut calls = Vec::new();
+    let mut from = 0;
+    while let Some(at) = text[from..].find(CALL) {
+        let start = from + at + CALL.len();
+        let rest = &text[start..];
+        let Some(open) = rest.find('(') else { break };
+        let mut depth = 0usize;
+        let mut end = rest.len();
+        for (index, ch) in rest[open..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = open + index;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        calls.push(&rest[open + 1..end]);
+        from = start + end + 1;
+        if from >= text.len() {
+            break;
+        }
+    }
+    calls
+}
+
 ///
 /// A unit is an actor or a ramen stage: a unit of one application's composition, written by the application's
 /// fill from the design a person reviewed. That is a different job from filling a driver's protocol or a
@@ -7110,6 +7222,51 @@ mod tests {
             scope.contains(&"components/sampler/include/sampler.hpp".to_string()),
             "the edit path resolves the flat header:\n{scope:#?}"
         );
+    }
+
+    /// **A component's requirements are its manifest's**, and only its manifest's: prose beside the
+    /// call is not an argument, a `PRIV_REQUIRES` names a dependency too, and a manifest that
+    /// registers twice (`lvgl`'s wrapper, once per branch of its submodule check) lists a name once.
+    #[test]
+    fn a_components_requirements_come_from_its_own_manifest() {
+        // `components/sps30/CMakeLists.txt`'s opening, verbatim: it says "REQUIRES" in prose right
+        // above the call, and a reader that looked at the raw text would report the sentence.
+        let driver = "\
+# REQUIRES names the IDF driver this device speaks through, and nothing else.
+set(SPIRE_COMPONENT_KIND driver)
+
+idf_component_register(
+    SRCS \"src/sps30.cpp\"
+    INCLUDE_DIRS \"include\"
+    REQUIRES esp_driver_i2c
+)
+";
+        assert_eq!(requires_in_cmake(driver), vec!["esp_driver_i2c"]);
+
+        // Two register calls, one list; `SRCS ${LVGL_SOURCES}` is a source glob and not a requirement,
+        // and the branch that registers nothing adds nothing.
+        let wrapper = "\
+if(EXISTS \"${CMAKE_CURRENT_LIST_DIR}/upstream/src\")
+    idf_component_register(
+        SRCS ${LVGL_SOURCES}
+        INCLUDE_DIRS \"include\" \"upstream\"
+        PRIV_REQUIRES esp_timer log freertos
+    )
+else()
+    idf_component_register(INCLUDE_DIRS \"include\")
+endif()
+";
+        assert_eq!(
+            requires_in_cmake(wrapper),
+            vec!["esp_timer", "log", "freertos"],
+            "a private requirement is still a requirement, and no name repeats"
+        );
+
+        // A component that requires nothing answers nothing, rather than inheriting the keyword list
+        // from a call that has since closed.
+        let standalone = "idf_component_register(SRCS \"src/x.cpp\" INCLUDE_DIRS \"include\")\n\
+set(CMAKE_CXX_STANDARD 20)\n";
+        assert!(requires_in_cmake(standalone).is_empty(), "{standalone}");
     }
 
     /// The framework is **shipped, not generated**: not a stub to fill, not fillable, not editable,

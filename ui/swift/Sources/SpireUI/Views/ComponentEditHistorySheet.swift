@@ -25,23 +25,23 @@ struct ComponentEditHistorySheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("History").font(.title3.weight(.semibold))
+                Text("History").font(.appTitle3.weight(.semibold))
                 Text(component)
-                    .font(.caption)
+                    .font(.appSmall)
                     .foregroundStyle(theme.textSecondary)
             }
 
             if loading {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("Reading the record…").font(.caption).foregroundStyle(theme.textSecondary)
+                    Text("Reading the record…").font(.appSmall).foregroundStyle(theme.textSecondary)
                 }
             } else if let failure {
-                Text(failure).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+                Text(failure).font(.appSmall).foregroundStyle(.red).textSelection(.enabled)
             } else if records.isEmpty {
                 Text("No edits recorded yet. The first time this component is written or changed, the "
                      + "run is kept here: what was asked, and what the gate did with it.")
-                    .font(.caption)
+                    .font(.appSmall)
                     .foregroundStyle(theme.textTertiary)
             } else {
                 ScrollView {
@@ -65,7 +65,7 @@ struct ComponentEditHistorySheet: View {
             }
         }
         .padding(20)
-        .frame(width: 560, height: 550)
+        .frame(width: 620, height: 600)
         .background(theme.background)
         .task { await load() }
     }
@@ -77,42 +77,33 @@ struct ComponentEditHistorySheet: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 verdictBadge(record)
                 Text(record.instruction.isEmpty ? "(no instruction recorded)" : record.instruction)
-                    .font(.callout.weight(.semibold))
+                    .font(.appBody.weight(.semibold))
                     .textSelection(.enabled)
                 Spacer(minLength: 0)
                 Text(record.at)
-                    .font(.caption2)
+                    .font(.appMicro)
                     .foregroundStyle(theme.textTertiary)
             }
             Text(whatHappened(record))
-                .font(.caption2)
+                .font(.appMicro)
                 .foregroundStyle(theme.textSecondary)
             ForEach(record.caveats, id: \.self) { caveat in
                 Text("· \(caveat)")
-                    .font(.caption2)
+                    .font(.appMicro)
                     .foregroundStyle(theme.textTertiary)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8).fill(theme.surface))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.border, lineWidth: 1))
+        .cardStyle(theme: theme)
     }
 
     /// What the gate did, said as one word: a no-op and a kept change are different outcomes from a
     /// reverted one, and the record keeps them apart.
+    ///
+    /// "Up to date" is the neutral tone rather than a colour of its own: nothing ran, so there is
+    /// nothing for a colour to report — only the two outcomes that changed a file earn one.
     private func verdictBadge(_ record: ComponentEditRecord) -> some View {
-        let (label, tint): (String, Color) = {
-            if record.upToDate { return ("up to date", .blue) }
-            return record.success ? ("kept", .green) : ("reverted", .red)
-        }()
-        return Text(label)
-            .font(.caption2.weight(.semibold))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(Capsule().fill(tint.opacity(0.15)))
-            .foregroundStyle(tint)
+        if record.upToDate { return Pill("up to date") }
+        return Pill(record.success ? "kept" : "reverted", tone: .state(record.success ? .green : .red))
     }
 
     /// What the run did, in one line: the gate that ran, the files that moved, the chip build's word.

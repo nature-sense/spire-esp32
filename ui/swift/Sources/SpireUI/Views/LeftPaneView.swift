@@ -26,8 +26,8 @@ struct FileTreeBrowser: View {
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: fileIcon(for: file.extension)).foregroundStyle(.secondary)
-                        Text(file.name).font(.callout)
+                        Image(systemName: fileIcon(for: file.extension)).foregroundStyle(theme.textTertiary)
+                        Text(file.name).font(.appBody)
                             .foregroundStyle(selectedFilePath == file.path ? theme.accent : theme.textPrimary)
                         if let badge = bridge.diagnosticBadges[file.path] {
                             diagnosticBadgeView(badge)
@@ -51,13 +51,13 @@ struct FileTreeBrowser: View {
         let warnings = counts["warning"] ?? 0
         if errors > 0 {
             Image(systemName: "xmark.circle.fill")
-                .font(.system(size: 9)).foregroundStyle(.red)
-            Text("\(errors)").font(.caption2.weight(.semibold)).foregroundStyle(.red)
+                .font(.appSize(9)).foregroundStyle(.red)
+            Text("\(errors)").font(.appMicro.weight(.semibold)).foregroundStyle(.red)
         }
         if warnings > 0 {
             Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 9)).foregroundStyle(.yellow)
-            Text("\(warnings)").font(.caption2.weight(.semibold)).foregroundStyle(.yellow)
+                .font(.appSize(9)).foregroundStyle(.yellow)
+            Text("\(warnings)").font(.appMicro.weight(.semibold)).foregroundStyle(.yellow)
         }
     }
 
@@ -91,15 +91,15 @@ private struct DirectoryRow: View {
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: "doc").foregroundStyle(.secondary)
-                        Text(file.name).font(.callout)
+                        Image(systemName: "doc").foregroundStyle(theme.textTertiary)
+                        Text(file.name).font(.appBody)
                             .foregroundStyle(selectedFilePath == file.path ? theme.accent : theme.textPrimary)
                     }
                 }
                 .buttonStyle(.plain)
             }
         } label: {
-            Label(dir.name, systemImage: "folder").font(.callout)
+            Label(dir.name, systemImage: "folder").font(.appBody)
         }
     }
 }

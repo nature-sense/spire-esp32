@@ -50,7 +50,7 @@ struct DesignReviewView: View {
             )
 
             Text("The board: \(design.board.chip), \(design.board.bsp)\(design.board.hal.map { ", \($0)" } ?? "")")
-                .font(.caption2)
+                .font(.appMicro)
                 .foregroundStyle(theme.textTertiary)
                 .textSelection(.enabled)
         }
@@ -60,11 +60,11 @@ struct DesignReviewView: View {
         VStack(alignment: .leading, spacing: 4) {
             SectionHeading("Framework")
             Text(design.frameworkLabel)
-                .font(.callout.weight(.medium))
+                .font(.appBody.weight(.medium))
                 .textSelection(.enabled)
             if let justification = design.justification, !justification.isEmpty {
                 Text(justification)
-                    .font(.caption)
+                    .font(.appSmall)
                     .foregroundStyle(theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
@@ -72,7 +72,7 @@ struct DesignReviewView: View {
             // The choice becomes *this line* and nothing else in the tree, so it is shown as it will be
             // written — a reviewer confirming a framework is confirming a `set(...)`.
             Text(design.marker)
-                .font(.system(.caption, design: .monospaced))
+                .font(.appSmall.monospaced())
                 .foregroundStyle(theme.textTertiary)
                 .textSelection(.enabled)
         }
@@ -87,18 +87,18 @@ struct DesignReviewView: View {
             SectionHeading(title)
             if lines.isEmpty {
                 Text(empty)
-                    .font(.caption2)
+                    .font(.appMicro)
                     .foregroundStyle(theme.textTertiary)
                     .textSelection(.enabled)
             }
             ForEach(lines, id: \.0) { id, summary in
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(id)
-                        .font(.system(.caption, design: .monospaced))
+                        .font(.appSmall.monospaced())
                         .textSelection(.enabled)
                     if !summary.isEmpty {
                         Text(summary)
-                            .font(.caption2)
+                            .font(.appMicro)
                             .foregroundStyle(theme.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)

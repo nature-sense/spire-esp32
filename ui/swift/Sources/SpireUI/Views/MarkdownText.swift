@@ -10,6 +10,8 @@ import SwiftUI
 /// markdown into blocks ourselves and hand the parser only a single block at a
 /// time, where it can only apply inline styling (bold/italic/code/links).
 struct MarkdownText: View {
+    @Environment(AppTheme.self) private var theme
+
     let text: String
 
     init(_ text: String) { self.text = text }
@@ -20,6 +22,9 @@ struct MarkdownText: View {
                 blockView(block)
             }
         }
+        // Prose is reading text: paragraphs, bullets and list numbers inherit this, while headings and
+        // code blocks state their own size.
+        .font(.appBody)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -31,18 +36,20 @@ struct MarkdownText: View {
                 .font(Self.headingFont(level))
         case .code:
             Text(codeText(block.text))
-                .font(.system(.caption, design: .monospaced))
+                .font(.appSmall.monospaced())
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(8)
-                .background(RoundedRectangle(cornerRadius: 6).fill(.quaternary.opacity(0.45)))
+                .padding(ControlMetrics.spacing)
+                // The same well a search field and the chat composer sit in: "this is text you could
+                // read or type", not another card.
+                .fieldWell()
         case .bullet:
-            HStack(alignment: .top, spacing: 6) {
-                Text("•").foregroundStyle(.secondary)
+            HStack(alignment: .top, spacing: ControlMetrics.spacing) {
+                Text("•").foregroundStyle(theme.textTertiary)
                 Text(inline(block.text))
             }
         case .numbered(let n):
-            HStack(alignment: .top, spacing: 6) {
-                Text("\(n).").foregroundStyle(.secondary).monospacedDigit()
+            HStack(alignment: .top, spacing: ControlMetrics.spacing) {
+                Text("\(n).").foregroundStyle(theme.textTertiary).monospacedDigit()
                 Text(inline(block.text))
             }
         case .paragraph:
@@ -76,9 +83,9 @@ struct MarkdownText: View {
 
     private static func headingFont(_ level: Int) -> Font {
         switch level {
-        case 1: return .title2.weight(.semibold)
-        case 2: return .title3.weight(.semibold)
-        default: return .headline.weight(.semibold)
+        case 1: return .appTitle2.weight(.semibold)
+        case 2: return .appTitle3.weight(.semibold)
+        default: return .appHeading
         }
     }
 

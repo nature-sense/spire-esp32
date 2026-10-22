@@ -6,6 +6,7 @@ import AppKit
 /// own scrollable column, all tools expanded and visible.
 struct ToolsOverviewView: View {
     @Environment(SpireBridge.self) private var bridge
+    @Environment(AppTheme.self) private var theme
 
 
     private var buildServers: [McpServerInfo] {
@@ -57,73 +58,56 @@ struct ToolsOverviewView: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            // Column 1: Core
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    columnHeader(title: "Core", icon: "wrench.and.screwdriver", color: .blue)
-                    if bridge.allToolsLoading && coreTools.isEmpty {
-                        ProgressView().padding()
-                    } else if coreTools.isEmpty {
-                        Text("No core tools")
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                            .padding()
-                    } else {
-                        ForEach(coreTools) { tool in
+            column("Core", icon: "wrench.and.screwdriver", count: coreTools.count) {
+                if bridge.allToolsLoading && coreTools.isEmpty {
+                    ProgressView().controlSize(.small)
+                } else if coreTools.isEmpty {
+                    empty("No core tools")
+                } else {
+                    ForEach(coreTools) { tool in
+                        FlatToolRow(tool: tool)
+                    }
+                }
+            }
+
+            Divider().overlay(theme.divider)
+
+            column("Build", icon: "hammer", count: buildTools.count + toolCount(of: buildServers)) {
+                // Generic build tools (build_analyze, etc.)
+                ForEach(buildTools) { tool in
+                    FlatToolRow(tool: tool)
+                }
+
+                // Build-type sections
+                ForEach(buildTypes, id: \.self) { buildType in
+                    let servers = buildServers.filter { $0.buildType == buildType }
+                    SectionHeading(buildType)
+                        .padding(.top, ControlMetrics.spacing)
+                    ForEach(servers) { server in
+                        serverHeading(server.name, toolCount: server.toolCount)
+                        ForEach(mcpTools(for: buildType)) { tool in
                             FlatToolRow(tool: tool)
                         }
                     }
                 }
             }
 
-            Divider()
+            Divider().overlay(theme.divider)
 
-            // Column 2: Build
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    columnHeader(title: "Build", icon: "hammer", color: .orange)
-
-                    // Generic build tools (build_analyze, etc.)
-                    ForEach(buildTools) { tool in
-                        FlatToolRow(tool: tool)
-                    }
-
-                    // Build-type sections
-                    ForEach(buildTypes, id: \.self) { buildType in
-                        let servers = buildServers.filter { $0.buildType == buildType }
-                        sectionHeader(title: buildType, icon: "hammer.fill")
-                        ForEach(servers) { server in
-                            subHeader(title: server.name, toolCount: server.toolCount)
-                            ForEach(mcpTools(for: buildType)) { tool in
-                                FlatToolRow(tool: tool)
-                            }
-                        }
-                    }
-                }
-            }
-
-            Divider()
-
-            // Column 3: General MCP
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    columnHeader(title: "General MCP", icon: "server.rack", color: .purple)
-                    if generalServers.isEmpty {
-                        Text("No general MCP servers")
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                            .padding()
-                    } else {
-                        ForEach(generalServers) { server in
-                            subHeader(title: server.name, toolCount: server.toolCount)
-                            ForEach(generalServerTools(for: server.name)) { tool in
-                                FlatToolRow(tool: tool)
-                            }
+            column("General MCP", icon: "server.rack", count: toolCount(of: generalServers)) {
+                if generalServers.isEmpty {
+                    empty("No general MCP servers")
+                } else {
+                    ForEach(generalServers) { server in
+                        serverHeading(server.name, toolCount: server.toolCount)
+                        ForEach(generalServerTools(for: server.name)) { tool in
+                            FlatToolRow(tool: tool)
                         }
                     }
                 }
             }
         }
+        .background(theme.background)
         .task {
             // Fetch all tools regardless of server count
             await bridge.fetchAllTools()
@@ -138,99 +122,95 @@ struct ToolsOverviewView: View {
         }
     }
 
-    private func columnHeader(title: String, icon: String, color: Color) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: icon)
-                .foregroundStyle(color)
-                .font(.headline)
-            Text(title)
-                .font(.headline)
+    /// One column: a title with how many tools it holds, then its sections and its tool cards.
+    ///
+    /// The three columns are the same shape — a titled scroll of cards — because they answer the same
+    /// kind of question ("what can I call, and what does it say"). They used to be three header
+    /// treatments in three palette colours, none of them the app's.
+    private func column(_ title: String, icon: String, count: Int,
+                        @ViewBuilder _ content: () -> some View) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: ControlMetrics.spacing) {
+                HStack(spacing: 6) {
+                    Label(title, systemImage: icon)
+                        .font(.appHeading)
+                        .foregroundStyle(theme.textPrimary)
+                    Spacer(minLength: 0)
+                    Pill("\(count)")
+                }
+                content()
+            }
+            .padding(ControlMetrics.cardPadding)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
     }
 
-    private func sectionHeader(title: String, icon: String) -> some View {
+    /// A server's name and how many tools it lists: the card list's own title, one step below a
+    /// build-type section.
+    private func serverHeading(_ name: String, toolCount: Int) -> some View {
         HStack(spacing: 6) {
-            Image(systemName: icon)
-                .foregroundStyle(.secondary)
-                .font(.subheadline.weight(.semibold))
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-            BuildTypeBadge(buildType: title)
-            Spacer()
+            Text(name)
+                .font(.appSmall.weight(.medium))
+                .foregroundStyle(theme.textSecondary)
+                .lineLimit(1)
+            Pill("\(toolCount)")
+            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 14)
-        .padding(.bottom, 4)
+        .padding(.top, 6)
     }
 
-    private func subHeader(title: String, toolCount: Int) -> some View {
-        HStack(spacing: 4) {
-            Text(title)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
-            Text("\(toolCount)")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.tertiary)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 1)
-                .background(.quaternary, in: Capsule())
-        }
-        .padding(.horizontal, 12)
-        .padding(.top, 10)
-        .padding(.bottom, 2)
+    private func empty(_ text: String) -> some View {
+        Text(text)
+            .font(.appSmall)
+            .foregroundStyle(theme.textTertiary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// How many tools a set of servers lists. A tool's name names its server (`server/tool`), so this
+    /// is the same filter the rows are drawn from, counted once for the column's title.
+    private func toolCount(of servers: [McpServerInfo]) -> Int {
+        let names = Set(servers.map(\.name))
+        return bridge.allTools.filter { tool in
+            guard let server = tool.name.split(separator: "/").first else { return false }
+            return names.contains(String(server))
+        }.count
     }
 }
 
 /// A flat tool row: monospaced name with description underneath — no collapse.
+///
+/// It is a card (`cardStyle`), the surface a board or a component is drawn on in the other panes, so
+/// the three columns read as lists of things rather than as three walls of text.
 struct FlatToolRow: View {
+    @Environment(AppTheme.self) private var theme
+
     let tool: McpToolInfo
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(tool.name)
-                .font(.subheadline.monospaced())
-                .foregroundStyle(.primary)
+                .font(.appSubheading.monospaced())
+                .foregroundStyle(theme.textPrimary)
             if let desc = tool.description, !desc.isEmpty {
                 Text(desc)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.appSmall)
+                    .foregroundStyle(theme.textSecondary)
                     .lineLimit(2)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 4)
+        .cardStyle(theme: theme)
     }
 }
 
-/// Colored capsule badge for a build-system name.
+/// A build-system name as the app's one capsule.
+///
+/// It used to tint itself by language — ten systems, ten hues — which put a second palette beside the
+/// accent's, whose meaning everywhere else is "this is selected / ours". The word already says which
+/// build system it is, so the badge takes the neutral tone every other fact takes.
 struct BuildTypeBadge: View {
     let buildType: String
 
-    private var color: Color {
-        switch buildType.lowercased() {
-        case "cargo", "rust": return .orange
-        case "npm", "node", "yarn", "pnpm", "bun": return .green
-        case "swift", "swiftpm", "spm": return .orange
-        case "python", "pip", "poetry", "uv": return .blue
-        case "cmake", "make": return .indigo
-        case "gradle": return .purple
-        case "maven", "mvn": return .red
-        case "go", "golang": return .teal
-        case "ruby", "gem", "bundler": return .red
-        default: return .purple
-        }
-    }
-
     var body: some View {
-        Text(buildType)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(color)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(color.opacity(0.12), in: Capsule())
+        Pill(buildType)
     }
 }

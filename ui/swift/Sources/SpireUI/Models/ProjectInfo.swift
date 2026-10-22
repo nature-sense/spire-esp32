@@ -345,8 +345,9 @@ extension ProjectInfo {
     /// wrapper like `components/lvgl`, whose sources are the `upstream/` tree beside it, or something
     /// written by hand.
     ///
-    /// They stay in the navigator because they are in the tree, but they are **not selectable**: a
-    /// shipped component arrives complete, and a kind-less one has no line for a spec to be implied
+    /// They stay in the navigator because they are in the tree, and they **open**: their pane describes
+    /// them — what they are, where their sources are, what they require — rather than offering a Write.
+    /// A shipped component arrives complete, and a kind-less one has no line for a spec to be implied
     /// from. Held in one list with the library's own, they read as one list of things to work on; apart,
     /// each list says what it is.
     var heldComponents: [SubprojectInfo] {

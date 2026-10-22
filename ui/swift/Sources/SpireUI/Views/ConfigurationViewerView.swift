@@ -18,7 +18,7 @@ struct ConfigurationViewerView: View {
     var body: some View {
         HStack(spacing: 0) {
             sidebar
-            Divider()
+            Divider().overlay(theme.divider)
             detailPane
         }
         .task { await reload() }
@@ -35,26 +35,23 @@ struct ConfigurationViewerView: View {
 
     private var sidebar: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").font(.caption).foregroundStyle(.secondary)
-                TextField("Filter", text: $search).textFieldStyle(.plain).font(.callout)
-                if !search.isEmpty {
-                    Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.plain).foregroundStyle(.secondary)
-                }
-            }
-            .padding(8)
-            Divider()
-            List {
-                ForEach(groups, id: \.kind) { group in
-                    Section(group.title) {
+            SearchField("Filter", text: $search)
+                .padding(8)
+            Divider().overlay(theme.divider)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: ControlMetrics.spacing) {
+                    ForEach(groups, id: \.kind) { group in
+                        SectionHeading(group.title)
+                            .padding(.horizontal, ControlMetrics.rowHorizontalPadding)
+                            .padding(.top, 6)
                         ForEach(group.items) { platformRow($0) }
                     }
                 }
+                .padding(8)
             }
-            .scrollContentBackground(.hidden).background(theme.surface)
         }
-        .frame(width: 250)
+        .frame(width: 275)
+        .background(theme.surface)
     }
 
     /// Boards, then chips. The registry holds two kinds of entry and they are *not* interchangeable
@@ -75,18 +72,30 @@ struct ConfigurationViewerView: View {
             }
     }
 
+    /// One board or chip.
+    ///
+    /// The row is the app's selectable row (`rowStyle`) rather than a native `List` row, so a
+    /// selection here reads exactly like a selection in the library pane: accent fill, accent
+    /// stroke, one radius.
     private func platformRow(_ p: Platform) -> some View {
-        Button { selected = p.id } label: {
+        let active = selected == p.id
+        return Button { selected = p.id } label: {
             VStack(alignment: .leading, spacing: 2) {
-                Text(p.name).font(.callout.weight(.medium))
-                    .foregroundStyle(selected == p.id ? theme.accent : theme.textPrimary)
+                Text(p.name)
+                    .font(.appBody.weight(.medium))
+                    .foregroundStyle(active ? theme.accent : theme.textPrimary)
                 Text("\(p.id) · \(p.os)" + (p.chip.map { " · chip \($0)" } ?? ""))
-                    .font(.caption2).foregroundStyle(.secondary)
+                    .font(.appMicro)
+                    .foregroundStyle(theme.textSecondary)
+                    .lineLimit(1)
             }
-            .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+            .padding(.horizontal, ControlMetrics.rowHorizontalPadding)
+            .padding(.vertical, ControlMetrics.rowVerticalPadding)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .rowStyle(selected: active, theme: theme)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .listRowBackground(selected == p.id ? theme.accentBackground : Color.clear)
     }
 
     // MARK: - Detail
@@ -113,9 +122,10 @@ struct ConfigurationViewerView: View {
             VStack(alignment: .leading, spacing: 12) {
                 header(p)
                 LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 300, maximum: 380), spacing: 12)],
+                    columns: [GridItem(.adaptive(minimum: 300, maximum: 380),
+                                       spacing: ControlMetrics.cardSpacing)],
                     alignment: .leading,
-                    spacing: 12
+                    spacing: ControlMetrics.cardSpacing
                 ) {
                     card("Identity", "cpu") {
                         row("Id", p.id)
@@ -149,7 +159,7 @@ struct ConfigurationViewerView: View {
                             Text(blocks == nil
                                  ? "Not in the graph yet — restart the app to seed it."
                                  : "None declared.")
-                                .font(.callout).foregroundStyle(.secondary)
+                                .font(.appBody).foregroundStyle(theme.textSecondary)
                         }
                     }
                     buildCard(facts, chipId: p.chip == nil ? nil : facts.id)
@@ -167,7 +177,7 @@ struct ConfigurationViewerView: View {
                     }
                     if let hints = p.libraryHints, !hints.isEmpty {
                         card("Library hints", "text.book.closed") {
-                            Text(hints).font(.callout.monospaced()).textSelection(.enabled)
+                            Text(hints).font(.appBody.monospaced()).textSelection(.enabled)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
@@ -180,14 +190,14 @@ struct ConfigurationViewerView: View {
     private func header(_ p: Platform) -> some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Text(p.name).font(.title2.weight(.bold))
+                Text(p.name).font(.appTitle2.weight(.bold))
                 Text("\(p.kind ?? (p.embedded ? "chip" : "board")) · \(p.id)")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.appSmall).foregroundStyle(theme.textSecondary)
             }
             Spacer()
             Button { Task { await reload() } } label: {
                 Image(systemName: "arrow.clockwise").foregroundStyle(theme.accent)
-            }.buttonStyle(.plain).help("Reload from the graph")
+            }.buttonStyle(QuietButtonStyle()).help("Reload from the graph")
         }
     }
 
@@ -228,34 +238,28 @@ struct ConfigurationViewerView: View {
 
     // MARK: - Row helpers
 
-    /// A card: the app's established surface — rounded, hairline border, a titled header with an
-    /// icon — so the detail pane reads as a grid of segments rather than one long column of rows.
+    /// A card: the app's one surface (`cardStyle`) — rounded, hairline border, a titled header with
+    /// an icon — so the detail pane reads as a grid of segments rather than one long column of rows.
     private func card(_ title: String, _ icon: String, @ViewBuilder _ content: () -> some View) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: ControlMetrics.spacing) {
             Label(title, systemImage: icon)
-                .font(.headline)
+                .font(.appHeading)
                 .foregroundStyle(theme.textPrimary)
             content()
         }
-        .padding(12)
         // Fill the grid cell — **maxHeight too**. `LazyVGrid` sizes each row to its tallest card, so
         // a card that only takes its natural height leaves dead space below it inside the row and
         // the gap to the next row varies card to card. Filling the cell makes every card in a row
         // the same height, so the only vertical gap is the grid's own fixed `spacing`.
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(theme.surface)
-                .shadow(color: .black.opacity(0.15), radius: 2, y: 1)
-        )
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.border, lineWidth: 0.5))
+        .cardStyle(theme: theme)
     }
 
     /// A sub-heading inside a card, for the build facts' own three parts.
     private func sub(_ title: String, @ViewBuilder _ content: () -> some View) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(title.uppercased())
-                .font(.caption2.weight(.bold))
+                .font(.appMicro.weight(.bold))
                 .foregroundStyle(theme.textSecondary)
             content()
         }
@@ -266,17 +270,17 @@ struct ConfigurationViewerView: View {
 
     private func row(_ key: String, _ value: String) -> some View {
         HStack(alignment: .top) {
-            Text(key).font(.callout).foregroundStyle(theme.textSecondary)
-                .frame(width: 104, alignment: .leading)
-            Text(value).font(.callout.monospaced()).textSelection(.enabled)
+            Text(key).font(.appBody).foregroundStyle(theme.textSecondary)
+                .frame(width: 118, alignment: .leading)
+            Text(value).font(.appBody.monospaced()).textSelection(.enabled)
             Spacer(minLength: 0)
         }
     }
 
     private func list(_ key: String, _ items: [String]) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(key).font(.callout).foregroundStyle(.secondary)
-            ForEach(items, id: \.self) { Text($0).font(.callout.monospaced()).textSelection(.enabled) }
+            Text(key).font(.appBody).foregroundStyle(theme.textSecondary)
+            ForEach(items, id: \.self) { Text($0).font(.appBody.monospaced()).textSelection(.enabled) }
         }
     }
 
@@ -284,15 +288,15 @@ struct ConfigurationViewerView: View {
     /// object value is summarised by `JSONValue.display`, so the row stays a row.
     private func valueRow(_ name: String, _ props: [String: JSONValue]) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(name).font(.callout.monospaced()).textSelection(.enabled)
+            Text(name).font(.appBody.monospaced()).textSelection(.enabled)
             if props.isEmpty {
-                Text("—").font(.caption).foregroundStyle(.tertiary)
+                Text("—").font(.appSmall).foregroundStyle(theme.textTertiary)
             } else {
                 ForEach(props.sorted(by: { $0.key < $1.key }), id: \.key) { key, value in
                     HStack(alignment: .top, spacing: 8) {
-                        Text(key).font(.caption).foregroundStyle(theme.textSecondary)
-                            .frame(width: 96, alignment: .leading)
-                        Text(value.display).font(.caption.monospaced()).textSelection(.enabled)
+                        Text(key).font(.appSmall).foregroundStyle(theme.textSecondary)
+                            .frame(width: 112, alignment: .leading)
+                        Text(value.display).font(.appSmall.monospaced()).textSelection(.enabled)
                         Spacer(minLength: 0)
                     }
                 }

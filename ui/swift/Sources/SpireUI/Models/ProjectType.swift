@@ -3,8 +3,8 @@ import Foundation
 /// One row in the welcome screen's **New project** list.
 ///
 /// A flat list, deliberately. The shape of a project is one of a handful of things, and a wizard
-/// that asks three questions to arrive at one of them is a wizard to get past — so the group
-/// heading is decoration and the row is the decision.
+/// that asks three questions to arrive at one of them is a wizard to get past — so the row is the
+/// decision, and the list is drawn without a group heading over it.
 struct ProjectType: Identifiable, Hashable {
     /// Stable key. The `ProjectStructure` spelling where the row scaffolds for real, and a
     /// placeholder name where it does not.
@@ -20,7 +20,10 @@ struct ProjectType: Identifiable, Hashable {
     let structure: String?
 }
 
-/// A sub-heading in the **New project** list, and the rows under it.
+/// A named group of rows in the **New project** list.
+///
+/// The list is drawn flat — `title` orders and documents the group rather than appearing above it —
+/// so a future group can be added without a sub-heading coming back between the rows.
 struct ProjectTypeGroup: Identifiable {
     let id: String
     let title: String

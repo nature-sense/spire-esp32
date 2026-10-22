@@ -1,0 +1,255 @@
+import SwiftUI
+
+/// **The app's one control layer.**
+///
+/// Every Foundation pane used to draw its own buttons, rows, badges and search boxes, and they had
+/// drifted: three corner radii for the same "selected row", four capsule fills for the same "badge",
+/// a `.plain` search box in one pane and a `.roundedBorder` one in the next — and primary actions
+/// rendered in macOS's system blue while the accent is leaf green.
+///
+/// These are the primitives the panes share instead. Each is backed by `AppTheme` (colour) and
+/// `AppTypography` (text), and each uses `ControlMetrics` so the rhythm is one number rather than a
+/// number per call site.
+enum ControlMetrics {
+    /// The corner every card, row, field and button shares.
+    static let cornerRadius: CGFloat = 8
+
+    /// Padding inside a card.
+    static let cardPadding: CGFloat = 12
+
+    /// Between cards, and between the blocks of a detail pane: one gutter, so a grid of cards and a
+    /// column of them are spaced by the same number.
+    static let cardSpacing: CGFloat = 12
+
+    /// Padding inside a selectable row (the sidebar lists).
+    static let rowHorizontalPadding: CGFloat = 10
+    static let rowVerticalPadding: CGFloat = 6
+
+    /// Between stacked controls, and between rows: the same 8 the welcome screen's lists are laid
+    /// out on. Taken from `ProjectListMetrics` rather than restated, so the Foundation panes and the
+    /// welcome screen cannot drift into two rhythms.
+    static let spacing = ProjectListMetrics.groupSpacing
+}
+
+// MARK: - Pill
+
+/// A short fact that belongs to the row it sits on — a kind, a count, a build system.
+///
+/// One capsule for all of them: the accent tone for a fact that describes the thing itself, the
+/// neutral tone for a count or a secondary label, and `.state` for the rare fact whose colour *is*
+/// the fact — a change that was kept, one that was reverted, a tree that is dirty.
+///
+/// `systemImage` is for the fact that carries a glyph — the git chip's warning or checkmark. The
+/// capsule, its padding and its type size stay this view's business either way.
+struct Pill: View {
+    enum Tone {
+        case accent
+        case neutral
+        /// A fact whose colour *is* the fact — kept, reverted. The capsule stays the shared one; only
+        /// the colour is the caller's, because a state the app reports is not a tone of the theme.
+        case state(Color)
+    }
+
+    @Environment(AppTheme.self) private var theme
+
+    private let text: String
+    private let systemImage: String?
+    private let tone: Tone
+
+    init(_ text: String, systemImage: String? = nil, tone: Tone = .neutral) {
+        self.text = text
+        self.systemImage = systemImage
+        self.tone = tone
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if let systemImage {
+                Image(systemName: systemImage)
+            }
+            Text(text)
+        }
+        .font(.appMicro.weight(.semibold))
+        .foregroundStyle(labelColor)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2)
+        .background(fill, in: Capsule())
+    }
+
+    private var labelColor: Color {
+        switch tone {
+        case .accent: return theme.accent
+        case .neutral: return theme.textSecondary
+        case .state(let color): return color
+        }
+    }
+
+    private var fill: Color {
+        switch tone {
+        case .accent: return theme.accentBackground
+        case .neutral: return theme.buttonBackground
+        case .state(let color): return color.opacity(0.15)
+        }
+    }
+}
+
+// MARK: - Search field
+
+/// The pane's filter box: magnifier, bare text field, and a clear button once there is something to
+/// clear.
+///
+/// It sits *below* the card it is on — `textBackground` is the well the text lives in — so the field
+/// reads as an input next to the `surface` rows rather than as another card.
+struct SearchField: View {
+    @Environment(AppTheme.self) private var theme
+
+    private let prompt: String
+    @Binding private var text: String
+    /// Run on Return, for a field whose search is an **ask** rather than a filter — the knowledge
+    /// pane queries a corpus, where the other panes filter a list they already hold. A filter leaves
+    /// this nil and simply reads the binding.
+    private let onSubmit: (() -> Void)?
+
+    init(_ prompt: String, text: Binding<String>, onSubmit: (() -> Void)? = nil) {
+        self.prompt = prompt
+        self._text = text
+        self.onSubmit = onSubmit
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.appSmall)
+                .foregroundStyle(theme.textSecondary)
+            TextField(prompt, text: $text)
+                .textFieldStyle(.plain)
+                .font(.appBody)
+                .foregroundStyle(theme.textPrimary)
+                .onSubmit { onSubmit?() }
+            if !text.isEmpty {
+                Button { text = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(theme.textTertiary)
+                }
+                .buttonStyle(QuietButtonStyle())
+                .help("Clear")
+            }
+        }
+        .padding(.horizontal, ControlMetrics.rowHorizontalPadding)
+        .padding(.vertical, ControlMetrics.rowVerticalPadding)
+        .fieldWell()
+    }
+}
+
+// MARK: - Field well
+
+/// The well a bare text field sits in: `textBackground` inside the shared corner and hairline.
+///
+/// `SearchField` draws it, and so does the chat composer. Both are text beside `surface` rows rather
+/// than another card, so the shape is one modifier instead of two copies that could drift.
+struct FieldWell: ViewModifier {
+    @Environment(AppTheme.self) private var theme
+
+    func body(content: Content) -> some View {
+        content
+            .background(
+                RoundedRectangle(cornerRadius: ControlMetrics.cornerRadius)
+                    .fill(theme.textBackground)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: ControlMetrics.cornerRadius)
+                    .stroke(theme.border, lineWidth: 0.5)
+            )
+    }
+}
+
+extension View {
+    func fieldWell() -> some View {
+        modifier(FieldWell())
+    }
+}
+
+// MARK: - Button styles
+
+/// The primary action: the accent at full strength, white label.
+///
+/// This is the welcome screen's Open card, generalised. Without it a "prominent" button is macOS's
+/// system blue, so the loudest control on every pane was the one colour the app does not use.
+struct PrimaryButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
+    private let theme: AppTheme
+
+    init(theme: AppTheme) {
+        self.theme = theme
+    }
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.appBody.weight(.semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12)
+            .padding(.vertical, ControlMetrics.rowVerticalPadding)
+            .background(
+                RoundedRectangle(cornerRadius: ControlMetrics.cornerRadius)
+                    .fill(theme.accent.opacity(configuration.isPressed ? 0.8 : 1))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: ControlMetrics.cornerRadius))
+            .opacity(isEnabled ? 1 : 0.45)
+    }
+}
+
+/// An ordinary action: a quiet fill and the same hairline as a card, so it sits beside a row without
+/// competing with the accent.
+///
+/// `tone: .destructive` is the one exception to "the accent is the only loud colour": a control that
+/// removes something is red wherever it appears, and `role: .destructive` alone cannot say so — a
+/// custom style decides its own colours, so the role would be dropped silently.
+struct SecondaryButtonStyle: ButtonStyle {
+    enum Tone {
+        case normal
+        case destructive
+    }
+
+    @Environment(\.isEnabled) private var isEnabled
+
+    private let theme: AppTheme
+    private let tone: Tone
+
+    init(theme: AppTheme, tone: Tone = .normal) {
+        self.theme = theme
+        self.tone = tone
+    }
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.appBody)
+            .foregroundStyle(tone == .destructive ? Color.red : theme.textPrimary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, ControlMetrics.rowVerticalPadding)
+            .background(
+                RoundedRectangle(cornerRadius: ControlMetrics.cornerRadius)
+                    .fill(theme.buttonBackground.opacity(configuration.isPressed ? 0.6 : 1))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: ControlMetrics.cornerRadius)
+                    .stroke(theme.border, lineWidth: 0.5)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: ControlMetrics.cornerRadius))
+            .opacity(isEnabled ? 1 : 0.45)
+    }
+}
+
+/// No chrome at all: the affordance inside a row or a header (reload, clear, close).
+///
+/// It changes nothing but the hit area and a press dim, so the call site keeps deciding the colour —
+/// a reload arrow is the accent, an X is tertiary text.
+struct QuietButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+            .opacity(configuration.isPressed ? 0.6 : 1)
+    }
+}

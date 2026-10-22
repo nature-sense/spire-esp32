@@ -194,7 +194,7 @@ func bridgeInit() {
 /// The history sheet has to carry its own size, because macOS sizes a sheet to the fitting size of
 /// its content *at presentation* — and this one's records arrive asynchronously. Sized by its
 /// content it was laid out while the view still said "Reading the record…", so it opened at about a
-/// third of its height (560×146) and grew into place afterwards. Assert the sheet's size, which must
+/// third of its height (620×146) and grew into place afterwards. Assert the sheet's size, which must
 /// not depend on what has loaded.
 @Test("The history sheet is a fixed size, not the height of its loading state")
 @MainActor
@@ -206,8 +206,8 @@ func componentEditHistorySheetIsFixedSize() {
     )
     host.view.layoutSubtreeIfNeeded()
     let size = host.view.fittingSize
-    #expect(size.width == 560)
-    #expect(size.height == 550)
+    #expect(size.width == 620)
+    #expect(size.height == 600)
 }
 
 // MARK: - FileTree watcher-event regression tests
@@ -1321,6 +1321,11 @@ func editRecordsDecode() throws {
 /// `"state": "absent"` freshness is a spec no record decided. The `freshness` object is the same
 /// `{state, recorded, current}` shape `project/componentSpec` answers — one function in `decision.rs`
 /// writes both, so a decoder for one is a decoder for the other.
+///
+/// `framework` is pinned beside them because it is what the two views split their lists by: the core
+/// names the shipped components, and the rows the tree merely holds are `framework != nil` or a fill of
+/// `no_kind`. A model that derived either for itself could only disagree with the tool that refuses to
+/// edit them.
 @Test("A component status list decodes its fills, freshness and gates")
 func componentStatusListDecodes() throws {
     let json = """
@@ -1351,12 +1356,21 @@ func componentStatusListDecodes() throws {
         "fill": "no_kind",
         "freshness": { "state": "absent" },
         "gate": null
+      },
+      {
+        "name": "actors",
+        "kind": "library",
+        "framework": "actors",
+        "fill": "implied",
+        "freshness": { "state": "absent" },
+        "gate": null
       }
     ]
     """
 
     let statuses = try JSONDecoder().decode([ComponentStatus].self, from: Data(json.utf8))
-    #expect(statuses.map(\.name) == ["sps30", "sampler", "scratch"], "the core's order is kept")
+    #expect(statuses.map(\.name) == ["sps30", "sampler", "scratch", "actors"],
+            "the core's order is kept")
 
     let filled = statuses[0]
     #expect(filled.fill == .filled)
@@ -1382,6 +1396,32 @@ func componentStatusListDecodes() throws {
     #expect(unstated.kind == nil)
     #expect(unstated.specSymbol == "questionmark.circle")
     #expect(unstated.specSummary.contains("states no kind"), "\(unstated.specSummary)")
+
+    // **The split the two views draw.** Shipped and kind-less are one group; everything else is the
+    // library's own. `framework` is the core's answer, not a list here, so `actors` is held by being
+    // named and `scratch` by stating nothing.
+    #expect(!filled.isHeldByTheTree, "a driver with a kind is the library's own work")
+    #expect(!implied.isHeldByTheTree, "an implied spec still has a kind to imply one from")
+    #expect(unstated.isHeldByTheTree, "a manifest that states no kind is held")
+    #expect(unstated.heldSummary == unstated.specSummary,
+            "the no-kind paragraph is the same sentence, not a second wording of it")
+    #expect(unstated.heldSummary?.contains("states no kind") == true, "\(unstated.heldSummary ?? "")")
+
+    let shipped = statuses[3]
+    #expect(shipped.framework == "actors", "the shipped marker rides along with the fill")
+    #expect(shipped.isHeldByTheTree)
+    #expect(shipped.heldSummary?.contains("actors framework") == true, "\(shipped.heldSummary ?? "")")
+    #expect(shipped.heldSummary?.contains("arrives complete") == true)
+    #expect(filled.heldSummary == nil, "an owned component is described by its contract instead")
+    // The row's contract dot follows the same rule: a shipped component's tooltip must not promise an
+    // edit that the tool refuses.
+    #expect(shipped.specRowSummary == shipped.heldSummary)
+    #expect(filled.specRowSummary == filled.specSummary,
+            "an owned row's dot is the contract's own sentence")
+    #expect(statuses.filter { !$0.isHeldByTheTree }.map(\.name) == ["sps30", "sampler"],
+            "the library's own work, in the core's order")
+    #expect(statuses.filter(\.isHeldByTheTree).map(\.name) == ["scratch", "actors"],
+            "held: unstated, then shipped")
 }
 
 /// A status a newer core sends, and one an older core sent, both read as something — never as a green
@@ -1430,6 +1470,93 @@ func componentStatusReadsStaleAndUnknown() throws {
     #expect(thin.freshness == .absent, "a filled spec with no ratified record")
     #expect(thin.gate?.upToDate == false, "a missing key defaults, and defaults to not-up-to-date")
     #expect(thin.gateSymbol == "checkmark.circle.fill", "`success` is the verdict the gate is kept by")
+
+    // A core that predates the shipped marker sends no `framework` key: nothing reads as shipped, which
+    // is the conservative answer rather than pushing a component into the held group on a guess.
+    #expect(stale.framework == nil)
+    #expect(!stale.isHeldByTheTree)
+}
+
+/// **The reading the Foundation pane's overview is drawn from**, as `project/componentSpec` answers
+/// it.
+///
+/// The library viewer leads with the component's own contents — the prose, the device its facts are
+/// looked up by, the capabilities it provides, the invariants it must hold and the corpus documents
+/// behind it — read from the graph rather than from `SPIRE.component.yaml`. Those five fields are
+/// pinned here exactly as the core sends them, and the two cases that must draw **no card** are
+/// pinned beside them: a spec that states only its name and kind (`hasContract` false, the
+/// component that predates the graph) and a component whose manifest states no kind (`spec: null`,
+/// which is an answer rather than a failed read).
+@Test("A component spec reading carries the overview's fields, and says when there is none")
+func componentSpecReadingDecodes() throws {
+    let json = """
+    {
+      "spec": {
+        "name": "sps30",
+        "kind": "driver",
+        "description": "Drive the Sensirion SPS30 particulate sensor and publish its readings.",
+        "invariants": [
+          "A read never blocks the caller for longer than one measurement.",
+          "A failed read leaves the last good sample in place."
+        ],
+        "device": { "part": "sps30", "bus": "i2c", "address": "0x69" },
+        "provides": ["air/particulate_pm2_5", "air/particulate_pm10"],
+        "facts": [{ "corpus": "device-facts", "source": "sps30.md" }]
+      },
+      "yaml": "name: sps30",
+      "file": "/lib/components/sps30/SPIRE.component.yaml",
+      "stored": true,
+      "record": {
+        "source": "filled", "version": 2,
+        "decided_at": "2026-09-01T08:00:00+00:00", "fingerprint": "abc123"
+      },
+      "freshness": { "state": "current" }
+    }
+    """
+
+    let reading = try JSONDecoder().decode(ComponentSpecReading.self, from: Data(json.utf8))
+    let spec = try #require(reading.spec)
+
+    // The overview's five rows, in the words the pane draws them.
+    #expect(spec.description.hasPrefix("Drive the Sensirion"), "the prose is the card's first line")
+    #expect(spec.device?.summary == "sps30 on i2c at 0x69", "the `Device` row's one sentence")
+    #expect(spec.provides == ["air/particulate_pm2_5", "air/particulate_pm10"])
+    #expect(spec.invariants.count == 2, "each promise is its own bullet")
+    #expect(spec.facts.map(\.source) == ["sps30.md"], "the `From` row names the documents")
+    #expect(spec.hasContract, "these fields are what makes the first card worth drawing")
+
+    #expect(reading.stored)
+    #expect(reading.record?.summary == "filled, v2")
+    #expect(reading.freshness == .current)
+    #expect(reading.yaml?.isEmpty == false, "the rendered file rides along, and the pane never reads it")
+
+    // The component that predates the graph: name and kind are all the tree states, so there is
+    // nothing to overview — the Contract fact below the header says why.
+    let impliedJSON = """
+    {
+      "spec": { "name": "sampler", "kind": "library" },
+      "yaml": "name: sampler",
+      "file": null, "stored": false, "record": null,
+      "freshness": { "state": "absent" }
+    }
+    """
+    let implied = try JSONDecoder().decode(ComponentSpecReading.self, from: Data(impliedJSON.utf8))
+    let thin = try #require(implied.spec)
+    #expect(!thin.hasContract, "no prose, no invariant, no device, no role and no fact")
+    #expect(thin.device == nil, "a missing device is absent, not an empty part on an empty bus")
+    #expect(!implied.stored)
+    #expect(implied.record == nil)
+    #expect(implied.freshness == .absent)
+
+    // The component whose manifest states no kind: `spec: null` is the core's answer, and the pane
+    // reads it as "nothing to show" rather than as a failure.
+    let silentJSON = """
+    { "spec": null, "yaml": null, "file": null, "stored": false, "record": null,
+      "freshness": { "state": "absent" } }
+    """
+    let silent = try JSONDecoder().decode(ComponentSpecReading.self, from: Data(silentJSON.utf8))
+    #expect(silent.spec == nil)
+    #expect(silent.yaml == nil)
 }
 
 /// A component **edit** refreshes the rows' dots; only a component **directory boundary** re-runs the
@@ -2499,4 +2626,56 @@ func actorAssignmentAssemblesMultiRoleSpec() throws {
 }
 
 
+
+
+// MARK: - The text scale
+
+/// The scale's two promises, which are the whole reason it exists: **nothing is drawn smaller than
+/// the floor**, and the roles keep their order so a heading still reads as one. Both are easy to
+/// break later by nudging one number — `appMicro` down to "fit" a badge, or `heading` level with
+/// `body` — and neither break shows up as a compile error.
+@Test("The text scale stays legible and ordered")
+func textScaleIsLegibleAndOrdered() {
+    #expect(AppTextScale.micro >= 12, "12pt is the smallest text the app may draw")
+    #expect(AppTextScale.micro < AppTextScale.small)
+    #expect(AppTextScale.small < AppTextScale.body)
+    #expect(AppTextScale.body <= AppTextScale.heading)
+    #expect(AppTextScale.heading < AppTextScale.title3)
+    #expect(AppTextScale.title3 < AppTextScale.title2)
+    #expect(AppTextScale.title2 < AppTextScale.title)
+}
+
+/// A legacy explicit size is raised and clamped, so a `.system(size: 8)` badge left in a view cannot
+/// render as a texture again.
+@Test("A legacy point size is raised, and never lands below the floor")
+func legacySizesAreRaisedAndClamped() {
+    // Below the floor, a step up still lands under it — so it is clamped to the floor.
+    #expect(AppTextScale.size(8) == AppTextScale.micro)
+    #expect(AppTextScale.size(2) == AppTextScale.micro)
+    // At or above the floor, the step stands: a 13pt label reads at body size, a display size keeps
+    // its proportion.
+    #expect(AppTextScale.size(13) == 16)
+    #expect(AppTextScale.size(28) == 31)
+}
+
+// MARK: - The control layer
+
+/// The control layer's one promise: the panes agree on a shape.
+///
+/// These numbers are the contract — `cardStyle`, `rowStyle`, `SearchField` and the button styles all
+/// read them — so a card that drifted back to its own padding, or a row that regained a second
+/// radius, fails here rather than in a screenshot nobody diffs. The drift this replaced was exactly
+/// that: four card paddings, three selected-row radii and a search box per pane.
+@Test("The control metrics are one rhythm")
+func controlMetricsAreOneRhythm() {
+    #expect(ControlMetrics.cornerRadius == 8)
+    #expect(ControlMetrics.cardPadding == 12)
+    // Cards in a grid (Boards) and cards in a column (Tools, Library, Knowledge) share one gutter.
+    #expect(ControlMetrics.cardSpacing == 12)
+    #expect(ControlMetrics.rowHorizontalPadding == 10)
+    #expect(ControlMetrics.rowVerticalPadding == 6)
+    // The Foundation panes and the welcome screen share one gap between rows, rather than two
+    // eights that can drift apart.
+    #expect(ControlMetrics.spacing == ProjectListMetrics.groupSpacing)
+}
 

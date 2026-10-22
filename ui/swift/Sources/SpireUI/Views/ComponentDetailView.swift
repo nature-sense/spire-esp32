@@ -29,11 +29,15 @@ import SwiftUI
 /// write from. The pane says that instead of offering a Write whose only outcome is a refusal; the
 /// directory can still be removed, which is the one action here that does not need a kind.
 ///
-/// Both of those cases are listed apart in the navigator (**Shipped or unstated**) and neither row
-/// opens — the notes here would otherwise be the reward for clicking something the list should never
-/// have offered. This view still answers when one is *already* selected: a selection survives a
-/// re-analysis, and an edit that deletes the `SPIRE_COMPONENT_KIND` line leaves the pane describing a
-/// component the list has since stopped offering.
+/// Both of those cases are listed apart in the navigator (**Shipped or unstated**), and **both open**:
+/// what the row opens onto is this description — what the component is, where its sources are, and
+/// what its manifest requires — rather than a box whose Write could only come back refused. Neither
+/// gets a Write, and only the kind-less one keeps Remove, because a directory is the one thing about
+/// it that does not need a kind.
+///
+/// The pane still answers when a component becomes held *after* it was selected: a selection survives
+/// a re-analysis, and an edit that deletes the `SPIRE_COMPONENT_KIND` line leaves the pane describing a
+/// component the list has since moved into the held group.
 struct ComponentDetailView: View {
     @Environment(SpireBridge.self) private var bridge
     @Environment(AppTheme.self) private var theme
@@ -78,8 +82,10 @@ struct ComponentDetailView: View {
 
             if isFramework {
                 shippedNote
+                sourcesAndRequirements
             } else if component.statesNoKind {
                 noKindNote
+                sourcesAndRequirements
                 statusLines
                 removeOnly
             } else {
@@ -111,10 +117,10 @@ struct ComponentDetailView: View {
             failure = nil
             outcome = nil
             reading = nil
-            // A component with no kind has nothing to read: the spec refusal *is* the note above, and
-            // asking for it again would only turn that answer into an error line under a box that is
-            // not there.
-            guard !component.statesNoKind else { return }
+            // A **held** component has nothing to read here: a shipped one has no spec to decide (an
+            // edit of it is refused), and one that states no kind has no line to imply a spec from.
+            // Both are described from the tree instead — their files and what they require.
+            guard !component.isHeldByTheTree else { return }
             await loadChips()
             await loadSpec()
             await prefill()
@@ -126,22 +132,22 @@ struct ComponentDetailView: View {
     private var header: some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: component.componentIcon)
-                .font(.title3)
+                .font(.appTitle3)
                 .foregroundStyle(theme.accent)
             VStack(alignment: .leading, spacing: 2) {
                 Text(component.name)
-                    .font(.title3.weight(.semibold))
+                    .font(.appTitle3.weight(.semibold))
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Text(component.componentSummary)
-                    .font(.caption)
+                    .font(.appSmall)
                     .foregroundStyle(theme.textSecondary)
                     .textSelection(.enabled)
             }
             Spacer(minLength: 0)
             if let framework = component.componentFramework {
                 Label("shipped", systemImage: "lock")
-                    .font(.caption2)
+                    .font(.appMicro)
                     .foregroundStyle(theme.textTertiary)
                     .help("Part of the library's \(framework) framework: it comes with every "
                           + "library, and neither its code nor its place is yours to change.")
@@ -195,11 +201,11 @@ struct ComponentDetailView: View {
     private func detailRow(_ label: String, _ value: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(label)
-                .font(.caption2.weight(.semibold))
+                .font(.appMicro.weight(.semibold))
                 .foregroundStyle(theme.textTertiary)
-                .frame(width: 64, alignment: .leading)
+                .frame(width: 100, alignment: .leading)
             Text(value)
-                .font(.caption)
+                .font(.appSmall)
                 .foregroundStyle(theme.textSecondary)
                 .textSelection(.enabled)
             Spacer(minLength: 0)
@@ -219,13 +225,15 @@ struct ComponentDetailView: View {
     private var shippedNote: some View {
         VStack(alignment: .leading, spacing: 6) {
             Label("Shipped with the library", systemImage: "lock")
-                .font(.callout.weight(.semibold))
+                .font(.appBody.weight(.semibold))
             Text("This component arrives complete: it is part of the library's framework, so "
                  + "there is nothing here to write and nothing here to remove. Its row stays in "
                  + "the navigator, under Shipped or unstated, because the tree holds it, not "
-                 + "because it is yours to change.")
-                .font(.caption)
+                 + "because it is yours to change — and this pane is what that row opens onto: "
+                 + "where its sources are, and what it is built on.")
+                .font(.appSmall)
                 .foregroundStyle(theme.textSecondary)
+                .textSelection(.enabled)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .cardStyle(theme: theme)
@@ -242,24 +250,108 @@ struct ComponentDetailView: View {
     private var noKindNote: some View {
         VStack(alignment: .leading, spacing: 6) {
             Label("States no kind", systemImage: "questionmark.circle")
-                .font(.callout.weight(.semibold))
+                .font(.appBody.weight(.semibold))
             Text("Its own CMakeLists.txt carries no `set(SPIRE_COMPONENT_KIND …)` line, and that "
                  + "line is what a spec is implied from and what an edit is shaped by. A vendored "
                  + "wrapper reads exactly like this — components/lvgl holds an upstream/ tree rather "
                  + "than a contract of its own — and so does a component written by hand. Its files "
                  + "are still in the tree and still built; there is just nothing here to describe "
-                 + "or write. The navigator lists it under Shipped or unstated for that reason: "
-                 + "seen, not opened.")
-                .font(.caption)
+                 + "or write. The navigator lists it under Shipped or unstated for that reason, and "
+                 + "this pane is what the row opens onto: its files and what it requires, rather "
+                 + "than a contract it does not have.")
+                .font(.appSmall)
                 .foregroundStyle(theme.textSecondary)
                 .textSelection(.enabled)
             Text("Remove still works: it takes the directory, and refuses when another component "
                  + "is built on it.")
-                .font(.caption2)
+                .font(.appMicro)
                 .foregroundStyle(theme.textTertiary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .cardStyle(theme: theme)
+    }
+
+    // MARK: - What it is built from
+
+    /// How many of a held component's files the card lists before it says how many are left.
+    ///
+    /// `components/lvgl` is a wrapper over a vendored `upstream/` tree, and a card that listed every
+    /// file under it would be a file browser wearing a description's heading — the count in `Files`
+    /// above already says how much there is. This many is enough to see what the component is made of.
+    private var sourceLimit: Int { 12 }
+
+    /// The files the analyzer lists for it, in its order.
+    private var heldFiles: [FileEntry] { component.files ?? [] }
+
+    /// **What a held component still has to show**: where its sources are, and what it requires.
+    ///
+    /// Both are read rather than guessed: the files are the analyzer's, and the requirements are the
+    /// `REQUIRES`/`PRIV_REQUIRES` of the component's own `CMakeLists.txt` (the core reads them beside
+    /// `componentKind`). They are the facts a reader can check on a component this library does not
+    /// own — a shipped one was never written here, and a kind-less one has no contract — and they are
+    /// all this pane claims about it.
+    private var sourcesAndRequirements: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                SectionHeading("Sources")
+                if heldFiles.isEmpty {
+                    Text("The analyzer lists no files for it.")
+                        .font(.appSmall)
+                        .foregroundStyle(theme.textTertiary)
+                } else {
+                    ForEach(Array(heldFiles.prefix(sourceLimit))) { file in
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Image(systemName: "doc.text")
+                                .font(.appMicro)
+                                .foregroundStyle(theme.textTertiary)
+                            Text(file.path)
+                                .font(.appSmall)
+                                .foregroundStyle(theme.textSecondary)
+                                .textSelection(.enabled)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 0)
+                            if !file.language.isEmpty {
+                                Text(file.language)
+                                    .font(.appMicro)
+                                    .foregroundStyle(theme.textTertiary)
+                            }
+                        }
+                    }
+                    if heldFiles.count > sourceLimit {
+                        Text("… and \(heldFiles.count - sourceLimit) more")
+                            .font(.appMicro)
+                            .foregroundStyle(theme.textTertiary)
+                    }
+                }
+            }
+
+            Divider().overlay(theme.divider)
+
+            VStack(alignment: .leading, spacing: 4) {
+                SectionHeading("Dependencies")
+                if heldRequirements.isEmpty {
+                    Text("Its CMakeLists.txt names no REQUIRES, so it is built on nothing else in "
+                         + "the tree.")
+                        .font(.appSmall)
+                        .foregroundStyle(theme.textTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text(heldRequirements.joined(separator: ", "))
+                        .font(.appSmall)
+                        .foregroundStyle(theme.textSecondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cardStyle(theme: theme)
+    }
+
+    /// The components its manifest requires, in the order it names them.
+    private var heldRequirements: [String] {
+        (component.dependencies ?? []).map(\.name).filter { !$0.isEmpty }
     }
 
     // MARK: - The box
@@ -280,21 +372,20 @@ struct ComponentDetailView: View {
                    + "no IDF. Naming a chip here builds for it as well."
                  : "Adds the \(chip) build as a second gate. It catches what a host test cannot "
                    + "— a wrong REQUIRES, a link error against the IDF driver.")
-                .font(.caption2)
+                .font(.appMicro)
                 .foregroundStyle(theme.textTertiary)
 
             Divider().overlay(theme.divider)
 
             SectionHeading(boxHeading)
             TextEditor(text: $described)
-                .font(.system(.body, design: .monospaced))
+                .font(.appBody.monospaced())
                 .frame(height: 170)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6).stroke(theme.border, lineWidth: 1)
-                )
+                .scrollContentBackground(.hidden)
+                .fieldWell()
                 .disabled(running)
             Text(descriptionHint)
-                .font(.caption2)
+                .font(.appMicro)
                 .foregroundStyle(theme.textTertiary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -351,14 +442,14 @@ struct ComponentDetailView: View {
     private var statusLines: some View {
         if let failure {
             Text(failure)
-                .font(.caption)
+                .font(.appSmall)
                 .foregroundStyle(.red)
                 .textSelection(.enabled)
                 .lineLimit(12)
         }
         if let outcome {
             Text(outcome)
-                .font(.caption2)
+                .font(.appMicro)
                 .foregroundStyle(theme.textSecondary)
                 .textSelection(.enabled)
                 .lineLimit(20)
@@ -366,7 +457,7 @@ struct ComponentDetailView: View {
         if running {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text(step).font(.caption).foregroundStyle(theme.textSecondary)
+                Text(step).font(.appSmall).foregroundStyle(theme.textSecondary)
             }
         }
     }
@@ -382,11 +473,12 @@ struct ComponentDetailView: View {
             } label: {
                 Label("Remove", systemImage: "trash")
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(QuietButtonStyle())
+            .foregroundStyle(.red)
             .disabled(running)
             .help("Remove components/\(component.name) — refused when another component is built on it")
         }
-        .font(.caption)
+        .font(.appSmall)
     }
 
     private var actions: some View {
@@ -397,7 +489,7 @@ struct ComponentDetailView: View {
                 Label("Write", systemImage: "wand.and.stars")
                     .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(PrimaryButtonStyle(theme: theme))
             .disabled(running)
             .help("Write this component's code from the box and the tree; kept only if its "
                   + "host test still compiles and passes")
@@ -408,7 +500,7 @@ struct ComponentDetailView: View {
                 } label: {
                     Label("History", systemImage: "clock.arrow.circlepath")
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(QuietButtonStyle())
                 .disabled(running)
                 .help("Recorded edits for this component")
 
@@ -419,11 +511,12 @@ struct ComponentDetailView: View {
                 } label: {
                     Label("Remove", systemImage: "trash")
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(QuietButtonStyle())
+                .foregroundStyle(.red)
                 .disabled(running)
                 .help("Remove this component")
             }
-            .font(.caption)
+            .font(.appSmall)
         }
     }
 

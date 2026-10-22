@@ -38,7 +38,7 @@ use super::component_persist;
 use super::component_spec::{self, ComponentSpec};
 use super::decision::{freshness_json, DesignFreshness};
 use crate::build::edit_history;
-use crate::build::idf_projects::{component_kind, ComponentKind};
+use crate::build::idf_projects::{component_kind, is_framework_component, ComponentKind};
 
 /// How much of a component's contract exists, in the terms a row can show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -65,6 +65,14 @@ pub struct ComponentStatus {
     /// What its own manifest says, or the kind its stored spec states for a manifest that is silent.
     /// `None` when neither says anything, which is what [`Fill::NoKind`] reports.
     pub kind: Option<&'static str>,
+    /// The **framework** component this is — `"toolkit"`, `"ramen"` or `"actors"` — and `None` for
+    /// everything a library grows itself.
+    ///
+    /// The same answer `SubprojectInfo.componentFramework` carries, from the same list: the shipped
+    /// components are the tool's to name, and a navigator that drew its own copy of the split could
+    /// only disagree with it. A shipped component arrives complete, so its row is read-only and its
+    /// pane describes it rather than offering a door.
+    pub framework: Option<String>,
     /// How much of the contract exists.
     pub fill: Fill,
     /// Whether the record still ratifies the spec beside it — the same shape
@@ -167,6 +175,8 @@ pub async fn component_status(
     Ok(ComponentStatus {
         name: name.to_string(),
         kind: kind.map(ComponentKind::as_str),
+        // The shipped components are the tool's list, not this read's: a name in it arrives complete.
+        framework: is_framework_component(name).then(|| name.to_string()),
         fill,
         freshness: freshness_json(&freshness),
         gate,
@@ -255,6 +265,41 @@ mod tests {
             .iter()
             .find(|status| status.name == name)
             .unwrap_or_else(|| panic!("{name} is in the list: {statuses:?}"))
+    }
+
+    /// **A shipped component says so in its row**, from the tool's list rather than from anything the
+    /// tree or the graph could state: the three framework components name themselves, and everything
+    /// else is the library's own. No spec is involved either way — the marker is the tool's, not the
+    /// record's.
+    #[tokio::test]
+    async fn a_framework_component_is_marked_as_shipped() {
+        let tree = library_with(&[
+            ("actors", ComponentKind::Actor),
+            ("ramen", ComponentKind::Stage),
+            ("toolkit", ComponentKind::Library),
+            ("sps30", ComponentKind::Driver),
+        ]);
+        let graph = fresh_graph(&tree.path().join("graph")).await;
+
+        let statuses = component_statuses(&graph, tree.path()).await.expect("read");
+
+        assert_eq!(
+            status_of(&statuses, "actors").framework.as_deref(),
+            Some("actors")
+        );
+        assert_eq!(
+            status_of(&statuses, "ramen").framework.as_deref(),
+            Some("ramen")
+        );
+        assert_eq!(
+            status_of(&statuses, "toolkit").framework.as_deref(),
+            Some("toolkit")
+        );
+        assert_eq!(
+            status_of(&statuses, "sps30").framework,
+            None,
+            "the library's own work is not shipped"
+        );
     }
 
     /// **A component the graph has never seen is implied, and reading it stores nothing.**

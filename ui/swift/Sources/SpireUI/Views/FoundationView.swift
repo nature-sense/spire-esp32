@@ -24,22 +24,19 @@ struct FoundationView: View {
     // MARK: - Section list
 
     private var sectionList: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text("Foundation")
-                .font(.caption.weight(.semibold))
-                .textCase(.uppercase)
-                .foregroundStyle(theme.textTertiary)
-                .padding(.horizontal, 12)
-                .padding(.top, 14)
-                .padding(.bottom, 6)
-
+        VStack(alignment: .leading, spacing: ControlMetrics.spacing) {
+            // No "Foundation" heading: the workspace bar above already says which world this is in
+            // the loudest text on screen, and the section names below say what the pane holds. A
+            // second label only repeated the mode.
             ForEach(FoundationSection.allCases) { item in
                 sectionRow(item)
             }
 
             Spacer(minLength: 0)
         }
-        .frame(width: 190)
+        .padding(.top, ControlMetrics.cardPadding)
+        .padding(.horizontal, ControlMetrics.spacing)
+        .frame(width: 215)
         .frame(maxHeight: .infinity, alignment: .top)
         .background(theme.surface)
     }
@@ -51,30 +48,22 @@ struct FoundationView: View {
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: item.icon)
-                    .font(.caption)
-                    .frame(width: 16)
+                    .font(.appSmall)
+                    .frame(width: 18)
                     .foregroundStyle(active ? theme.accent : theme.textSecondary)
                 Text(item.rawValue)
-                    .font(.callout)
+                    .font(.appBody)
                     .foregroundStyle(active ? theme.textPrimary : theme.textSecondary)
                     .lineLimit(1)
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(
-                RoundedRectangle(cornerRadius: 7)
-                    .fill(active ? theme.accentBackground : .clear)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 7)
-                    .stroke(active ? theme.accent : .clear, lineWidth: 1)
-            )
+            .padding(.horizontal, ControlMetrics.rowHorizontalPadding)
+            .padding(.vertical, ControlMetrics.rowVerticalPadding)
+            .rowStyle(selected: active, theme: theme)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help(item.summary)
-        .padding(.horizontal, 6)
     }
 
     // MARK: - Content
