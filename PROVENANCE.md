@@ -635,4 +635,36 @@ Gates at Phase 9:
 | `swift build --package-path ui/swift` | Build complete |
 | `swift test --package-path ui/swift` | 70/70 |
 
+### In-app help on the Boards and Chips screens (Phase 10)
+
+The Boards and Chips screens are one viewer (`ConfigurationViewerView`) run twice, and each card
+is named after the block it shows (`realized`, `provides`, `pins`, `companions`, `build`, `bsp`,
+`device`, `library_hints`). A name alone does not say what "Carries" means or why "Realizes" and
+"Provides" are two different lists, so reading the screen required knowing the schema.
+
+Help now lives in the screens instead of the schema:
+
+- A **"?" in the header** opens the screen's overview — what a board is versus what a chip is,
+  and which card answers which question. The Boards screen opens the Boards topic, the Chips
+  screen the Chips topic.
+- A **"?" in each card header** opens that card's own document (Identity, Realizes, Provides,
+  Pins, Carries, Capabilities, Build, BSP, Device, Library hints). An entry with no capability
+  blocks shows a single **Capabilities** card, which gets the Capabilities topic.
+- The prose lives in one place, `Models/HelpContent.swift` (`HelpTopic` plus the 12 topics in
+  `HelpContent`), so a document is corrected without touching layout. It is plain English about
+  what the fields mean — no YAML keys, graph edges or schema paths — and `HelpContentTests`
+  pins the documents' *shape* (non-empty, opens with a level-1 heading, unique titles) rather
+  than their wording.
+- `Views/HelpPortal.swift` renders a topic as a floating, resizable `NSWindow`
+  (`HelpPortal.open`), centered on the main window and keyed by title so a second click brings
+  the open window forward instead of stacking another; the window is dropped from its registry
+  on close and matches the app's color scheme.
+
+Gates at Phase 10:
+
+| Gate | Result |
+| --- | --- |
+| `swift build --package-path ui/swift -c release` | Build complete |
+| `swift test --package-path ui/swift` | 77/77 (74 + 3 `HelpContentTests`) |
+
 

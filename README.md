@@ -62,6 +62,20 @@ what a build requires. It reaches the model two ways: verbatim as *library hints
 when an application names the library, and semantically through the `spire-idf`
 RAG corpus, whose documents ship with the binary.
 
+## The app
+
+The app splits into two worlds: **Foundation**, for browsing the boards and chips
+the domain knows about, and **Project**, for the workspace being built (see
+`PROVENANCE.md`, Phase 9). The **Boards** and **Chips** screens are the same
+viewer (`ConfigurationViewerView`) run once per kind — a board names the chip it
+carries, a chip is the silicon itself.
+
+Both screens carry in-app help: a "?" in the header opens the screen's overview,
+and each card (Identity, Realizes/Provides, Pins, Carries, Build, BSP, Device,
+Library hints) has its own "?" with a plain-English note on what that card
+means. Help opens in a floating, resizable markdown window (`HelpContent` +
+`HelpPortal`); clicking "?" a second time brings the open window forward.
+
 ## License
 
 GPL-3.0-or-later. Vendored LVGL is MIT — see

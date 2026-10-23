@@ -122,11 +122,30 @@ struct MarkdownText: View {
                 i += 1
                 continue
             }
-            // Bullet list (contiguous lines).
+            // Bullet list (contiguous lines). A wrapped bullet continues on more-indented lines;
+            // those belong to the item, not to a paragraph detached below it, so fold them in with
+            // a space (markdown's own rendering of a soft break).
             if bulletItem(line) != nil {
-                while i < lines.count, let item = bulletItem(lines[i].trimmingCharacters(in: .whitespaces)) {
-                    out.append(Block(kind: .bullet, text: item))
+                while i < lines.count {
+                    let raw = lines[i]
+                    guard let item = bulletItem(raw.trimmingCharacters(in: .whitespaces)) else { break }
+                    let indent = leadingWhitespaceCount(raw)
+                    var parts = [item]
                     i += 1
+                    while i < lines.count {
+                        let cont = lines[i]
+                        let contTrim = cont.trimmingCharacters(in: .whitespaces)
+                        guard !contTrim.isEmpty,
+                              leadingWhitespaceCount(cont) > indent,
+                              bulletItem(contTrim) == nil,
+                              numberedItem(contTrim) == nil,
+                              headingLevel(contTrim) == nil,
+                              !contTrim.hasPrefix("```")
+                        else { break }
+                        parts.append(contTrim)
+                        i += 1
+                    }
+                    out.append(Block(kind: .bullet, text: parts.joined(separator: " ")))
                 }
                 continue
             }
@@ -184,6 +203,12 @@ struct MarkdownText: View {
             return String(s.dropFirst(marker.count)).trimmingCharacters(in: .whitespaces)
         }
         return nil
+    }
+
+    /// How far a line is indented, for telling a bullet's own wrapped continuation lines from the
+    /// next item or paragraph.
+    private static func leadingWhitespaceCount(_ s: String) -> Int {
+        s.prefix(while: { $0 == " " || $0 == "\t" }).count
     }
 
     /// Returns the text after a numbered marker (`1. `, `2) `) if any.

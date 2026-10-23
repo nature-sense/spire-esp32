@@ -28,7 +28,11 @@ struct ConfigurationViewerView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            FoundationHeader(section.rawValue, subtitle: section.summary)
+            FoundationHeader(section.rawValue, subtitle: section.summary) {
+                HelpButton(topic: section == .boards ? HelpContent.boardsOverview
+                                                    : HelpContent.chipsOverview,
+                           tooltip: "How to read this screen")
+            }
             Divider().overlay(theme.divider)
             HStack(spacing: 0) {
                 sidebar
@@ -137,7 +141,7 @@ struct ConfigurationViewerView: View {
                     alignment: .leading,
                     spacing: ControlMetrics.cardSpacing
                 ) {
-                    card("Identity", "cpu") {
+                    card("Identity", "cpu", help: HelpContent.identity) {
                         row("Id", p.id)
                         row("OS", p.os)
                         if let family = p.family { row("Family", family) }
@@ -145,27 +149,27 @@ struct ConfigurationViewerView: View {
                     }
                     if let blocks, !blocks.isEmpty {
                         if !blocks.provides.isEmpty {
-                            card("Provides", "arrow.up.right.circle") {
+                            card("Provides", "arrow.up.right.circle", help: HelpContent.provides) {
                                 ForEach(blocks.provides) { valueRow($0.capability, $0.properties) }
                             }
                         }
                         if !blocks.realizes.isEmpty {
-                            card("Realizes", "checkmark.circle") {
+                            card("Realizes", "checkmark.circle", help: HelpContent.realizes) {
                                 ForEach(blocks.realizes) { valueRow($0.capability, $0.properties) }
                             }
                         }
                         if !blocks.pins.isEmpty {
-                            card("Pins", "cable.connector") {
+                            card("Pins", "cable.connector", help: HelpContent.pins) {
                                 ForEach(blocks.pins) { valueRow($0.function, $0.properties) }
                             }
                         }
                         if !blocks.carries.isEmpty {
-                            card("Carries", "link") {
+                            card("Carries", "link", help: HelpContent.carries) {
                                 ForEach(blocks.carries) { valueRow($0.chip, $0.properties) }
                             }
                         }
                     } else {
-                        card("Capabilities", "square.stack.3d.up") {
+                        card("Capabilities", "square.stack.3d.up", help: HelpContent.capabilities) {
                             Text(blocks == nil
                                  ? "Not in the graph yet — restart the app to seed it."
                                  : "None declared.")
@@ -177,19 +181,21 @@ struct ConfigurationViewerView: View {
                     // not a crate with a version and features, so it is one row rather than a card
                     // of crate facts.
                     if let bsp = p.bsp {
-                        card("BSP", "square.stack.3d.up") { row("Component", bsp) }
+                        card("BSP", "square.stack.3d.up", help: HelpContent.bsp) { row("Component", bsp) }
                     }
                     if let device = p.device {
-                        card("Device", "antenna.radiowaves.left.and.right") {
+                        card("Device", "antenna.radiowaves.left.and.right", help: HelpContent.device) {
                             if let mcp = device.mcp { row("MCP URL", mcp.url) }
                             if let deploy = device.deploy { row("Deploy to", deploy.dest) }
                         }
                     }
-                    if let hints = p.libraryHints, !hints.isEmpty {
-                        card("Library hints", "text.book.closed") {
-                            Text(hints).font(.appBody.monospaced()).textSelection(.enabled)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+                }
+                // Hints are prose, not facts: full width below the grid and rendered as markdown
+                // (bullets, bold, inline code) rather than squeezed into a half-width cell as one
+                // monospaced blob.
+                if let hints = p.libraryHints, !hints.isEmpty {
+                    card("Library hints", "text.book.closed", fillsHeight: false, help: HelpContent.libraryHints) {
+                        MarkdownText(hints).textSelection(.enabled)
                     }
                 }
             }
@@ -214,7 +220,7 @@ struct ConfigurationViewerView: View {
     /// The build facts as one card: which chip's facts these are (a board states none itself), then
     /// the arch, the C toolchain and the sysroot.
     @ViewBuilder private func buildCard(_ facts: Platform, chipId: String?) -> some View {
-        card("Build", "hammer") {
+        card("Build", "hammer", help: HelpContent.build) {
             if let chipId {
                 sub("Chip") {
                     row("Chip", chipId)
@@ -250,18 +256,31 @@ struct ConfigurationViewerView: View {
 
     /// A card: the app's one surface (`cardStyle`) — rounded, hairline border, a titled header with
     /// an icon — so the detail pane reads as a grid of segments rather than one long column of rows.
-    private func card(_ title: String, _ icon: String, @ViewBuilder _ content: () -> some View) -> some View {
+    ///
+    /// `fillsHeight` is for grid cards only: `LazyVGrid` sizes each row to its tallest card, so a card
+    /// that only takes its natural height leaves dead space below it inside the row and the gap to the
+    /// next row varies card to card. Filling the cell makes every card in a row the same height, so the
+    /// only vertical gap is the grid's own fixed `spacing`. A full-width card outside the grid says
+    /// `false` — there is no cell to fill, and `maxHeight: .infinity` there would chase the scroll
+    /// view's unbounded height.
+    private func card(_ title: String, _ icon: String, fillsHeight: Bool = true,
+                      help: HelpTopic? = nil,
+                      @ViewBuilder _ content: () -> some View) -> some View {
         VStack(alignment: .leading, spacing: ControlMetrics.spacing) {
-            Label(title, systemImage: icon)
-                .font(.appHeading)
-                .foregroundStyle(theme.textPrimary)
+            // The "?" sits at the card's trailing edge, where the detail header puts Reload: the
+            // title stays a title, and a card's help is found where its own controls already are.
+            HStack(spacing: ControlMetrics.spacing) {
+                Label(title, systemImage: icon)
+                    .font(.appHeading)
+                    .foregroundStyle(theme.textPrimary)
+                Spacer(minLength: 0)
+                if let help {
+                    HelpButton(topic: help)
+                }
+            }
             content()
         }
-        // Fill the grid cell — **maxHeight too**. `LazyVGrid` sizes each row to its tallest card, so
-        // a card that only takes its natural height leaves dead space below it inside the row and
-        // the gap to the next row varies card to card. Filling the cell makes every card in a row
-        // the same height, so the only vertical gap is the grid's own fixed `spacing`.
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: fillsHeight ? .infinity : nil, alignment: .topLeading)
         .cardStyle(theme: theme)
     }
 
