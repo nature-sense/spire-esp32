@@ -94,6 +94,12 @@
 
 - **`sht20`**, **`sps30`** — I²C **sensor** drivers (temperature and humidity; particulate matter). One
   device, one bus, and a host test each that runs the protocol against a fake bus.
+- **`sen66`** — an I²C **environmental** sensor driver (PM1.0–PM10, temperature, humidity, a VOC index, a
+  NOx index and CO₂). It is the SPS30's stateful shape with a richer frame: start, watch for a sample,
+  take it — and one `read` returns all nine values, because the device sends them together and half a
+  sample is not a sample. Its seam keeps the waits the part's own driver states (50 ms after start,
+  1400 ms after the fan stops, 20 ms between a command and its reply), so a fake can check that they
+  happened rather than trusting that they did.
 - **`bm8563`** — an I²C **real-time clock** driver (a battery-backed wall clock: the PCF8563-compatible
   part). It reads the calendar and — unlike the sensors — also **writes** it, so its seam carries the
   write form and its fake can refuse one. `now()` reads **false** when the part's voltage-low flag is

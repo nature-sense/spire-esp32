@@ -136,6 +136,13 @@ categories:
     # Counting particles (the SPS30). On a board it means built in; added to an application it is the
     # first resource the board did not supply, which is why the device is written with the application.
     particulate: {}
+    # The SEN66's other half: a CO₂ concentration, and the Sensirion VOC and NOx *indexes* — three
+    # names because they are three claims, and a part may measure one without the others. `voc` and
+    # `nox` are the part's own 0–500 scale rather than a concentration, which is why they are not
+    # spelled as a unit; `co2` is ppm, the unit every such part reports in.
+    co2:         {}
+    voc:         {}
+    nox:         {}
 
   # A real-time clock (the BM8563) - a wall clock that survives sleep. Its own category rather than a
   # `sensing` or `io` claim: it measures nothing and moves no bytes, and this is the home for the

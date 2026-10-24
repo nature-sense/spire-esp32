@@ -133,6 +133,11 @@ pub const DEVICE_FACTS_CORPUS: &str = "device-facts";
 /// so this document is what a semantic match has to reach to supply an external part's address instead
 /// of the model asking a person for it.
 ///
+/// `sen66.md` is that document's near miss, and the one that has to be separated by the key rather than
+/// by similarity: the SEN66 is another Sensirion part at another address (`0x6B`, against the SPS30's
+/// `0x69`) whose command words and reply are its own, while sharing the CRC and the `0xD033` serial
+/// command — so a driver written from the SPS30's document would compile, run, and never answer.
+///
 /// The last four are the protocol of drivers this tree already contains, transcribed from their own
 /// `.cpp` — `axp2101`, `bm8563`, `bmi270` and `ili9342` — so a regeneration can consult a part's
 /// registers when the header states only the shape. `st7789` is the fifth and the odd one out, and
@@ -153,6 +158,10 @@ pub const FACTS_DOCS: &[(&str, &str)] = &[
     (
         "sps30.md",
         include_str!("../../resources/device-facts/sps30.md"),
+    ),
+    (
+        "sen66.md",
+        include_str!("../../resources/device-facts/sen66.md"),
     ),
     (
         "ft6336.md",

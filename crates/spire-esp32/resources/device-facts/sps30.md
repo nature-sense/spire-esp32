@@ -9,7 +9,7 @@ symbols cited. An **implementation, not the datasheet**.
 
 ## Commands (16-bit, MSB first)
 
-A command is a 16-bit word, high byte first (`sensirion_i2c_fill_cmd_send_buf`); the `SPS30_CMD_ID` set:
+A command is a 16-bit word, high byte first; the `SPS30_CMD_ID` set:
 
 - `0x0010` start measurement, then a format word: `0x0300` float (`768`) or `0x0500` uint16 (`1280`);
 - `0x0104` stop; `0x0202` data-ready flag → 1 word (`0` none, `1` ready);
@@ -20,9 +20,10 @@ A command is a 16-bit word, high byte first (`sensirion_i2c_fill_cmd_send_buf`);
 
 ## How a command is framed
 
-One write, with a CRC byte after **each 16-bit word** (`sensirion_i2c_fill_cmd_send_buf`): command word
-MSB first, then its CRC, each argument word the same. A read is a **separate** exchange after that write
-(`sensirion_i2c_read_data_inplace`), not one combined write-then-read.
+One write (`sensirion_i2c_fill_cmd_send_buf`): the command word is **bare**, MSB first, no CRC; each
+**argument** word then follows with its own CRC (only start takes one, so only it is five bytes). A read
+is a **separate** exchange after the write (`sensirion_i2c_read_data_inplace`), not one combined
+write-then-read.
 
 Delays after a write, in **ms**: start **20**, stop **20**, clear status **5**, reset **100**.
 

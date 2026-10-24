@@ -92,11 +92,11 @@ int main() {
     sps30::fake_reset();
     expect(!device.probe(), "probe() fails rather than claiming a device that did not answer");
 
-    // ---- start / stop: the command, its argument, and the device's own wait -----
+    // ---- start / stop: the command, its checksummed argument, and the device's own wait -----
     sps30::fake_reset();
     expect(device.start_measurement(), "starting the measurement reads true");
-    expect(sps30::fake_written() == std::vector<uint8_t>{0x00, 0x10, 0x03, 0x00},
-           "it sent start-measurement with the big-endian float argument");
+    expect(sps30::fake_written() == std::vector<uint8_t>{0x00, 0x10, 0x03, 0x00, 0xAC},
+           "it sent the bare start command, the big-endian float argument, and that argument's CRC");
     expect(sps30::fake_delays() == std::vector<std::uint32_t>{20},
            "it waited the device's 20 ms after starting");
 

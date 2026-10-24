@@ -460,6 +460,11 @@ const MEASURED: &[(&str, &str, &str)] = &[
     ("bmi270", "axp2101.md", "0x24"),
     ("ili9342", "st7789.md", "panel's own requirement"),
     ("sps30", "sht30.md", "0xD033"),
+    // The Sensirion particulate pair, and the closest call in the corpus: the two documents share the
+    // CRC and the `0xD033` serial command, and differ in address and in every command that matters.
+    // `0x0021` is the SEN66's bare start word — the SPS30's start takes a format argument and is
+    // `0x0010`, so a driver written from the wrong document never starts the part.
+    ("sen66", "sps30.md", "0x0021"),
 ];
 
 /// **Every facts document is measured, and measured as itself.**

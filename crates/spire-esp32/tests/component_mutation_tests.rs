@@ -49,6 +49,12 @@ struct Mutation {
 /// (`sht20` uses init `0x00`), a command word off by one, a reply trusted because it was read, a byte
 /// taken from the checksum instead of the value, and a settling interval dropped because the bench
 /// device answered quickly.
+///
+/// The last of them is the class this driver **actually shipped**: start measurement went out as four
+/// bytes, `00 10 03 00`, with no checksum after its argument, and the part never started. The test
+/// passed over it because the test asserted the same four bytes. What found it was reading the frame
+/// against upstream's `sensirion_i2c_fill_cmd_send_buf` — the command word bare, then each argument
+/// *with* its CRC — which is the independent oracle, so the bug is planted here as well.
 const MUTATIONS: &[Mutation] = &[
     Mutation {
         name: "the CRC seed is the SHT2x's 0x00 instead of Sensirion's 0xFF",
@@ -74,6 +80,11 @@ const MUTATIONS: &[Mutation] = &[
         name: "the device's 20 ms settling interval is dropped",
         from: "constexpr std::uint32_t kStartStopDelayMs = 20;",
         to: "constexpr std::uint32_t kStartStopDelayMs = 0;",
+    },
+    Mutation {
+        name: "the start command's argument is written without its checksum",
+        from: "    out[4] = crc_byte(out + 2, 2);\n    if (!bus_write(device_, out, sizeof(out))) {",
+        to: "    // planted: four bytes, the argument's checksum is missing\n    if (!bus_write(device_, out, 4)) {",
     },
 ];
 

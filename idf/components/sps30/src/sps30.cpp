@@ -14,7 +14,8 @@ namespace sps30 {
 // the conversation, as sixteen-bit big-endian command words:
 //
 //   0x0010 + 0x0300  start measurement   the argument selects big-endian IEEE754 floats — the device's
-//                                        own default; then wait 20 ms before the next command
+//                                        own default; the argument carries its own CRC (below), then
+//                                        wait 20 ms before the next command
 //   0x0104           stop measurement    then wait 20 ms
 //   0x0202           data ready          one checksummed word back: 0x0001 = a sample is waiting
 //   0x0300           read measurement    twenty words back: ten big-endian floats, checksummed in pairs
@@ -34,6 +35,11 @@ namespace sps30 {
 // family's — polynomial 0x31 (x^8 + x^5 + x^4 + 1), seed 0xFF, most significant bit first, neither
 // reflected nor finished with a final xor — and a reply is good only when every word's two data bytes
 // compute back to the checksum byte that arrived after them.
+//
+// **A command's arguments are checksummed; the command word is not.** Upstream's
+// `sensirion_i2c_fill_cmd_send_buf` writes the two command bytes bare and then, for each argument, the
+// two argument bytes *followed by their CRC*. Start measurement is the only command here that takes an
+// argument, so it is the only write of five bytes; stop, data-ready, read and read-serial are two.
 
 namespace {
 
@@ -64,7 +70,8 @@ static_assert(kMeasurementValueCount * 6 == kMeasurementReplyBytes,
 /// The Sensirion checksum: CRC-8 with polynomial `x^8 + x^5 + x^4 + 1` (`0x131`, or `0x31` with the
 /// leading bit implied), seed `0xFF`, most significant bit first, neither reflected nor finished with a
 /// final xor. The device appends it after every sixteen-bit word, so a word is good when its two data
-/// bytes compute back to the checksum byte that arrived with them.
+/// bytes compute back to the checksum byte that arrived with them — and a word we *send* as a command's
+/// argument arrives good only when it carries the same byte.
 constexpr std::uint8_t kCrcPolynomial = 0x31;
 constexpr std::uint8_t kCrcSeed = 0xFF;
 
@@ -72,7 +79,9 @@ constexpr std::uint8_t kCrcSeed = 0xFF;
 std::uint8_t high_byte(std::uint16_t word) { return static_cast<std::uint8_t>(word >> 8); }
 std::uint8_t low_byte(std::uint16_t word) { return static_cast<std::uint8_t>(word & 0xFF); }
 
-bool crc_matches(const std::uint8_t* data, std::size_t len, std::uint8_t checksum) {
+/// The checksum `data`'s bytes carry. Used in both directions: to generate the byte an argument word is
+/// sent with, and to verify the one a reply word arrives with.
+std::uint8_t crc_byte(const std::uint8_t* data, std::size_t len) {
     std::uint8_t crc = kCrcSeed;
     for (std::size_t i = 0; i < len; ++i) {
         crc ^= data[i];
@@ -81,7 +90,11 @@ bool crc_matches(const std::uint8_t* data, std::size_t len, std::uint8_t checksu
                                : static_cast<std::uint8_t>(crc << 1);
         }
     }
-    return crc == checksum;
+    return crc;
+}
+
+bool crc_matches(const std::uint8_t* data, std::size_t len, std::uint8_t checksum) {
+    return crc_byte(data, len) == checksum;
 }
 
 /// Whether every three-byte word in `reply` carries its checksum — the whole frame is good, or it is
@@ -137,10 +150,13 @@ bool Sps30::probe() {
 }
 
 bool Sps30::start_measurement() {
-    // The command and its argument go out as one write — four bytes, all big-endian — and *then* the
+    // Five bytes, all big-endian: the bare command word, then its argument word *with* the argument's
+    // CRC-8 — an argument is checksummed even though the command that introduces it is not. Then the
     // device's own settling interval is waited out before the next command is allowed to follow.
-    const std::uint8_t out[4] = {high_byte(kCmdStartMeasurement), low_byte(kCmdStartMeasurement),
-                                 high_byte(kArgBigEndianFloat), low_byte(kArgBigEndianFloat)};
+    std::uint8_t out[5] = {high_byte(kCmdStartMeasurement), low_byte(kCmdStartMeasurement),
+                           high_byte(kArgBigEndianFloat), low_byte(kArgBigEndianFloat), 0};
+    // The checksum covers the argument's two bytes, never the command's.
+    out[4] = crc_byte(out + 2, 2);
     if (!bus_write(device_, out, sizeof(out))) {
         return false;
     }

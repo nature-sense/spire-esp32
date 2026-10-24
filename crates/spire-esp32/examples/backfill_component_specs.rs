@@ -118,6 +118,15 @@ const ROWS: &[Row] = &[
         invariants: &["it owns its bus handle and takes no board facts — the reset line, the data/command line, the backlight and the clock are the board's", "it reaches the panel through bus_command / bus_data / bus_delay_ms and nothing else", "it reports failure by returning false, never by logging", "the panel's facts — geometry, revision, colour order, the frame it is left in — live in the header"],
     },
     Row {
+        name: "sen66",
+        kind: ComponentKind::Driver,
+        description: "A Sensirion SEN66 environmental sensor: PM1.0, PM2.5, PM4.0 and PM10, temperature, humidity, VOC and NOx indexes, and CO2, read by command over I2C.",
+        bus: Some("i2c"),
+        provides: &["sensing.particulate", "sensing.temperature", "sensing.humidity", "sensing.co2", "sensing.voc", "sensing.nox"],
+        fact: Some("sen66.md"),
+        invariants: &["it owns its bus handle and takes no board facts — pins, ports and the address are the application's", "it reaches the bus through bus_write / bus_read / bus_write_read and nothing else", "it reports failure by returning false, never by logging", "a sample is produced on the part's clock, not the caller's", "a reply whose CRC-8 disagrees is a failed reading, not a value", "one read returns all nine values — the device sends them together, and half a sample is not a sample"],
+    },
+    Row {
         name: "sht20",
         kind: ComponentKind::Driver,
         description: "A Sensirion SHT20 humidity-and-temperature sensor, read by command over I2C.",
