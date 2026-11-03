@@ -1,0 +1,10 @@
+## SPDX-License-Identifier: GPL-3.0-or-later
+## Copyright (c) 2026 NatureSense
+##
+## The IDF version this component is built against. FlatBuffers is **not** a managed dependency here:
+## it is vendored as the `flatbuffers` component beside this one (see ../flatbuffers), so `REQUIRES`
+## names it by path and the build never reaches a registry for it. It is used only by the
+## application-facing `ble_flatbuffers.hpp`; the model itself has no dependency on it.
+dependencies:
+  idf:
+    version: ">=5.5"

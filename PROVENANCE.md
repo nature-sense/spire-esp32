@@ -667,4 +667,57 @@ Gates at Phase 10:
 | `swift build --package-path ui/swift -c release` | Build complete |
 | `swift test --package-path ui/swift` | 77/77 (74 + 3 `HelpContentTests`) |
 
+### Create, then design inside it (Phase 11)
+
+An ESP-IDF application used to be the one row whose first question was a *file*: `CreateProjectSheet`
+opened a `composition.spire`, reviewed it, and only then asked for a name and a place. The ordering was
+the argument — approve a decomposition before a tree describing it exists — but it made an application
+the one project that could not be created the way every other project is, and it put the design in front
+of the project, the library and the board it belonged to.
+
+Both halves are now the other way round.
+
+**The form is one form.** `CreateProjectSheet` asks every type for a name and a place (and, for an
+application, a library) and its button says Create. The composition field, the two "Open…" doors and the
+review stage are gone from it; `primaryEnabled(isCreating:canCreate:)` is the whole rule, with no branch
+by type. Creating an application writes a **skeleton**: `application_scaffold` with no spec, which is the
+same tree with a blank `main/main.cpp`, a `REQUIRES` block that says it has not been designed, and — the
+point — **no** `composition.spire`. A scaffold that wrote an empty one would be a tree claiming a design
+it does not have, and the pane below could no longer tell an undesigned application from a designed one.
+
+**The design moved to the pane that owns the tree.** `ApplicationDesignCard` replaces the read-only
+design header in `ContextActionPane` and, when the tree states no composition, offers the step: open a
+`composition.spire` (the core's `ParseComposition` and its six rules, unchanged), read the review, and
+**Scaffold in detail** — apply the design to the library, scaffold from the approved spec, fill, verify
+the tree against it, settle the managed dependencies, build. It is safe over a root that already exists
+because the core already says so: `idf_projects::design_for_scaffold` never renders over a composition a
+tree states, so re-scaffolding the skeleton gives *that* application its design rather than a second one.
+A designed application keeps exactly the surface it had.
+
+**One pipeline, two doors.** The sheet's `create()` body — ~250 lines of phases, the creation log, the
+build's live stream and the repair loop — became `ApplicationAuthoring`, a `@MainActor @Observable` type
+in `ViewModels/`. A sheet and a pane both draw it and neither owns it, so "designed at creation" and
+"designed in the project" cannot drift into two accounts of what creating an application costs. The pure
+rules it owns (`durationText`, `logStamp`, `shortBuildLine`, `buildPlatform`, `writableSteps`,
+`designLibraryDisagreement`, `firstBuildNote`, `canCloseAfterBuild`, `buildFailureLogLine`) stayed pure
+functions and stayed pinned, and `buildPlatformLogLine` now names where the decision is made
+(`ApplicationAuthoring.run() platform: …`).
+
+The two tests that pinned the old ordering were replaced rather than deleted quietly: the primary
+button's rule is now "a name and a place, for every type", and the sheet-layout test asserts the inverse
+of what it used to — an application's creation sheet is a **short form**, not a tall review. Four new
+tests in `ApplicationAuthoringTests.swift` pin the pipeline itself against a scripted `UIBackend`: a run
+with no design makes exactly one call (`createProject/Scaffold`, no `application`, no `designSource`, no
+platforms), a reviewed design reaches `idf_apply_design` *before* the scaffold and the fill is asked
+next, a refused composition leaves nothing to review, and "no composition" is an answer rather than an
+error.
+
+Gates at Phase 11:
+
+| Gate | Result |
+| --- | --- |
+| `swift build --package-path ui/swift` | Build complete |
+| `swift test --package-path ui/swift` | 89/89 (the previous 85 + 4 `ApplicationAuthoringTests`, with the two composition-first tests rewritten in place) |
+
+
 

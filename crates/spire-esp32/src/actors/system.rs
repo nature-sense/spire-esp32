@@ -10,7 +10,7 @@
 //! the mailbox responsive.
 //!
 //! The phase chain is defined in `startup_phases.rs`:
-//!   GraphInitPhase → ParallelInitPhase → ParallelConnectPhase → RegisterToolsPhase
+//!   EnvironmentCheckPhase → GraphInitPhase → ParallelInitPhase → ParallelConnectPhase → RegisterToolsPhase
 //!
 //! Background work (embedder download, project sync, project analysis) runs
 //! concurrently via the phase system — they don't block the fast path to Ready.
@@ -25,6 +25,7 @@ use tracing::{error, info};
 use crate::actors::coordinator::CoordinatorMessage;
 use crate::actors::startup_phases::{self, PhaseContext, PhaseResult, StartupPhase};
 use crate::actors::{Actor, ActorError};
+use crate::build::environment::EnvironmentReport;
 use crate::subsystems::project::project_analyzer::ProjectAnalyzerMessage;
 use crate::subsystems::project::project_query::ProjectQueryMessage;
 use crate::subsystems::project::project_sync::ProjectSyncMessage;
@@ -98,6 +99,12 @@ pub enum SystemMessage {
     /// A sub-phase has completed; `phase` is the completed sub-phase's name.
     PhaseEvent { phase: String },
 
+    /// The startup environment check's findings, kept for `GetStatus`.
+    ///
+    /// Reported rather than enforced: a missing build tool does not stop the graph, the project or
+    /// the model from working, and the operation that needs the tool refuses on its own.
+    EnvironmentReport { report: EnvironmentReport },
+
     /// Get system status.
     GetStatus { reply_to: oneshot::Sender<Value> },
     /// Graceful shutdown.
@@ -133,6 +140,8 @@ pub struct SystemActor {
     system_tx: Option<mpsc::Sender<SystemMessage>>,
     /// Host actor system for spawning managed StartupTask children.
     actor_system: Option<std::sync::Arc<ActorSystem>>,
+    /// What the startup environment check found — [`EnvironmentReport`] in `GetStatus`.
+    environment: Option<EnvironmentReport>,
 }
 
 impl SystemActor {
@@ -146,6 +155,7 @@ impl SystemActor {
             init_reply: None,
             system_tx: None,
             actor_system: None,
+            environment: None,
         }
     }
 
@@ -330,12 +340,19 @@ impl Actor for SystemActor {
                 self.handle_phase_event(phase).await;
             }
 
+            SystemMessage::EnvironmentReport { report } => {
+                // Kept, not acted on: `GetStatus` is where a person and the UI read it, and a
+                // missing tool must not turn into a failed startup.
+                self.environment = Some(report);
+            }
+
             SystemMessage::GetStatus { reply_to } => {
                 let status = serde_json::json!({
                     "status": self.state.to_string(),
                     "uptime_seconds": self.uptime_seconds(),
                     "version": env!("CARGO_PKG_VERSION"),
                     "initializing": self.current_phase.is_some(),
+                    "environment": &self.environment,
                 });
                 let _ = reply_to.send(status);
             }

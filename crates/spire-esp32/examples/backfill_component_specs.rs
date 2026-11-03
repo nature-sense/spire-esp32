@@ -202,6 +202,23 @@ const ROWS: &[Row] = &[
         fact: None,
         invariants: &[],
     },
+    Row {
+        name: "ble",
+        kind: ComponentKind::Library,
+        description: "A BLE GATT peripheral: it maps characteristic UUIDs to stack handles, routes a peer's write to the characteristic that owns it, and publishes values as notifications.",
+        bus: None,
+        provides: &["radio.bluetooth"],
+        fact: None,
+        invariants: &[
+            "it owns no radio, no pins and no board facts — the stack beneath the host is the application's",
+            "it reaches the stack through Host (ble_host.hpp) and nothing else, so the model runs faked on a host",
+            "the model in ble.cpp knows neither nimBLE nor FreeRTOS; only ble_nimble.cpp does, and only for a chip",
+            "a characteristic's value is opaque bytes here — FlatBuffers typing is ble_flatbuffers.hpp, an application's choice",
+            "it reports failure by returning false, never by logging",
+            "a peer's write is routed to the one characteristic that owns its uuid, and to no other",
+            "add_service and add_characteristic record; the stack comes up once in start(), because nimBLE requires the whole GATT table up front",
+        ],
+    },
 ];
 
 /// Turn a row into the spec the graph stores. A driver's `part` is its own name: every driver here

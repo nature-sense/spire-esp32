@@ -9,7 +9,8 @@
 //! rather than blocking its mailbox in a monolithic `run_initialize()`.
 //!
 //! Phase chain:
-//!   GraphInitPhase (serial)
+//!   EnvironmentCheckPhase (serial, first — finds the build tools, reports a missing one, never fatal)
+//!     → GraphInitPhase (serial)
 //!     → ParallelInitPhase (fires 5 inits concurrently)
 //!     → ParallelConnectPhase (fires 4 connects concurrently)
 //!     → RegisterToolsPhase (serial — needs MCP connected)
@@ -309,6 +310,59 @@ impl StartupPhase for PhaseGroup {
 // ============================================================================
 // Concrete Phases
 // ============================================================================
+
+// ── EnvironmentCheckPhase ───────────────────────────────────────────────────
+
+/// **Look for the tools this application shells out to, before anything needs one.**
+///
+/// The failure this replaces is a real one, twice over: a host test that refused at `cmake`
+/// because the process had no `cmake` on `PATH`, and a session that concluded the Rust toolchain
+/// was not installed because `which rustc` answered "not found" while `/opt/homebrew/bin/rustc`
+/// sat there. A process launched from a GUI does not inherit a login shell's `PATH`, so "not on
+/// `PATH`" and "not installed" are different answers — and only one of them is worth reporting.
+///
+/// It runs **first** and completes synchronously: it is a directory search, not a build. It is also
+/// deliberately **not fatal**. A machine without `ctest` can still write a composition and search
+/// the graph, and the operation that needs a tool refuses on its own with a message naming it. What
+/// this phase adds is the one line that turns "the build failed" into "your machine has no cmake in
+/// this process's `PATH`", plus the `EnvironmentReport` `GetStatus` carries.
+///
+/// **This is a stub.** It finds and reports; it never installs, and it never edits `PATH`.
+pub struct EnvironmentCheckPhase;
+
+#[async_trait]
+impl StartupPhase for EnvironmentCheckPhase {
+    fn name(&self) -> &'static str {
+        "environment_check"
+    }
+
+    async fn start(&mut self, ctx: &PhaseContext) -> PhaseResult {
+        ctx.publish_progress("environment_check", "Checking the build environment", 2.0)
+            .await;
+
+        let report = crate::build::environment::environment_report();
+        if report.success {
+            info!("SystemActor: {}", report.detail);
+        } else {
+            // A warning, not an error: every one of these is a tool some *other* operation needs,
+            // and that operation will refuse with its own message when it is asked for.
+            warn!("SystemActor: {}", report.detail);
+        }
+
+        // Kept by the SystemActor so `GetStatus` can show it. A closed channel here would mean the
+        // phase chain is already being torn down, which is not this phase's failure to report.
+        let _ = ctx
+            .system_tx
+            .send(SystemMessage::EnvironmentReport { report })
+            .await;
+
+        PhaseResult::Complete
+    }
+
+    async fn handle_message(&mut self, _msg: SystemMessage, _ctx: &PhaseContext) -> PhaseResult {
+        PhaseResult::InProgress // Completes synchronously — should not receive messages
+    }
+}
 
 // ── GraphInitPhase ──────────────────────────────────────────────────────────
 
@@ -2607,6 +2661,10 @@ pub async fn bootstrap_strategy_steps(
 
 /// Build the full startup phase chain.
 pub fn build_startup_phases(mcp_config_path: Option<PathBuf>) -> Box<dyn StartupPhase> {
+    // Phase 0: check the build environment (serial, first — cheap, and it names a missing tool
+    // before an operation that needs one is attempted; never fatal)
+    let environment_check = EnvironmentCheckPhase;
+
     // Phase 1: Initialize the graph database (serial — everything depends on this)
     let graph_init = GraphInitPhase;
 
@@ -2650,10 +2708,12 @@ pub fn build_startup_phases(mcp_config_path: Option<PathBuf>) -> Box<dyn Startup
     // that pushed internal tools into the MCP client is no longer needed.
     let register_tools = RegisterToolsPhase;
 
-    // Chain them sequentially: graph_init → parallel_init → parallel_connect → intents_bootstrap → register_tools
+    // Chain them sequentially: environment_check → graph_init → parallel_init → parallel_connect →
+    // intents_bootstrap → register_tools
     Box::new(PhaseChain::new(
         "startup",
         vec![
+            Box::new(environment_check),
             Box::new(graph_init),
             Box::new(parallel_init),
             Box::new(parallel_connect),

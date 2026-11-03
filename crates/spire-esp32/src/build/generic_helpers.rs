@@ -34,8 +34,12 @@ pub async fn run_cmd_with_env(
     env: &[(String, String)],
 ) -> Result<BuildOutput, String> {
     let start = Instant::now();
+    // A GUI-launched process's `PATH` is not a login shell's: a tool that is installed under
+    // Homebrew (or in a rustup toolchain) can be invisible here. Resolve before spawning, and leave
+    // a name that *is* on `PATH` alone so the recorded command stays the one a person would type.
+    let program = super::environment::resolve_program(program);
     let command_str = format!("{program} {}", args.join(" "));
-    let mut cmd = Command::new(program);
+    let mut cmd = Command::new(&program);
     cmd.current_dir(path)
         .args(args)
         .stdout(Stdio::piped())

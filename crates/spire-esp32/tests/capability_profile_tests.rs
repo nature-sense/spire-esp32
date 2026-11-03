@@ -48,30 +48,51 @@ async fn the_resolved_profile_reads_the_seeded_capability_graph() {
         std::fs::create_dir_all(dir).unwrap();
     }
 
-    // A chip that declares what its silicon does — the `provides` side.
+    // A chip that declares what its silicon does — the `provides` side, the RTC included: a
+    // chip-native `timekeeping.rtc` is the silicon's own low-power clock, not an external part.
     std::fs::write(
         chips.join("esp32p4.yaml"),
         "id: esp32p4\nname: ESP32-P4\nos: esp-idf\ncapabilities:\n  media:\n    display: \
-         { interface: mipi-dsi }\n",
+         { interface: mipi-dsi }\n  timekeeping:\n    rtc: { source: xtal32k }\n",
     )
     .unwrap();
     // A companion chip the board carries.
     std::fs::write(
         chips.join("esp32c5.yaml"),
         "id: esp32c5\nname: ESP32-C5\nos: esp-hal\ncapabilities:\n  radio:\n    wifi: \
-         { standard: \"802.11ax\" }\n",
+         { standard: \"802.11ax\", bands: [2.4g, 5g] }\n",
     )
     .unwrap();
-    // The board: a display realized through its host chip (`via`), a battery it realizes itself,
-    // its wiring, the companion silicon it carries, and the parts it declares (`devices:`) — each
-    // named, roled, and given its own values.
+    // A second companion, with a radio the first cannot claim — so the two are told apart by what
+    // their `provides` edges say, not only by their ids.
+    std::fs::write(
+        chips.join("esp32c6.yaml"),
+        "id: esp32c6\nname: ESP32-C6\nos: esp-hal\ncapabilities:\n  radio:\n    wifi: \
+         { standard: \"802.11ax\", bands: [2.4g] }\n",
+    )
+    .unwrap();
+    // The board: a display and an RTC realized through its host chip (`via`), a battery it
+    // realizes itself, its wiring, the companion silicon it carries, and the parts it declares
+    // (`devices:`) — each named, roled, and given its own values.
     std::fs::write(
         boards.join("m5.yaml"),
         "id: m5\nname: M5\nos: esp-idf\nchip: esp32p4\nrealized:\n  media:\n    display: \
-         { interface: mipi-dsi, via: esp32p4 }\n  power:\n    battery: { charger: true }\n\
+         { interface: mipi-dsi, via: esp32p4 }\n  power:\n    battery: { charger: true }\n  timekeeping:\n    rtc: { via: esp32p4, backup: true }\n  radio:\n    wifi: { via: esp32c5 }\n\
          pins:\n  led: { pin: GPIO8, addressable: true }\n  grove:\n    a: { i2c: [GPIO2, GPIO1] }\n\
          companions:\n  - chip: esp32c5\n    role: radio\n\
          devices:\n  touch: { role: media.touch, part: FT6336, bus: i2c_internal, address: \"0x38\" }\n  sht20: { roles: [sensing.temperature, sensing.humidity], part: SHT20, bus: i2c_internal, address: \"0x40\" }\n",
+    )
+    .unwrap();
+
+    // A second board on the same host chip, taking its radio from a **different** companion: the
+    // real shape of the family, where the P4-Nano carries a C5 and the P4-WIFI6 a C6. Both boards
+    // realize `radio.wifi`, and the seeder stores `via` on the capability rather than on the board,
+    // so this is what makes two `via` edges sit on one node.
+    std::fs::write(
+        boards.join("m5c6.yaml"),
+        "id: m5c6\nname: M5 C6\nos: esp-idf\nchip: esp32p4\n\
+         realized:\n  radio:\n    wifi: { via: esp32c6 }\n\
+         companions:\n  - chip: esp32c6\n    role: radio\n",
     )
     .unwrap();
 
@@ -119,6 +140,21 @@ async fn the_resolved_profile_reads_the_seeded_capability_graph() {
     assert_eq!(battery["properties"]["charger"], true);
     assert!(battery["via"].is_null());
     assert!(battery["provides"].is_null());
+
+    // A realization through the host chip: the board adds the backup cell, and the chip's own
+    // `source` comes back off its `provides` edge. This is the *chip-native* RTC — the silicon's
+    // low-power clock — told apart from an external part by being declared here (`realized:` with
+    // `via:`) rather than in `devices:` with the same role.
+    let rtc = realizes
+        .iter()
+        .find(|x| x["capability"] == "timekeeping.rtc")
+        .expect("the board realizes its RTC");
+    assert_eq!(rtc["via"], "esp32p4");
+    assert_eq!(rtc["properties"]["backup"], true);
+    assert_eq!(
+        rtc["provides"]["source"], "xtal32k",
+        "the chip's own value, off its `provides` edge: {rtc}"
+    );
 
     // The companion silicon, with everything written beside it.
     let carries = profile["carries"].as_array().expect("carries");
@@ -180,6 +216,31 @@ async fn the_resolved_profile_reads_the_seeded_capability_graph() {
     roles.sort();
     assert_eq!(roles, vec!["sensing.humidity", "sensing.temperature"]);
     assert_eq!(sht20["properties"]["part"], "SHT20");
+
+    // ── Two boards, two companions, one capability node ──
+    // Each board's radio is the silicon **it** carries. The `via` edge lives on the capability, not on
+    // the board, so without preferring the board's own companion the second board would inherit the
+    // first one's — an ESP32-C5's dual-band radio reported on a C6 board.
+    for (board, chip, bands) in [
+        ("m5", "esp32c5", serde_json::json!(["2.4g", "5g"])),
+        ("m5c6", "esp32c6", serde_json::json!(["2.4g"])),
+    ] {
+        let profile = resolved_profile(&graph, board).await.expect("profile");
+        let wifi = profile["realizes"]
+            .as_array()
+            .expect("realizes")
+            .iter()
+            .find(|x| x["capability"] == "radio.wifi")
+            .expect("the board realizes its radio");
+        assert_eq!(
+            wifi["via"], chip,
+            "{board} resolves to the companion it carries: {wifi}"
+        );
+        assert_eq!(
+            wifi["provides"]["bands"], bands,
+            "{board} reads its own companion's values: {wifi}"
+        );
+    }
 
     match previous {
         Some(p) => std::env::set_var("SPIRE_PLATFORM_DIR", p),

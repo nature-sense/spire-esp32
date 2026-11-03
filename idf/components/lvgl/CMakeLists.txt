@@ -27,6 +27,12 @@
 # `KCONFIG` argument when the file sits at its root). It defines the `LV_USE_*` decoder symbols a
 # board support package's optional components test for, all `n`, so the component manager can resolve
 # a BSP's dependencies; it is not a second route to the configuration LVGL is compiled with.
+
+# `include/lvgl` is a **link** to `upstream/include/lvgl`, not a copy. A third-party component reads the
+# version out of a *file* — `espressif/esp_lv_decoder`, pulled in by a BSP such as
+# `waveshare/esp32_p4_platform`, probes `<component>/include/lvgl/lv_version.h` — and upstream keeps that
+# header inside its own tree. The link exposes it where the ecosystem looks without duplicating the pin;
+# see `README.md`.
 if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/upstream/src")
     file(GLOB_RECURSE LVGL_SOURCES
         "${CMAKE_CURRENT_LIST_DIR}/upstream/src/*.c"

@@ -32,6 +32,10 @@ pub use idf::IdfBuildModule;
 pub mod application_spec;
 /// `idf_component_edit`'s history: the instruction and the gate verdict, as queryable graph nodes.
 pub mod edit_history;
+/// Where this machine keeps the tools a build shells out to — searched in `$PATH` **and** the
+/// directories a GUI-launched process's `PATH` leaves out (Homebrew, Cargo, rustup), because a
+/// tool that is installed is not necessarily a tool this process can see.
+pub mod environment;
 /// The ESP-IDF environment this machine has: found, tested (`doctor_idf_environment`) and repaired
 /// (`repair_idf_environment`) — so an install that is present but broken is the app's problem to
 /// diagnose, not a person's.

@@ -1,0 +1,18 @@
+name: sd_card
+kind: driver
+description: 'An SD card on SDMMC — the medium a recording session is written to: one file per session, fixed binary records, flush-per-write, a probeable presence.'
+invariants:
+- it takes its mount point, not its pins — how the card is wired is the board's
+- it reaches the medium through the seam in sd_card_bus.hpp and nothing else, so it runs faked on a host
+- it reports failure by returning false, never by logging — no card, a full card, and a failed write are three problems with three different answers
+- a session is one file, and its name is the whole of its state — session.open until seal() renames it to the first session-<n>.rec the card does not already have
+- the record size is the caller's, given once at open_session and never in append
+- a session a power loss left open is sealed by recover(), not appended to
+device:
+  part: sd_card
+  bus: sdmmc
+provides:
+- storage.sd
+facts:
+- corpus: device-facts
+  source: sd_card.md

@@ -10,6 +10,8 @@ private final class RecordingBackend: UIBackend, @unchecked Sendable {
 
     /// The payload `config/getAll` answers with.
     var getAllPayload: String = "{}"
+    /// The reply every `config/set` answers with.
+    var setReply: String = #"{"success":true}"#
     /// Every `config/set` the bridge sent, in order.
     var setCalls: [(key: String, value: String)] = []
 
@@ -21,6 +23,7 @@ private final class RecordingBackend: UIBackend, @unchecked Sendable {
            let key = params["key"] as? String,
            let value = params["value"] as? String {
             setCalls.append((key, value))
+            return Data(setReply.utf8)
         }
         if method == "config/getAll" {
             return Data(getAllPayload.utf8)
@@ -90,6 +93,50 @@ func saveLlmConfigWritesAllKeys() async throws {
     #expect(byKey["deepseek.planning_model"] == "qwen3.8-27b-4bit")
     #expect(byKey["deepseek.coding_model"] == "qwen3.8-27b-4bit")
     #expect(byKey["tavily.api_key"] == "tvly-test")
+}
+
+/// **The cache the sheet reopens on.** `LLMSettingsView` shows `bridge.llmConfig` instead of
+/// re-reading the core, so a save that wrote `llm-config.json` and left the cache stale handed the
+/// next open the URL from *before* the save. From outside that is indistinguishable from "the new
+/// value is not persisted" — the file had it, the sheet did not.
+@Test("saveLlmConfig refreshes the cached config")
+@MainActor
+func saveLlmConfigRefreshesCache() async throws {
+    let backend = RecordingBackend()
+    let bridge = SpireBridge(backend: backend)
+    #expect(bridge.llmConfig.apiUrl == "https://api.deepseek.com/v1/chat/completions")
+
+    let config = LLMConfig(
+        apiUrl: "http://10.0.10.131:8000/v1/chat/completions",
+        apiKey: "local-rapid-mlx",
+        model: "qwen3.8-27b-4bit",
+        planningModel: "qwen3.8-27b-4bit",
+        codingModel: "qwen3.8-27b-4bit",
+        tavilyApiKey: "tvly-test"
+    )
+
+    let saved = await bridge.saveLlmConfig(config)
+
+    #expect(saved)
+    #expect(bridge.llmConfig.apiUrl == "http://10.0.10.131:8000/v1/chat/completions")
+    #expect(bridge.llmConfig.apiKey == "local-rapid-mlx")
+    #expect(bridge.llmConfig.model == "qwen3.8-27b-4bit")
+}
+
+/// The other half of the same rule: a write the core rejected must not be adopted, or the sheet
+/// would show a saved URL that no request will ever use.
+@Test("a rejected save leaves the cached config alone")
+@MainActor
+func rejectedSaveKeepsCachedConfig() async throws {
+    let backend = RecordingBackend()
+    backend.setReply = #"{"success":false}"#
+    let bridge = SpireBridge(backend: backend)
+    let before = bridge.llmConfig.apiUrl
+
+    let saved = await bridge.saveLlmConfig(LLMConfig(apiUrl: "http://elsewhere:8000/v1/chat/completions"))
+
+    #expect(saved == false)
+    #expect(bridge.llmConfig.apiUrl == before)
 }
 
 /// The wire names are the contract between Swift's properties and the core's `deepseek.*`

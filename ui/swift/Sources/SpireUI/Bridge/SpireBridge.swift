@@ -162,6 +162,12 @@ final class SpireBridge {
                 // type, name, location — so "New project" closes what is open and shows it.
                 self?.closeProject()
             },
+            nc.addObserver(forName: MenuCommand.closeProject, object: nil, queue: .main) { [weak self] _ in
+                // Close in place: the window stays and the welcome screen takes the project's
+                // place. Closing the window itself quits the app, so this is the only route that
+                // has to leave the bridge ready for the next project.
+                self?.closeProject()
+            },
         ]
     }
 
@@ -609,12 +615,17 @@ final class SpireBridge {
         selectedSubproject = sub
     }
 
-    /// Close the currently open project and return to the welcome dialog.
-    /// Because `SpireBridge.shared` is a singleton, this MUST reset the state
-    /// so a fresh "New Window" (Cmd-N) shows WelcomeView instead of the stale
-    /// project.
+    /// Close the currently open project and return to the welcome screen **in the same window**.
+    ///
+    /// Closing is the Project-world counterpart of `openProject`: the welcome screen lives in the
+    /// Project world, so this moves the window there however it was being browsed when the user
+    /// asked to close. Because `SpireBridge.shared` is a singleton, this resets the state so the
+    /// welcome screen — not the project just closed — is what the window shows.
     func closeProject() {
         state = .unconnected
+        // Symmetric with `openProject`, which sets `.project` because opening is a Project-world
+        // act; closing is too, and its destination — the welcome screen — is in that same world.
+        workspace = .project
         currentMode = .project
         projectRoot = nil
         selectedSubproject = nil
@@ -1766,13 +1777,14 @@ final class SpireBridge {
                 let spec: ScaffoldSpec = try MessageSerializer.decode(reply)
                 Self.logScaffold("createProject/Scaffold OK: \(spec.files.count) files, platforms=\(spec.platformTargets)")
                 // **Only the spec is exposed — the state deliberately does not move.** Scaffolding is
-                // one phase of the sheet's own creation pipeline, and the sheet *is* the surface for
-                // it: the modal stays up from design to build, streaming the phases into its log.
-                // Moving the state to `.scaffolding` here swapped the workspace pane away from the
-                // view that hosts that sheet (`ContentView` shows `WelcomeView` only while the state
-                // is `.unconnected`), so the sheet was torn down about a second in and every phase
-                // after it — fill, verify, finalize, build — ran with nothing on screen. The state
-                // moves once, at the end, when `openProject` opens what was built.
+                // one phase of the creation pipeline (`ApplicationAuthoring`), and that pipeline owns the
+                // surface for it: a modal sheet stays up from the first phase to the build, or the
+                // project pane streams the same phases into its log, and either way the state moves once,
+                // at the end, when `openProject` opens what was built. Moving the state to `.scaffolding`
+                // here swapped the workspace pane away from the view hosting that account
+                // (`ContentView` shows `WelcomeView` only while the state is `.unconnected`), so the sheet
+                // was torn down about a second in and every phase after it — fill, verify, finalize,
+                // build — ran with nothing on screen.
                 //
                 // The observable is written on the main actor: Observation does not reliably
                 // invalidate views for off-main writes.
@@ -1883,7 +1895,8 @@ final class SpireBridge {
     }
 
     /// Phase 2: ask the LLM to fill the materialized scaffold inside its fill
-    /// roots (`createProject/Fill`). Returns a constrained plan, nil on error.
+    /// roots (`createProject/Fill`) — the composition the model writes into a tree
+    /// that already exists.
     ///
     /// `libraryRoot` is the library an ESP-IDF application is built against, and it is **not decoration**:
     /// the fill prompt is where the model is shown the library's own headers — the framework's
@@ -1893,12 +1906,20 @@ final class SpireBridge {
     /// but **no API** wrote the only embedded code it knew — a bare FreeRTOS poll loop and its own sensor
     /// classes — instead of `spire::Actor` on a `spire::Scheduler`. The scaffold was already told the
     /// library; the fill was not.
+    ///
+    /// **The reason, not a bare `nil`.** A failed fill is a `{"error": …}` reply — "LLM
+    /// unavailable", the provider's HTTP status, an undecodable answer — and that text is the
+    /// only thing that tells a person what to fix. Collapsing it into `nil` left the caller
+    /// able to say one thing only ("no plan"), which is true of every cause and useful for
+    /// none of them.
+    ///
+    /// - Returns: the plan, or `nil` and the reason it is missing.
     func fillProject(
         goal: String,
         root: String,
         spec: ScaffoldSpec,
         libraryRoot: String? = nil
-    ) async -> PlanGenerationResult? {
+    ) async -> (plan: PlanGenerationResult?, error: String?) {
         Self.logScaffold(
             "createProject/Fill CALLED (goal='\(goal)' root=\(root) library=\(libraryRoot ?? "none"))"
         )
@@ -1920,6 +1941,17 @@ final class SpireBridge {
             ]
             let data = try JSONSerialization.data(withJSONObject: body)
             let reply = try await backend.send(data)
+            // The core reports a failed fill as `{"error": …}`. Read that **before** decoding:
+            // an error object cannot decode into a plan, and the decoder's own complaint
+            // ("keyNotFound: goal") describes the encoding rather than what went wrong.
+            if let object = try? JSONSerialization.jsonObject(with: reply) as? [String: Any],
+               let reason = object["error"] as? String,
+               !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Self.logScaffold(
+                    "createProject/Fill FAILED (core reported)\n  goal=\(goal) root=\(root)\n  error=\(reason)"
+                )
+                return (nil, reason)
+            }
             let plan: PlanGenerationResult = try MessageSerializer.decode(reply)
             Self.logScaffold("createProject/Fill OK: \(plan.steps.count) steps")
             // Do NOT transition bridge.state to .filling here. ContentView
@@ -1927,10 +1959,10 @@ final class SpireBridge {
             // destroys its local @State fillPlan (spinner stops, plan never
             // renders). The wizard stores the returned plan in its own local
             // @State on the main actor instead.
-            return plan
+            return (plan, nil)
         } catch {
             Self.logScaffold("createProject/Fill FAILED\n  goal=\(goal) root=\(root)\n  error=\(error)")
-            return nil
+            return (nil, error.localizedDescription)
         }
     }
 
@@ -2075,6 +2107,13 @@ final class SpireBridge {
     ///
     /// Works with any OpenAI-compatible backend: `deepseek.*` is the core's
     /// transport namespace, not a provider restriction.
+    ///
+    /// **The cache is updated with the file.** `LLMSettingsView` opens on
+    /// `bridge.llmConfig` rather than re-reading the core, so a save that wrote
+    /// `llm-config.json` and left the cache alone handed the next open the value
+    /// from *before* the save — a URL that had been persisted looked like it had
+    /// been ignored. Assigning only on full success keeps the cache from claiming
+    /// a write the core rejected.
     func saveLlmConfig(_ config: LLMConfig) async -> Bool {
         let urlOk = await saveLlmConfigKey("deepseek.api_url", config.apiUrl)
         let keyOk = await saveLlmConfigKey("deepseek.api_key", config.apiKey)
@@ -2082,7 +2121,11 @@ final class SpireBridge {
         let planningOk = await saveLlmConfigKey("deepseek.planning_model", config.planningModel)
         let codingOk = await saveLlmConfigKey("deepseek.coding_model", config.codingModel)
         let tavilyOk = await saveLlmConfigKey("tavily.api_key", config.tavilyApiKey)
-        return urlOk && keyOk && modelOk && planningOk && codingOk && tavilyOk
+        let allSaved = urlOk && keyOk && modelOk && planningOk && codingOk && tavilyOk
+        if allSaved {
+            llmConfig = config
+        }
+        return allSaved
     }
 
     /// Fetch every available tool from all backends (core modules + build

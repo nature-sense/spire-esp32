@@ -194,6 +194,9 @@ pub async fn run_idf_build(path: &Path, opts: &BuildOptions) -> Result<BuildOutp
     let platform = idf_platform("build", opts)?;
     let plan = idf_plan(&platform, opts)
         .ok_or_else(|| format!("platform '{}' has no ESP-IDF build", platform.id))?;
+    // Before the configure: a `REQUIRES` naming a component that does not exist is a manifest
+    // mistake, and CMake's own message for it names neither the manifest nor the reason.
+    refuse_missing_dependencies(path)?;
     let install = crate::build::idf_env::install_for_build();
     crate::build::generic_helpers::run_build_spec(
         path,
@@ -216,12 +219,46 @@ pub async fn run_idf_flash(
     let platform = idf_platform("flash", opts)?;
     let plan = idf_flash_plan(&platform, port)
         .ok_or_else(|| format!("platform '{}' has no ESP-IDF flash", platform.id))?;
+    // A flash configures first, so it meets the same manifests a build does — and the same refusal.
+    refuse_missing_dependencies(path)?;
     let install = crate::build::idf_env::install_for_build();
     crate::build::generic_helpers::run_build_spec(
         path,
         &spec_from_idf_plan_on_this_machine(plan, install.as_ref()),
     )
     .await
+}
+
+/// **Refuse a build whose `REQUIRES` names a component that does not exist.**
+///
+/// Read from the application's own manifests — `main/CMakeLists.txt` and each
+/// `components/*/CMakeLists.txt` — against the components that exist: the application's, the
+/// library's, and ESP-IDF's. `path` is the application root.
+///
+/// The install is resolved independently of [`crate::build::idf_env::install_for_build`]: that one
+/// answers *may this process run `idf.py` as it stands*, and this check only needs the install's
+/// `components/` directory to know what `freertos` and `esp_*` are. Without an install it declines
+/// rather than report every IDF component as missing — and a build without one fails at the
+/// environment, in words that say so.
+fn refuse_missing_dependencies(path: &Path) -> Result<(), String> {
+    let library = crate::build::idf_projects::library_dir_of(path);
+    let install = crate::build::idf_env::resolve_idf_install();
+    let idf_components = install
+        .as_ref()
+        .map(|install| install.idf_path.join("components"));
+    let missing = crate::build::idf_projects::resolve_application_requirements(
+        path,
+        library.as_deref(),
+        idf_components.as_deref(),
+    );
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(crate::build::idf_projects::describe_missing_dependencies(
+        path,
+        library.as_deref(),
+        &missing,
+    ))
 }
 
 /// The ESP-IDF build module.

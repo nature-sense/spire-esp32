@@ -914,40 +914,55 @@ func applicationDefaultsToTheSharedLibrary() {
     #expect(CreateProjectSheet.defaultLibrary(for: "native") == nil)
 }
 
-/// The primary button's rule — an application opens **first**, and creates once it has somewhere to
-/// put the project.
+/// The primary button's rule — **one form, one rule**, for every project type.
 ///
-/// The rule used to require a root before the form's button would open, because the review screen had
-/// no location field and its Create could never enable. The name and the location now live *on* the
-/// review screen, so the form's button is simply the open action — always available — and the root
-/// gates Create, which is the only thing it has ever really gated.
-@Test("An application opens its design before it is given a root, and creates once it has one")
-func anApplicationOpensItsDesignBeforeItHasARoot() {
-    func enabled(
-        _ stage: CreateProjectSheet.Stage,
-        application: Bool = true,
-        creating: Bool = false,
-        root: Bool = true
-    ) -> Bool {
-        CreateProjectSheet.primaryEnabled(
-            stage: stage, isApplication: application, isCreating: creating, canCreate: root
+/// It used to branch: an application's button opened a composition first, so it was available with
+/// nothing filled in, and the root gated the review's Create instead. An application is created as a
+/// skeleton now, so its row asks exactly what every other row asks — a name and a place — and the
+/// button says Create. The rule is pinned here because the two conditions it has are the two things a
+/// person can leave unanswered or catch in flight, and getting either backwards disables the only way
+/// forward on the sheet.
+@Test("Create follows the name and the place, for every project type")
+func createFollowsTheNameAndThePlace() {
+    #expect(CreateProjectSheet.primaryEnabled(isCreating: false, canCreate: true))
+    #expect(!CreateProjectSheet.primaryEnabled(isCreating: false, canCreate: false),
+            "no name, or nowhere to put it: there is nothing to create yet")
+    #expect(!CreateProjectSheet.primaryEnabled(isCreating: true, canCreate: true),
+            "a run in flight is not something a second click may start")
+    #expect(!CreateProjectSheet.primaryEnabled(isCreating: true, canCreate: false))
+}
+
+/// **An application's sheet is a form, not a review.**
+///
+/// The sheet used to carry a whole composition: it opened on the file, listed every unit, and grew a
+/// tall bounded dialog with the design scrolling in the middle. All of that belongs to the project now
+/// — the design is opened in the pane that owns the tree, where the composition file actually lives —
+/// so the sheet an application is created from has to be the same short form the other types get. If a
+/// review ever creeps back in here, this is what catches it: a fitting height no taller than a handful
+/// of fields.
+@Test("An application is created from a form, not from a design review")
+@MainActor
+func anApplicationIsCreatedFromAForm() {
+    let application = ProjectType(
+        id: "idf_application",
+        title: "ESP32 Application",
+        subtitle: "An ESP-IDF application, built on a component library",
+        structure: "idf_application"
+    )
+    let host = NSHostingController(
+        rootView: CreateProjectSheet(
+            type: application,
+            structure: "idf_application",
+            fixedLocation: "/tmp/application"
         )
-    }
+        .environment(SpireBridge())
+        .environment(AppTheme())
+    )
+    host.view.layoutSubtreeIfNeeded()
+    let size = host.view.fittingSize
 
-    // Step one: the composition. Nothing is required of the form but the file itself.
-    #expect(enabled(.form))
-    #expect(enabled(.form, root: false),
-            "opening the composition is the first step, not something a root unlocks")
-
-    // The review screen carries the name and the location, and Create follows them.
-    #expect(enabled(.review))
-    #expect(!enabled(.review, root: false))
-    #expect(!enabled(.review, creating: true))
-    #expect(!enabled(.form, creating: true))
-
-    // A non-application has no design stage: the button simply follows the root.
-    #expect(enabled(.form, application: false))
-    #expect(!enabled(.form, application: false, root: false))
+    #expect(size.width == 620, "the sheet is the width it always was: \(size.width)")
+    #expect(size.height < 700, "a creation sheet is a form, not a tall review: \(size.height)")
 }
 
 /// The line the sheet shows while a build runs — the compiler's own text, bounded.
@@ -961,20 +976,20 @@ func anApplicationOpensItsDesignBeforeItHasARoot() {
 @Test("The streamed build line is bounded, and it keeps the tail")
 func theStreamedBuildLineIsBounded() {
     let short = "Compiling main.cpp"
-    #expect(CreateProjectSheet.shortBuildLine(short) == short)
+    #expect(ApplicationAuthoring.shortBuildLine(short) == short)
 
     // Whitespace is not content — the consumer skips blank lines by the same rule.
-    #expect(CreateProjectSheet.shortBuildLine("   \n  ") == "")
+    #expect(ApplicationAuthoring.shortBuildLine("   \n  ") == "")
 
     // At the bound, nothing is cut; one past it, the ellipsis replaces exactly one character.
     let atBound = String(repeating: "y", count: 160)
-    #expect(CreateProjectSheet.shortBuildLine(atBound) == atBound)
+    #expect(ApplicationAuthoring.shortBuildLine(atBound) == atBound)
     let justOver = String(repeating: "y", count: 161)
-    #expect(CreateProjectSheet.shortBuildLine(justOver).count == 160,
+    #expect(ApplicationAuthoring.shortBuildLine(justOver).count == 160,
             "160 including the ellipsis, so the caption's width does not depend on the line")
 
     let long = "START-" + String(repeating: "x", count: 400) + "-app_main.cpp:42: error"
-    let bounded = CreateProjectSheet.shortBuildLine(long)
+    let bounded = ApplicationAuthoring.shortBuildLine(long)
     #expect(bounded.count == 160)
     #expect(bounded.hasPrefix("…"))
     #expect(bounded.hasSuffix("-app_main.cpp:42: error"), "the tail is what the caption shows")
@@ -988,16 +1003,16 @@ func theStreamedBuildLineIsBounded() {
 /// first build), so the fast end keeps a decimal and the slow end becomes minutes.
 @Test("A phase duration is rendered so a fast phase does not read as no phase")
 func phaseDurationsAreRendered() {
-    #expect(CreateProjectSheet.durationText(0.42) == "0.4s")
-    #expect(CreateProjectSheet.durationText(9.4) == "9.4s")
-    #expect(CreateProjectSheet.durationText(12.3) == "12s")
-    #expect(CreateProjectSheet.durationText(59.4) == "59s")
-    #expect(CreateProjectSheet.durationText(60) == "1m")
-    #expect(CreateProjectSheet.durationText(75) == "1m 15s")
-    #expect(CreateProjectSheet.durationText(120) == "2m")
+    #expect(ApplicationAuthoring.durationText(0.42) == "0.4s")
+    #expect(ApplicationAuthoring.durationText(9.4) == "9.4s")
+    #expect(ApplicationAuthoring.durationText(12.3) == "12s")
+    #expect(ApplicationAuthoring.durationText(59.4) == "59s")
+    #expect(ApplicationAuthoring.durationText(60) == "1m")
+    #expect(ApplicationAuthoring.durationText(75) == "1m 15s")
+    #expect(ApplicationAuthoring.durationText(120) == "2m")
     // Nothing reads as a rounded-away zero, and nothing is negative — clock skew is not a phase.
-    #expect(CreateProjectSheet.durationText(0) == "0.0s")
-    #expect(CreateProjectSheet.durationText(-1) == "0.0s")
+    #expect(ApplicationAuthoring.durationText(0) == "0.0s")
+    #expect(ApplicationAuthoring.durationText(-1) == "0.0s")
 }
 
 /// The stamp is fixed and locale-independent — a log line read next to another log line (or next to
@@ -1007,9 +1022,9 @@ func phaseDurationsAreRendered() {
 func logStampsAreFixedFormat() {
     // 2026-09-29T14:09:37Z and 2026-09-29T04:05:06Z, as seconds since the epoch — the calendar is not
     // what is under test, so it is not what is constructed.
-    #expect(CreateProjectSheet.logStamp(Date(timeIntervalSince1970: 1_790_690_977), timeZone: .gmt)
+    #expect(ApplicationAuthoring.logStamp(Date(timeIntervalSince1970: 1_790_690_977), timeZone: .gmt)
         == "14:09:37")
-    #expect(CreateProjectSheet.logStamp(Date(timeIntervalSince1970: 1_790_654_706), timeZone: .gmt)
+    #expect(ApplicationAuthoring.logStamp(Date(timeIntervalSince1970: 1_790_654_706), timeZone: .gmt)
         == "04:05:06")
 }
 
@@ -1019,15 +1034,15 @@ func logStampsAreFixedFormat() {
 func creationLogLinesRender() {
     let moment = Date(timeIntervalSince1970: 1_790_690_977)
 
-    let opening = CreateProjectSheet.CreationLogLine(
+    let opening = ApplicationAuthoring.CreationLogLine(
         stamp: moment, text: "Scaffolding…", elapsed: nil, kind: .phase
     )
-    #expect(opening.rendered == CreateProjectSheet.logStamp(moment) + "  Scaffolding…")
+    #expect(opening.rendered == ApplicationAuthoring.logStamp(moment) + "  Scaffolding…")
 
-    let closing = CreateProjectSheet.CreationLogLine(
+    let closing = ApplicationAuthoring.CreationLogLine(
         stamp: moment, text: "Scaffolded", elapsed: 0.42, kind: .done
     )
-    #expect(closing.rendered == CreateProjectSheet.logStamp(moment) + "  0.4s  Scaffolded")
+    #expect(closing.rendered == ApplicationAuthoring.logStamp(moment) + "  0.4s  Scaffolded")
 }
 
 /// The note that explains a slow first build follows the **finalized** dependency list, not the
@@ -1039,17 +1054,17 @@ func creationLogLinesRender() {
 /// believing. So the note is a function of what the manifest settled.
 @Test("The first-build note follows what the manifest actually pinned")
 func theFirstBuildNoteFollowsTheManifest() {
-    let nothing = CreateProjectSheet.firstBuildNote(dependencies: [])
+    let nothing = ApplicationAuthoring.firstBuildNote(dependencies: [])
     #expect(nothing.contains("ESP-IDF framework"))
     #expect(!nothing.lowercased().contains("bsp"),
             "no board stack was pinned, so none may be named")
 
-    let one = CreateProjectSheet.firstBuildNote(dependencies: ["espressif/m5stack_core_s3"])
+    let one = ApplicationAuthoring.firstBuildNote(dependencies: ["espressif/m5stack_core_s3"])
     #expect(one.contains("1 managed component"))
     #expect(!one.contains("1 managed components"))
     #expect(one.lowercased().contains("bsp"))
 
-    let two = CreateProjectSheet.firstBuildNote(dependencies: ["a/b", "c/d"])
+    let two = ApplicationAuthoring.firstBuildNote(dependencies: ["a/b", "c/d"])
     #expect(two.contains("2 managed components"))
 }
 
@@ -1063,15 +1078,15 @@ func theFirstBuildNoteFollowsTheManifest() {
 /// only a nil failure closes the sheet, and the log entry that outlives it carries the whole thing.
 @Test("A failed build keeps the sheet and leaves a record")
 func aFailedBuildKeepsTheSheetAndLeavesARecord() {
-    #expect(CreateProjectSheet.canCloseAfterBuild(failure: nil),
+    #expect(ApplicationAuthoring.canCloseAfterBuild(failure: nil),
             "a build that worked hands the person over to the dashboard")
-    #expect(!CreateProjectSheet.canCloseAfterBuild(failure: "The project is created but does not build."),
+    #expect(!ApplicationAuthoring.canCloseAfterBuild(failure: "The project is created but does not build."),
             "a project that does not build is a fact its owner has to be shown")
 
     // The record: the sheet's message — which names the fix when the app's own environment is the
     // cause — and then the build's own text, which only some failures carry in their message.
     let hint = BuildEnvironmentHint.forFailure(output: "idf.py: command not found") ?? ""
-    let line = CreateProjectSheet.buildFailureLogLine(
+    let line = ApplicationAuthoring.buildFailureLogLine(
         message: "The project is created but does not build.\n\n" + hint,
         buildOutput: "idf.py: command not found\n"
     )
@@ -1088,16 +1103,16 @@ func aFailedBuildKeepsTheSheetAndLeavesARecord() {
 @Test("The build record's output is bounded")
 func theBuildRecordsOutputIsBounded() {
     let huge = String(repeating: "x", count: 9000)
-    let line = CreateProjectSheet.buildFailureLogLine(message: "failed", buildOutput: huge)
+    let line = ApplicationAuthoring.buildFailureLogLine(message: "failed", buildOutput: huge)
     #expect(line.contains("(last 4000 chars)"))
     #expect(line.contains(String(repeating: "x", count: 4000)))
     #expect(!line.contains(String(repeating: "x", count: 4001)),
             "4000 characters at most, so one failure cannot bury the file")
 
     // A runner that said nothing adds nothing: the message alone is the record.
-    let bare = CreateProjectSheet.buildFailureLogLine(message: "failed")
+    let bare = ApplicationAuthoring.buildFailureLogLine(message: "failed")
     #expect(!bare.contains("build output"))
-    #expect(!CreateProjectSheet.buildFailureLogLine(message: "failed", buildOutput: "  \n ")
+    #expect(!ApplicationAuthoring.buildFailureLogLine(message: "failed", buildOutput: "  \n ")
         .contains("build output"))
 }
 
@@ -1110,12 +1125,12 @@ func theBuildRecordsOutputIsBounded() {
 /// and the build's module cannot disagree.
 @Test("The build runs for the chip the composition names")
 func theBuildRunsForTheDesignsChip() {
-    #expect(CreateProjectSheet.buildPlatform(designChip: "esp32s3") == "esp32s3",
+    #expect(ApplicationAuthoring.buildPlatform(designChip: "esp32s3") == "esp32s3",
             "a composition builds for its own board")
 
     // No chip named is no chip at all: a host build, which is what a scaffold without a board means.
-    #expect(CreateProjectSheet.buildPlatform(designChip: nil) == nil)
-    #expect(CreateProjectSheet.buildPlatform(designChip: "") == nil, "an empty chip is not a chip")
+    #expect(ApplicationAuthoring.buildPlatform(designChip: nil) == nil)
+    #expect(ApplicationAuthoring.buildPlatform(designChip: "") == nil, "an empty chip is not a chip")
 }
 
 /// The platform decision is written down — the input and what it resolved to — so a run inside a
@@ -1128,15 +1143,15 @@ func theBuildRunsForTheDesignsChip() {
 /// by this one.
 @Test("The platform decision is logged with its input and the platform it resolved to")
 func thePlatformDecisionIsLogged() {
-    #expect(CreateProjectSheet.buildPlatformLogLine(designChip: "esp32s3")
-            == "CreateProjectSheet.create() platform: design.chip=esp32s3 "
+    #expect(ApplicationAuthoring.buildPlatformLogLine(designChip: "esp32s3")
+            == "ApplicationAuthoring.run() platform: design.chip=esp32s3 "
                 + "-> esp32s3 platforms=[\"esp32s3\"]",
             "the line names the input that decided and the platforms the scaffold will record")
 
     // The shape a stale binary produces, and the reason the line exists: no input, no platform — which
     // is correct for this input and wrong for a tree that names a chip.
-    #expect(CreateProjectSheet.buildPlatformLogLine(designChip: nil)
-            == "CreateProjectSheet.create() platform: design.chip=nil -> nil platforms=[]")
+    #expect(ApplicationAuthoring.buildPlatformLogLine(designChip: nil)
+            == "ApplicationAuthoring.run() platform: design.chip=nil -> nil platforms=[]")
 }
 
 /// **A component the design says is already here and is not** stops the run before a file is written,
@@ -1153,21 +1168,21 @@ func thePlatformDecisionIsLogged() {
 func designLibraryDisagreementIsStated() {
     // Agreeing: every component the design named is in the library, so there is nothing to say and
     // nothing to stop for.
-    #expect(CreateProjectSheet.designLibraryDisagreement([]) == nil)
+    #expect(ApplicationAuthoring.designLibraryDisagreement([]) == nil)
 
     // The failure this pins, in the core's own words: `moving_average` marked `existing` against a
     // library whose component is `rolling_average`.
-    let one = CreateProjectSheet.designLibraryDisagreement([
+    let one = ApplicationAuthoring.designLibraryDisagreement([
         "the design says the library already has 'moving_average' and it does not — add it "
             + "(marking it `stub`, as one the design asks to be written) or design it out",
     ])
     #expect(one?.contains("already has 'moving_average' and it does not") == true,
             "the core's reason survives into the sheet's message")
-    #expect(one?.contains("Fix the composition or the library and create it again") == true,
+    #expect(one?.contains("Fix the composition or the library and scaffold it again") == true,
             "and so does what to do about it")
 
     // Several at once: the count is in the finish line, and each reason is its own bullet.
-    let two = CreateProjectSheet.designLibraryDisagreement(["one component", "another component"])
+    let two = ApplicationAuthoring.designLibraryDisagreement(["one component", "another component"])
     #expect(two?.contains("\n• one component\n• another component") == true,
             "each problem is its own bullet")
 }
@@ -1188,15 +1203,15 @@ func fillPlanBuildStepsAreDeferred() {
     let build = CreationStep(id: "fill-8", stepType: .build, description: "build",
                              status: .pending, parameters: nil, result: nil)
 
-    let (writes, deferred) = CreateProjectSheet.writableSteps(from: [write("fill-1"), write("fill-2"), build])
+    let (writes, deferred) = ApplicationAuthoring.writableSteps(from: [write("fill-1"), write("fill-2"), build])
     #expect(writes.map(\.id) == ["fill-1", "fill-2"])
     #expect(deferred == 1)
 
-    let (none, zero) = CreateProjectSheet.writableSteps(from: [write("fill-1")])
+    let (none, zero) = ApplicationAuthoring.writableSteps(from: [write("fill-1")])
     #expect(none.map(\.id) == ["fill-1"])
     #expect(zero == 0)
 
-    let (empty, nothing) = CreateProjectSheet.writableSteps(from: [])
+    let (empty, nothing) = ApplicationAuthoring.writableSteps(from: [])
     #expect(empty.isEmpty)
     #expect(nothing == 0)
 }

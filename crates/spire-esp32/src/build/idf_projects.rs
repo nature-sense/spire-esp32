@@ -40,7 +40,7 @@ use crate::build::generic_helpers::run_cmd;
 use crate::build::{ScaffoldFile, ScaffoldOutput};
 use spire_core::actors::rag::RagChunkResult;
 use spire_core::build_types::ProjectStructure;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The template names the two scaffolds carry, replaced with the project's own.
 const TEMPLATE_LIBRARY: &str = "spire-idf-library";
@@ -4031,6 +4031,176 @@ pub fn component_requires(root: &Path, name: &str) -> Vec<String> {
     requires_in_cmake(&cmake)
 }
 
+/// A `REQUIRES` entry that resolves to nothing — the name, and the manifest that asked for it.
+///
+/// Both halves, because one alone is not actionable: the name says what to add or fix, and the
+/// manifest says *who* asked, which is the difference between a component's own manifest and the
+/// composition's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingDependency {
+    /// The component name as the manifest spells it.
+    pub required: String,
+    /// The component whose `CMakeLists.txt` names it — `"main"` for the application itself.
+    pub required_by: String,
+}
+
+/// The component names under `dir`: a directory with its own `CMakeLists.txt`.
+///
+/// A directory *is* a component in IDF, and a directory with no manifest in it is not one — it is
+/// not registered, so a `REQUIRES` that names it resolves to nothing all the same.
+fn component_names_in(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .filter(|entry| entry.path().join("CMakeLists.txt").is_file())
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The application's own manifests, each paired with the component it registers.
+///
+/// `main/` first, then one entry per `components/<name>/` — the two places an application states a
+/// dependency. A **library** project has no `main/` (its product *is* `components/*`), and its
+/// components were written and tested with it: auditing them from here would be a different
+/// question — their `REQUIRES` name IDF-managed components, which the build may inject from a
+/// manifest rather than ship as a directory — so this check answers only for a tree that is an
+/// application.
+fn application_manifests(app_root: &Path) -> Vec<(String, PathBuf)> {
+    let main = app_root.join("main").join("CMakeLists.txt");
+    if !main.is_file() {
+        return Vec::new();
+    }
+    let mut manifests = vec![("main".to_string(), main)];
+    for name in component_names_in(&app_root.join("components")) {
+        let manifest = app_root
+            .join("components")
+            .join(&name)
+            .join("CMakeLists.txt");
+        manifests.push((name, manifest));
+    }
+    manifests
+}
+
+/// **Every `REQUIRES` the application states, checked against the components that exist.**
+///
+/// This is the difference between a build failure that names the problem and one that does not. A
+/// `REQUIRES moving_average` in `main/CMakeLists.txt`, for a component nobody wrote, stops `idf.py`
+/// at `Failed to resolve component 'moving_average'` — after the configure spent its time, and
+/// without saying which manifest asked or that the *design* named a module the library does not
+/// have. Answering the question here is three directories and a handful of files.
+///
+/// The universe is IDF's: the application's `components/`, the library's `components/`, and the
+/// **ESP-IDF install's** `components/`. The third one is not optional — `freertos`, `driver` and
+/// every `esp_*` name live there, and without it every one of them would read as missing. So a
+/// caller with no install gets an empty answer rather than a page of false positives: a build
+/// cannot run without an install anyway, and the environment report says so in its own words.
+///
+/// Empty when everything resolves — the common case, and the one that must stay silent.
+pub fn resolve_application_requirements(
+    app_root: &Path,
+    library_dir: Option<&Path>,
+    idf_components: Option<&Path>,
+) -> Vec<MissingDependency> {
+    let Some(idf_components) = idf_components else {
+        return Vec::new();
+    };
+
+    let mut known = vec!["main".to_string()];
+    known.extend(component_names_in(&app_root.join("components")));
+    if let Some(library_dir) = library_dir {
+        known.extend(component_names_in(&library_dir.join("components")));
+    }
+    known.extend(component_names_in(idf_components));
+
+    let mut missing: Vec<MissingDependency> = Vec::new();
+    for (required_by, manifest) in application_manifests(app_root) {
+        let Ok(cmake) = std::fs::read_to_string(&manifest) else {
+            // No manifest is not a missing *dependency*: a component with no source yet is the
+            // scaffold's business, not this check's.
+            continue;
+        };
+        for required in requires_in_cmake(&cmake) {
+            if known.iter().any(|name| name == &required) {
+                continue;
+            }
+            let entry = MissingDependency {
+                required,
+                required_by: required_by.clone(),
+            };
+            // One line per (name, manifest): a component that names the same missing thing twice is
+            // one problem.
+            if !missing.contains(&entry) {
+                missing.push(entry);
+            }
+        }
+    }
+    missing
+}
+
+/// The refusal a build gives, in the terms a person can act on: what is missing, who asked for it,
+/// and where a name has to resolve.
+///
+/// The CMake message this replaces is `Failed to resolve component 'moving_average'` — true, and
+/// silent about the two things that matter: that the name came from a manifest the tool wrote from
+/// the design, and that the fix is either a component or a corrected name.
+pub fn describe_missing_dependencies(
+    app_root: &Path,
+    library_dir: Option<&Path>,
+    missing: &[MissingDependency],
+) -> String {
+    let mut named: Vec<String> = missing
+        .iter()
+        .map(|entry| format!("`{}` (required by `{}`)", entry.required, entry.required_by))
+        .collect();
+    named.sort();
+
+    let mut resolvable = vec![app_root.join("components").display().to_string()];
+    if let Some(library_dir) = library_dir {
+        resolvable.push(library_dir.join("components").display().to_string());
+    }
+
+    format!(
+        "a `REQUIRES` in this application names a component that does not exist: {}. \
+         A name there must be a component in {} (or one ESP-IDF provides); a component is a \
+         directory with its own `CMakeLists.txt`. This is refused before `idf.py` runs, because \
+         CMake stops at `Failed to resolve component`, which names neither the manifest nor the \
+         design that wrote it.",
+        named.join(", "),
+        resolvable.join(" or ")
+    )
+}
+
+/// **The library an application is built against**, read from its own `CMakeLists.txt`.
+///
+/// `set(SPIRE_LIBRARY_DIR "…")` is the one line that says it, and the scaffold writes it either
+/// absolute (the caller knew where the library was) or relative to the application (it did not, and
+/// the file resolves it against `CMAKE_CURRENT_LIST_DIR`). Both are read the same way: the first
+/// quoted value after the variable's name, joined onto the application when it is not absolute.
+///
+/// `None` when the file has no such line, or when the value is a CMake variable — a path that only
+/// the build can resolve is not one this check may guess at, and guessing it would report every
+/// component the library provides as missing.
+pub fn library_dir_of(app_root: &Path) -> Option<PathBuf> {
+    let cmake = std::fs::read_to_string(app_root.join("CMakeLists.txt")).ok()?;
+    let rest = &cmake[cmake.find("SPIRE_LIBRARY_DIR")?..];
+    let after_quote = &rest[rest.find('"')? + 1..];
+    let value = &after_quote[..after_quote.find('"')?];
+    if value.is_empty() || value.contains("${") {
+        return None;
+    }
+    let path = PathBuf::from(value);
+    Some(if path.is_absolute() {
+        path
+    } else {
+        app_root.join(path)
+    })
+}
+
 /// The dependency list `requires_in_cmake` reads — split out so the reading itself can be tested
 /// without a tree to write.
 ///
@@ -6384,6 +6554,72 @@ mod tests {
 
         let none = application_scaffold("pm25-meter", &[], "../sensors", None).expect("scaffolds");
         assert!(!none.source_content.contains("__DESCRIPTION_BLOCK__"));
+    }
+
+    /// The **SEN66 reader**'s composition, scaffolded: the file a person reviewed becomes the tree the
+    /// fill phase reads back. The parse and `validate` live with the spec; what is pinned here is the
+    /// join — the declared types carried into the shared header **verbatim**, a component per unit, and
+    /// the design's own prose at the head of `main.cpp`.
+    #[test]
+    fn the_sen66_reader_composition_scaffolds_into_the_tree_it_states() {
+        use crate::build::application_spec::{parse_composition, validate};
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../sen66-reader/composition.spire");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{} is not readable: {e}", path.display()));
+        let spec = parse_composition(&text).expect("the SEN66 reader's composition parses");
+        validate(&spec).expect("and it holds together");
+
+        let out = application_scaffold("sen66-reader", &[], "../spire-esp32/idf", Some(&spec))
+            .expect("the application scaffolds");
+        let file = |path: &str| {
+            &out.files
+                .iter()
+                .find(|f| f.path == path)
+                .unwrap_or_else(|| panic!("{path} is written"))
+                .content
+        };
+
+        // The declared types are the design's, carried verbatim — a `Sample` the fill reads rather than
+        // re-decides, and a hub inbox that is already the variant of all nine kinds.
+        let messages = file("components/messages/include/messages.hpp");
+        assert!(messages.contains("struct Sample {"), "{messages}");
+        assert!(messages.contains("float pm2_5;"), "{messages}");
+        assert!(
+            messages.contains("unsigned long long timestamp;"),
+            "{messages}"
+        );
+        // Multi-word ids normalise the way the design reads them — `set_time` is `SetTime`, not the
+        // `Settime` a camel-case id would have produced.
+        assert!(messages.contains("struct SetTime {"), "{messages}");
+        assert!(messages.contains("struct SetInterval {"), "{messages}");
+        assert!(messages.contains("struct StorageStatus {"), "{messages}");
+        assert!(
+            messages.contains(
+                "using HubInbox = std::variant<Sample, StorageStatus, Ack, StartSensing,"
+            ),
+            "{messages}"
+        );
+
+        // A component per actor, named for its unit — including the two whose device ids the library
+        // already owns, which is exactly why the actors are `sensor` and `hub`.
+        for unit in ["clock", "sensor", "hub", "storage"] {
+            assert!(
+                out.files
+                    .iter()
+                    .any(|f| f.path == format!("components/{unit}/include/{unit}.hpp")),
+                "the {unit} actor has a component of its own"
+            );
+        }
+
+        // And the whole-application prose is the header of `main/main.cpp`, verbatim.
+        assert!(
+            out.source_content
+                .contains("// A SEN66 environmental logger."),
+            "{}",
+            out.source_content
+        );
     }
 
     /// A **unit** of an application — an actor — is written from the **reviewed design**, and the
@@ -9838,5 +10074,154 @@ gmake[2]: *** [CMakeFiles/sps30_test.dir/all] Error 2
             err.contains("'nobody'"),
             "and **every** broken rule rather than the first — a file is repaired in one pass: {err}"
         );
+    }
+
+    /// Write a component's manifest the way the scaffold does: one `idf_component_register` call.
+    fn write_manifest(dir: &Path, requires: &[&str]) {
+        std::fs::create_dir_all(dir).expect("the component's directory");
+        std::fs::write(
+            dir.join("CMakeLists.txt"),
+            format!(
+                "idf_component_register(SRCS \"src/main.cpp\" REQUIRES {})\n",
+                requires.join(" ")
+            ),
+        )
+        .expect("the manifest");
+    }
+
+    /// **The failure this check exists for**: a design named a module, the manifest says
+    /// `REQUIRES` it, and no component by that name exists anywhere. The refusal names the name and
+    /// the manifest, because `idf.py`'s own message names neither.
+    #[test]
+    fn a_requires_naming_a_component_that_does_not_exist_is_named_before_the_build() {
+        let dir = tempfile::tempdir().expect("a tree");
+        let app = dir.path().join("app");
+        let library = dir.path().join("library");
+        write_manifest(&library.join("components").join("actors"), &[]);
+        write_manifest(&app.join("components").join("messages"), &[]);
+        write_manifest(&app.join("components").join("hub"), &["messages"]);
+        write_manifest(
+            &app.join("main"),
+            &["actors", "messages", "hub", "moving_average"],
+        );
+        let idf = dir.path().join("esp-idf").join("components");
+        std::fs::create_dir_all(&idf).expect("the IDF components directory");
+
+        let missing = resolve_application_requirements(&app, Some(&library), Some(&idf));
+        assert_eq!(
+            missing,
+            vec![MissingDependency {
+                required: "moving_average".to_string(),
+                required_by: "main".to_string(),
+            }]
+        );
+
+        let refusal = describe_missing_dependencies(&app, Some(&library), &missing);
+        assert!(refusal.contains("`moving_average`"), "{refusal}");
+        assert!(refusal.contains("required by `main`"), "{refusal}");
+        assert!(
+            refusal.contains(&library.join("components").display().to_string()),
+            "the refusal says where a name has to resolve: {refusal}"
+        );
+    }
+
+    /// The common case stays silent — including for a name ESP-IDF itself provides, which is the
+    /// false positive that would make the check useless (`freertos` is not in either local tree).
+    #[test]
+    fn every_requires_that_resolves_reports_nothing() {
+        let dir = tempfile::tempdir().expect("a tree");
+        let app = dir.path().join("app");
+        let library = dir.path().join("library");
+        write_manifest(&library.join("components").join("actors"), &[]);
+        write_manifest(&app.join("components").join("messages"), &["freertos"]);
+        write_manifest(&app.join("components").join("hub"), &["messages"]);
+        write_manifest(
+            &app.join("main"),
+            &["actors", "messages", "hub", "freertos", "esp_driver_i2c"],
+        );
+        let idf = dir.path().join("esp-idf").join("components");
+        write_manifest(&idf.join("freertos"), &[]);
+        write_manifest(&idf.join("esp_driver_i2c"), &[]);
+
+        assert!(
+            resolve_application_requirements(&app, Some(&library), Some(&idf)).is_empty(),
+            "a resolvable application reports nothing"
+        );
+    }
+
+    /// A component's own manifest is checked too, and the refusal names **it** rather than `main`.
+    #[test]
+    fn a_components_own_manifest_is_checked_too() {
+        let dir = tempfile::tempdir().expect("a tree");
+        let app = dir.path().join("app");
+        write_manifest(&app.join("components").join("hub"), &["rolling_average"]);
+        write_manifest(&app.join("main"), &["hub"]);
+        let idf = dir.path().join("esp-idf").join("components");
+        std::fs::create_dir_all(&idf).expect("the IDF components directory");
+
+        let missing = resolve_application_requirements(&app, None, Some(&idf));
+        assert_eq!(
+            missing,
+            vec![MissingDependency {
+                required: "rolling_average".to_string(),
+                required_by: "hub".to_string(),
+            }]
+        );
+    }
+
+    /// Without an install there is no universe to check against — `freertos` and every `esp_*`
+    /// would read as missing — so the check declines rather than lie.
+    #[test]
+    fn the_check_declines_without_an_idf_universe() {
+        let dir = tempfile::tempdir().expect("a tree");
+        let app = dir.path().join("app");
+        write_manifest(&app.join("main"), &["moving_average"]);
+
+        assert!(resolve_application_requirements(&app, None, None).is_empty());
+    }
+
+    /// A **library** project — `components/` and no `main/` — is not audited. Its components were
+    /// written and tested with it, and their `REQUIRES` are answered by the build's own managed
+    /// dependencies as well as the install, so reading them here would refuse valid library builds.
+    #[test]
+    fn a_library_project_is_not_audited() {
+        let dir = tempfile::tempdir().expect("a tree");
+        let library = dir.path();
+        write_manifest(
+            &library.join("components").join("sd_card"),
+            &["esp_driver_spi", "sps30"],
+        );
+        let idf = dir.path().join("esp-idf").join("components");
+        std::fs::create_dir_all(&idf).expect("the IDF components directory");
+
+        assert!(
+            resolve_application_requirements(library, None, Some(&idf)).is_empty(),
+            "a library's components are not an application's `REQUIRES`"
+        );
+    }
+
+    /// The library is read from the application's own `CMakeLists.txt`: absolute as written, a
+    /// relative one resolved against the application, and a CMake variable answered `None` rather
+    /// than guessed at.
+    #[test]
+    fn the_library_directory_is_read_from_the_applications_cmake_lists() {
+        let dir = tempfile::tempdir().expect("a tree");
+        let app = dir.path();
+        let cmake = app.join("CMakeLists.txt");
+
+        std::fs::write(&cmake, "set(SPIRE_LIBRARY_DIR \"/opt/spire/idf\")\n").expect("the file");
+        assert_eq!(library_dir_of(app), Some(PathBuf::from("/opt/spire/idf")));
+
+        std::fs::write(&cmake, "set(SPIRE_LIBRARY_DIR \"../idf\")\n").expect("the file");
+        assert_eq!(library_dir_of(app), Some(app.join("../idf")));
+
+        std::fs::write(
+            &cmake,
+            "set(SPIRE_LIBRARY_DIR \"${CMAKE_CURRENT_LIST_DIR}/idf\")\n",
+        )
+        .expect("the file");
+        assert_eq!(library_dir_of(app), None);
+
+        assert_eq!(library_dir_of(&app.join("no-such-application")), None);
     }
 }

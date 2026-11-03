@@ -50,6 +50,20 @@ LVGL does not decide its own configuration; it needs an `lv_conf.h` on the inclu
 a display needs a different colour depth, more heap, or a font. It sets only the settings the library
 actually decides; LVGL fills every other symbol with its own default, so it is short on purpose.
 
+### `include/lvgl`, and why it is a link
+
+`include/lvgl` is a symlink to `upstream/include/lvgl`. It exists because a **third-party** component
+reads LVGL's version by looking for a file, not by asking a component: `espressif/esp_lv_decoder` —
+pulled in by a board support package such as `waveshare/esp32_p4_platform` — probes its `lvgl`
+requirement's directory for `include/lvgl/lv_version.h`, then `lv_version.h`, then `lvgl.h`, and takes
+`LVGL_VERSION_MAJOR` from whichever it finds. Upstream keeps that header at `include/lvgl/lv_version.h`
+inside its own tree, so the wrapper has to expose it at the path the ecosystem expects; without the
+link the configure step stops at `Cannot determine the LVGL major version`.
+
+A link rather than a copy, deliberately: the version has exactly one home — the header in `upstream/` —
+and a second copy here would be a fact that can disagree with the source actually compiled, which is the
+one thing this wrapper refuses to do with a pin.
+
 ### The `Kconfig`, and why it is not LVGL's full menu
 
 The wrapper carries a `Kconfig` beside this file, and ESP-IDF discovers it automatically. It defines

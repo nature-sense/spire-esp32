@@ -195,6 +195,10 @@ pub const FACTS_DOCS: &[(&str, &str)] = &[
         "st7789.md",
         include_str!("../../resources/device-facts/st7789.md"),
     ),
+    (
+        "sd_card.md",
+        include_str!("../../resources/device-facts/sd_card.md"),
+    ),
 ];
 
 /// The corpus generated from the embedded component library: the vendored `idf/` project's own

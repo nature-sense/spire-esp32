@@ -465,6 +465,10 @@ const MEASURED: &[(&str, &str, &str)] = &[
     // `0x0021` is the SEN66's bare start word — the SPS30's start takes a format argument and is
     // `0x0010`, so a driver written from the wrong document never starts the part.
     ("sen66", "sps30.md", "0x0021"),
+    // The board carries the SD slot, and its wiring is exactly the fact a card driver must not
+    // adopt: the card's document is the one that names `esp_vfs_fat_sdmmc_mount`, the mount this
+    // driver performs and the board's document never does.
+    ("sd_card", "cores3.md", "esp_vfs_fat_sdmmc_mount"),
 ];
 
 /// **Every facts document is measured, and measured as itself.**

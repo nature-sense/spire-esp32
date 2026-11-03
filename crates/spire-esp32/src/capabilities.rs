@@ -40,11 +40,27 @@ fn values(edge: &GraphEdge) -> Value {
     serde_json::to_value(&edge.properties).unwrap_or(Value::Null)
 }
 
-/// The chip a capability is realized `via`, if the board named one.
-fn via_chip(cap_edges: &[GraphEdge], capability: &str) -> Option<String> {
-    cap_edges
+/// The chip a capability is realized `via`, **as this board means it**.
+///
+/// The seeder moves each `via` off the board's `realizes` edge and onto the **capability** node — an
+/// edge from the capability to a chip — so the edge is not scoped to the board that declared it. That
+/// is unambiguous while one board realizes a capability, and wrong as soon as two do through
+/// different silicon: the P4-Nano takes its radio from an ESP32-C5 and the P4-WIFI6 from an ESP32-C6,
+/// and both realizations land on the one `radio.wifi` node.
+///
+/// So the board's own answer is the one naming a chip it **carries** — a companion is a board fact,
+/// so a `via` pointing at one belongs to that board and to no other. A `via` naming anything else
+/// (the host chip, most often) is the board's too, but indistinguishable from another board's, so it
+/// is the fallback: with one claimant it is right, and nothing better is available here without the
+/// board's `chip:` from the registry.
+fn via_chip(cap_edges: &[GraphEdge], capability: &str, carried: &[String]) -> Option<String> {
+    let vias: Vec<&GraphEdge> = cap_edges
         .iter()
-        .find(|e| e.edge_type == RelationshipType::Via && e.from_id == capability)
+        .filter(|e| e.edge_type == RelationshipType::Via && e.from_id == capability)
+        .collect();
+    vias.iter()
+        .find(|e| carried.iter().any(|chip| chip == &e.to_id))
+        .or_else(|| vias.first())
         .map(|e| e.to_id.clone())
 }
 
@@ -73,14 +89,27 @@ pub async fn resolved_profile(
     let mut pins: Vec<Value> = Vec::new();
     let mut devices: Vec<Value> = Vec::new();
 
-    for edge in &edges_of(graph, board_id).await? {
+    let board_edges = edges_of(graph, board_id).await?;
+
+    // The silicon this board carries, gathered before the walk: a `via` is board-scoped only when it
+    // names one of these (see [`via_chip`]), and the answer must not depend on which board's edge the
+    // store happened to return first.
+    let mut carried_chips: Vec<String> = board_edges
+        .iter()
+        .filter(|e| e.edge_type == RelationshipType::Carries && e.from_id == board_id)
+        .map(|e| e.to_id.clone())
+        .collect();
+    carried_chips.sort();
+    carried_chips.dedup();
+
+    for edge in &board_edges {
         match &edge.edge_type {
             // The board realizes a capability: the board's values, plus the chip that provides it
             // (and that chip's values), when the board named one.
             RelationshipType::Realizes if edge.from_id == board_id => {
                 let capability = edge.to_id.clone();
                 let cap_edges = edges_of(graph, &capability).await?;
-                let via = via_chip(&cap_edges, &capability);
+                let via = via_chip(&cap_edges, &capability, &carried_chips);
                 let provides = match &via {
                     Some(chip) => {
                         let chip_edges = edges_of(graph, chip).await?;

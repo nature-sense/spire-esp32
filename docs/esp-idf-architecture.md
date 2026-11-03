@@ -297,6 +297,15 @@ will state its framework with, so what a person reviews is what gets scaffolded.
 the same file the scaffold writes and a project is edited through, so opening one and reviewing it is the
 same review, by the same rules a file on a tree is read by.
 
+**It is opened in the project, not before one exists.** An ESP-IDF application is created as a *skeleton* —
+a name, a place and a library, filled in on the same form every other row uses (`CreateProjectSheet`) — and
+the pane that owns the tree (`ApplicationDesignCard`) is what offers the composition: open it, review it,
+and **scaffold in detail**, which is this pipeline run over the root that already exists. Approval still
+comes before the fill and the build, and it now comes after the tree — which is where the file it approves
+actually lives, and where the units it names are written. A skeleton is scaffolded with **no** composition
+on purpose: a tree that wrote an empty one would be claiming a design it does not have, and nothing could
+then tell an undesigned application from a designed one.
+
 Nothing is written, and no board, library or description is needed: **a composition states its board**, so
 this door cannot be asked for a board it would have to guess. Two refusals are **by name**, before any tree
 exists:
@@ -330,8 +339,13 @@ The field-by-field reference for the file is `docs/composition-format.md`, and
 
 ### 3d. `createProject/Scaffold` — the skeleton, deterministic
 
-Approval hands the spec to `application_scaffold` (`src/build/idf_projects.rs:395`), and the model is
-out of the picture. It renders the templates and adds the records:
+The spec handed to `application_scaffold` (`src/build/idf_projects.rs:395`) is **optional**, and its
+absence is a shape rather than an error: a creation passes none, and what it writes is a skeleton — the same
+files, with a blank `main/main.cpp`, an application component whose `REQUIRES` block says it has not been
+designed, and **no** `composition.spire` and no `SPIRE.application.json`. With the approved spec, the model
+is out of the picture and it renders the templates and adds the records; re-running it with a design over a
+root that is already a skeleton is the ordinary second step, because `design_for_scaffold` finds no
+composition there and so the caller's design *is* the design.
 
 - `CMakeLists.txt` — states `set(SPIRE_APPLICATION_FRAMEWORK …)`, read back by `declared_framework`
   (`src/build/application_spec.rs:1060`) so no later reader has to deduce the choice from the shape of

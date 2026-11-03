@@ -112,8 +112,9 @@ struct ContentView: View {
         .onAppear {
             Task { await bridge.fetchLlmConfig() }
         }
-        // When the main window is closed (Cmd-W), reset the shared singleton
-        // so a subsequent "New Window" (Cmd-N) does NOT reopen a stale project.
+        // Closing the window quits the app (`applicationShouldTerminateAfterLastWindowClosed` in
+        // `AppDelegate`), so this reset is only insurance: if the scene ever goes away *without*
+        // the app quitting, the next window opens on the welcome screen, not a stale project.
         .onDisappear {
             bridge.closeProject()
         }
@@ -456,6 +457,16 @@ struct ContentView: View {
                     Label("Connection error", systemImage: "exclamationmark.triangle")
                 case .idle(let project):
                     Label(project.name, systemImage: "folder")
+                    // Close the project in place, back to the welcome screen. It sits beside the
+                    // name it would close, where the project is named, so closing never means
+                    // closing the window.
+                    Button { bridge.closeProject() } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.appSize(11))
+                            .foregroundStyle(theme.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Close project")
                     if let sub = bridge.selectedSubproject {
                         Text("• \(sub.name)").foregroundStyle(theme.textSecondary)
                     }

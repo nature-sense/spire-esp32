@@ -3810,6 +3810,106 @@ mod tests {
         );
     }
 
+    /// The **SEN66 reader**'s composition — the design as it lives in the application's own repository,
+    /// `sen66-reader/composition.spire`. Read from disk for the same reason the canonical example is: it
+    /// *is* a file, and a design of this size (four actors, four devices, ten kinds, eight edges) is
+    /// exactly the one that drifts when nobody opens it.
+    fn sen66_reader_composition() -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../sen66-reader/composition.spire");
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{} is not readable: {e}", path.display()))
+    }
+
+    #[test]
+    fn the_sen66_reader_composition_holds_together() {
+        let spec = parse_composition(&sen66_reader_composition())
+            .unwrap_or_else(|e| panic!("the SEN66 reader's composition should parse: {e}"));
+        validate(&spec).expect("the SEN66 reader's composition validates");
+
+        assert_eq!(spec.framework, ApplicationFramework::Actors);
+        assert_eq!(spec.board.chip, "esp32p4");
+        assert_eq!(spec.board.bsp, "waveshare/esp32_p4_platform");
+        assert_eq!(spec.board.hal, "bsp");
+
+        // Four actors. `sensor` and `hub` are named for what they do rather than for the part they wrap,
+        // because `sen66` and `ble` are the library's component ids and a unit may not share one with a
+        // component.
+        let by_id = |id: &str| spec.units.iter().find(|u| u.id == id).expect(id);
+        let actors: Vec<&str> = spec
+            .units
+            .iter()
+            .filter(|u| u.kind == UnitKind::Actor)
+            .map(|u| u.id.as_str())
+            .collect();
+        assert_eq!(actors, vec!["clock", "sensor", "hub", "storage"]);
+
+        // Ownership is 1:1 — one actor per device, and the component that drives it is the one the
+        // resource names.
+        assert_eq!(by_id("sensor").uses, vec!["sen66".to_string()]);
+        assert_eq!(by_id("storage").uses, vec!["sd_card".to_string()]);
+        assert_eq!(by_id("clock").uses, vec!["rtc".to_string()]);
+        assert_eq!(
+            by_id("hub").uses,
+            vec!["radio".to_string(), "ble".to_string()]
+        );
+
+        // The pipeline the design keeps off the hub's control path, and the hub's own multi-kind inbox.
+        assert!(spec.wiring.contains(&"clock -> sensor".to_string()));
+        assert!(spec.wiring.contains(&"sensor -> storage".to_string()));
+        assert_eq!(by_id("hub").message.as_deref(), Some("hub_inbox"));
+        assert_eq!(
+            spec.message_set("hub_inbox")
+                .expect("the hub's inbox")
+                .kinds
+                .len(),
+            9,
+            "readings and status in, commands out"
+        );
+
+        // The four devices, each reached the way this board actually reaches it.
+        let sen66 = spec.resource("sen66").expect("the sensor is declared");
+        assert_eq!(sen66.address, "0x6B");
+        assert_eq!(
+            sen66.roles.len(),
+            6,
+            "one device, every capability it is — not a role per reading"
+        );
+        let radio = spec.resource("radio").expect("the companion is declared");
+        assert_eq!(radio.roles, vec!["radio.bluetooth".to_string()]);
+        assert_eq!(radio.via, Some(ResourceVia::Published));
+        let rtc = spec.resource("rtc").expect("the RTC is the chip's own");
+        assert_eq!(rtc.via, Some(ResourceVia::Board));
+        assert_eq!(
+            spec.resource("sd_card")
+                .expect("the card is declared")
+                .roles,
+            vec!["storage.sd".to_string()]
+        );
+
+        // The recorder is net-new work, so it is a stub — not an `existing` component the library does
+        // not have.
+        assert_eq!(by_id("sd_card").source, Some(UnitSource::Stub));
+
+        // And the rest of the settled story: no power reporting (there is no sense to report), the card
+        // as the medium, and retention left unstated because it is still an open item.
+        assert!(
+            spec.power.is_none(),
+            "power reporting is dropped, so no budget is claimed"
+        );
+        assert!(spec.security.is_none(), "the link posture is still open");
+        assert_eq!(spec.storage.as_ref().unwrap().medium.as_deref(), Some("sd"));
+        assert!(spec.storage.as_ref().unwrap().retention.is_none());
+
+        // And it survives the round trip a scaffold makes: render the spec back into the file format and
+        // read it again — a field the renderer drops would be a design nobody can re-open.
+        let rendered =
+            crate::build::idf_projects::render_composition(&spec).expect("it renders as a file");
+        let again =
+            parse_composition(&rendered).expect("the rendered composition parses in its turn");
+        assert_eq!(spec, again, "a render and reparse is the identity");
+    }
+
     #[test]
     fn the_description_survives_a_render_and_reparse() {
         // The prose is part of the spec, so rendering the composition writes it and reading it back yields

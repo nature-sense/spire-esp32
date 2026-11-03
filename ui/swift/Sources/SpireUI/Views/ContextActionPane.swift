@@ -130,31 +130,6 @@ struct ContextActionPane: View {
         project.subprojects.contains { $0.structure == "idf_library" }
     }
 
-    /// The design's own header row: what the application is written from, and the way to look at it.
-    ///
-    /// It sits at the top of the pane, above the components and the actions, because the units
-    /// below it are *written from* this design — the thing a Write is written from is worth
-    /// offering before it, not only through a file a person has to know to open. Read-only:
-    /// opening it changes nothing.
-    private func designHeader(_ project: ProjectInfo) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "ruler")
-                .font(.appSmall)
-                .foregroundStyle(theme.accent)
-            Text("Application design")
-                .font(.appHeading)
-            Spacer(minLength: 0)
-            Button {
-                CompositionViewerPortal.open(bridge: bridge, theme: theme, root: project.root)
-            } label: {
-                Label("View design", systemImage: "doc.text.magnifyingglass")
-                    .font(.appSmall)
-            }
-            .buttonStyle(QuietButtonStyle())
-            .help("The composition this application is written from — read-only")
-        }
-    }
-
     // MARK: - Empty project
 
     /// A folder is open and there is no project in it. The list is the same one the welcome screen
@@ -177,11 +152,12 @@ struct ContextActionPane: View {
 
     @ViewBuilder
     private func projectWorkflows(_ project: ProjectInfo) -> some View {
-        // The **design**, named at the top of the pane and one click away — see `designHeader`.
-        // Gated on the project's declared structure, not on the selection, so it does not appear
-        // and vanish as the user clicks around the navigator.
+        // The **design**, named at the top of the pane and one click away — see `ApplicationDesignCard`
+        // for a designed application, and for the step an undesigned one offers instead. Gated on the
+        // project's declared structure, not on the selection, so it does not appear and vanish as the
+        // user clicks around the navigator.
         if isIDFApplication(project) {
-            designHeader(project)
+            ApplicationDesignCard(project: project)
         }
 
         // An ESP-IDF **component library** grows by adding components, and that is a different

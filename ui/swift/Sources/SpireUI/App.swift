@@ -13,14 +13,29 @@ import AppKit
 enum MenuCommand {
     static let newProject = Notification.Name("SpireApp.menu.newProject")
     static let openProject = Notification.Name("SpireApp.menu.openProject")
+    /// Close the open project in place and return to the welcome screen (no window close).
+    static let closeProject = Notification.Name("SpireApp.menu.closeProject")
     static let refreshProject = Notification.Name("SpireApp.menu.refreshProject")
     static let toggleChat = Notification.Name("SpireApp.menu.toggleChat")
     static let showSettings = Notification.Name("SpireApp.menu.showSettings")
     static let designSpec = Notification.Name("SpireApp.menu.designSpec")
 }
 
+/// The window is the app: when the last window closes, the app quits.
+///
+/// This is why "New Window" could be dropped from the File menu — there is never a windowless
+/// process to reopen. It is also the precise signal for the job: `applicationShouldTerminate…`
+/// is asked only when the last window *actually* closes, whereas a view's `onDisappear` can fire
+/// while the window is still there (scene rebuilds), which must not quit the app.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+}
+
 @main
 struct SpireApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var bridge = SpireBridge.shared
     @State private var theme = AppTheme()
 
@@ -60,9 +75,16 @@ struct SpireApp: App {
                 .keyboardShortcut(",", modifiers: .command)
             }
 
-            // The system "New Window" (Cmd-N) is kept by default so WindowGroup
-            // can recreate a closed window. The WelcomeView is the single entry
-            // point for opening/creating projects.
+            // ── File menu ──
+            // "New Window" (Cmd-N) is removed. The window is the app: closing it (Cmd-W) quits, so
+            // a second window would only have been a way to get a fresh welcome screen — which
+            // "Close Project" now does in place, inside the same window.
+            CommandGroup(replacing: .newItem) {
+                Button("Close Project") {
+                    NotificationCenter.default.post(name: MenuCommand.closeProject, object: nil)
+                }
+                .keyboardShortcut("w", modifiers: [.command, .shift])
+            }
 
             // ── View menu ──
             CommandGroup(after: .toolbar) {
