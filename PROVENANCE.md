@@ -719,5 +719,78 @@ Gates at Phase 11:
 | `swift build --package-path ui/swift` | Build complete |
 | `swift test --package-path ui/swift` | 89/89 (the previous 85 + 4 `ApplicationAuthoringTests`, with the two composition-first tests rewritten in place) |
 
+### A library before the unit built against it (Phase 12)
 
+A unit of an application was the one fill that could fail without saying why. Its header includes a
+library component's header, its source calls what that header declares, and its host test is built
+beside that component's seam — so an unfinished library component is not only a fact about the library,
+it is a fact about every unit written against it. Which would be endurable if the build said so. It
+does not: **a missing piece of scaffolding is not a compiler error at all.** A header that is not there
+fails the *configure* (`cmake` cannot resolve the include), a seam that is not there fails the *link*
+naming a symbol rather than a file, and a test with no `CMakeLists.txt` is not a failure — there is no
+`ctest` target, so there is nothing to run. None of the three is a `path:line:col: error`, and that is
+the only shape the modify spine counts. So the run wrote its files, found a host test it could not build
+and no compiler error naming any file, and rolled everything back byte-for-byte: the tree exactly as it
+had been, failed for a reason nothing in its output named.
+
+**So the question is asked before anything is written.**
+`subsystems/project/component_readiness.rs` answers it as a pure function of a path — no actor, no
+await, no store — for two reasons: the compiler sees the tree, so the tree is the honest subject (a
+record saying `Filled` over a directory with no header is still a component nobody can build against),
+and a gate that had to open a store to answer would be a gate a preflight could not ask.
+`tree_gaps(library_root, name)` names what `components/<name>` is missing, in the order a consumer trips
+over it: the **contract** (`SPIRE.component.yaml` saying more than the manifest — the same five fields
+`ComponentSpec::has_contract` counts, read off the *rendered copy* the tree carries, so a backfilled stub
+that repeats its name and kind is the gap it is); the **header** (`include/<ident>.hpp`, the one file a
+consumer `#include`s); the **seam** (`test/<ident>_bus.hpp`), but only when the manifest says *driver*;
+and the **host test** (`test/CMakeLists.txt`), without which nothing about the component is checked on
+this machine. A component the library does not have is one gap and the walk stops there, rather than
+naming four files that could never exist — and a manifest that states no `SPIRE_COMPONENT_KIND` is a gap
+of its own, since no fill can read such a component back.
+
+`unit_gaps` resolves a unit's `uses` the way the design does, which is the part that is easy to get
+wrong: a **published** unit or resource is a managed dependency the library neither holds nor writes; a
+**board** resource is a part of the board and has no component at all; a unit that is not a component is
+a peer reached through the wiring (`validate` refuses such a `uses` outright — that branch exists because
+this is handed a spec rather than a verdict); and everything else — an `existing` or `stub` unit, a
+`via: library` resource — is a directory to ask about. One component named twice is one directory and one
+line in the answer. `refusal` turns the answer into the sentence a person gets instead of a rolled-back
+run: which component, which file, and in what order to fix them.
+
+
+The gate sits in `coordinator.rs`, on `idf_component_edit`, for an `actor` or a `stage` — a unit is
+written from the design and compiled against the library, while a driver or a library component is
+written from a datasheet and is nobody's dependency. It runs once the design is read and **before the
+spec is backfilled and before there is a prompt**, so a refused run writes nothing on its way to being
+refused; and it reads the library the *application* names (`set(SPIRE_LIBRARY_DIR …)` in its
+`CMakeLists.txt`, the same line cmake resolves), falling back to the bundled library for a tree that
+names none. A design-less tree is left to `unit_edit_request`, which refuses that by name and says more
+about it than this could.
+
+Deliberately not asked here: whether each dependency's own host test **passes**. That is the component's
+own gate — the run `idf_component_edit` makes when the component itself is filled — and asking it again
+would make one refusal wait minutes for a `cmake` it is not about. This asks whether there is something
+to build against and something to run; the consumer's own host test is what proves it in the end.
+
+Nine unit tests hold the four answers to their files, each removing one line from a complete driver
+fixture and seeing that one thing named and nothing else; four integration tests in
+`component_readiness_tests.rs` hold the resolution against a real library tree, including that the
+**bundled library is complete enough to fill against** — the question a consumer would otherwise answer
+by failing. One end-to-end test holds the failure itself:
+`a_unit_is_refused_when_a_component_it_uses_was_never_filled` gives the fixture library its
+`rolling_average` component whole (code and rendered record), removes the header from `air_quality`,
+which `uses` it, and sees the run refused naming `rolling_average` and `include/rolling_average.hpp`,
+the fake endpoint asked nothing at all, and the unit's header byte-identical to what it was. That test
+had to fix its own fixture, which is the gate working: the library held the component's directory and no
+record, and a consumer of that is exactly what it refuses.
+
+Gates at Phase 12:
+
+| Gate | Result |
+| --- | --- |
+| `cargo test -p spire-esp32 --lib` | 522 passed, 7 ignored (nine of them in `component_readiness`) |
+| `cargo test -p spire-esp32 --test component_readiness_tests` | 4 passed |
+| `cargo test -p spire-esp32 --test idf_component_edit_tests` | 5 passed — includes `a_unit_is_refused_when_a_component_it_uses_was_never_filled` |
+| `cargo test -p spire-esp32` (every target) | 21 test binaries + the doctest target: 687 passed, 0 failed, 14 ignored |
+| `cargo fmt --check` | clean |
 

@@ -576,12 +576,26 @@ async fn a_component_edit_leaves_its_instruction_in_the_project_graph() {
 struct UnitSeam {
     /// The application's root — the `root` the RPC is given, and the tree the unit lives in.
     app: PathBuf,
+    /// The library its `CMakeLists.txt` names, and the tree the unit is compiled against.
+    library: PathBuf,
     unit: String,
     coord: mpsc::Sender<CoordinatorMessage>,
     /// Every request body the fake endpoint was sent.
     log: Arc<Mutex<Vec<String>>>,
     /// Held so the temp directory outlives the test.
     _tmp: tempfile::TempDir,
+}
+
+/// The contract the fixture library's one component carries: what it is, in the words a fill leaves
+/// behind. A record with prose has been filled; one that repeats its name and kind has not, and the
+/// gate refuses a consumer of one.
+fn rolling_average() -> spire_esp32::subsystems::project::component_spec::ComponentSpec {
+    use spire_esp32::subsystems::project::component_spec::ComponentSpec;
+    ComponentSpec {
+        description: "A sliding-window average of float samples, over storage the caller owns."
+            .to_string(),
+        ..ComponentSpec::new("rolling_average", ComponentKind::Library)
+    }
 }
 
 impl UnitSeam {
@@ -598,7 +612,21 @@ impl UnitSeam {
         let root = tmp.path().to_path_buf();
 
         let library = library_scaffold("sensors", &[]).expect("the library scaffolds");
-        write_scaffold_files(&root.join("sensors"), &library.files);
+        let sensors = root.join("sensors");
+        write_scaffold_files(&sensors, &library.files);
+        // The **library the application is built against** has to hold what the design asks of it:
+        // `air_quality` is written against `rolling_average`, and a unit is refused when a component
+        // it uses was never filled. So the library is given that component whole — `add_component`
+        // writes the code and `write_component_spec_file` renders the record beside it, which is
+        // exactly what the tool produces for a component a fill has completed.
+        add_component(&sensors, "rolling_average", ComponentKind::Library, "")
+            .expect("the library gains the component the unit uses");
+        spire_esp32::subsystems::project::component_persist::write_component_spec_file(
+            &sensors,
+            "rolling_average",
+            &rolling_average(),
+        )
+        .expect("its contract is rendered beside it");
 
         let spec = parse_spec(examples::PM25_METER).expect("the worked example parses");
         let application = application_scaffold("pm25-meter", &[], "../sensors", Some(&spec))
@@ -652,6 +680,7 @@ impl UnitSeam {
 
         Some(Self {
             app,
+            library: sensors,
             unit: unit.to_string(),
             coord,
             log,
@@ -758,5 +787,62 @@ async fn an_application_unit_is_edited_from_the_design() {
             .unwrap_or_default()
             .starts_with("none"),
         "a unit's report has to say that nothing was retrieved: {result}"
+    );
+}
+
+/// **A unit is refused when a component it `uses` was never filled** — before the model is asked and
+/// before a file is written, with the component and the file that is missing named.
+///
+/// This is the failure the gate exists for, and it is worth being exact about what it replaced.
+/// Without it the unit was written first: the model was asked, its files were rewritten, the unit's
+/// host test did not build, **no `path:line:col: error` named a file** — a missing include is a
+/// configure failure, a missing seam a link failure, a missing test no test at all — and every file
+/// was rolled back byte-for-byte. The tree was exactly as it had been and the run had failed for a
+/// reason nothing in its output named.
+///
+/// No `cmake` and no `ctest` are needed here, and that is the point of where the gate sits: it reads
+/// the library's **files**, so an unfinished library is a sentence rather than a build.
+#[tokio::test]
+async fn a_unit_is_refused_when_a_component_it_uses_was_never_filled() {
+    let Some(seam) = UnitSeam::build("air_quality").await else {
+        return;
+    };
+    // The library loses the one thing a consumer `#include`s: the component is there, incomplete.
+    std::fs::remove_file(
+        seam.library
+            .join("components/rolling_average/include/rolling_average.hpp"),
+    )
+    .expect("the header is there to remove");
+    let before = std::fs::read_to_string(
+        seam.app
+            .join("components/air_quality/include/air_quality.hpp"),
+    )
+    .expect("the unit's header");
+
+    let (result, bodies) = seam.edit("Average the PM2.5 readings over a minute.").await;
+
+    assert_eq!(result["success"], false, "{result}");
+    let error = result["error"].as_str().unwrap_or_default();
+    assert!(error.contains("components/air_quality"), "{error}");
+    assert!(
+        error.contains("`rolling_average`"),
+        "the component is named: {error}"
+    );
+    assert!(
+        error.contains("include/rolling_average.hpp"),
+        "the file that is not there is named: {error}"
+    );
+    assert!(
+        bodies.is_empty(),
+        "the model was asked to write a unit that cannot be built: {bodies:#?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            seam.app
+                .join("components/air_quality/include/air_quality.hpp")
+        )
+        .expect("the unit's header"),
+        before,
+        "a refused run writes nothing, so there is nothing to roll back"
     );
 }

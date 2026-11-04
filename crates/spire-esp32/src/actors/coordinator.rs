@@ -1332,6 +1332,76 @@ impl CoordinatorActor {
             });
         }
 
+        // ── The library this unit is written against ──
+        //
+        // A **unit** — an actor, a stage — is not written from a datasheet: it is written from the
+        // design, and it is **compiled against the library**. Its header includes a component's
+        // header, and its own host test is built beside that component's seam. So an unfinished
+        // library component does not surface as a compiler error naming a file: a missing include
+        // fails the configure, a missing seam fails the link, and a test with no `CMakeLists.txt` is
+        // no test at all — none of the three is a `path:line:col: error`, so the modify spine counts
+        // none of them and the run reports "the host test did not build, and no compiler error named
+        // a file" after writing every file and rolling it back.
+        //
+        // Asked here instead, from the manifest and the tree, before a spec is backfilled and before
+        // there is a prompt: the refusal names the component and the file it is missing, and this
+        // path writes nothing on its way to being refused.
+        if matches!(
+            crate::build::idf_projects::component_kind(&root, &name),
+            Some(
+                crate::build::idf_projects::ComponentKind::Actor
+                    | crate::build::idf_projects::ComponentKind::Stage
+            )
+        ) {
+            let ident = crate::build::idf_projects::ident_of(&name);
+            match crate::build::idf_projects::read_application(&root) {
+                // No design to be written from: `unit_edit_request` refuses that by name and says
+                // more about it than this could, so it is left to say it.
+                Ok(None) => {}
+                Err(e) => return serde_json::json!({ "success": false, "error": e }),
+                Ok(Some(design)) => {
+                    // **The library the application is built against**, read from its own
+                    // `CMakeLists.txt` — the same `set(SPIRE_LIBRARY_DIR …)` line cmake resolves, so
+                    // the gate asks about the tree the build will use rather than the one this binary
+                    // happens to ship. The bundled library is the fallback for a tree that names none,
+                    // which is an application scaffolded without one.
+                    let library = crate::build::idf_projects::library_dir_of(&root)
+                        .unwrap_or_else(crate::library::library_root);
+                    let gaps = design
+                        .units
+                        .iter()
+                        .find(|unit| unit.id == ident)
+                        .map(|unit| {
+                            crate::subsystems::project::component_readiness::unit_gaps(
+                                &design, unit, &library,
+                            )
+                        })
+                        .unwrap_or_default();
+                    if !gaps.is_empty() {
+                        let named_parts: Vec<&str> =
+                            gaps.iter().map(|gap| gap.component.as_str()).collect();
+                        self.activity(
+                            "llm",
+                            "plan",
+                            "error",
+                            format!(
+                                "✗ {name}: the library it is built against is incomplete ({})",
+                                named_parts.join(", ")
+                            ),
+                            None,
+                        );
+                        return serde_json::json!({
+                            "success": false,
+                            "error": crate::subsystems::project::component_readiness::refusal(
+                                &ident, &gaps,
+                            ),
+                            "gaps": gaps,
+                        });
+                    }
+                }
+            }
+        }
+
         // ── The spec ──
         //
         // What this component **is** is read before anything is asked of a model: the fill prose the
