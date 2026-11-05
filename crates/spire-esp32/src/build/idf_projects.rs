@@ -5454,6 +5454,13 @@ This unit, as the design states it:
   **definition** (a constructor's *body*, the body of `on_message`) goes in `components/{ident}/src/{ident}.cpp`,
   which `#include`s the header. Do **not** inline an implementation in the header: a header that holds the
   bodies leaves the source with nothing to be, and the two files stop agreeing;
+* **the source may name only the members the header declares**: a member a definition uses has to be
+  *declared* in the class the header holds — a constructor's parameter is not a member until the header
+  says so, and a peer kept between messages (`clock_`, say) is a declaration in `{ident}.hpp` **and**
+  an initialiser in `{ident}.cpp`, never the initialiser alone. If the body needs a private member the
+  header does not have, write it into the header **in the same change**: the pair is compiled together,
+  and a member that exists in one file only is `undeclared identifier` — not a detail the compiler will
+  supply, and not something this edit can leave for later;
 * **do not edit** `components/{ident}/CMakeLists.txt` or the test build beside it: those are the
   scaffold's, they name `REQUIRES` from the design, and they are structural;
 * delete a `TODO` you have answered; **leave one you have not**, and make it say what is missing.
@@ -5575,6 +5582,10 @@ This unit, as the design states it:
   `components/{ident}/src/{ident}.cpp`, which `#include`s the header. Do **not** inline an implementation in
   the header: a header that holds the bodies leaves the source with nothing to be, and the two files stop
   agreeing;
+* **the source may name only the members the header declares**: a member a definition uses has to be
+  declared in the class the header holds, so a member the body needs and the header lacks belongs in the
+  header **in the same change** — the pair is compiled together, and a member that exists in one file
+  only is `undeclared identifier`, not a detail the compiler will supply;
 * **do not edit** `components/{ident}/CMakeLists.txt` or the test build beside it: those are the
   scaffold's, they name `REQUIRES` from the design, and they are structural;
 * delete a `TODO` you have answered; **leave one you have not**, and make it say what is missing.
@@ -5669,6 +5680,10 @@ in `components/{ident}/src/{ident}.cpp` — a separate file you are given on its
   every **definition** (the body of each method) goes in `components/{ident}/src/{ident}.cpp`, which
   `#include`s the header. Do **not** inline an implementation in the header: a header that holds the
   bodies leaves the source with nothing to be, and the two files stop agreeing;
+* **the source may name only the members the header declares**: a member a definition uses has to be
+  declared in the class the header holds, so a member the body needs and the header lacks belongs in the
+  header **in the same change** — the pair is compiled together, and a member that exists in one file
+  only is `undeclared identifier`, not a detail the compiler will supply;
 * delete a `TODO` you have answered; **leave one you have not**, and make it say what is missing.
 
 {invariants}## How this will be checked
@@ -5753,6 +5768,10 @@ in `components/{ident}/src/{ident}.cpp` — a separate file you are given on its
   every **definition** (the body of each method) goes in `components/{ident}/src/{ident}.cpp`, which
   `#include`s the header. Do **not** inline an implementation in the header: a header that holds the
   bodies leaves the source with nothing to be, and the two files stop agreeing;
+* **the source may name only the members the header declares**: a member a definition uses has to be
+  declared in the class the header holds, so a member the body needs and the header lacks belongs in the
+  header **in the same change** — the pair is compiled together, and a member that exists in one file
+  only is `undeclared identifier`, not a detail the compiler will supply;
 * delete a `TODO` you have answered; **leave one you have not**, and make it say what is missing.
 
 {invariants}## How this will be checked
@@ -5778,6 +5797,87 @@ constant, an index or a sign in the implementation would leave your test green, 
 the code rather than a check on it."#,
         root = root.display(),
     )
+}
+
+/// **What a rejected component edit means when the compiler blames the header/source pair.**
+///
+/// A component edit is one plan over `include/<ident>.hpp`, `src/<ident>.cpp` and the host test, and
+/// the gate reverts the whole round when it does not build — which is right, and which leaves the
+/// report saying only *that* the build broke. For most rejections the compiler's own `file:line`
+/// messages are what a retry needs. The pair is the exception: a source naming members its header
+/// does not declare produces a row of `use of undeclared identifier` errors **in the source**, while
+/// the **header is not in the change at all**. Neither file is wrong on its own terms — the plan is,
+/// and the rule it broke is one the request states (a member a definition uses has to be declared in
+/// the class the header holds). Without this the caller is left with eleven identical identifier
+/// errors and no statement of the missing half; with it the rejection says what was missing, once.
+///
+/// The signal is the compiler's own words plus the fact of what the round touched — no attempt to
+/// decide from the source text which identifiers *should* have been members. A guess at that is a
+/// mis-parse in the one place where being wrong either hides a regression or invents one.
+///
+/// `None` for every other rejection, including any round that *did* touch the header: then the pair
+/// was the plan, and what is left is a compile error rather than a missing half.
+pub fn header_body_mismatch(
+    report: &crate::build::modify_code::ModifyCodeReport,
+) -> Option<String> {
+    if report.success || report.up_to_date {
+        return None;
+    }
+    // Written or restored as part of this round: the pair was the plan.
+    let touched: Vec<&String> = report
+        .files_changed
+        .iter()
+        .chain(report.files_reverted.iter())
+        .collect();
+    if touched.iter().any(|file| file.ends_with(".hpp")) {
+        return None;
+    }
+    let says_undeclared = report.build_error_detail.values().flatten().any(|error| {
+        // The three compilers this tree is built by say it three ways, and the note follows all
+        // three: Apple/LLVM `use of undeclared identifier`, GCC `was not declared in this
+        // scope`, MSVC `undeclared identifier`. Matching one would make the note a fact about
+        // the machine rather than about the change.
+        error.message.contains("undeclared identifier")
+            || error.message.contains("was not declared in this scope")
+            || error.message.contains("no member named")
+    });
+    if !says_undeclared {
+        return None;
+    }
+    let source = touched.iter().find(|file| is_component_source(file))?;
+    let header = header_beside(source)?;
+    Some(format!(
+        "{source} uses members its header does not declare, and {} was not part of the change: a \
+         member a definition uses has to be declared in the class the header holds, so a member the \
+         source needs goes into the header in the same change — the two files are compiled together, \
+         and one that exists in only one of them is `undeclared identifier`",
+        header.display()
+    ))
+}
+
+/// Whether a path is a component's **source** — `components/<ident>/src/<ident>.cpp`.
+///
+/// Not every `file.cpp` in a round is the source: the host test is `components/<ident>/test/<ident>_test.cpp`
+/// and has no header of its own, so naming "the header beside it" would invent
+/// `include/<ident>_test.hpp`. Only the file under `src/` is the other half of the pair.
+fn is_component_source(file: &str) -> bool {
+    let path = std::path::Path::new(file);
+    path.extension().is_some_and(|ext| ext == "cpp")
+        && path
+            .parent()
+            .and_then(|dir| dir.file_name())
+            .is_some_and(|dir| dir == "src")
+}
+
+/// The header beside a component's source: `…/src/<ident>.cpp` → `…/include/<ident>.hpp`.
+///
+/// [`component_header_relpath`] states the same layout from the other side, and [`component_scope`]
+/// names both files from it — a component has one header, flat, whatever its kind.
+fn header_beside(source: &str) -> Option<std::path::PathBuf> {
+    let source = std::path::Path::new(source);
+    let ident = source.file_stem()?.to_str()?;
+    let component = source.parent()?.parent()?;
+    Some(component.join("include").join(format!("{ident}.hpp")))
 }
 
 /// What a component's **host test** did when it was compiled.
@@ -5895,16 +5995,19 @@ fn compiler_errors(output: &str) -> crate::build::autofix::ErrorsByFile {
         };
         // `<file>:<line>:<col>` — the file is what remains after the last two colons.
         let mut parts = location.rsplitn(3, ':');
-        let _column = parts.next();
-        let _line_number = parts.next();
+        let column = parts.next().and_then(|c| c.trim().parse::<u64>().ok());
+        let line_number = parts.next().and_then(|c| c.trim().parse::<u64>().ok());
         let Some(file) = parts.next() else { continue };
         if file.trim().is_empty() {
             continue;
         }
-        errors
-            .entry(file.trim().to_string())
-            .or_default()
-            .push(message.trim().to_string());
+        errors.entry(file.trim().to_string()).or_default().push(
+            crate::build::autofix::Diagnostic {
+                message: message.trim().to_string(),
+                line: line_number,
+                column,
+            },
+        );
     }
     errors
 }
@@ -6910,6 +7013,11 @@ mod tests {
                 request.contains("Do **not** inline an implementation in the header"),
                 "{ident}: {request}"
             );
+            // And which members the source may name: the rule a body written on its own breaks.
+            assert!(
+                request.contains("the source may name only the members the header declares"),
+                "{ident}: {request}"
+            );
 
             // Naming the source is not the same as carrying it: the per-file step still supplies it
             // on its own turn, so its body is not in the request.
@@ -6918,6 +7026,127 @@ mod tests {
                 "{ident}: the source belongs to its own turn"
             );
         }
+    }
+
+    /// An **actor's** edit is told the rule a body written on its own breaks: a member a definition
+    /// names has to be **declared** in the header, so the pair moves together or not at all.
+    ///
+    /// Found the hard way. A generated `hub.cpp` initialised `peer_clock_`, `peer_sensor_` and
+    /// `peer_storage_` and reached for a `registry_`, while `hub.hpp` — which declares `clock_`,
+    /// `sensor_`, `storage_` and no registry at all — was left out of the plan. Eleven `undeclared
+    /// identifier` errors, one rollback, and nothing in the request that named the rule. Pinned so the
+    /// rule is stated where the model reads it, and so a later edit to the actor prompt cannot drop it.
+    #[test]
+    fn an_actor_edit_is_told_which_members_it_may_name() {
+        use crate::build::application_spec::{examples, parse_spec};
+
+        let spec = parse_spec(examples::PM25_METER).expect("the worked example parses");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_scaffold(
+            root,
+            &application_scaffold("pm25-meter", &[], "../sensors", Some(&spec))
+                .expect("the application scaffolds"),
+        );
+
+        let request =
+            component_edit_request(root, "sampler", "count two ticks", "", &[]).expect("built");
+
+        assert!(
+            request.contains("the source may name only the members the header declares"),
+            "the rule, in the actor's own request:\n{request}"
+        );
+        // The rule is worth little without the case behind it: a peer kept between messages is a
+        // declaration **and** an initialiser, which is exactly the half that went missing.
+        assert!(
+            request.contains("never the initialiser alone"),
+            "and the shape the failure took:\n{request}"
+        );
+    }
+
+    /// A rejection the counts do not explain is **described**: the source names members its header
+    /// does not declare, and the header was never part of the change.
+    ///
+    /// This is the report half of the hub rollback. The gate did its job — the tree came back
+    /// byte-for-byte — but the report said only "the build got worse" plus eleven `undeclared
+    /// identifier` lines, and the missing half (the header, untouched) had to be inferred from the
+    /// file list. The signal is the compiler's own words plus what the round touched, so the note
+    /// speaks only where the compiler does, and never guesses at which identifiers *should* have been
+    /// members.
+    #[test]
+    fn a_rejected_edit_that_left_the_header_alone_says_why() {
+        use crate::build::modify_code::ModifyCodeReport;
+
+        let source = "/p/components/hub/src/hub.cpp";
+        let reverted = vec![
+            "/p/components/hub/test/hub_test.cpp".to_string(),
+            source.to_string(),
+        ];
+
+        let mut report = ModifyCodeReport {
+            files_reverted: reverted.clone(),
+            ..ModifyCodeReport::default()
+        };
+        report.build_error_detail.insert(
+            source.to_string(),
+            vec![crate::build::autofix::Diagnostic {
+                message:
+                    "/p/components/hub/src/hub.cpp:61:8: error: use of undeclared identifier 'peer_clock_'"
+                        .into(),
+                line: None,
+                column: None,
+            }],
+        );
+        let note = header_body_mismatch(&report).expect("the missing half is named");
+        assert!(note.contains(source), "{note}");
+        assert!(
+            note.contains("/p/components/hub/include/hub.hpp"),
+            "the header is named, by the one layout a component has:\n{note}"
+        );
+
+        // The header was part of the plan: then the pair *was* the change, and what is left is a
+        // compile error rather than a missing half.
+        let mut with_header = report.clone();
+        with_header
+            .files_reverted
+            .push("/p/components/hub/include/hub.hpp".to_string());
+        assert_eq!(header_body_mismatch(&with_header), None);
+
+        // A build that broke for another reason says nothing here — the compiler's text is the signal.
+        let mut other = report.clone();
+        other.build_error_detail.insert(
+            source.to_string(),
+            vec![crate::build::autofix::Diagnostic {
+                message: "/p/components/hub/src/hub.cpp:9:1: error: expected ';' after class"
+                    .into(),
+                line: None,
+                column: None,
+            }],
+        );
+        assert_eq!(header_body_mismatch(&other), None);
+
+        // The words are the compiler's, so a tree built by GCC is described too: its phrasing is not
+        // this note's business, and a match on one spelling would make the note a fact about the host.
+        let mut gcc = report.clone();
+        gcc.build_error_detail.insert(
+            source.to_string(),
+            vec![crate::build::autofix::Diagnostic {
+                message:
+                    "/p/components/hub/src/hub.cpp:61:8: error: \u{2018}peer_clock_\u{2019} was not declared in this scope"
+                        .into(),
+                line: None,
+                column: None,
+            }],
+        );
+        assert!(
+            header_body_mismatch(&gcc).is_some(),
+            "the same rejection, in another compiler's words"
+        );
+
+        // And a run that was kept has nothing to explain.
+        let mut kept = report.clone();
+        kept.success = true;
+        assert_eq!(header_body_mismatch(&kept), None);
     }
 
     /// An edit with nothing said about the device is told to **leave the TODOs in place** rather than

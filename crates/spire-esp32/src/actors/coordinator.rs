@@ -23,7 +23,7 @@ use spire_core::actors::Actor;
 use spire_core::models::memory_graph::{McpConfigFile, McpServerConfigEntry};
 use spire_core::subsystems::chat::chat::ChatMessage;
 use spire_core::subsystems::graph::memory_graph::MemoryGraphMessage;
-use spire_core::subsystems::llm::llm::LlmMessage;
+use spire_core::subsystems::llm::llm::{LlmMessage, LlmUsage};
 use spire_core::subsystems::mcp::mcp_client::McpClientMessage;
 use spire_core::transport::socket::TransportMessage;
 
@@ -242,10 +242,11 @@ impl CoordinatorActor {
             &[],
         );
         // One shared LLM + structural-check path (see `llm_rewrite`).
-        let (proposed, _syntax_ok) = match self.llm_rewrite(&path.to_string_lossy(), prompt).await {
-            Ok(result) => result,
-            Err(e) => return serde_json::json!({ "status": "error", "error": e }),
-        };
+        let (proposed, _syntax_ok, _usage) =
+            match self.llm_rewrite(&path.to_string_lossy(), prompt).await {
+                Ok(result) => result,
+                Err(e) => return serde_json::json!({ "status": "error", "error": e }),
+            };
         serde_json::json!({
             "status": "proposed",
             "path": path.to_string_lossy(),
@@ -356,14 +357,44 @@ impl CoordinatorActor {
     /// `file` is a label, not a write: it names the file in the log and in the
     /// kept copy of a refused answer, so a rejection can be traced to what it was
     /// a rewrite *of*.
-    async fn llm_rewrite(&self, file: &str, mut prompt: String) -> Result<(String, bool), String> {
+    /// A single LLM round-trip returning the stripped reply, without the whole-file
+    /// syntax check `llm_rewrite` applies: a targeted edit's answer is a fragment, not a
+    /// translation unit. `edit_and_render` validates it once spliced.
+    async fn llm_fragment(&self, prompt: String) -> Result<(String, LlmUsage), String> {
+        let llm_tx = self.llm_tx.clone();
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        if llm_tx
+            .send(crate::actors::LlmMessage::CompleteWithUsage {
+                prompt,
+                role: spire_core::subsystems::llm::llm::LlmModelRole::Coding,
+                reply_to: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            return Err("LLM actor unavailable".to_string());
+        }
+        let completion = match reply_rx.await {
+            Ok(Ok(completion)) => completion,
+            Ok(Err(e)) => return Err(e.to_string()),
+            Err(e) => return Err(format!("LLM reply lost: {e}")),
+        };
+        let text = crate::build::generic_helpers::strip_code_block_as_file(&completion.text);
+        Ok((text, completion.usage))
+    }
+
+    async fn llm_rewrite(
+        &self,
+        file: &str,
+        mut prompt: String,
+    ) -> Result<(String, bool, LlmUsage), String> {
         let llm_tx = self.llm_tx.clone();
         let mut proposed = String::new();
         for attempt in 0..2 {
             let started = std::time::Instant::now();
             let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
             if llm_tx
-                .send(crate::actors::LlmMessage::Complete {
+                .send(crate::actors::LlmMessage::CompleteWithUsage {
                     prompt: prompt.clone(),
                     role: spire_core::subsystems::llm::llm::LlmModelRole::Coding,
                     reply_to: reply_tx,
@@ -380,8 +411,8 @@ impl CoordinatorActor {
                 );
                 return Err("LLM actor unavailable".to_string());
             }
-            let text = match reply_rx.await {
-                Ok(Ok(text)) => text,
+            let completion = match reply_rx.await {
+                Ok(Ok(completion)) => completion,
                 Ok(Err(e)) => {
                     self.activity(
                         "llm",
@@ -407,7 +438,7 @@ impl CoordinatorActor {
                     return Err(format!("LLM reply lost: {e}"));
                 }
             };
-            proposed = crate::build::generic_helpers::strip_code_block_as_file(&text);
+            proposed = crate::build::generic_helpers::strip_code_block_as_file(&completion.text);
             let check = crate::build::generic_helpers::cpp_syntax_check(&proposed);
             // The pair a watcher needs: which file, how big the answer, whether it can even be
             // written, and how long the model took. `attempt` is in the line because a retry is a
@@ -427,7 +458,7 @@ impl CoordinatorActor {
                 Some(file),
             );
             if check.ok {
-                return Ok((proposed, true));
+                return Ok((proposed, true, completion.usage));
             }
             // The refused answer is thrown away, so keep it: a byte count in the log cannot tell
             // "the model wrote garbage" from "the fence-stripper cut its answer in half", and this
@@ -435,7 +466,12 @@ impl CoordinatorActor {
             // it, because a reply is only wrong relative to what it was asked. See
             // `keep_rejected_rewrite`.
             let kept = crate::build::generic_helpers::keep_rejected_rewrite(
-                file, attempt, &prompt, &text, &proposed, &check,
+                file,
+                attempt,
+                &prompt,
+                &completion.text,
+                &proposed,
+                &check,
             );
             tracing::warn!(
                 "[COORDINATOR] llm_rewrite {file} attempt {}: the rewrite failed the structural check ({} error(s), first: {}); kept {}",
@@ -480,7 +516,7 @@ impl CoordinatorActor {
             };
             prompt.push_str(&format!("\n\n{hint}"));
         }
-        Ok((proposed, false))
+        Ok((proposed, false, LlmUsage::default()))
     }
 
     /// Ask the model for text, with no structural assumption about the answer.
@@ -519,18 +555,47 @@ impl CoordinatorActor {
         &self,
         path: &std::path::Path,
         warnings: &[String],
-    ) -> Option<String> {
+    ) -> Option<(String, LlmUsage)> {
         let content = std::fs::read_to_string(path).ok()?;
         let prompt = crate::build::generic_helpers::warning_fix_prompt(
             &path.to_string_lossy(),
             &content,
             warnings,
         );
-        let (proposed, syntax_ok) = self
+        let (proposed, syntax_ok, usage) = self
             .llm_rewrite(&path.to_string_lossy(), prompt)
             .await
             .ok()?;
-        (syntax_ok && !proposed.trim().is_empty()).then_some(proposed)
+        (syntax_ok && !proposed.trim().is_empty()).then_some((proposed, usage))
+    }
+
+    async fn propose_warning_edit_for(
+        &self,
+        path: &std::path::Path,
+        line: u64,
+        column: u64,
+        node: &str,
+        warning: &str,
+    ) -> Option<(String, LlmUsage)> {
+        let prompt = crate::build::generic_helpers::warning_edit_prompt(
+            &path.to_string_lossy(),
+            line,
+            column,
+            node,
+            warning,
+        );
+        let (proposed, usage) = self.llm_fragment(prompt).await.ok()?;
+        // A fix that *removes* the node comes back as an empty block — or, more often, as a
+        // bare comment (`// dead`), which `is_code_free` reads as the same answer. Both are
+        // the deletion the prompt asked for, not a failed call: `llm_fragment` errors on a
+        // genuinely empty reply and on a truncated one, so an empty replacement here can only
+        // be the model saying "nothing belongs at this node". Returning `None` (the old
+        // behaviour) threw that away and sent the file down the whole-file rewrite; returning
+        // the comment would splice prose into the source.
+        if crate::build::generic_helpers::is_code_free(&proposed) {
+            return Some((String::new(), usage));
+        }
+        Some((proposed, usage))
     }
 
     /// Every Diagnostic node currently recorded for the project.
@@ -585,6 +650,8 @@ impl CoordinatorActor {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string(),
+                line: n.get("line_number").and_then(|v| v.as_u64()),
+                column: n.get("column").and_then(|v| v.as_u64()),
             })
             .collect()
     }
@@ -911,9 +978,23 @@ impl crate::build::autofix::AutofixDriver for CoordinatorAutofix<'_> {
         _file: &str,
         path: &std::path::Path,
         warnings: &[String],
-    ) -> Option<String> {
+    ) -> Option<(String, LlmUsage)> {
         // Only ever called for warnings classified as safe.
         self.coord.propose_warning_fix_for(path, warnings).await
+    }
+
+    async fn propose_warning_edit(
+        &self,
+        _file: &str,
+        path: &std::path::Path,
+        line: u64,
+        column: u64,
+        node: &str,
+        warning: &str,
+    ) -> Option<(String, LlmUsage)> {
+        self.coord
+            .propose_warning_edit_for(path, line, column, node, warning)
+            .await
     }
 
     async fn lint(&self) -> usize {
@@ -1165,11 +1246,14 @@ impl CoordinatorActor {
                 Some("h" | "hpp" | "hh" | "hxx" | "h++")
             )
         });
-        let mut changes = Vec::new();
-        // A rewrite that comes back byte-identical to the file is the model's own way of saying the
-        // file already says what was asked. Recorded rather than dropped, so an edit that finds
-        // nothing to do reports as up to date instead of as the failure an empty plan otherwise is.
-        let mut already_matching = false;
+        // What the rewrites are, as the two different things they are: the ones that will be
+        // **written**, and the contract every file after them is written against. A rewrite that
+        // comes back byte-identical to the file is the model's own way of saying the file already
+        // says what was asked — recorded rather than dropped, so an edit that finds nothing to do
+        // reports as up to date instead of as the failure an empty plan otherwise is — and it stays
+        // in the contract, because a header nobody had to change is still the header the source
+        // beside it must name its members from. See `PlanDraft`.
+        let mut draft = crate::build::modify_code::PlanDraft::new();
         // The first rewrite that could not be *asked for* — the endpoint unreachable or the request
         // refused. Kept so the failure can be reported as what it was: the model never answered.
         let mut first_error: Option<String> = None;
@@ -1178,7 +1262,7 @@ impl CoordinatorActor {
                 continue;
             };
             let file = path.to_string_lossy().to_string();
-            let context = crate::build::modify_code::plan_context(request, &changes);
+            let context = draft.context(request);
             let file_prompt =
                 crate::build::generic_helpers::modify_code_prompt(&file, &current, &context);
             self.activity(
@@ -1188,7 +1272,7 @@ impl CoordinatorActor {
                 format!("Writing {}…", path_label(&file)),
                 Some(&file),
             );
-            let (proposed, syntax_ok) = match self.llm_rewrite(&file, file_prompt).await {
+            let (proposed, syntax_ok, _usage) = match self.llm_rewrite(&file, file_prompt).await {
                 Ok(rewrite) => rewrite,
                 Err(e) => {
                     // No line here: `llm_rewrite` already logged this failure, with its elapsed
@@ -1224,7 +1308,11 @@ impl CoordinatorActor {
                 );
                 continue;
             }
-            if proposed == current {
+            // Recorded **before** the branch, not after it: an unchanged rewrite is not a write, but
+            // it is still the contract the files after it are written against. A component edit
+            // writes its header first for exactly this reason, and an edit whose header is already
+            // right used to hand the source no statement of that header at all.
+            if !draft.record(&file, &current, &proposed) {
                 tracing::info!("[COORDINATOR] plan_rewrites: {file}: already says what was asked");
                 self.activity(
                     "llm",
@@ -1233,28 +1321,23 @@ impl CoordinatorActor {
                     format!("= {}: already says what was asked", path_label(&file)),
                     Some(&file),
                 );
-                already_matching = true;
                 continue;
             }
-            changes.push(crate::build::modify_code::PlannedChange {
-                file,
-                content: proposed,
-            });
         }
         // Three outcomes, reported differently by `run_code_modify`: `Ok(Some(vec![]))` is a no-op
         // ("already up to date"), `Ok(None)` is "answered, but nothing usable", and `Err` is "could
         // not be asked at all". An error outranks a partial match: with nothing planned, claiming
         // the request is already in effect would hide the file that was never rewritten. See
         // `CodeModifyBackend::plan`.
-        if changes.is_empty() {
+        if draft.is_empty() {
             if let Some(e) = first_error {
                 return Err(e);
             }
-            if !already_matching {
+            if !draft.recorded_any() {
                 return Ok(None);
             }
         }
-        Ok(Some(changes))
+        Ok(Some(draft.into_changes()))
     }
 
     /// `idf_component_edit` — write or change one component of a library, or one **unit** of an
@@ -1534,8 +1617,15 @@ impl CoordinatorActor {
             failed_test_output: std::sync::Mutex::new(None),
         };
         // One plan, one round: writing a protocol is a single intent.
-        let report =
+        let mut report =
             crate::build::modify_code::run_code_modify(&backend, &request, &backend.scope, 1).await;
+        // A rejection the counts do not explain, named before the result is printed: the source uses
+        // members its header does not declare and the header was never part of the change, so what
+        // is missing is half of the pair rather than a detail of the code. Pushed here, ahead of
+        // `report_activity`, so the result pane — and the edit record written below — carry it.
+        if let Some(note) = crate::build::idf_projects::header_body_mismatch(&report) {
+            report.caveats.push(note);
+        }
         self.report_activity(&format!("Component {}", backend.name), &report, started);
 
         // The compiler's own words, when the round was rejected because the host test did not build.
@@ -2137,10 +2227,13 @@ impl crate::build::modify_code::CodeModifyBackend for CoordinatorComponentModify
                     let mut errors = crate::build::autofix::ErrorsByFile::new();
                     errors.insert(
                         format!("components/{}", self.name),
-                        vec![
-                            "the host test did not build, and no compiler error named a file"
-                                .into(),
-                        ],
+                        vec![crate::build::autofix::Diagnostic {
+                            message:
+                                "the host test did not build, and no compiler error named a file"
+                                    .into(),
+                            line: None,
+                            column: None,
+                        }],
                     );
                     return errors;
                 }
@@ -2162,7 +2255,9 @@ impl crate::build::modify_code::CodeModifyBackend for CoordinatorComponentModify
                     .build_errors
                     .iter()
                     .flat_map(|(file, errors)| {
-                        errors.first().map(|error| (file.clone(), error.clone()))
+                        errors
+                            .first()
+                            .map(|error| (file.clone(), error.message.clone()))
                     })
                     .take(5)
                     .collect();
@@ -2192,7 +2287,14 @@ impl crate::build::modify_code::CodeModifyBackend for CoordinatorComponentModify
                     None,
                 );
                 let mut errors = crate::build::autofix::ErrorsByFile::new();
-                errors.insert(format!("components/{}", self.name), vec![e]);
+                errors.insert(
+                    format!("components/{}", self.name),
+                    vec![crate::build::autofix::Diagnostic {
+                        message: e,
+                        line: None,
+                        column: None,
+                    }],
+                );
                 errors
             }
         }
@@ -7620,7 +7722,7 @@ impl CoordinatorActor {
             let related = related_sources(root, &spec.fill_roots, errors, path);
             let prompt = compile_fix_prompt(&path.to_string_lossy(), &content, &lines, &related);
             match self.llm_rewrite(&path.to_string_lossy(), prompt).await {
-                Ok((proposed, syntax_ok)) if syntax_ok => {
+                Ok((proposed, syntax_ok, _usage)) if syntax_ok => {
                     let relative = path
                         .strip_prefix(root)
                         .map(|p| p.to_string_lossy().to_string())

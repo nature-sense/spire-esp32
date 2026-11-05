@@ -23,9 +23,31 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::modify::{run_modify_loop, ChangeTarget, ModifyDriver, Observation};
+use spire_core::subsystems::llm::llm::LlmUsage;
 
-/// Diagnostic lines currently recorded for a file, keyed by that file.
-pub type ErrorsByFile = BTreeMap<String, Vec<String>>;
+/// One diagnostic the build recorded, with the position the compiler reported when it
+/// had one. `line` and `column` are **1-based** (the compiler's convention); the AST
+/// primitives take 0-based positions, so that conversion belongs at the call site.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Diagnostic {
+    pub message: String,
+    pub line: Option<u64>,
+    pub column: Option<u64>,
+}
+
+impl Diagnostic {
+    /// The 1-based `(line, column)` when the compiler named both. The AST edit
+    /// primitives take 0-based positions, so callers subtract one at the point of use.
+    pub fn position(&self) -> Option<(u64, u64)> {
+        match (self.line, self.column) {
+            (Some(line), Some(column)) => Some((line, column)),
+            _ => None,
+        }
+    }
+}
+
+/// Diagnostics currently recorded for a file, keyed by that file.
+pub type ErrorsByFile = BTreeMap<String, Vec<Diagnostic>>;
 
 /// A raw diagnostic as recorded in the project graph.
 pub struct RawDiagnostic {
@@ -33,6 +55,9 @@ pub struct RawDiagnostic {
     pub severity: String,
     pub file: String,
     pub message: String,
+    /// 1-based, when the compiler named a position.
+    pub line: Option<u64>,
+    pub column: Option<u64>,
 }
 
 /// Group the loop's input: **only compile errors from the build qualify**.
@@ -53,9 +78,11 @@ pub fn build_errors_from(diags: &[RawDiagnostic]) -> ErrorsByFile {
         if d.file.is_empty() || message.is_empty() {
             continue;
         }
-        out.entry(d.file.to_string())
-            .or_default()
-            .push(message.to_string());
+        out.entry(d.file.to_string()).or_default().push(Diagnostic {
+            message: message.to_string(),
+            line: d.line,
+            column: d.column,
+        });
     }
     out
 }
@@ -98,9 +125,11 @@ pub fn warnings_from(diags: &[RawDiagnostic]) -> WarningsByFile {
         if d.file.is_empty() || message.is_empty() {
             continue;
         }
-        out.entry(d.file.to_string())
-            .or_default()
-            .push(message.to_string());
+        out.entry(d.file.to_string()).or_default().push(Diagnostic {
+            message: message.to_string(),
+            line: d.line,
+            column: d.column,
+        });
     }
     out
 }
@@ -110,9 +139,9 @@ pub fn safe_warnings(warnings: &WarningsByFile) -> WarningsByFile {
     warnings
         .iter()
         .filter_map(|(file, lines)| {
-            let safe: Vec<String> = lines
+            let safe: Vec<Diagnostic> = lines
                 .iter()
-                .filter(|line| warning_is_safe(line))
+                .filter(|d| warning_is_safe(&d.message))
                 .cloned()
                 .collect();
             if safe.is_empty() {
@@ -129,9 +158,9 @@ pub fn held_warnings(warnings: &WarningsByFile) -> WarningsByFile {
     warnings
         .iter()
         .filter_map(|(file, lines)| {
-            let held: Vec<String> = lines
+            let held: Vec<Diagnostic> = lines
                 .iter()
-                .filter(|line| !warning_is_safe(line))
+                .filter(|d| !warning_is_safe(&d.message))
                 .cloned()
                 .collect();
             if held.is_empty() {
@@ -147,7 +176,7 @@ pub fn held_warnings(warnings: &WarningsByFile) -> WarningsByFile {
 fn flatten(warnings: &WarningsByFile) -> Vec<String> {
     warnings
         .iter()
-        .flat_map(|(file, lines)| lines.iter().map(move |l| format!("{file}: {l}")))
+        .flat_map(|(file, lines)| lines.iter().map(move |d| format!("{file}: {}", d.message)))
         .collect()
 }
 
@@ -180,6 +209,11 @@ pub struct AutofixReport {
     pub safe_warnings_after: usize,
     /// Warnings deliberately left for review (not safe to auto-fix).
     pub warnings_held: Vec<String>,
+    /// Estimated prompt tokens sent to the model (chars ÷ 4, until the provider reports
+    /// usage).
+    pub prompt_tokens_estimate: usize,
+    /// Estimated completion tokens the model returned (same stopgap).
+    pub completion_tokens_estimate: usize,
     /// Built executable, when the final build succeeded and it can be named.
     pub artifact: Option<String>,
     /// Platform the run was verified against; None when it could not be resolved
@@ -207,6 +241,11 @@ impl AutofixReport {
         out.push_str(&format!(
             "rounds:   {} error · {} warning\n",
             self.rounds, self.warning_rounds
+        ));
+        out.push_str(&format!(
+            "tokens:   ~{} prompt + ~{} completion (the provider's usage where it reports one, \
+             else a chars/4 estimate)\n",
+            self.prompt_tokens_estimate, self.completion_tokens_estimate
         ));
         out.push_str(&match &self.platform {
             Some(platform) => format!("platform: {platform}\n"),
@@ -299,7 +338,24 @@ pub trait AutofixDriver: Send + Sync {
         file: &str,
         path: &Path,
         warnings: &[String],
-    ) -> Option<String>;
+    ) -> Option<(String, LlmUsage)>;
+
+    /// A replacement for the single node at the 1-based `(line, column)` the warning
+    /// points at — the AST edit path's ask. `node` is the node's current text and
+    /// `warning` the compiler's words, both for the prompt. Only consulted when targeted
+    /// edits are enabled; the default declines, so an implementation that predates
+    /// targeting keeps whole-file fixing.
+    async fn propose_warning_edit(
+        &self,
+        _file: &str,
+        _path: &Path,
+        _line: u64,
+        _column: u64,
+        _node: &str,
+        _warning: &str,
+    ) -> Option<(String, LlmUsage)> {
+        None
+    }
 }
 
 /// Resolve a diagnostic's file path to something writable.
@@ -559,6 +615,9 @@ struct AutofixAdapter<'a> {
     bases: &'a [PathBuf],
     /// Which pass this is: compile errors, or safely-fixable warnings.
     phase: Phase,
+    /// Whether the warning phase targets single nodes (`targeted_edit`) instead of
+    /// rewriting whole files. Opt-in, off by default.
+    targeted: bool,
     /// The safely-fixable warning count when the warning phase began. The round gate
     /// compares against this baseline rather than against the round, so a round that
     /// fails to improve on an earlier win is rolled back.
@@ -592,6 +651,7 @@ impl<'a> AutofixAdapter<'a> {
         bases: &'a [PathBuf],
         errors: ErrorsByFile,
         report: AutofixReport,
+        targeted: bool,
     ) -> Self {
         let obs = AutofixObs {
             errors,
@@ -605,6 +665,7 @@ impl<'a> AutofixAdapter<'a> {
             obs,
             report,
             BTreeMap::new(),
+            targeted,
         )
     }
 
@@ -618,6 +679,7 @@ impl<'a> AutofixAdapter<'a> {
         warnings: WarningsByFile,
         report: AutofixReport,
         backups: BTreeMap<String, String>,
+        targeted: bool,
     ) -> Self {
         let safe_before = total(&safe_warnings(&warnings));
         let obs = AutofixObs {
@@ -632,9 +694,13 @@ impl<'a> AutofixAdapter<'a> {
             obs,
             report,
             backups,
+            targeted,
         )
     }
 
+    // One argument over the lint's limit, and each is a distinct piece of the adapter's
+    // config — bundling them would hide what the two phase constructors actually choose.
+    #[allow(clippy::too_many_arguments)]
     fn build(
         driver: &'a dyn AutofixDriver,
         bases: &'a [PathBuf],
@@ -643,11 +709,13 @@ impl<'a> AutofixAdapter<'a> {
         obs: AutofixObs,
         report: AutofixReport,
         backups: BTreeMap<String, String>,
+        targeted: bool,
     ) -> Self {
         Self {
             driver,
             bases,
             phase,
+            targeted,
             safe_before,
             report: Mutex::new(report),
             backups: Mutex::new(backups),
@@ -673,6 +741,30 @@ impl<'a> AutofixAdapter<'a> {
         }
     }
 
+    /// The node's current text at the 1-based `(line, column)`, for the prompt. Read from
+    /// the backup when present (so a later round sees the original, not a prior edit),
+    /// else from disk.
+    fn node_text(&self, file: &str, path: &Path, line: u64, column: u64) -> String {
+        let source = self
+            .backups
+            .lock()
+            .unwrap()
+            .get(file)
+            .cloned()
+            .or_else(|| std::fs::read_to_string(path).ok())
+            .unwrap_or_default();
+        if line == 0 || column == 0 {
+            return String::new();
+        }
+        crate::build::targeted_edit::locate_node(
+            &source,
+            (line - 1) as usize,
+            (column - 1) as usize,
+        )
+        .map(|span| source[span.start_byte..span.end_byte].to_string())
+        .unwrap_or_default()
+    }
+
     /// What `run_autofix` continues with: the report, the backups (the warning phase
     /// reuses them so a warning fix can still be rolled back), and the final
     /// observation.
@@ -689,28 +781,43 @@ impl ModifyDriver for AutofixAdapter<'_> {
     type Obs = AutofixObs;
 
     fn targets(&self) -> Vec<ChangeTarget> {
-        // The warning phase carries the lines to fix in the context, because that is
-        // what the model is asked to work from.
-        let files: Vec<(String, Vec<String>)> = {
-            let current = self.current.lock().unwrap();
-            match self.phase {
-                Phase::Errors => current
-                    .errors
-                    .keys()
-                    .cloned()
-                    .map(|file| (file, Vec::new()))
-                    .collect(),
-                Phase::Warnings => safe_warnings(&current.warnings).into_iter().collect(),
+        let current = self.current.lock().unwrap();
+        let mut out = Vec::new();
+        match self.phase {
+            Phase::Errors => {
+                for file in current.errors.keys() {
+                    let path = resolve_source_path(file, self.bases)
+                        .unwrap_or_else(|| PathBuf::from(file));
+                    out.push(ChangeTarget::new(file.clone(), path));
+                }
             }
-        };
-        files
-            .into_iter()
-            .map(|(file, lines)| {
-                let path =
-                    resolve_source_path(&file, self.bases).unwrap_or_else(|| PathBuf::from(&file));
-                ChangeTarget::new(file, path).with_context(lines)
-            })
-            .collect()
+            Phase::Warnings => {
+                for (file, diags) in safe_warnings(&current.warnings) {
+                    let path = resolve_source_path(&file, self.bases)
+                        .unwrap_or_else(|| PathBuf::from(&file));
+                    let messages: Vec<String> = diags.iter().map(|d| d.message.clone()).collect();
+                    let mut target = ChangeTarget::new(file, path).with_context(messages);
+                    // Targeted mode anchors the edit at the first warning that named a
+                    // position, so the AST edit splices exactly there. The loop re-derives
+                    // targets each round, so the next warning is picked up after this one
+                    // is cleared. No position → whole-file, as before.
+                    if self.targeted {
+                        let positioned = diags.iter().find_map(|d| {
+                            d.position()
+                                .filter(|&(l, c)| l > 0 && c > 0)
+                                .map(|pos| (d, pos))
+                        });
+                        if let Some((diag, (line, column))) = positioned {
+                            target = target
+                                .with_context(vec![diag.message.clone()])
+                                .with_span(line, column);
+                        }
+                    }
+                    out.push(target);
+                }
+            }
+        }
+        out
     }
 
     async fn propose(&self, target: &ChangeTarget) -> Option<String> {
@@ -735,28 +842,96 @@ impl ModifyDriver for AutofixAdapter<'_> {
                 }
             }
         }
-        let proposal = match self.phase {
-            Phase::Errors => self.driver.propose(file, &path).await,
+        match self.phase {
+            // Error-phase proposals are whole-file rewrites; usage is not yet carried on
+            // that path, so the report falls back to the chars/4 estimate.
+            Phase::Errors => {
+                let proposal = self.driver.propose(file, &path).await;
+                match proposal {
+                    None => {
+                        self.skip(file, "no fix proposed".to_string());
+                        None
+                    }
+                    Some(content) if content.trim().is_empty() => {
+                        self.skip(file, "empty proposal".to_string());
+                        None
+                    }
+                    Some(content) => {
+                        let completion = crate::build::generic_helpers::estimate_tokens(&content);
+                        let mut report = self.report.lock().unwrap();
+                        report.completion_tokens_estimate += completion;
+                        Some(content)
+                    }
+                }
+            }
             Phase::Warnings => {
-                self.driver
-                    .propose_warning_fix(file, &path, &target.context)
-                    .await
-            }
-        };
-        match proposal {
-            None => {
-                let what = match self.phase {
-                    Phase::Errors => "no fix proposed",
-                    Phase::Warnings => "no warning fix proposed",
+                // The prompt is rebuilt here (with the same `generic_helpers` builders the
+                // coordinator calls) so the report has a prompt number even before usage is
+                // plumbed; completion prefers the server's real `usage` when the driver
+                // captured it, else the estimate.
+                let prompt_tokens: usize;
+                let proposal: Option<(String, LlmUsage)> = match target.span {
+                    Some((line, column)) => {
+                        let node = self.node_text(file, &path, line, column);
+                        let warning = target.context.first().map(String::as_str).unwrap_or("");
+                        let prompt = crate::build::generic_helpers::warning_edit_prompt(
+                            &path.to_string_lossy(),
+                            line,
+                            column,
+                            &node,
+                            warning,
+                        );
+                        prompt_tokens = crate::build::generic_helpers::estimate_tokens(&prompt);
+                        self.driver
+                            .propose_warning_edit(file, &path, line, column, &node, warning)
+                            .await
+                    }
+                    None => {
+                        let content = std::fs::read_to_string(&path).unwrap_or_default();
+                        let prompt = crate::build::generic_helpers::warning_fix_prompt(
+                            &path.to_string_lossy(),
+                            &content,
+                            &target.context,
+                        );
+                        prompt_tokens = crate::build::generic_helpers::estimate_tokens(&prompt);
+                        self.driver
+                            .propose_warning_fix(file, &path, &target.context)
+                            .await
+                    }
                 };
-                self.skip(file, what.to_string());
-                None
+                match proposal {
+                    None => {
+                        self.skip(file, "no warning fix proposed".to_string());
+                        None
+                    }
+                    // Only the whole-file path treats an empty answer as a failure — an empty
+                    // *file* is never a fix. For a span target an empty replacement is the
+                    // deletion the edit prompt asks for ("return an empty block"), and a
+                    // comment-only answer is normalised to it by `is_code_free`; `apply`
+                    // splices it as a node removal. `propose` is only reached with a real
+                    // reply, so there is no failure mode left for it to mean here.
+                    Some((content, _)) if content.trim().is_empty() && target.span.is_none() => {
+                        self.skip(file, "empty proposal".to_string());
+                        None
+                    }
+                    Some((content, usage)) => {
+                        let completion = if usage.completion_tokens > 0 {
+                            usage.completion_tokens as usize
+                        } else {
+                            crate::build::generic_helpers::estimate_tokens(&content)
+                        };
+                        let prompt = if usage.prompt_tokens > 0 {
+                            usage.prompt_tokens as usize
+                        } else {
+                            prompt_tokens
+                        };
+                        let mut report = self.report.lock().unwrap();
+                        report.prompt_tokens_estimate += prompt;
+                        report.completion_tokens_estimate += completion;
+                        Some(content)
+                    }
+                }
             }
-            Some(content) if content.trim().is_empty() => {
-                self.skip(file, "empty proposal".to_string());
-                None
-            }
-            Some(content) => Some(content),
         }
     }
 
@@ -881,7 +1056,35 @@ impl ModifyDriver for AutofixAdapter<'_> {
             self.skip(&target.id, "not found on disk".to_string());
             return Err("not found on disk".to_string());
         };
-        if let Err(e) = std::fs::write(&path, content) {
+        // A targeted edit splices `content` (the node replacement) into the original and
+        // re-renders; the printer refuses a replacement that does not parse, which keeps a
+        // broken model answer off the disk instead of committing it.
+        let bytes_to_write = match target.span {
+            Some((line, column)) => {
+                let source = self
+                    .backups
+                    .lock()
+                    .unwrap()
+                    .get(&target.id)
+                    .cloned()
+                    .or_else(|| std::fs::read_to_string(&path).ok())
+                    .unwrap_or_default();
+                match crate::build::targeted_edit::edit_and_render(
+                    &source,
+                    (line - 1) as usize,
+                    (column - 1) as usize,
+                    content,
+                ) {
+                    Some(rendered) => rendered,
+                    None => {
+                        self.skip(&target.id, "replacement does not parse".to_string());
+                        return Err("replacement does not parse".to_string());
+                    }
+                }
+            }
+            None => content.to_string(),
+        };
+        if let Err(e) = std::fs::write(&path, bytes_to_write) {
             self.skip(&target.id, format!("write failed ({e})"));
             return Err(format!("write failed ({e})"));
         }
@@ -963,6 +1166,25 @@ pub async fn run_autofix(
     bases: &[PathBuf],
     max_rounds: usize,
 ) -> AutofixReport {
+    // Targeted edits are opt-in until measured: the flag flips the warning phase from
+    // whole-file rewriting to single-node edits through `targeted_edit`.
+    let targeted = std::env::var("SPIRE_TARGETED_EDITS").is_ok_and(|v| !v.is_empty() && v != "0");
+    run_autofix_inner(driver, bases, max_rounds, targeted).await
+}
+
+/// `run_autofix`, with the targeted flag explicit — the seam the tests use, so the flag
+/// never races a process-global environment variable.
+///
+/// Public for the live measurement harness (`tests/targeted_edit_live_measurement.rs`),
+/// which drives this loop against the real endpoint: it is the only way to exercise the
+/// warning phase's round gate and the report it produces with a model that actually bills
+/// tokens. `run_autofix` remains the entry point the app calls.
+pub async fn run_autofix_inner(
+    driver: &dyn AutofixDriver,
+    bases: &[PathBuf],
+    max_rounds: usize,
+    targeted: bool,
+) -> AutofixReport {
     let mut report = AutofixReport::default();
 
     // Phase 1 runs on the general modify spine: it owns the rounds, the tried set, the
@@ -976,7 +1198,7 @@ pub async fn run_autofix(
             .log
             .push("no compile errors reported — skipping the error phase".to_string());
     }
-    let adapter = AutofixAdapter::errors(driver, bases, errors, report);
+    let adapter = AutofixAdapter::errors(driver, bases, errors, report, targeted);
     let _ = run_modify_loop(&adapter, max_rounds).await;
     let (mut report, backups, obs) = adapter.into_parts();
     report.errors_after = total(&obs.errors);
@@ -995,7 +1217,7 @@ pub async fn run_autofix(
         let _ = driver.lint().await;
         let warnings = driver.warnings().await;
         report.safe_warnings_before = total(&safe_warnings(&warnings));
-        let adapter = AutofixAdapter::warnings(driver, bases, warnings, report, backups);
+        let adapter = AutofixAdapter::warnings(driver, bases, warnings, report, backups, targeted);
         let _ = run_modify_loop(&adapter, max_rounds).await;
         let (mut warnings_report, _backups, obs) = adapter.into_parts();
         // The adapter counts the rounds IT ran, which is what the warning phase's own
@@ -1032,6 +1254,8 @@ mod tests {
             severity: severity.to_string(),
             file: file.to_string(),
             message: message.to_string(),
+            line: None,
+            column: None,
         }
     }
 
@@ -1115,6 +1339,8 @@ mod tests {
         /// becomes visible exactly as it would in a real run.
         warning_states: Mutex<std::collections::VecDeque<WarningsByFile>>,
         warning_proposals: Mutex<BTreeMap<String, Option<String>>>,
+        warning_edits: Mutex<BTreeMap<String, Option<String>>>,
+        usage: LlmUsage,
         lints: Mutex<usize>,
     }
 
@@ -1126,6 +1352,8 @@ mod tests {
                 rebuilds: Mutex::new(0),
                 warning_states: Mutex::new(std::collections::VecDeque::new()),
                 warning_proposals: Mutex::new(BTreeMap::new()),
+                warning_edits: Mutex::new(BTreeMap::new()),
+                usage: LlmUsage::default(),
                 lints: Mutex::new(0),
             }
         }
@@ -1149,6 +1377,19 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(file.to_string(), Some(content.to_string()));
+            self
+        }
+
+        fn proposing_warning_edit(self, file: &str, content: &str) -> Self {
+            self.warning_edits
+                .lock()
+                .unwrap()
+                .insert(file.to_string(), Some(content.to_string()));
+            self
+        }
+
+        fn with_usage(mut self, usage: LlmUsage) -> Self {
+            self.usage = usage;
             self
         }
     }
@@ -1199,13 +1440,32 @@ mod tests {
             file: &str,
             _path: &Path,
             _warnings: &[String],
-        ) -> Option<String> {
+        ) -> Option<(String, LlmUsage)> {
             self.warning_proposals
                 .lock()
                 .unwrap()
                 .get(file)
                 .cloned()
                 .flatten()
+                .map(|content| (content, self.usage))
+        }
+
+        async fn propose_warning_edit(
+            &self,
+            file: &str,
+            _path: &Path,
+            _line: u64,
+            _column: u64,
+            _node: &str,
+            _warning: &str,
+        ) -> Option<(String, LlmUsage)> {
+            self.warning_edits
+                .lock()
+                .unwrap()
+                .get(file)
+                .cloned()
+                .flatten()
+                .map(|content| (content, self.usage))
         }
     }
 
@@ -1215,7 +1475,13 @@ mod tests {
             .map(|(f, n)| {
                 (
                     f.to_string(),
-                    (0..*n).map(|i| format!("{f}:{i}:1: error: boom")).collect(),
+                    (0..*n)
+                        .map(|i| Diagnostic {
+                            message: format!("{f}:{i}:1: error: boom"),
+                            line: None,
+                            column: None,
+                        })
+                        .collect(),
                 )
             })
             .collect()
@@ -1225,9 +1491,11 @@ mod tests {
     fn warns(entries: &[(&str, &str)]) -> WarningsByFile {
         let mut out = WarningsByFile::new();
         for (file, tag) in entries {
-            out.entry(file.to_string())
-                .or_default()
-                .push(format!("{file}:1:1: warning: something [{tag}]"));
+            out.entry(file.to_string()).or_default().push(Diagnostic {
+                message: format!("{file}:1:1: warning: something [{tag}]"),
+                line: None,
+                column: None,
+            });
         }
         out
     }
@@ -1370,6 +1638,157 @@ mod tests {
         assert_eq!(report.warnings_fixed, vec!["a.cpp"]);
         assert!(report.warnings_reverted.is_empty());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "void f() {}\n");
+    }
+
+    /// A targeted warning fix splices the replacement into one node and re-renders, so the
+    /// bytes around the node survive exactly — a one-node diff, not a rewrite.
+    #[tokio::test]
+    async fn targeted_warning_fix_writes_a_one_node_diff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("a.cpp");
+        let source = "void f() {\n    int a = 1;\n    int dead = 2;\n    return;\n}\n";
+        std::fs::write(&file, source).unwrap();
+
+        let mut warnings = WarningsByFile::new();
+        warnings.insert(
+            "a.cpp".to_string(),
+            vec![Diagnostic {
+                message: "Value stored to 'dead' is never read [deadcode.DeadStores]".to_string(),
+                line: Some(3),
+                column: Some(9),
+            }],
+        );
+
+        let driver = FakeDriver::new(vec![errs(&[])])
+            .with_warnings(vec![warnings, WarningsByFile::new()])
+            .proposing_warning_edit("a.cpp", "int dead = 3;");
+
+        let report = run_autofix_inner(&driver, &[tmp.path().to_path_buf()], 5, true).await;
+
+        assert!(report.success, "{report:?}");
+        assert_eq!(report.warning_rounds, 1, "{report:?}");
+        assert_eq!(report.warnings_fixed, vec!["a.cpp"]);
+        assert!(report.prompt_tokens_estimate > 0, "{report:?}");
+        assert!(report.completion_tokens_estimate > 0, "{report:?}");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "void f() {\n    int a = 1;\n    int dead = 3;\n    return;\n}\n"
+        );
+    }
+
+    /// The server's real token usage, when the driver captured it, replaces the chars/4
+    /// estimate in the report — the drop-in home the plumbing was built for.
+    #[tokio::test]
+    async fn real_usage_replaces_the_estimate_in_the_report() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("a.cpp");
+        let source = "void f() {\n    int a = 1;\n    int dead = 2;\n    return;\n}\n";
+        std::fs::write(&file, source).unwrap();
+
+        let mut warnings = WarningsByFile::new();
+        warnings.insert(
+            "a.cpp".to_string(),
+            vec![Diagnostic {
+                message: "Value stored to 'dead' is never read [deadcode.DeadStores]".to_string(),
+                line: Some(3),
+                column: Some(9),
+            }],
+        );
+
+        let driver = FakeDriver::new(vec![errs(&[])])
+            .with_warnings(vec![warnings, WarningsByFile::new()])
+            .proposing_warning_edit("a.cpp", "int dead = 3;")
+            .with_usage(LlmUsage {
+                prompt_tokens: 100,
+                completion_tokens: 20,
+            });
+
+        let report = run_autofix_inner(&driver, &[tmp.path().to_path_buf()], 5, true).await;
+
+        assert!(report.success, "{report:?}");
+        assert_eq!(report.prompt_tokens_estimate, 100, "{report:?}");
+        assert_eq!(report.completion_tokens_estimate, 20, "{report:?}");
+    }
+
+    /// A deletion is a fix: the coordinator normalises a comment-only answer to `""`, and for a
+    /// span target that empty replacement must reach `apply` and remove the node — not be
+    /// skipped as a failed answer (which is what the whole-file guard did to it), and not be
+    /// spliced in as prose.
+    #[tokio::test]
+    async fn a_comment_only_warning_fix_deletes_the_node() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("a.cpp");
+        let source = "void f() {\n    int a = 1;\n    int dead = 2;\n    return;\n}\n";
+        std::fs::write(&file, source).unwrap();
+
+        let mut warnings = WarningsByFile::new();
+        warnings.insert(
+            "a.cpp".to_string(),
+            vec![Diagnostic {
+                message: "Value stored to 'dead' is never read [deadcode.DeadStores]".to_string(),
+                line: Some(3),
+                column: Some(9),
+            }],
+        );
+
+        // `""` is what `propose_warning_edit_for` hands over for `// dead` (or an empty block):
+        // `is_code_free` collapses both, so this is the answer that reaches the splice.
+        let driver = FakeDriver::new(vec![errs(&[])])
+            .with_warnings(vec![warnings, WarningsByFile::new()])
+            .proposing_warning_edit("a.cpp", "")
+            .with_usage(LlmUsage {
+                prompt_tokens: 189,
+                completion_tokens: 5,
+            });
+
+        let report = run_autofix_inner(&driver, &[tmp.path().to_path_buf()], 5, true).await;
+
+        assert!(report.success, "{report:?}");
+        assert_eq!(report.warning_rounds, 1, "{report:?}");
+        assert_eq!(report.warnings_fixed, vec!["a.cpp"]);
+        // The delete is still a billed call, so its real usage is still counted.
+        assert_eq!(report.prompt_tokens_estimate, 189, "{report:?}");
+        assert_eq!(report.completion_tokens_estimate, 5, "{report:?}");
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            !written.contains("dead"),
+            "the node must be gone, not commented out: {written:?}"
+        );
+        assert_eq!(written, "void f() {\n    int a = 1;\n    return;\n}\n");
+    }
+
+    /// A replacement that does not parse is refused by the printer: the file is left as it
+    /// was, and the run reports failure rather than committing a broken edit.
+    #[tokio::test]
+    async fn targeted_warning_fix_refuses_a_replacement_that_does_not_parse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("a.cpp");
+        let source = "void f() {\n    int a = 1;\n    int dead = 2;\n    return;\n}\n";
+        std::fs::write(&file, source).unwrap();
+
+        let mut warnings = WarningsByFile::new();
+        warnings.insert(
+            "a.cpp".to_string(),
+            vec![Diagnostic {
+                message: "Value stored to 'dead' is never read [deadcode.DeadStores]".to_string(),
+                line: Some(3),
+                column: Some(9),
+            }],
+        );
+
+        let driver = FakeDriver::new(vec![errs(&[])])
+            .with_warnings(vec![warnings.clone(), warnings])
+            .proposing_warning_edit("a.cpp", "((((");
+
+        let report = run_autofix_inner(&driver, &[tmp.path().to_path_buf()], 5, true).await;
+
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            source,
+            "a broken replacement must not be written: {report:?}"
+        );
+        assert_eq!(report.files_skipped, vec!["a.cpp"], "{report:?}");
+        assert!(report.warnings_fixed.is_empty(), "{report:?}");
     }
 
     /// A warning fix that breaks the build is rolled back and reported.

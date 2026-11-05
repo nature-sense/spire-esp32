@@ -45,6 +45,9 @@ pub struct ChangeTarget {
     pub path: PathBuf,
     /// Why this target exists, for the prompt builder.
     pub context: Vec<String>,
+    /// A 1-based `(line, column)` this change targets, when the driver knows one.
+    /// Whole-file drivers leave it `None`; the AST edit path (`targeted_edit`) needs it.
+    pub span: Option<(u64, u64)>,
 }
 
 impl ChangeTarget {
@@ -53,11 +56,17 @@ impl ChangeTarget {
             id: id.into(),
             path: path.into(),
             context: Vec::new(),
+            span: None,
         }
     }
 
     pub fn with_context(mut self, context: Vec<String>) -> Self {
         self.context = context;
+        self
+    }
+
+    pub fn with_span(mut self, line: u64, column: u64) -> Self {
+        self.span = Some((line, column));
         self
     }
 }

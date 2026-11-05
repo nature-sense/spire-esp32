@@ -188,6 +188,12 @@ pub fn files_to_rewrite(scope: &[PathBuf], reply: &str, whole_scope: bool) -> Ve
 /// guess at. Carrying the earlier rewrites forward makes the first file the contract the rest are
 /// written against, which is what the header already is in C++.
 ///
+/// `planned` is **every** rewrite the plan has made, not only the ones that differ from the files —
+/// see [`PlanDraft`], which is what keeps the contract and the writes apart. A header that came back
+/// byte-identical is still the contract the source beside it is written against; passing only the
+/// changed files left the source of an edit whose header was already right with no distinct
+/// statement of that header at all.
+///
 /// Empty `planned` returns `request` unchanged: the first file has nothing yet to agree with.
 pub fn plan_context(request: &str, planned: &[PlannedChange]) -> String {
     if planned.is_empty() {
@@ -208,6 +214,77 @@ pub fn plan_context(request: &str, planned: &[PlannedChange]) -> String {
         ));
     }
     out
+}
+
+/// The rewrites one plan has produced so far, as the **two different things** they are.
+///
+/// A rewrite is *written* only when it differs from the file on disk: one that comes back
+/// byte-identical is the model saying the file already says what was asked, and writing it again
+/// would record an edit that changed nothing (see the caller's `already_matching`).
+///
+/// It is part of the **contract** either way. The header of a component is written first precisely
+/// so the source and the test after it are written against it, and "against it" is
+/// [`plan_context`]'s block of the earlier files — so dropping an unchanged one from that list drops
+/// the contract itself. That is not hypothetical: an edit whose header needed no change was the case
+/// where the source was written with no restatement of the header anywhere in its prompt, and the
+/// source named members the header does not declare. The two lists are what stop that from being
+/// the same list.
+#[derive(Default)]
+pub struct PlanDraft {
+    /// The rewrites that differ from the files, and so will be written.
+    written: Vec<PlannedChange>,
+    /// Every rewrite that parsed, in plan order — what the files after them are written against.
+    contract: Vec<PlannedChange>,
+}
+
+impl PlanDraft {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a rewrite that parsed and passed the structural check.
+    ///
+    /// Returns whether it differs from `current`. `false` means the file already says what was
+    /// asked: it is not a write, but it *is* still the contract for the files after it.
+    pub fn record(&mut self, file: &str, current: &str, proposed: &str) -> bool {
+        let changed = proposed != current;
+        self.contract.push(PlannedChange {
+            file: file.to_string(),
+            content: proposed.to_string(),
+        });
+        if changed {
+            self.written.push(PlannedChange {
+                file: file.to_string(),
+                content: proposed.to_string(),
+            });
+        }
+        changed
+    }
+
+    /// The request the **next** file is rewritten against: the user's instruction plus every
+    /// rewrite so far, changed or not.
+    pub fn context(&self, request: &str) -> String {
+        plan_context(request, &self.contract)
+    }
+
+    /// Whether the plan will write anything at all. A draft that recorded only unchanged rewrites
+    /// is empty here, which is what makes the caller report "already up to date" rather than pay
+    /// for a build to discover that nothing moved.
+    pub fn is_empty(&self) -> bool {
+        self.written.is_empty()
+    }
+
+    /// Whether any rewrite at all was recorded — an unchanged one counts. This is what tells a plan
+    /// that is already in effect from one that produced nothing usable: both will write nothing, and
+    /// they mean opposite things to the caller.
+    pub fn recorded_any(&self) -> bool {
+        !self.contract.is_empty()
+    }
+
+    /// The rewrites to hand the spine — only the ones that differ from the files.
+    pub fn into_changes(self) -> Vec<PlannedChange> {
+        self.written
+    }
 }
 
 /// Adapts a [`CodeModifyBackend`] and one plan to the modify spine.
@@ -404,7 +481,7 @@ impl ModifyCodeReport {
             out.push_str("compile errors:\n");
             for (file, errors) in &self.build_error_detail {
                 for error in errors {
-                    out.push_str(&format!("  {file}: {error}\n"));
+                    out.push_str(&format!("  {file}: {}\n", error.message));
                 }
             }
         }
@@ -412,6 +489,17 @@ impl ModifyCodeReport {
             out.push_str(&format!("note: {caveat}\n"));
         }
         out
+    }
+}
+
+/// The report of a run that has not happened yet: nothing written, nothing measured.
+///
+/// Public through `Default` rather than by opening `new()` up, because the *empty* report is a
+/// meaningful value outside this module — a reader that has been handed a rejection and wants to
+/// describe it, or a test that states one, needs the shape without having run the spine.
+impl Default for ModifyCodeReport {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -734,7 +822,13 @@ mod tests {
             .map(|(f, n)| {
                 (
                     f.to_string(),
-                    (0..*n).map(|i| format!("{f}:{i}:1: error: boom")).collect(),
+                    (0..*n)
+                        .map(|i| crate::build::autofix::Diagnostic {
+                            message: format!("{f}:{i}:1: error: boom"),
+                            line: None,
+                            column: None,
+                        })
+                        .collect(),
                 )
             })
             .collect()
@@ -827,7 +921,7 @@ mod tests {
                 .build_error_detail
                 .values()
                 .flatten()
-                .any(|e| e.contains("boom")),
+                .any(|e| e.message.contains("boom")),
             "the compiler's own message must survive the revert: {report:?}"
         );
         let summary = report.summary();
@@ -989,6 +1083,63 @@ mod tests {
             context.contains("bool value(float* out) const { return false; }"),
             "{context}"
         );
+    }
+
+    /// A rewrite that came back byte-identical is not a write — but it is still the contract the
+    /// files after it are written against. The header of a component edit is rewritten first, and an
+    /// edit whose header is already right is the ordinary case: dropping it from the context left the
+    /// source of exactly that edit with no distinct statement of the header in its prompt.
+    #[test]
+    fn an_unchanged_rewrite_is_not_written_but_is_still_the_contract() {
+        let header = "bool value(float* out) const;";
+        let mut draft = PlanDraft::new();
+
+        // The header comes back exactly as it already is on disk.
+        assert!(!draft.record("include/rolling_average.hpp", header, header));
+        // The source is a real change.
+        let source = "bool value(float* out) const { return false; }";
+        assert!(draft.record("src/rolling_average.cpp", "old body", source));
+
+        // Only the source is handed to the spine...
+        let written = draft.into_changes();
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert_eq!(written[0].file, "src/rolling_average.cpp");
+
+        // ...but the context the source was written against carried the header anyway.
+        let mut draft = PlanDraft::new();
+        draft.record("include/rolling_average.hpp", header, header);
+        let context = draft.context("make it a rolling average");
+        assert!(
+            context.contains("Already planned as part of THIS same change"),
+            "{context}"
+        );
+        assert!(context.contains("include/rolling_average.hpp"), "{context}");
+        assert!(context.contains(header), "{context}");
+
+        // And in the prompt the source is actually rewritten from, the contract comes *before* the
+        // body it governs — not after it, where it reads as commentary on the answer.
+        let prompt = crate::build::generic_helpers::modify_code_prompt(
+            "src/rolling_average.cpp",
+            "bool value(float* out) const { return true; }",
+            &context,
+        );
+        let declared = prompt.find(header).unwrap();
+        let body = prompt.find("Current content:").unwrap();
+        assert!(declared < body, "{prompt}");
+    }
+
+    /// A plan whose every rewrite matched what is on disk writes nothing and is not empty-handed:
+    /// the two mean opposite things to the caller — "already up to date" versus "nothing usable".
+    #[test]
+    fn a_draft_of_unchanged_rewrites_writes_nothing_but_recorded_them() {
+        let mut draft = PlanDraft::new();
+        assert!(draft.is_empty());
+        assert!(!draft.recorded_any());
+
+        assert!(!draft.record("include/a.hpp", "int x_;", "int x_;"));
+        assert!(draft.is_empty(), "an unchanged rewrite is not a write");
+        assert!(draft.recorded_any(), "but the model did answer");
+        assert!(draft.into_changes().is_empty());
     }
 
     /// A plan whose rewrites all match the files already on disk is a no-op, not the failure that

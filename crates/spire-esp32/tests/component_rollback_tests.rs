@@ -27,7 +27,7 @@ use std::sync::Mutex;
 
 use common::{copy_component, gate_is_runnable};
 
-use spire_esp32::build::autofix::ErrorsByFile;
+use spire_esp32::build::autofix::{Diagnostic, ErrorsByFile};
 use spire_esp32::build::idf_projects::{build_host_test, component_scope, run_host_test_binary};
 use spire_esp32::build::modify_code::{run_code_modify, CodeModifyBackend, PlannedChange};
 
@@ -68,10 +68,13 @@ impl CodeModifyBackend for FailingEdit<'_> {
                     let mut errors = ErrorsByFile::new();
                     errors.insert(
                         format!("components/{COMPONENT}"),
-                        vec![
-                            "the host test did not build, and no compiler error named a file"
-                                .into(),
-                        ],
+                        vec![Diagnostic {
+                            message:
+                                "the host test did not build, and no compiler error named a file"
+                                    .into(),
+                            line: None,
+                            column: None,
+                        }],
                     );
                     return errors;
                 }
@@ -80,7 +83,14 @@ impl CodeModifyBackend for FailingEdit<'_> {
             Err(e) => {
                 *self.compiled.lock().unwrap() = Some(false);
                 let mut errors = ErrorsByFile::new();
-                errors.insert(format!("components/{COMPONENT}"), vec![e]);
+                errors.insert(
+                    format!("components/{COMPONENT}"),
+                    vec![Diagnostic {
+                        message: e,
+                        line: None,
+                        column: None,
+                    }],
+                );
                 errors
             }
         }

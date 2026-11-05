@@ -937,6 +937,49 @@ pub fn strip_code_block_as_file(text: &str) -> String {
     body
 }
 
+/// Whether a node replacement carries no code at all: only whitespace and comments.
+///
+/// A warning fix that *removes* something — a dead store, an unused variable — is a
+/// deletion, and [`warning_edit_prompt`] asks for one by returning an empty block. Models
+/// rarely emit an empty block: a chat template that dislikes empty content, or the habit of
+/// answering with a comment, turns "nothing belongs here" into `// dead`. That answer is
+/// not a fix — spliced in, it silences the analyzer but leaves a line of prose behind on
+/// every pass, and the node it replaced never leaves the file.
+///
+/// Both answers mean the same thing, so the caller collapses them: see
+/// `CoordinatorActor::propose_warning_edit_for`, which turns a code-free replacement into
+/// `""`, and `Autofix`'s `propose`, which reads an empty replacement for a targeted warning
+/// as the deletion it is instead of the failed answer it used to look like.
+///
+/// String and character literals need no special handling: a quote is a non-whitespace char
+/// outside a comment, so a replacement that is a bare literal (`"http://example"`) is code
+/// whatever it spells.
+pub fn is_code_free(text: &str) -> bool {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '/' && chars.peek() == Some(&'/') {
+            // Line comment: drop to the newline, which the whitespace arm then ignores.
+            while chars.peek().is_some_and(|&n| n != '\n') {
+                chars.next();
+            }
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            // Block comment. Unterminated still counts as a comment: a reply cut off after
+            // `/* dead` said no code either.
+            let mut prev = '\0';
+            for n in chars.by_ref() {
+                if prev == '*' && n == '/' {
+                    break;
+                }
+                prev = n;
+            }
+        } else if !c.is_whitespace() {
+            return false;
+        }
+    }
+    true
+}
+
 /// How many refused rewrites are kept. Each keeps a prompt and two replies beside it, and a
 /// component whose every file fails leaves a handful of directories per attempt — so this is a
 /// rolling window, not an archive: an app left running would otherwise fill a disk, and the newest
@@ -1434,6 +1477,39 @@ pub fn warning_fix_prompt(path: &str, content: &str, warnings: &[String]) -> Str
     out
 }
 
+/// A stopgap token estimate: tokens ≈ 4 characters, the rule of thumb for English and
+/// code. The provider's real `usage` count replaces this once it is plumbed through
+/// `LlmMessage`; until then this makes "what did the prompt and completion cost?" a
+/// number the report can print rather than a guess the operator makes.
+pub fn estimate_tokens(text: &str) -> usize {
+    text.chars().count().div_ceil(4)
+}
+
+pub fn warning_edit_prompt(
+    path: &str,
+    line: u64,
+    column: u64,
+    node: &str,
+    warning: &str,
+) -> String {
+    let mut out = String::new();
+    out.push_str("Resolve the ANALYZER warning below by replacing ONLY the single node at the given position.\n");
+    out.push_str(&format!("File: {path}\n\nWarning:\n{warning}\n\n"));
+    out.push_str(&format!("Position: line {line}, column {column}\n"));
+    out.push_str(&format!(
+        "The node to replace (exactly this span):\n```cpp\n{node}\n```\n\n"
+    ));
+    out.push_str(
+        "Return ONLY the replacement for that single node, inside ONE ```cpp block. \
+         If the fix is to delete the node (the usual fix for a dead store), return an EMPTY \
+         block: the ```cpp opening line and the ``` closing line with nothing between. Never \
+         repeat the node unchanged. Otherwise return the corrected statement. Change NOTHING \
+         else: do not reformat, reorder, or rename anything, and add no commentary outside \
+         the code block.",
+    );
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1462,6 +1538,88 @@ mod tests {
             "int main() {}"
         );
         assert_eq!(strip_code_fences("int main() {}"), "int main() {}");
+    }
+
+    /// The instructed deletion answer is an empty block, and the stripper has to hand that
+    /// back as an empty string. `is_code_free` is what makes the two answers a model actually
+    /// sends — an empty block and a bare comment — mean the same thing to the caller.
+    #[test]
+    fn an_empty_block_and_a_bare_comment_both_read_as_no_code() {
+        assert_eq!(
+            strip_code_fences("```cpp\n```"),
+            "",
+            "the instructed delete"
+        );
+        assert_eq!(strip_code_block_as_file("```cpp\n```"), "");
+
+        assert!(is_code_free(""), "nothing at all");
+        assert!(is_code_free("   \n\t\n"), "whitespace only");
+        assert!(is_code_free("// dead"), "what the live model actually sent");
+        assert!(is_code_free("// one\n// two\n"), "several line comments");
+        assert!(is_code_free("/* removed */"), "a block comment");
+        assert!(
+            is_code_free("/* unterminated"),
+            "a reply cut off inside a comment still said no code"
+        );
+
+        assert!(!is_code_free("int dead = 3;"), "code is not code-free");
+        assert!(
+            !is_code_free("// note\nint dead = 3;"),
+            "a comment beside code"
+        );
+        assert!(
+            !is_code_free("\"http://example\""),
+            "a literal that only looks like a comment is an expression, so it is code"
+        );
+    }
+
+    /// A targeted edit's prompt is node-sized, not file-sized: the file body is never
+    /// sent, so a fix on a 10 000-line file costs the same as on a 10-line one. That is
+    /// the whole reason the targeted path exists.
+    #[test]
+    fn warning_edit_prompt_is_node_sized_not_file_sized() {
+        let prompt = warning_edit_prompt(
+            "a.cpp",
+            3,
+            9,
+            "int dead = 2;",
+            "Value stored to 'dead' is never read",
+        );
+        assert!(prompt.contains("int dead = 2;"), "{prompt}");
+        assert!(
+            prompt.contains("Value stored to 'dead' is never read"),
+            "{prompt}"
+        );
+        assert!(
+            !prompt.contains("void f()"),
+            "the file body must not be in the prompt: {prompt}"
+        );
+    }
+
+    /// The stopgap estimator is chars ÷ 4, rounding up, so an empty string is zero and a
+    /// four-character string is one.
+    #[test]
+    fn estimate_tokens_is_chars_over_four() {
+        assert_eq!(estimate_tokens(""), 0);
+        assert_eq!(estimate_tokens("a"), 1);
+        assert_eq!(estimate_tokens("abc"), 1);
+        assert_eq!(estimate_tokens("abcdefgh"), 2);
+    }
+
+    /// The contrast that justifies the targeted path: the whole-file warning prompt
+    /// grows with the file, the edit prompt does not.
+    #[test]
+    fn whole_file_warning_prompt_scales_with_the_file() {
+        let warnings = vec!["Value stored to 'dead' is never read".to_string()];
+        let body = "void f() {}\n";
+        let small = warning_fix_prompt("a.cpp", body, &warnings);
+        let big = warning_fix_prompt("a.cpp", &body.repeat(100), &warnings);
+        // The prompt embeds the body once, so it grows by exactly the added content.
+        assert_eq!(
+            big.len() - small.len(),
+            body.len() * 99,
+            "the whole-file prompt grows by the file, not by a fixed amount"
+        );
     }
 
     /// A reasoning model narrates before it answers, and the narration arrives as `content` — the
