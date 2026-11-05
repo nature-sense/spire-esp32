@@ -21,13 +21,26 @@
 //! the address and the pins are the board's — the constructor is handed a handle, and the address
 //! belongs to the application's composition, not to the component library.
 //!
+//! # One table, every project
+//!
+//! The table also describes an application's own units — the actors and message header of
+//! `sen66-reader` — so the same run can give a library **and** an application the contracts their
+//! trees already imply. No project has every row: `spire-idf` ships neither `sen66` nor `ble`, and
+//! an application has none of the library's drivers. A row whose `components/<name>` directory is
+//! absent is another project's and is skipped ([`row_is_here`]) rather than written — minting a spec
+//! for a component the tree does not have would put a contract in the graph for code that is not
+//! there.
+//!
 //! # Running it
 //!
-//! **The Spire app must be quit first.** The library's graph lives at `idf/.spire/data` (a SeleneDB
-//! snapshot plus WAL), and a running app would checkpoint its own in-memory copy over these writes.
+//! **The Spire app must be quit first.** Each project's graph lives at `<root>/.spire/data` (a
+//! SeleneDB snapshot plus WAL), and a running app would checkpoint its own in-memory copy over these
+//! writes.
 //!
 //! ```text
 //! cargo run -p spire-esp32 --example backfill_component_specs
+//! SPIRE_IDF_ROOT=/path/to/spire-idf     cargo run -p spire-esp32 --example backfill_component_specs
+//! SPIRE_IDF_ROOT=/path/to/sen66-reader  cargo run -p spire-esp32 --example backfill_component_specs
 //! ```
 //!
 //! `SPIRE_IDF_ROOT` overrides the project root when it is not the repository's own `idf/`.
@@ -219,6 +232,83 @@ const ROWS: &[Row] = &[
             "add_service and add_characteristic record; the stack comes up once in start(), because nimBLE requires the whole GATT table up front",
         ],
     },
+    // ── an application's own units (sen66-reader) ─────────────────────────────────────────────
+    //
+    // These five are the *application's* components, not the library's: four actors and the
+    // message header they share. They name no device and stand on no `device-facts` document —
+    // the part behind one of them (`sen66`, `sd_card`, `ble`) is a library component, and the bus,
+    // the address and the pins are the application's, supplied by `main/`. The prose is the
+    // header's own module doc, which is where the design already said what each unit is.
+    Row {
+        name: "messages",
+        kind: ComponentKind::Library,
+        description: "The composition's shared message types — the one header every unit of the application includes: the plain-data structs that cross an edge, and the per-actor message-sets that name them.",
+        bus: None,
+        provides: &[],
+        fact: None,
+        invariants: &[
+            "plain data only: no heap, no ownership and no virtual anything, because an actor's message is copied into a mailbox",
+            "a message-set is a std::variant of its kinds, so an actor is still one on_message that dispatches on which kind arrived",
+            "a sender posts one kind, never the set — the set is the boundary written down where both sides can see it",
+            "it names no framework and REQUIRES none: a message is plain data, and nothing in it needs one",
+        ],
+    },
+    Row {
+        name: "clock",
+        kind: ComponentKind::Actor,
+        description: "The clock: it owns the RTC, fires on the read interval and sends each `Tick` with the time it read.",
+        bus: None,
+        provides: &[],
+        fact: None,
+        invariants: &[
+            "it owns the RTC and is the one writer of it — no other unit reads a clock of its own",
+            "a tick is a fire, and a fire is a message: the timer's callback posts a Tick and returns, and the RTC is read on the actor's own task",
+            "a clock the part cannot vouch for still fires — a Tick with time_valid false, never a withheld tick that would turn a dead clock into a silent sensor",
+            "the part it wraps stays framework-agnostic: Rtc is a seam that knows no task, no mailbox and no message",
+        ],
+    },
+    Row {
+        name: "hub",
+        kind: ComponentKind::Actor,
+        description: "The hub: the BLE link and the recording state machine — it publishes each `Sample` and every `StorageStatus` to the phone, and turns a Control, Config or Time write into exactly one command for the unit that owns the device.",
+        bus: None,
+        provides: &[],
+        fact: None,
+        invariants: &[
+            "the wire contract is the composition's: the service and its characteristics come from network.ble in composition.spire, and the GATT table this class registers is asserted against those strings",
+            "a write is decoded on the stack's task and decided on the actor's — the host's callback posts the message and returns",
+            "the state the design named is not copied: the link is the peripheral's, the recording state the recorder's, the last result published the moment it arrives; only \"is sensing on\" is this actor's to hold",
+            "a confirmed command is answered with the Ack it receives back, so a refusal reaches the phone as an answer rather than a silence",
+        ],
+    },
+    Row {
+        name: "sensor",
+        kind: ComponentKind::Actor,
+        description: "The sensor: it owns the SEN66 — a `Tick` makes it read the nine values the part returns together and post one `Sample` to the recorder and to the hub, and measurement follows the hub's state machine.",
+        bus: None,
+        provides: &[],
+        fact: None,
+        invariants: &[
+            "it owns the SEN66; the last reading stays on the device, so no second copy of it is kept here",
+            "a tick is not a promise of a sample: data_ready() false posts nothing, and a frame whose checksums disagree is no sample either",
+            "a tick while measurement is off reads nothing — it does not even ask the part whether a sample is waiting",
+            "hub is resolved by name in init(), because two actors that must reach each other cannot both be constructed with the other's ref; a name that does not resolve refuses the start",
+        ],
+    },
+    Row {
+        name: "storage",
+        kind: ComponentKind::Actor,
+        description: "The recorder: it owns the SD card and the open session file — it appends each `Sample` as a fixed binary record with a flush per write, and posts the card's condition as `StorageStatus`.",
+        bus: None,
+        provides: &[],
+        fact: None,
+        invariants: &[
+            "the open session file and the sample count are not stored twice: the file is the card's, and the count is derived from its size on demand",
+            "the record is the message: one Sample is written as sizeof(messages::Sample) bytes verbatim, with no sidecar header and no field-by-field marshalling",
+            "StartSession is refused — with the refusal posted back as an Ack — when the card is absent or full, and a session interrupted by power loss is sealed on the next boot rather than left open",
+            "hub is resolved by name in init(), because the two reference each other; a name that does not resolve refuses the start",
+        ],
+    },
 ];
 
 /// Turn a row into the spec the graph stores. A driver's `part` is its own name: every driver here
@@ -242,6 +332,18 @@ fn spec_from(row: &Row) -> ComponentSpec {
         .into_iter()
         .collect();
     spec
+}
+
+/// Whether this project actually has the component a row names.
+///
+/// One table serves every project the tree describes — the vendored library, `spire-idf`, and an
+/// application such as `sen66-reader` — and no project has every row: `spire-idf` ships neither
+/// `sen66` nor `ble`, and an application has none of the library's drivers. A row whose directory
+/// is absent is another project's, and running it here would mint a spec (and a rendered
+/// `SPIRE.component.yaml`) for a component this project does not have — the graph would claim a
+/// contract for code that is not in the tree.
+fn row_is_here(idf: &Path, row: &Row) -> bool {
+    idf.join("components").join(row.name).is_dir()
 }
 
 #[tokio::main]
@@ -270,7 +372,14 @@ async fn main() -> Result<()> {
         .context("the graph did not initialize")?;
 
     let mut failures = 0usize;
+    let mut skipped = 0usize;
     for row in ROWS {
+        // A row for a component this project does not have is another project's: skip it, do not
+        // fail it. `row_is_here` says which rows belong to the project named by `SPIRE_IDF_ROOT`.
+        if !row_is_here(&idf, row) {
+            skipped += 1;
+            continue;
+        }
         match backfill(&tx, &idf, &library, row).await {
             Ok(line) => println!("{line}"),
             Err(e) => {
@@ -296,6 +405,9 @@ async fn main() -> Result<()> {
     let mut mismatches = 0usize;
     if failures == 0 {
         for row in ROWS {
+            if !row_is_here(&idf, row) {
+                continue;
+            }
             let expected = spec_from(row);
             match load_component_spec(&tx, &library, row.name).await {
                 Ok(Some(stored)) if stored == expected => {}
@@ -321,14 +433,15 @@ async fn main() -> Result<()> {
     println!();
     if failures == 0 && mismatches == 0 {
         println!(
-            "{} component specs stored, rendered and read back intact.",
-            ROWS.len()
+            "{} component specs stored, rendered and read back intact ({} rows belong to another project and were skipped).",
+            ROWS.len() - skipped,
+            skipped
         );
         Ok(())
     } else {
         anyhow::bail!(
             "{failures} of {} components failed, {mismatches} did not read back",
-            ROWS.len()
+            ROWS.len() - skipped
         )
     }
 }
