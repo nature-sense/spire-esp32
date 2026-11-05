@@ -26,11 +26,20 @@ struct LLMConfig: Codable {
     /// `reasoning_content`) for Spire's structured-JSON planning prompts,
     /// which the parser cannot use. `deepseek-chat` returns the JSON in
     /// `content`.
+    ///
+    /// The `qwen3.5-*` entries are the local Rapid-MLX server on the LAN
+    /// (`docs/rapid-mlx-lan-server.md`). `qwen3.5-4b-4bit` is the alias the
+    /// server answers to and `mlx-community/Qwen3.5-4B-MLX-4bit` is the
+    /// weights it resolves to; both are listed because a persisted config may
+    /// carry either spelling. Qwen3.5-4B was chosen over the larger candidates
+    /// on measured throughput — see "Model selection" in that document.
     static let modelChoices = [
         "deepseek-chat",
         "deepseek-v4-pro",
         "deepseek-v4-flash",
         "deepseek-r1",
+        "qwen3.5-4b-4bit",
+        "mlx-community/Qwen3.5-4B-MLX-4bit",
     ]
 
     enum CodingKeys: String, CodingKey {

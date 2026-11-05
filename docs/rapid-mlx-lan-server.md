@@ -21,6 +21,27 @@ behind that configuration, and the commands that keep it working.
 | Endpoint | `http://10.0.10.131:8000/v1` |
 | Authentication | `Authorization: Bearer <key>`, key held in the daemon's environment |
 
+## Model selection
+
+The server runs one model at a time, so choosing it is a hardware decision
+as much as a quality one. The candidates were compared by serving each on
+`elrond` and reading decode throughput from the daemon's own log
+(`lan.stderr.log`, the `Chat completion: N tokens in Xs (Y tok/s)` lines):
+
+| Candidate | Measured decode | Verdict |
+|---|---|---|
+| `mlx-community/Qwen3.5-4B-MLX-4bit` (`qwen3.5-4b-4bit`) | 13–36 tok/s | chosen — fast enough to drive an interactive edit loop |
+| `mlx-community/Mistral-Small-3.1-24B-Instruct-2503-4bit` | 3–8 tok/s | rejected — too slow |
+| `mlx-community/Qwen3.5-27B-4bit` | 0.2–5 tok/s | rejected — the 27B does not fit this machine |
+| `ornith-ai/Ornith-1.5-9B-MLX-4bit` | never served | rejected before it ran |
+
+Qwen3.5-4B won because it is the only candidate that answers a prompt in
+seconds rather than minutes, and a slower model makes edits whose reply
+arrives after the person has moved on. The choice is recorded where it is
+used — `~/.spire/spire-esp32/llm-config.json` names
+`mlx-community/Qwen3.5-4B-MLX-4bit` for the base, planning and coding roles —
+and the name is offered as a preset in the app's LLM settings sheet.
+
 ## How a request travels
 
 ```

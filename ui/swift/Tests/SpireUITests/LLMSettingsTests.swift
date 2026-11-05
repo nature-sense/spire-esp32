@@ -48,9 +48,9 @@ func fetchLlmConfigReadsEndpointAndModel() async throws {
     {"config":{
       "deepseek.api_url":"http://10.0.10.131:8000/v1/chat/completions",
       "deepseek.api_key":"local-rapid-mlx",
-      "deepseek.model":"qwen3.8-27b-4bit",
-      "deepseek.planning_model":"qwen3.8-27b-4bit",
-      "deepseek.coding_model":"qwen3.8-27b-4bit",
+      "deepseek.model":"qwen3.5-4b-4bit",
+      "deepseek.planning_model":"qwen3.5-4b-4bit",
+      "deepseek.coding_model":"qwen3.5-4b-4bit",
       "tavily.api_key":"tvly-test"
     }}
     """
@@ -59,9 +59,9 @@ func fetchLlmConfigReadsEndpointAndModel() async throws {
     await bridge.fetchLlmConfig()
 
     #expect(bridge.llmConfig.apiUrl == "http://10.0.10.131:8000/v1/chat/completions")
-    #expect(bridge.llmConfig.model == "qwen3.8-27b-4bit")
-    #expect(bridge.llmConfig.planningModel == "qwen3.8-27b-4bit")
-    #expect(bridge.llmConfig.codingModel == "qwen3.8-27b-4bit")
+    #expect(bridge.llmConfig.model == "qwen3.5-4b-4bit")
+    #expect(bridge.llmConfig.planningModel == "qwen3.5-4b-4bit")
+    #expect(bridge.llmConfig.codingModel == "qwen3.5-4b-4bit")
     #expect(bridge.llmConfig.apiKey == "local-rapid-mlx")
     #expect(bridge.llmConfig.tavilyApiKey == "tvly-test")
 }
@@ -76,9 +76,9 @@ func saveLlmConfigWritesAllKeys() async throws {
     let config = LLMConfig(
         apiUrl: "http://10.0.10.131:8000/v1/chat/completions",
         apiKey: "local-rapid-mlx",
-        model: "qwen3.8-27b-4bit",
-        planningModel: "qwen3.8-27b-4bit",
-        codingModel: "qwen3.8-27b-4bit",
+        model: "qwen3.5-4b-4bit",
+        planningModel: "qwen3.5-4b-4bit",
+        codingModel: "qwen3.5-4b-4bit",
         tavilyApiKey: "tvly-test"
     )
 
@@ -89,9 +89,9 @@ func saveLlmConfigWritesAllKeys() async throws {
     let byKey = Dictionary(uniqueKeysWithValues: backend.setCalls.map { ($0.key, $0.value) })
     #expect(byKey["deepseek.api_url"] == "http://10.0.10.131:8000/v1/chat/completions")
     #expect(byKey["deepseek.api_key"] == "local-rapid-mlx")
-    #expect(byKey["deepseek.model"] == "qwen3.8-27b-4bit")
-    #expect(byKey["deepseek.planning_model"] == "qwen3.8-27b-4bit")
-    #expect(byKey["deepseek.coding_model"] == "qwen3.8-27b-4bit")
+    #expect(byKey["deepseek.model"] == "qwen3.5-4b-4bit")
+    #expect(byKey["deepseek.planning_model"] == "qwen3.5-4b-4bit")
+    #expect(byKey["deepseek.coding_model"] == "qwen3.5-4b-4bit")
     #expect(byKey["tavily.api_key"] == "tvly-test")
 }
 
@@ -109,9 +109,9 @@ func saveLlmConfigRefreshesCache() async throws {
     let config = LLMConfig(
         apiUrl: "http://10.0.10.131:8000/v1/chat/completions",
         apiKey: "local-rapid-mlx",
-        model: "qwen3.8-27b-4bit",
-        planningModel: "qwen3.8-27b-4bit",
-        codingModel: "qwen3.8-27b-4bit",
+        model: "qwen3.5-4b-4bit",
+        planningModel: "qwen3.5-4b-4bit",
+        codingModel: "qwen3.5-4b-4bit",
         tavilyApiKey: "tvly-test"
     )
 
@@ -120,7 +120,7 @@ func saveLlmConfigRefreshesCache() async throws {
     #expect(saved)
     #expect(bridge.llmConfig.apiUrl == "http://10.0.10.131:8000/v1/chat/completions")
     #expect(bridge.llmConfig.apiKey == "local-rapid-mlx")
-    #expect(bridge.llmConfig.model == "qwen3.8-27b-4bit")
+    #expect(bridge.llmConfig.model == "qwen3.5-4b-4bit")
 }
 
 /// The other half of the same rule: a write the core rejected must not be adopted, or the sheet
@@ -147,16 +147,16 @@ func llmConfigCodableRoundTrip() throws {
     let config = LLMConfig(
         apiUrl: "http://10.0.10.131:8000/v1/chat/completions",
         apiKey: "local-rapid-mlx",
-        model: "qwen3.8-27b-4bit",
-        planningModel: "qwen3.8-27b-4bit",
-        codingModel: "qwen3.8-27b-4bit",
+        model: "qwen3.5-4b-4bit",
+        planningModel: "qwen3.5-4b-4bit",
+        codingModel: "qwen3.5-4b-4bit",
         tavilyApiKey: "tvly-test"
     )
 
     let data = try JSONEncoder().encode(config)
     let object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
     #expect(object["deepseek.api_url"] as? String == "http://10.0.10.131:8000/v1/chat/completions")
-    #expect(object["deepseek.model"] as? String == "qwen3.8-27b-4bit")
+    #expect(object["deepseek.model"] as? String == "qwen3.5-4b-4bit")
 
     let decoded = try JSONDecoder().decode(LLMConfig.self, from: data)
     #expect(decoded.apiUrl == config.apiUrl)
