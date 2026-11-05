@@ -51,12 +51,14 @@
 //!
 //! # What validation can and cannot promise
 //!
-//! [`validate`] checks eight things, each one a failure that would otherwise reach the compiler or a
+//! [`validate`] checks nine things, each one a failure that would otherwise reach the compiler or a
 //! board: no mixed frameworks, a message for every actor, every edge resolving, components that are
 //! framework-agnostic, every driver declared as a **resource** of its own name (where its bus and
 //! address live), nothing invented-and-unused, a **declared resource** behind every device a unit
-//! reaches, and **exactly one owner** for each such resource — a device is held in one actor's state,
-//! and every other actor messages that owner.
+//! reaches, **exactly one owner** for each such resource — a device is held in one actor's state,
+//! and every other actor messages that owner — and, when the transport is `ble`, the **wire
+//! contract** a phone discovers: one GATT service and the characteristics under it, each naming the
+//! messages it carries.
 //!
 //! What it deliberately does **not** promise is the type-level half — that a message is trivially
 //! copyable and default-constructible. A spec names a message; whether that name is a type the
@@ -383,12 +385,90 @@ pub struct StorageFacet {
 /// The **networking** facet: how the composition reaches the world, and how it is provisioned.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkFacet {
-    /// The transport — `wifi`, `ethernet`, `lora`, `cellular`.
+    /// The transport — `wifi`, `ethernet`, `ble`, `lora`, `cellular`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<String>,
     /// How the device is set up — `softap`, `ble`, `dhcp`, `static`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provision: Option<String>,
+    /// The **wire contract** a phone talks to, when the transport is `ble`.
+    ///
+    /// A transport names the radio; it does not name what the product *advertises*. Left unsaid, the
+    /// GATT service and its characteristics are a decision that lives nowhere — the design names the
+    /// radio, the `ble` component provides the mechanism, and the UUIDs a phone must match are in
+    /// neither. So the design states them here, and [`validate`] refuses a `transport: ble` that does
+    /// not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ble: Option<BleFacet>,
+}
+
+/// The **wire contract of a BLE composition**: the one GATT service a phone discovers, and the
+/// characteristics under it.
+///
+/// This is a *product* fact rather than a component's, which is why it lives in the composition and
+/// not in `components/ble`: the library knows how to advertise a service and how to route a write to a
+/// message; it cannot know that *this* product's live reading arrives on this UUID. Stated here, the
+/// fill and the phone agree by construction; unstated, they agree by coincidence.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BleFacet {
+    /// The **service** the peripheral advertises — optional only so a half-written contract *parses*
+    /// and is then refused by [`validate`] with a sentence about the service, rather than by `serde`
+    /// with a sentence about a missing field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<BleService>,
+    /// The **characteristics** under it, in the order the design defines them. At least one: a service
+    /// with nothing under it is a service no phone can do anything with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub characteristics: Vec<BleCharacteristic>,
+}
+
+/// The **GATT service** a BLE composition advertises.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BleService {
+    /// The service's **UUID** — a 16-/32-bit value (`0x181A`) or a 128-bit one
+    /// (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`). This is what a phone filters discovery by.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub uuid: String,
+    /// A short human **name** a reviewer reads (`sen66-remote`), never a wire identifier.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+}
+
+/// One **GATT characteristic**: a wire slot, the messages that flow through it, and which way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BleCharacteristic {
+    /// The characteristic's **name** as the design states it (`control`, `sample`) — the label a
+    /// reviewer and the source refer to it by. Unique within the service.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// Its **UUID** — a 16-/32-bit or 128-bit value, as [`BleService::uuid`]. Unique within the
+    /// service, because a phone addresses a characteristic by it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub uuid: String,
+    /// Which way the messages flow: `write`/`read` is phone → device, `notify`/`indicate` is
+    /// device → phone. Required — a wire slot that does not say which way it faces is a slot the fill
+    /// has to guess at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<BleDirection>,
+    /// The **messages** carried on this characteristic, by the id the design declares them with
+    /// (`sample`, `start_sensing`). One characteristic may carry several — a `control` slot carries
+    /// every command verb — and each has to be a message in `messages:`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<String>,
+}
+
+/// Which way a characteristic carries its messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BleDirection {
+    /// The phone reads a value the device holds.
+    Read,
+    /// The phone writes a value the device acts on.
+    Write,
+    /// The device pushes a value without the phone acknowledging it — the ordinary stream.
+    Notify,
+    /// The device pushes a value with an acknowledgement — reliable delivery on a lossy link.
+    Indicate,
 }
 
 /// The **security** facet: the guarantees the composition must hold, named rather than assumed.
@@ -1209,6 +1289,11 @@ pub fn validate(spec: &ApplicationSpec) -> Result<(), Vec<String>> {
         }
     }
 
+    // 9. A **BLE composition states its wire contract** — the service a phone discovers and the
+    //    characteristics it talks to. Kept in its own function because it is a second subject (the
+    //    wire) with its own vocabulary, and `validate` is already long enough to lose a reader.
+    validate_ble_contract(spec, &mut problems);
+
     finish(problems)
 }
 
@@ -1218,6 +1303,185 @@ fn unit_kind_str(kind: UnitKind) -> &'static str {
         UnitKind::Component => "component",
         UnitKind::Actor => "actor",
         UnitKind::Stage => "stage",
+    }
+}
+
+/// Is `text` a **Bluetooth UUID** — a 16-/32-bit value (`0x181A`, `0x0000181A`) or a 128-bit one
+/// (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`)?
+///
+/// The *shape* is checked here, and deliberately the wire's shape rather than a canonical spelling: a
+/// phone matches the bits, so `0x181A` and the 128-bit alias of it are two spellings of one UUID and
+/// the design may write either. What is refused is a value no phone can match — a name, a truncated
+/// group, a byte in the wrong place.
+fn is_ble_uuid(text: &str) -> bool {
+    let text = text.trim();
+    // A short UUID: `0x` and one to eight hex digits, which the host expands into the Bluetooth base.
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        return (1..=8).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    // A 128-bit UUID: five groups of 8-4-4-4-12 hex digits.
+    let groups: Vec<&str> = text.split('-').collect();
+    groups.len() == 5
+        && groups
+            .iter()
+            .zip([8usize, 4, 4, 4, 12])
+            .all(|(group, len)| group.len() == len && group.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+/// Rule 9 of [`validate`]: a BLE composition **states its wire contract**.
+///
+/// `transport: ble` says the product speaks Bluetooth; it does not say what it advertises, and the
+/// UUIDs a phone must match are a product fact that lives in neither the design (unless stated here)
+/// nor the `ble` component (which knows the mechanism, not this product's slots). So the service and
+/// its characteristics are stated in the composition, and every characteristic names the messages it
+/// carries — each one a message the design declares, because a phone handed a shape nobody declared is
+/// a shape nobody can encode.
+///
+/// The three ways it can be wrong are separate sentences, because they are separate repairs: a BLE
+/// transport with no contract (state one), a contract on a transport that is not BLE (the block is for
+/// something the product does not do), and a contract with a broken field (fix that field).
+fn validate_ble_contract(spec: &ApplicationSpec, problems: &mut Vec<String>) {
+    let Some(net) = &spec.network else {
+        return;
+    };
+    match (&net.ble, net.transport.as_deref() == Some("ble")) {
+        (None, false) => {}
+        (None, true) => problems.push(
+            "the composition's `network.transport` is `ble` but it states no wire contract — a BLE \
+             product *is* a service and the characteristics under it, and without them the UUIDs a \
+             phone must match live in no design at all. State `network.ble.service` (a `uuid` and a \
+             `name`) and at least one `characteristics` entry (`name`, `uuid`, `direction`, \
+             `messages`), or drop the transport"
+                .into(),
+        ),
+        (Some(_), false) => problems.push(format!(
+            "the composition states a `ble` wire contract but its `network.transport` is `{}` — the \
+             service and its characteristics are what a **BLE** composition advertises, so either the \
+             transport is `ble` or the block is a contract for something the product does not do",
+            net.transport.as_deref().unwrap_or("unstated")
+        )),
+        (Some(ble), true) => validate_ble_facet(spec, ble, problems),
+    }
+}
+
+/// The inside of rule 9: the **service**, then each **characteristic** under it.
+fn validate_ble_facet(spec: &ApplicationSpec, ble: &BleFacet, problems: &mut Vec<String>) {
+    match &ble.service {
+        None => problems.push(
+            "the composition's `ble` contract states no `service` — every characteristic lives under \
+             one GATT service, and its `uuid` is what a phone filters discovery by"
+                .into(),
+        ),
+        Some(service) => {
+            if service.uuid.trim().is_empty() {
+                problems.push(
+                    "the `ble.service` states no `uuid` — it is the one value a phone filters the \
+                     discovery by, so the product cannot be found without it"
+                        .into(),
+                );
+            } else if !is_ble_uuid(&service.uuid) {
+                problems.push(format!(
+                    "the `ble.service` uuid '{}' is not a Bluetooth UUID — a UUID is a 16-/32-bit \
+                     value (`0x181A`) or a 128-bit one (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`), \
+                     and anything else is a value no phone matches",
+                    service.uuid
+                ));
+            }
+            if service.name.trim().is_empty() {
+                problems.push(
+                    "the `ble.service` states no `name` — the name is what a reviewer reads the \
+                     contract by (`sen66-remote`), and a contract with no word for its service is \
+                     one nobody can review"
+                        .into(),
+                );
+            }
+        }
+    }
+    if ble.characteristics.is_empty() {
+        problems.push(
+            "the `ble` contract states no `characteristics` — a service with nothing under it is a \
+             service no phone can do anything with; name the slots the product publishes and accepts"
+                .into(),
+        );
+    }
+    // The messages a characteristic may carry are the ones the design declares — the same set check
+    // 6 already holds every declaration to.
+    let declared: BTreeSet<String> = spec
+        .messages
+        .iter()
+        .map(|decl| message_type_name(&decl.id))
+        .filter(|name| !name.is_empty())
+        .collect();
+    let mut seen_names: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_uuids: BTreeSet<String> = BTreeSet::new();
+    for ch in &ble.characteristics {
+        let name = ch.name.trim();
+        if name.is_empty() {
+            problems.push(
+                "a `ble` characteristic states no `name` — the name is what the design, the fill and \
+                 the phone's own client all refer to the slot by"
+                    .into(),
+            );
+        } else if !seen_names.insert(name) {
+            problems.push(format!(
+                "the `ble` characteristic '{}' is named twice — a name is how the contract and the \
+                 fill refer to a slot, so two slots cannot share one",
+                name
+            ));
+        }
+        if ch.uuid.trim().is_empty() {
+            problems.push(format!(
+                "the `ble` characteristic '{}' states no `uuid` — a phone addresses a characteristic \
+                 by its UUID, so a slot without one is unreachable",
+                name
+            ));
+        } else if !is_ble_uuid(&ch.uuid) {
+            problems.push(format!(
+                "the `ble` characteristic '{}' has the uuid '{}', which is not a Bluetooth UUID — a \
+                 UUID is a 16-/32-bit value (`0x181A`) or a 128-bit one \
+                 (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`)",
+                name, ch.uuid
+            ));
+        } else if !seen_uuids.insert(ch.uuid.trim().to_ascii_lowercase()) {
+            problems.push(format!(
+                "two `ble` characteristics share the uuid '{}' — a phone addresses one slot by it, \
+                 so two slots under one UUID are one slot it cannot tell apart",
+                ch.uuid.trim()
+            ));
+        }
+        if ch.direction.is_none() {
+            problems.push(format!(
+                "the `ble` characteristic '{}' does not say which way its messages flow — \
+                 `direction` is `write`/`read` (phone → device) or `notify`/`indicate` (device → \
+                 phone), and a slot that does not say is one the fill has to guess at",
+                name
+            ));
+        }
+        if ch.messages.is_empty() {
+            problems.push(format!(
+                "the `ble` characteristic '{}' carries no messages — a characteristic is a wire slot \
+                 for something the product sends or accepts, so name the messages it carries \
+                 (`messages: [sample]`)",
+                name
+            ));
+        }
+        for message in &ch.messages {
+            let normalised = message_type_name(message);
+            if normalised.is_empty() {
+                problems.push(format!(
+                    "the `ble` characteristic '{}' names a message '{}' that is not a name — a \
+                     message is named by the id the design declares it with (`sample`, \
+                     `start_sensing`)",
+                    name, message
+                ));
+            } else if !declared.contains(&normalised) {
+                problems.push(format!(
+                    "the `ble` characteristic '{}' names the message '{}', which the design does not \
+                     declare — add it to `messages:` (a type or a set) or fix the name; a phone can \
+                     only be handed a shape the design states",
+                    name, message
+                ));
+            }
+        }
     }
 }
 
@@ -3901,6 +4165,37 @@ mod tests {
         assert_eq!(spec.storage.as_ref().unwrap().medium.as_deref(), Some("sd"));
         assert!(spec.storage.as_ref().unwrap().retention.is_none());
 
+        // The **wire contract**: the service a phone discovers and the six characteristics under it —
+        // three the hub publishes on, three a phone writes to. This is the seam the hub's fill was
+        // blocked on: without it the UUIDs a phone must match lived in no design at all.
+        let ble = spec
+            .network
+            .as_ref()
+            .and_then(|net| net.ble.as_ref())
+            .expect("the BLE transport states its wire contract");
+        let service = ble.service.as_ref().expect("a service");
+        assert_eq!(service.name, "sen66-remote");
+        assert_eq!(service.uuid, "5e660000-0000-4000-8000-000000000001");
+        assert_eq!(
+            ble.characteristics.len(),
+            6,
+            "three published, three written"
+        );
+        let published: Vec<&str> = ble
+            .characteristics
+            .iter()
+            .filter(|ch| ch.direction == Some(BleDirection::Notify))
+            .map(|ch| ch.name.as_str())
+            .collect();
+        assert_eq!(published, vec!["sample", "storage_status", "ack"]);
+        let written: Vec<&str> = ble
+            .characteristics
+            .iter()
+            .filter(|ch| ch.direction == Some(BleDirection::Write))
+            .map(|ch| ch.name.as_str())
+            .collect();
+        assert_eq!(written, vec!["control", "config", "time"]);
+
         // And it survives the round trip a scaffold makes: render the spec back into the file format and
         // read it again — a field the renderer drops would be a design nobody can re-open.
         let rendered =
@@ -3908,6 +4203,163 @@ mod tests {
         let again =
             parse_composition(&rendered).expect("the rendered composition parses in its turn");
         assert_eq!(spec, again, "a render and reparse is the identity");
+    }
+
+    /// A **BLE composition** whose wire contract is stated — the fixture the negative cases below
+    /// break one field of, so each fault is one line and the contract it breaks stays visible.
+    fn ble_composition() -> ApplicationSpec {
+        spec(
+            r#"{
+              "framework": "actors",
+              "justification": "a reading published over Bluetooth",
+              "board": { "chip": "esp32p4", "bsp": "bsp", "hal": "bsp" },
+              "resources": [
+                { "name": "sht20", "role": "sensing.temperature", "via": "library",
+                  "bus": "i2c", "address": "0x40" }
+              ],
+              "messages": [
+                { "id": "Reading", "fields": [ { "name": "celsius", "type": "float" } ] }
+              ],
+              "units": [
+                { "id": "sht20", "kind": "component", "role": "driver", "source": "existing",
+                  "provides": "temperature", "bus": "i2c" },
+                { "id": "hub", "kind": "actor", "message": "Reading", "uses": ["sht20"],
+                  "sends_to": ["view"] },
+                { "id": "view", "kind": "actor", "message": "Reading" }
+              ],
+              "wiring": [ "hub -> view" ],
+              "network": {
+                "transport": "ble",
+                "ble": {
+                  "service": {
+                    "uuid": "5e660000-0000-4000-8000-000000000001",
+                    "name": "sht20-remote"
+                  },
+                  "characteristics": [
+                    { "name": "reading", "uuid": "5e660000-0000-4000-8000-000000000010",
+                      "direction": "notify", "messages": ["Reading"] }
+                  ]
+                }
+              }
+            }"#,
+        )
+    }
+
+    /// **The wire contract is a rule, not a comment.** A BLE composition that states one validates,
+    /// and survives the render a scaffold makes — a field the renderer dropped would be a contract
+    /// nobody could re-open.
+    #[test]
+    fn a_ble_composition_with_a_wire_contract_validates() {
+        let spec = ble_composition();
+        validate(&spec).expect("the stated contract validates");
+        let rendered =
+            crate::build::idf_projects::render_composition(&spec).expect("it renders as a file");
+        let again = parse_composition(&rendered).expect("the rendered composition parses");
+        assert_eq!(again, spec, "the contract survives a render and reparse");
+    }
+
+    /// **The seam the hub's fill was blocked on**: `transport: ble` with no service and no
+    /// characteristics names the radio and nothing a phone can talk to.
+    #[test]
+    fn a_ble_transport_with_no_wire_contract_is_refused() {
+        let mut spec = ble_composition();
+        spec.network.as_mut().unwrap().ble = None;
+        let problems = validate(&spec).expect_err("a BLE transport needs a contract");
+        refused(&problems, "states no wire contract");
+    }
+
+    /// A contract on a transport that is not BLE is a contract for something the product does not do.
+    #[test]
+    fn a_wire_contract_on_a_non_ble_transport_is_refused() {
+        let mut spec = ble_composition();
+        spec.network.as_mut().unwrap().transport = Some("wifi".to_string());
+        let problems = validate(&spec).expect_err("a wifi composition has no wire contract");
+        refused(&problems, "`network.transport` is `wifi`");
+    }
+
+    /// A characteristic that names a message nobody declares is a slot a phone cannot encode.
+    #[test]
+    fn a_characteristic_naming_an_undeclared_message_is_refused() {
+        let mut spec = ble_composition();
+        spec.network
+            .as_mut()
+            .unwrap()
+            .ble
+            .as_mut()
+            .unwrap()
+            .characteristics[0]
+            .messages = vec!["Missing".to_string()];
+        let problems = validate(&spec).expect_err("the message is not declared");
+        refused(
+            &problems,
+            "names the message 'Missing', which the design does not declare",
+        );
+    }
+
+    /// A UUID a phone cannot match is refused, and so is a characteristic that does not say which way
+    /// it faces — the two fields the fill would otherwise invent.
+    #[test]
+    fn a_uuid_no_phone_can_match_and_a_directionless_slot_are_refused() {
+        let mut spec = ble_composition();
+        {
+            let ble = spec.network.as_mut().unwrap().ble.as_mut().unwrap();
+            ble.service.as_mut().unwrap().uuid = "not-a-uuid".to_string();
+            ble.characteristics[0].direction = None;
+        }
+        let problems = validate(&spec).expect_err("two broken fields, both named");
+        refused(&problems, "is not a Bluetooth UUID");
+        refused(&problems, "does not say which way its messages flow");
+    }
+
+    /// A service with nothing under it is a service no phone can do anything with, and a contract
+    /// with no service is a contract with no door.
+    #[test]
+    fn a_service_with_nothing_under_it_and_a_contract_with_no_service_are_refused() {
+        let mut spec = ble_composition();
+        spec.network
+            .as_mut()
+            .unwrap()
+            .ble
+            .as_mut()
+            .unwrap()
+            .characteristics
+            .clear();
+        refused(
+            &validate(&spec).expect_err("nothing under the service"),
+            "states no `characteristics`",
+        );
+
+        let mut spec = ble_composition();
+        spec.network.as_mut().unwrap().ble.as_mut().unwrap().service = None;
+        refused(
+            &validate(&spec).expect_err("no service"),
+            "states no `service`",
+        );
+    }
+
+    /// The UUID shape check: the spellings a phone accepts, and the ones it does not.
+    #[test]
+    fn a_bluetooth_uuid_is_a_short_or_a_128_bit_value() {
+        for good in [
+            "0x181A",
+            "0X181A",
+            "0x2A19",
+            "5e660000-0000-4000-8000-000000000001",
+            "0000180F-0000-1000-8000-00805F9B34FB",
+        ] {
+            assert!(is_ble_uuid(good), "{good} is a UUID");
+        }
+        for bad in [
+            "not-a-uuid",
+            "",
+            "0x",
+            "0x123456789",
+            "5e660000-0000-4000-8000",
+            "5e660000-0000-4000-8000-00000000000g",
+            "5e6600000000400080000000000000001",
+        ] {
+            assert!(!is_ble_uuid(bad), "{bad} is not a UUID");
+        }
     }
 
     #[test]

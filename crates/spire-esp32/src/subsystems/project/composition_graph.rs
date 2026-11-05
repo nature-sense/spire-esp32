@@ -188,6 +188,11 @@ const P_MEDIUM: &str = "medium";
 const P_RETENTION: &str = "retention";
 const P_TRANSPORT: &str = "transport";
 const P_PROVISION: &str = "provision";
+/// The **wire contract** a `transport: ble` composition states: the GATT service and the
+/// characteristics under it, held as one JSON value. One property rather than a node per
+/// characteristic, because the contract is only ever read back whole — it is the composition's
+/// statement, not a set anything traverses.
+const P_BLE: &str = "ble";
 
 /// A node specification in the decomposed composition graph (logical, pre-actor).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -514,6 +519,9 @@ fn push_facets(g: &mut CompositionGraph, spec: &ApplicationSpec) {
         if let Some(v) = &net.provision {
             n = n.with(P_PROVISION, json!(v));
         }
+        if let Some(v) = &net.ble {
+            n = n.with(P_BLE, json!(v));
+        }
         g.nodes.push(n);
         g.edges.push(edge(edge::HAS_FACET, ROOT, "network"));
     }
@@ -588,6 +596,10 @@ pub fn reconstruct(g: &CompositionGraph) -> Result<ApplicationSpec, String> {
                 network = Some(NetworkFacet {
                     transport: prop_str(f, P_TRANSPORT),
                     provision: prop_str(f, P_PROVISION),
+                    // The wire contract is read back whole, as it was written: a `ble` block that did
+                    // not survive the graph would re-render `composition.spire` without the very
+                    // contract the gate insists on.
+                    ble: prop(f, P_BLE).and_then(|v| serde_json::from_value(v.clone()).ok()),
                 })
             }
             Some("security") => {
@@ -1075,6 +1087,47 @@ mod tests {
                 "there is a '{kind}' facet node"
             );
         }
+        assert_eq!(reconstruct(&g).expect("reconstruct"), spec);
+    }
+
+    /// **The wire contract survives the graph.** The service and the characteristics are the
+    /// product's own statement of what a phone talks to; a decomposition that dropped them would
+    /// re-render `composition.spire` without the contract the gate insists on.
+    #[test]
+    fn a_ble_wire_contract_roundtrips_through_the_graph() {
+        let spec = parse_spec(
+            r#"{
+              "framework": "actors",
+              "justification": "a reading published over Bluetooth",
+              "board": { "chip": "esp32p4", "bsp": "", "hal": "" },
+              "resources": [ { "name": "sht20", "role": "sensing.temperature", "via": "library", "bus": "i2c", "address": "0x40" } ],
+              "units": [
+                { "id": "sht20", "kind": "component", "role": "driver", "source": "existing",
+                  "bus": "i2c", "provides": "temperature" },
+                { "id": "hub", "kind": "actor", "message": "Reading", "uses": ["sht20"] }
+              ],
+              "wiring": [],
+              "network": {
+                "transport": "ble",
+                "ble": {
+                  "service": { "uuid": "5e660000-0000-4000-8000-000000000001", "name": "sht20-remote" },
+                  "characteristics": [
+                    { "name": "reading", "uuid": "5e660000-0000-4000-8000-000000000010",
+                      "direction": "notify", "messages": ["Reading"] }
+                  ]
+                }
+              }
+            }"#,
+        )
+        .expect("the BLE example parses");
+
+        let g = decompose(&spec);
+        assert!(
+            g.nodes
+                .iter()
+                .any(|n| n.name == "network" && prop(n, P_BLE).is_some()),
+            "the network facet carries the wire contract"
+        );
         assert_eq!(reconstruct(&g).expect("reconstruct"), spec);
     }
 

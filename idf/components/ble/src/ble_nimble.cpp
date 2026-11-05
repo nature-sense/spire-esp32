@@ -8,10 +8,12 @@
 // (`CONFIG_BT_NIMBLE_ENABLED`), and the host test never sees it: `test/ble_host.hpp` stands a fake
 // behind the same seam instead.
 //
-// NOT YET BUILD-VALIDATED: nimBLE needs the controller behind it - on this board the ESP32-C5 over
-// SDIO, brought up by `esp_hosted` - and a chip build. What this file must get right is the shape
-// of a nimBLE GATT peripheral: the table is fixed at start, advertising begins on sync, and the
-// connection handle arrives in a GAP event. The first `idf.py build` with BT enabled proves it.
+// BUILD-VALIDATED, NOT YET RUN: the file compiles and links into an application built with
+// `CONFIG_BT_NIMBLE_ENABLED` on the ESP32-P4 (`idf.py build`, ESP-IDF v5.5.5), which is what proves
+// the nimBLE API calls and the GATT table's shape. What no build can prove is the behaviour — that
+// advertising is seen, that a phone connects, and that a read, a write and a notification each
+// round-trip — because nimBLE needs the controller behind it: on this board the radio reached over
+// SDIO through `esp_hosted`. That takes hardware, and the first phone to connect is the test.
 
 #include "ble_nimble.hpp"
 

@@ -9,6 +9,24 @@
 // its implementation is the one place this component touches the nimBLE API and FreeRTOS. A host
 // test never sees this type: it binds `Host` to a fake instead.
 
+// The guard below is a **configuration** macro, so the configuration is included here rather than
+// assumed of whoever included this header. Testing a macro it had not included is a header
+// that answers "no such type" to `src/ble_nimble.cpp` — which includes this file first, before
+// anything that would have pulled `sdkconfig.h` in — while a translation unit that reached the
+// config by another route (an application including a BSP header) sees the full class. The
+// declaration then exists for one file and not the other, and the disagreement surfaces as an
+// undefined reference to a constructor nobody wrote, which is what the first `idf.py build` with BT
+// enabled found.
+//
+// `ESP_PLATFORM` is what makes this compile in both places. On the chip it is defined, so the real
+// configuration is included and the binding is declared. In a host test it is not — there is no
+// `sdkconfig.h` beside a fake bus — so the macro stays undefined and the binding is deliberately
+// absent, which is what `test/` wants: its `Host` is the fake, and this file's real one is never
+// meant to be there.
+#if defined(ESP_PLATFORM)
+#include "sdkconfig.h"
+#endif
+
 #include "ble_host.hpp"
 
 #if defined(CONFIG_BT_NIMBLE_ENABLED)
