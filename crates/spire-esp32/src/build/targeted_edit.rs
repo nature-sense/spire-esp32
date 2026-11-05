@@ -140,6 +140,78 @@ pub fn targeted_edit(source: &str, line: usize, col: usize, replacement: &str) -
     Some(apply_edit(source, span, replacement))
 }
 
+/// Widen a span to the line(s) it stands on, when nothing else shares them.
+///
+/// Deleting a node with a byte-exact span leaves its indentation and its newline behind — a
+/// line of whitespace, which the printer keeps as a blank line. One deletion is a cosmetic
+/// blank; a file with a dozen dead stores ends up with a dozen. When the node is alone on
+/// its line, which is the usual shape of the statement a diagnostic points at, taking the
+/// line too is what an author would do by hand, and it makes the diff `-1` instead of
+/// `-1/+1`.
+///
+/// A node sharing its line with other code (`if (x) dead();`) keeps its exact span: there
+/// is no line to remove.
+fn whole_line_span(source: &str, span: NodeSpan) -> NodeSpan {
+    let bytes = source.as_bytes();
+    let mut start = span.start_byte;
+    while start > 0 && matches!(bytes[start - 1], b' ' | b'\t') {
+        start -= 1;
+    }
+    // Backing off to the start of the line only means "alone" when the line begins there;
+    // anything else before it on the same line is shared code.
+    if start > 0 && bytes[start - 1] != b'\n' {
+        return span;
+    }
+    let mut end = span.end_byte;
+    while matches!(bytes.get(end), Some(b' ') | Some(b'\t')) {
+        end += 1;
+    }
+    match bytes.get(end) {
+        Some(b'\n') => NodeSpan {
+            start_byte: start,
+            end_byte: end + 1,
+        },
+        Some(b'\r') if bytes.get(end + 1) == Some(&b'\n') => NodeSpan {
+            start_byte: start,
+            end_byte: end + 2,
+        },
+        // The node ends the file: there is no newline to take.
+        None => NodeSpan {
+            start_byte: start,
+            end_byte: end,
+        },
+        Some(_) => span,
+    }
+}
+
+/// Replace the unit at `(line, col)` and re-render the file through the AST printer.
+///
+/// This is the primitive the two halves were built for: [`targeted_edit`] splices the
+/// replacement into the smallest unit, and [`crate::build::ast_printer::pretty_print`]
+/// lays the result out again. The re-render canonicalizes the replacement — a model may
+/// hand back a badly indented statement — while everything outside the unit stays
+/// byte-for-byte the original, because the printer is byte-stable on what it did not
+/// touch (the corpus survey measured 106 of 109 parseable files re-printing identically).
+/// The diff of a call to this function is therefore exactly the node, not a file.
+///
+/// `None` when there is nothing to target (no unit contains the position, or the file
+/// does not parse at all), or when the replacement does not parse — the printer refuses
+/// to re-print an error tree, so a syntactically broken edit is rejected rather than
+/// written. A caller that still wants the edit falls back to a whole-file rewrite.
+pub fn edit_and_render(source: &str, line: usize, col: usize, replacement: &str) -> Option<String> {
+    let span = locate_node(source, line, col)?;
+    // A blank replacement is a deletion, not a replacement with nothing in it: take the line
+    // with it when the node had one to itself, so the fixed file has no blank line where the
+    // code used to be.
+    let span = if replacement.trim().is_empty() {
+        whole_line_span(source, span)
+    } else {
+        span
+    };
+    let spliced = apply_edit(source, span, replacement);
+    crate::build::ast_printer::pretty_print(&spliced)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,5 +268,86 @@ mod tests {
     fn returns_none_when_no_unit_contains_the_point() {
         assert_eq!(locate_node("// just a comment\n", 0, 5), None);
         assert_eq!(locate_node("", 0, 0), None);
+    }
+
+    /// The end-to-end primitive: splice a replacement, re-render, and the only bytes that
+    /// change are the unit's — the prefix and suffix survive exactly, and the replacement
+    /// is laid out canonically rather than as the model typed it.
+    #[test]
+    fn edit_and_render_changes_exactly_the_node() {
+        let source = "void run() {\n    int a = 1;\n    int b = 2;\n}\n";
+        let span = locate_node(source, 2, 8).expect("declaration");
+        // Valid, but badly laid out: the printer has real work to do.
+        let rendered = edit_and_render(source, 2, 8, "if (b) {\nreturn 42;\n}").expect("renders");
+
+        assert_eq!(
+            rendered,
+            "void run() {\n    int a = 1;\n    if (b) {\n        return 42;\n    }\n}\n"
+        );
+        assert!(
+            rendered.starts_with(&source[..span.start_byte]),
+            "bytes before the node changed"
+        );
+        assert!(
+            rendered.ends_with(&source[span.end_byte..]),
+            "bytes after the node changed"
+        );
+    }
+
+    /// A change that needs a whole function targets the function, and the diff is that one
+    /// function — the sibling before it is untouched.
+    #[test]
+    fn edit_and_render_targets_the_innermost_function() {
+        let source = "int one() { return 1; }\nint two() { return 2; }\n";
+        let span = locate_node(source, 1, 6).expect("second function");
+        let rendered =
+            edit_and_render(source, 1, 6, "int two() {\n    return 22;\n}").expect("renders");
+        assert_eq!(
+            rendered,
+            "int one() { return 1; }\nint two() {\n    return 22;\n}\n"
+        );
+        assert!(rendered.starts_with(&source[..span.start_byte]));
+        assert!(rendered.ends_with(&source[span.end_byte..]));
+    }
+
+    /// A replacement that does not parse is refused, not written: the printer will not
+    /// re-print an error tree, so the caller's fallback (whole-file rewrite) takes over
+    /// rather than a broken splice being committed.
+    #[test]
+    fn edit_and_render_refuses_a_replacement_that_does_not_parse() {
+        let source = "void run() {\n    int a = 1;\n}\n";
+        assert_eq!(edit_and_render(source, 1, 8, "int a = "), None);
+    }
+
+    /// Nothing to target comes back `None`, same as the locating step alone.
+    #[test]
+    fn edit_and_render_returns_none_when_there_is_no_unit() {
+        assert_eq!(edit_and_render("// just a comment\n", 0, 5, "x"), None);
+    }
+
+    /// A blank replacement deletes the node **and its line**, so the file has no blank line
+    /// where the dead code used to be — the shape a hand edit takes, and a `-1` diff.
+    #[test]
+    fn deleting_a_statement_takes_its_line_with_it() {
+        let source = "void run() {\n    int a = 1;\n    int dead = 2;\n    return;\n}\n";
+        // 0-based line 2 is `    int dead = 2;`, column 8 is inside `dead`.
+        assert_eq!(
+            edit_and_render(source, 2, 8, ""),
+            Some("void run() {\n    int a = 1;\n    return;\n}\n".to_string())
+        );
+    }
+
+    /// Deleting a node that shares its line with other code keeps the rest of the line: there
+    /// is no whole line to take, and the statement's neighbours must survive.
+    #[test]
+    fn deleting_a_node_that_shares_its_line_keeps_the_line() {
+        let source = "void run() { int dead = 2; return; }\n";
+        let edited = edit_and_render(source, 0, 15, "").expect("the statement is a unit");
+        assert!(!edited.contains("dead"), "deleted: {edited:?}");
+        assert!(
+            edited.contains("return;"),
+            "the neighbour survives: {edited:?}"
+        );
+        assert_eq!(edited.lines().count(), 1, "no line is added or removed");
     }
 }

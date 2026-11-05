@@ -24,6 +24,10 @@ pub mod generic_helpers;
 
 pub mod cmake;
 pub use cmake::CmakeBuildModule;
+/// The AST printer prototype, the counterpart to `targeted_edit`: a CST rendered back to
+/// source, so "what would normalization change?" is a measured diff instead of a guess.
+/// Proof before plumbing — no edit flow calls it yet.
+pub mod ast_printer;
 pub mod autofix;
 pub mod idf;
 pub mod modify_code;
