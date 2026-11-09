@@ -34,7 +34,8 @@
 //! caught it.) Only `project()` and the log tag carry the project's own name.
 
 use crate::build::application_spec::{
-    ApplicationFramework, ApplicationSpec, ComponentRole, ResourceVia, Unit, UnitKind, UnitSource,
+    ApplicationFramework, ApplicationSpec, ComponentRole, Resource, ResourceVia, Unit, UnitKind,
+    UnitSource,
 };
 use crate::build::generic_helpers::run_cmd;
 use crate::build::{ScaffoldFile, ScaffoldOutput};
@@ -103,6 +104,15 @@ pub const APPLICATION_FILE: &str = "SPIRE.application.json";
 /// [`ApplicationSpec`](crate::build::application_spec::ApplicationSpec), so there is one composition
 /// in two forms — the one a person edits, and the one the fill writes.
 pub const COMPOSITION_FILE: &str = "composition.spire";
+
+/// The application's **board facts** — the address each declared device answers at — as a generated
+/// C++ header the fill includes rather than reproduces.
+///
+/// `main/board.hpp` rather than a corner of `main/main.cpp` because it is the scaffold's, and
+/// **structural**: the model that writes the composition may read `board::kSps30Address` but may not
+/// rewrite it, exactly as it may not rewrite `composition.spire`. See [`board_facts_file`].
+pub const BOARD_FACTS_FILE: &str = "main/board.hpp";
+
 
 /// What a library publishes about itself: its root `SPIRE.md`, verbatim.
 ///
@@ -508,22 +518,44 @@ pub fn application_scaffold(
         ),
     ];
 
+    // The chip the board is built for, so a bare `idf.py build` configures for it rather than for
+    // whatever `IDF_TARGET` a caller happened to export. It is seeded into `sdkconfig.defaults` — the
+    // file `idf.py` reads before its first configure — which is exactly the line [`declared_idf_target`]
+    // reads back. `None` for a scaffold with no design (the blank-application case), which then falls to
+    // the caller's own target.
+    let idf_target = application
+        .map(|spec| spec.board.chip.trim())
+        .filter(|chip| !chip.is_empty());
+
     let mut files: Vec<ScaffoldFile> = templates
         .into_iter()
-        .map(|(template, path)| ScaffoldFile {
-            path: path.to_string(),
-            content: rename(template),
-            // **`main/main.cpp` is the product, not the scaffold.** The composition — the units, the
-            // wiring and the board facts the composition states — is written there, so it is the one
-            // file here that the fill phase must be able to write. Everything else in this list is the
-            // build's (`CMakeLists.txt`, `sdkconfig.defaults`, `main/CMakeLists.txt`) or the record's
-            // (`README.md`, `SPIRE.application.json`), and stays locked.
-            //
-            // The first live run of the loop is why this is not a matter of taste: with the product
-            // file locked, the model's plan was executed and every write was refused with "a locked
-            // structural file", leaving a scaffold that could never become an application.
-            structural: path != "main/main.cpp",
-            ..Default::default()
+        .map(|(template, path)| {
+            // `sdkconfig.defaults` states the target the board implies; every other file is the
+            // template as written.
+            let mut content = rename(template);
+            if path == CONFIG_FILE {
+                if let Some(chip) = idf_target {
+                    if !content.ends_with('\n') {
+                        content.push('\n');
+                    }
+                    content.push_str(&format!("CONFIG_IDF_TARGET=\"{chip}\"\n"));
+                }
+            }
+            ScaffoldFile {
+                path: path.to_string(),
+                content,
+                // **`main/main.cpp` is the product, not the scaffold.** The composition — the units, the
+                // wiring and the board facts the composition states — is written there, so it is the one
+                // file here that the fill phase must be able to write. Everything else in this list is the
+                // build's (`CMakeLists.txt`, `sdkconfig.defaults`, `main/CMakeLists.txt`) or the record's
+                // (`README.md`, `SPIRE.application.json`), and stays locked.
+                //
+                // The first live run of the loop is why this is not a matter of taste: with the product
+                // file locked, the model's plan was executed and every write was refused with "a locked
+                // structural file", leaving a scaffold that could never become an application.
+                structural: path != "main/main.cpp",
+                ..Default::default()
+            }
         })
         .collect();
     files.push(ScaffoldFile {
@@ -574,6 +606,12 @@ pub fn application_scaffold(
     // them are the fill phase's. See [`unit_component_files`].
     files.extend(unit_component_files(application, library));
 
+    // The **board facts** as a structural header: the addresses the reviewed design states, so the
+    // fill is handed them rather than asked to reproduce them. See [`board_facts_file`].
+    if let Some(board) = board_facts_file(application) {
+        files.push(board);
+    }
+
     // The **managed dependencies**: the board's BSP, and any component the design marked `published`.
     // Written into `main/` rather than the project root deliberately — a component's own manifest is
     // what the ESP-IDF component manager *injects* into that component's `REQUIRES`, so `main.cpp` can
@@ -610,6 +648,80 @@ pub fn application_scaffold(
         dependency_sections: Vec::new(),
         structure: ProjectStructure::IdfApplication,
         embedded: true,
+    })
+}
+
+/// The **board facts**, as a header: the address each device this application declares answers at.
+///
+/// Written by the scaffold from the reviewed spec rather than left to the fill — for the reason the
+/// spec states the address in the first place: a driver component is handed an **open bus handle** and
+/// knows no address, so the address is the *application's*, and it belongs in exactly one place.
+///
+/// A live run of the loop is why this exists. Asked to write "each device's bus and address into
+/// `main/`", a 27B model did so in about half its runs; the runs that did not passed `sps30` a
+/// zero-initialised handle and let the design's `0x69` reach no line at all — the composition lost the
+/// one fact the whole component library rests on. The address is not a value a stub withholds (it is
+/// known now, from the spec), so the scaffold writes it, deterministically, and the fill is handed
+/// `board::kSps30Address` instead of being asked to remember `0x69`.
+///
+/// `None` when the design states no address — a scaffold with no design, or one whose parts are all on
+/// the board — because a header of nothing but a `#pragma once` is a file that says nothing.
+fn board_facts_file(application: Option<&ApplicationSpec>) -> Option<ScaffoldFile> {
+    let application = application?;
+    let addressed: Vec<&Resource> = application
+        .resources
+        .iter()
+        .filter(|resource| !resource.address.trim().is_empty())
+        .collect();
+    if addressed.is_empty() {
+        return None;
+    }
+
+    let mut content = String::from(
+        "// SPDX-License-Identifier: GPL-3.0-or-later\n\
+         // Copyright (c) 2026 NatureSense\n\
+         //\n\
+         // **The board facts** — where each device this application declares sits, and the address it\n\
+         // answers at. Written by the scaffold from the reviewed `composition.spire`, so there is one\n\
+         // place a device's address is stated and `main/main.cpp` reads it from here rather than\n\
+         // inventing a second one.\n\
+         //\n\
+         // A device's address is the application's, not a driver's: a driver component is handed an\n\
+         // **open bus handle** and knows no address, so the bus is opened and each device added at the\n\
+         // address below.\n\
+         \n\
+         #pragma once\n\
+         \n\
+         #include <cstdint>\n\
+         \n\
+         namespace board {\n",
+    );
+    for resource in &addressed {
+        let on = match resource.bus.trim() {
+            "" => String::new(),
+            bus => format!(", on `{bus}`"),
+        };
+        content.push_str(&format!(
+            "\n// `{}` — {}{on}.\nconstexpr std::uint8_t k{}Address = {};\n",
+            resource.name,
+            resource.roles.join(", "),
+            type_name(&ident_of(&resource.name)),
+            resource.address.trim(),
+        ));
+    }
+    content.push_str(
+        "\n// TODO: open each bus above and add every device at its address — the handle that comes\n\
+         // back is what `main/main.cpp` gives the driver. Until a bus is opened, a zero-initialised\n\
+         // handle stands in for it.\n\
+         \n\
+         }  // namespace board\n",
+    );
+
+    Some(ScaffoldFile {
+        path: BOARD_FACTS_FILE.to_string(),
+        content,
+        structural: true,
+        ..Default::default()
     })
 }
 
@@ -754,18 +866,43 @@ fn design_target(text: &str) -> Option<String> {
 /// a composition a person hands in is held to **exactly** what one read back off a tree is: the same
 /// parser ([`parse_composition`](crate::build::application_spec::parse_composition)) and this same
 /// check, not a second reading that could drift.
+/// A design read out of a project file, held to the rules — or refused by the file, with **every**
+/// broken rule at once.
+///
+/// [`validate`](crate::build::application_spec::validate) answers with all of a spec's problems rather
+/// than the first, and the refusal keeps them all for the reason `validate` does: a person repairing a
+/// file fixes them in one pass, and one told a rule at a time spends six rounds finding out where it
+/// went wrong. The file is named rather than the rule, too — it is the thing to open.
+///
+/// **And then the board.** `validate` is a pure function of the spec, so it cannot say whether the
+/// hardware a design declares is hardware its board has; [`board_compat::check_spec`] can, and its
+/// problems join the same list rather than arriving as a second refusal — `the bus this part is on
+/// does not exist` and `the wiring names a unit that does not` are both things to fix, in one edit.
+/// Its `wiring` is **not** a problem and is not returned here: a design that holds together answers
+/// `Ok`, and the proposed assignment is read by the caller that wants to show it
+/// (`createProject/ParseComposition`) rather than smuggled through a `Result`.
+///
+/// Shared with `createProject/ParseComposition` — the wizard's "open a `composition.spire`" door — so
+/// a composition a person hands in is held to **exactly** what one read back off a tree is: the same
+/// parser ([`parse_composition`](crate::build::application_spec::parse_composition)) and this same
+/// check, not a second reading that could drift.
 pub(crate) fn design_that_holds_together(
     file: &str,
     spec: ApplicationSpec,
 ) -> Result<ApplicationSpec, String> {
-    match crate::build::application_spec::validate(&spec) {
-        Ok(()) => Ok(spec),
-        Err(problems) => Err(format!(
-            "{file} states a design that does not hold together, so it is not one this project can be \
-             built from:\n  - {}",
-            problems.join("\n  - ")
-        )),
+    let mut problems = match crate::build::application_spec::validate(&spec) {
+        Ok(()) => Vec::new(),
+        Err(problems) => problems,
+    };
+    problems.extend(crate::build::board_compat::check_spec(&spec).problems);
+    if problems.is_empty() {
+        return Ok(spec);
     }
+    Err(format!(
+        "{file} states a design that does not hold together, so it is not one this project can be \
+         built from:\n  - {}",
+        problems.join("\n  - ")
+    ))
 }
 
 /// [`read_application`], and the record brought back into agreement with the composition it renders.
@@ -1005,6 +1142,244 @@ fn requires_block(application: Option<&ApplicationSpec>) -> String {
 /// component the build cannot find.
 fn component_ident(id: &str) -> String {
     id.replace('-', "_")
+}
+
+/// A unit id as a **C++ namespace** — which is the id, unless the id is a name the C library already
+/// declares at global scope.
+///
+/// A C++ namespace shares the global scope with every C function and macro a translation unit pulls in,
+/// so a unit whose id is `clock` becomes `namespace clock` — and the compiler refuses it the moment
+/// `<time.h>` (reached through `actor.hpp` → FreeRTOS) declares `::clock`: *"'namespace clock { }'
+/// redeclared as different kind of entity"*. That is a defect of the id, not of a fill: no `on_message`
+/// a model writes can undo it, and a fill that kept `namespace clock` (as the SEN66 reader's first live
+/// rebuild did) cannot compile. So the **namespace alone** gains a `_unit` suffix and stays one name in
+/// the header, the source, the host test and `main/`. The **directory**, the **header file** and the
+/// **component name** keep the id — only the C++ namespace cannot share it.
+fn unit_namespace(ident: &str) -> String {
+    if C_LIBRARY_NAMES.contains(&ident) {
+        format!("{ident}_unit")
+    } else {
+        ident.to_string()
+    }
+}
+
+/// The C standard library's global names a unit id must not turn into a `namespace`.
+///
+/// Not the whole of `<stdlib.h>` and friends — only the names a design would plausibly give an actor or
+/// a stage, and that `actor.hpp` (through FreeRTOS and the C headers it reaches) puts into the global
+/// scope. A name listed here that no design uses costs nothing; a name missing from it is a project that
+/// does not compile, which is how `clock` was found. Sorted by the header the name comes from.
+const C_LIBRARY_NAMES: &[&str] = &[
+    // <time.h>
+    "clock", "time", "difftime", "mktime", "localtime", "gmtime", "strftime", "asctime", "ctime",
+    "clock_gettime", "nanosleep", "sleep",
+    // <stdlib.h>
+    "exit", "abort", "atexit", "rand", "srand", "random", "getenv", "system", "malloc", "calloc",
+    "realloc", "free", "abs", "labs", "div", "qsort", "bsearch", "atof", "atoi", "atol", "strtol",
+    // <stdio.h>
+    "printf", "fprintf", "sprintf", "snprintf", "scanf", "puts", "putchar", "getchar", "fopen",
+    "fclose", "fread", "fwrite", "perror", "remove", "rename", "fflush",
+    // <string.h>
+    "strlen", "strcmp", "strncmp", "strcpy", "strncpy", "strcat", "memcpy", "memmove", "memset",
+    "memcmp", "strstr", "index", "rindex",
+    // <ctype.h>
+    "isdigit", "isalpha", "isalnum", "isspace", "islower", "isupper", "tolower", "toupper",
+    // <signal.h>
+    "signal", "raise",
+    // <math.h>
+    "pow", "exp", "log", "log10", "sqrt", "sin", "cos", "tan", "floor", "ceil", "round", "fabs",
+    "fmod",
+    // <errno.h> and the standard streams
+    "errno", "stderr", "stdout", "stdin",
+    // the entry point itself
+    "main",
+];
+
+/// The unit id a `components/<id>/…` path belongs to, or `None` for any path that is not inside a
+/// component of that tree.
+///
+/// The path the fill writes is the design's own — `components/clock/include/clock.hpp` — so the id is
+/// read back out of it rather than guessed: the segment just past `components/`. Absolute paths and a
+/// leading `./` are tolerated, because the model emits both.
+fn unit_id_of_component_path(path: &str) -> Option<String> {
+    let normalized = path.replace('\\', "/");
+    let mut segments = normalized
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".");
+    let mut past_components = false;
+    for segment in segments.by_ref() {
+        if past_components {
+            return Some(segment.to_string());
+        }
+        if segment == COMPONENTS_DIR {
+            past_components = true;
+        }
+    }
+    None
+}
+
+/// Is `path` one of the application's `main/` files — the wiring, which names its units by their
+/// namespace (`scheduler.spawn<…, clock_unit::Clock>`)?
+fn path_is_in_main(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    normalized == "main" || normalized.starts_with("main/") || normalized.contains("/main/")
+}
+
+/// Replace `qualified::` with `renamed::`, but only where `qualified` is a **whole identifier** — so
+/// `time::` is rewritten while `timestamp::` and `lifetime::` are not.
+fn replace_qualified(text: &str, qualified: &str, renamed: &str) -> String {
+    let needle = format!("{qualified}::");
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        if text[i..].starts_with(&needle) {
+            let boundary_before = i == 0 || {
+                let previous = bytes[i - 1];
+                !(previous.is_ascii_alphanumeric() || previous == b'_')
+            };
+            if boundary_before {
+                out.push_str(renamed);
+                out.push_str("::");
+                i += needle.len();
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Close `namespace {namespace} {` when a fill opened it and dropped the closing brace.
+///
+/// The scaffold's own convention closes a namespace as `}  // namespace {namespace}`, so its *absence*,
+/// taken together with a single unclosed brace, is the fill's very reproducible bug: every one of the
+/// SEN66 reader's four actor headers opened its namespace and never closed it, and each made every
+/// source that included it fail with *"expected '}' at end of input"*. Checking the closing comment
+/// first keeps a well-formed unit — one that already ends `}  // namespace {namespace}` — untouched.
+fn close_namespace_if_open(text: String, namespace: &str) -> String {
+    let opens = text.contains(&format!("namespace {namespace} {{"))
+        || text.contains(&format!("namespace {namespace}\n{{"));
+    if !opens {
+        return text;
+    }
+    let closes = text.contains(&format!("}}  // namespace {namespace}"))
+        || text.contains(&format!("}} // namespace {namespace}"));
+    if closes {
+        return text;
+    }
+    if text.matches('{').count() != text.matches('}').count() + 1 {
+        return text;
+    }
+    let mut text = text;
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&format!("}}  // namespace {namespace}\n"));
+    text
+}
+
+/// Rename the closing `}  // namespace <id>` comment when a colliding id's namespace has moved
+/// (`clock` → `clock_unit`).
+///
+/// A fill that wrote the namespace correctly ends `}  // namespace clock_unit`, and that must be left
+/// alone — `namespace clock` is a *prefix* of it, not the name — so only a whole-identifier match is
+/// rewritten. The two spellings seen in fills (`}  // namespace id` with a double space, and `} //
+/// namespace id` with a single) are both handled.
+fn rename_closing_namespace_comment(text: &str, id: &str, namespace: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        // The prefix actually matched, kept so the comment's own spacing survives.
+        let matched_prefix = if text[i..].starts_with("}  // namespace ") {
+            Some("}  // namespace ")
+        } else if text[i..].starts_with("} // namespace ") {
+            Some("} // namespace ")
+        } else {
+            None
+        };
+        if let Some(prefix) = matched_prefix {
+            let rest = &text[i + prefix.len()..];
+            if let Some(after) = rest.strip_prefix(id) {
+                // A whole-identifier match only: `clock_unit` must not read as `clock` + `_unit`.
+                let boundary = after
+                    .chars()
+                    .next()
+                    .map(|c| !(c.is_alphanumeric() || c == '_'))
+                    .unwrap_or(true);
+                if boundary {
+                    out.push_str(prefix);
+                    out.push_str(namespace);
+                    i += prefix.len() + id.len();
+                    continue;
+                }
+            }
+        }
+        // No match here: copy one character and keep scanning.
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Repair the **mechanical** defects a fill reliably makes in a component's C++ — the ones the
+/// scaffold already got right when it wrote the stub, and that a model reverts because the id is the
+/// directory it edits and the class it names. Not a formatter and not a compiler: it corrects only
+/// what has one unambiguous answer, all three of them things the model got wrong in the live SEN66
+/// (re)build:
+///
+///  * **the framework's include path** — the library's headers are `<actor.hpp>`, `<messages.hpp>`,
+///    never `<spire/actor.hpp>`: `spire` is a namespace, and a namespace is not a directory, so the
+///    `<spire/…>` form names a file that does not exist;
+///  * **the `_unit` namespace a colliding id needs** — a file under `components/clock/` opens
+///    `namespace clock_unit` and never `namespace clock` (see [`unit_namespace`]), and `main/`'s
+///    `clock::Clock` is `clock_unit::Clock`, so the collision with `::clock` cannot come back through
+///    a fill that wrote the shorter name;
+///  * **the closing brace of that namespace** — a fill that opens it and forgets the `}`.
+///
+/// It changes nothing for an ordinary unit (`sensor` stays `sensor`) and nothing for a file that is
+/// already correct, which is what lets it run over every fill without exception.
+pub(crate) fn normalize_filled_cxx(path: &str, content: &str) -> String {
+    // `spire` is a namespace, not a directory: the framework is included by its own header name,
+    // exactly as the library includes it (`actor.hpp` includes `<actor_ref.hpp>`).
+    let mut text = content
+        .to_string()
+        .replace("#include <spire/", "#include <")
+        .replace("#include \"spire/", "#include \"");
+
+    if let Some(id) = unit_id_of_component_path(path) {
+        // The file's own unit: its namespace is [`unit_namespace`] of the id, read straight from the
+        // id, so a colliding id is set apart here whatever the fill wrote.
+        let namespace = unit_namespace(&id);
+        if namespace != id {
+            text = text
+                .replace(&format!("namespace {id} {{"), &format!("namespace {namespace} {{"))
+                .replace(
+                    &format!("namespace {id}\n{{"),
+                    &format!("namespace {namespace}\n{{"),
+                );
+            text = replace_qualified(&text, &id, &namespace);
+            // The closing comment a fill writes (`}  // namespace clock`) moves with the namespace,
+            // rather than leaving a comment that names the id the open no longer uses.
+            text = rename_closing_namespace_comment(&text, &id, &namespace);
+        }
+        text = close_namespace_if_open(text, &namespace);
+    } else if path_is_in_main(path) {
+        // `main/` names each unit by its namespace. Only a colliding id differs from itself, so only
+        // those are rewritten — `clock::Clock` → `clock_unit::Clock` — and `sensor::Sensor` is left
+        // exactly as written.
+        for name in C_LIBRARY_NAMES {
+            let namespace = unit_namespace(name);
+            if namespace != *name && text.contains(&format!("{name}::")) {
+                text = replace_qualified(&text, name, &namespace);
+            }
+        }
+    }
+
+    text
 }
 
 /// A template's `__TOKEN__`s filled in — the convention `templates/esp-idf/component/` already uses.
@@ -1716,14 +2091,27 @@ fn used_components<'a>(application: &'a ApplicationSpec, unit: &'a Unit) -> Vec<
         .collect()
 }
 
-/// The lines a unit's manifest carries when a `uses` of it names **no component** — the board part that
-/// is deliberately absent from `REQUIRES`.
+/// The lines a unit's manifest carries for the `uses` it deliberately does **not** name in
+/// `REQUIRES` — a bare board part, and a `published` component.
 ///
-/// Stated rather than left to be discovered, because the omission has an obvious-looking repair: a unit
-/// whose code reaches the display calls the board support's API, and a `REQUIRES display` added back to
-/// satisfy a linker names a component that does not exist. The part is reached through the BSP, which is
-/// a managed dependency of the **application** (`main/idf_component.yml`), not of this component.
+/// Stated rather than left to be discovered, because each omission has an obvious-looking repair and
+/// both are wrong:
+///
+/// * a **part of the board** (`display`, `touch_panel`) has **no component of this project** — the
+///   board's own support package drives it, and that is `main/`'s dependency rather than this
+///   component's, so a `REQUIRES display` added back to satisfy a linker names a component that does
+///   not exist;
+/// * a **`published`** component (`radio` → `espressif/esp_hosted`) is a managed dependency the
+///   component manager resolves and is written in **C**, so there is no `<radio.hpp>` and no `radio::`
+///   type to `#include` or wrap. It is reached through the component that owns the seam (a library
+///   component, e.g. `ble`) or its C API — never a header named for the registry package.
+///
+/// A `uses` that names an ordinary unit of this project *is* in `REQUIRES` ([`used_components`]) and
+/// gets no note here, which is the common case and leaves the token empty.
 fn board_part_note(application: &ApplicationSpec, unit: &Unit) -> String {
+    let mut note = String::new();
+
+    // A part of the board: a `uses` that names no unit of the design at all.
     let parts: Vec<&str> = unit
         .uses
         .iter()
@@ -1735,15 +2123,45 @@ fn board_part_note(application: &ApplicationSpec, unit: &Unit) -> String {
         })
         .map(String::as_str)
         .collect();
-    if parts.is_empty() {
-        return String::new();
+    if !parts.is_empty() {
+        note.push_str(&format!(
+            "#\n# `{}` is not named here on purpose: a part of the board has **no component of this project** —\n\
+             # the board's own support package drives it, and that is `main/`'s dependency rather than this\n\
+             # component's. A `REQUIRES` for the device's own name would be a component that does not exist.\n",
+            parts.join("`, `")
+        ));
     }
-    format!(
-        "#\n# `{}` is not named here on purpose: a part of the board has **no component of this project** —\n\
-         # the board's own support package drives it, and that is `main/`'s dependency rather than this\n\
-         # component's. A `REQUIRES` for the device's own name would be a component that does not exist.\n",
-        parts.join("`, `")
-    )
+
+    // A `published` component: a `uses` that names a unit the design marks `published`. It *is* a
+    // managed dependency, but of the application (`main/idf_component.yml`), injected under a namespaced
+    // build name this file does not guess — and it is C, so there is no unit header for it to reach.
+    let published: Vec<&Unit> = unit
+        .uses
+        .iter()
+        .filter_map(|used| application.units.iter().find(|candidate| candidate.id == *used))
+        .filter(|candidate| candidate.source == Some(UnitSource::Published))
+        .collect();
+    if !published.is_empty() {
+        let names = published
+            .iter()
+            .map(|candidate| match candidate.registry.as_deref().map(str::trim) {
+                Some(registry) if !registry.is_empty() => {
+                    format!("`{}` (`{registry}`)", candidate.id)
+                }
+                _ => format!("`{}`", candidate.id),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let example = published[0].id.as_str();
+        note.push_str(&format!(
+            "#\n# {names} is not named here on purpose: it is a **published** component — a managed\n\
+             # dependency the component manager resolves (`main/idf_component.yml`), written in **C**, so\n\
+             # there is no `<{example}.hpp>` and no `{example}::` type to `#include` or wrap. Reach it\n\
+             # through the component that owns the seam (a library component, e.g. `ble`) or its C API.\n"
+        ));
+    }
+
+    note
 }
 
 /// The **component kind** a unit of the composition is: an actor, or a ramen stage.
@@ -1950,6 +2368,7 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
     let ident = component_ident(&unit.id);
     let id = unit.id.as_str();
     let type_name = type_name(&ident);
+    let ns = unit_namespace(&ident);
     let message = message_type_name(unit.message.as_deref().unwrap_or_default());
     let state = unit.state.as_deref().unwrap_or("(the design states none)");
     // A `message` may name a **set** rather than a kind — an actor that receives several kinds of thing.
@@ -1984,7 +2403,20 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
     // The constructor **is** the design's edge list, written where the compiler reads it. `main/` spawns
     // each receiver before its sender and passes the refs in this order — and the host test beside this
     // header spawns the same peers, so neither can drift from the other without a compile error.
-    let ctor = if peer_aware && !peers.is_empty() {
+    let on_a_cycle = !peer_aware;
+    let ctor = if on_a_cycle {
+        // A cycle is the one wiring an actor cannot be handed refs for: two actors that reach each
+        // other cannot each be constructed with the other's ref, and a peer spawned later does not
+        // exist yet to be handed one. So the actor takes the **scheduler's registry** — `main/`
+        // passes `*scheduler.registry()` at `spawn` — and resolves the peers it sends to **by name**
+        // in `init()`, when every spawn has happened and the registry is complete.
+        format!(
+            "    /// Constructed with the scheduler's **registry**: this actor is on a **cycle**, so the\n\
+             \x20   /// peers it sends to are resolved **by name** in `init()` rather than handed over at\n\
+             \x20   /// `spawn` — `main/` passes `*scheduler.registry()`.\n\
+             \x20   explicit {type_name}(const spire::Registry& registry) : registry_(registry) {{}}\n"
+        )
+    } else if !peers.is_empty() {
         let params = peers
             .iter()
             .map(|peer| format!("spire::ActorRef<messages::{}> {}", peer.message, peer.ident))
@@ -2008,7 +2440,47 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
              \x20   {type_name}() = default;\n"
         )
     };
-    let members = if peer_aware && !peers.is_empty() {
+    let members = if on_a_cycle {
+        // A cyclic actor's peer is not a constructor argument: `init()` resolves each peer it sends
+        // to **by name** from the registry, then keeps the registry and the refs it resolved. `init()`
+        // runs after every `spawn`, so the registry already holds them all; returning `false` refuses
+        // to start. This is the skeleton the fill keeps — the shape a cycle makes unavoidable.
+        let mut text = String::from(
+            "\n    /// Resolved **by name** in `init()`: every `spawn` has happened by then, so the registry\n\
+             \x20   /// is complete. Return `false` to refuse to start.\n\
+             \x20   bool init() override {\n",
+        );
+        let mut ok: Vec<String> = Vec::new();
+        for peer in &peers {
+            text.push_str(&format!(
+                "        {ident}_ = registry_.get<messages::{message}>(\"{id}\");\n",
+                ident = peer.ident,
+                message = peer.message,
+                id = peer.id,
+            ));
+            ok.push(format!("{ident}_.valid()", ident = peer.ident));
+        }
+        let check = if ok.is_empty() {
+            "true".to_string()
+        } else {
+            ok.join(" && ")
+        };
+        text.push_str(&format!("        return {check};\n    }}\n\nprivate:\n"));
+        text.push_str(
+            "    /// The scheduler's registry, handed over at `spawn`.\n\
+             \x20   const spire::Registry& registry_;\n",
+        );
+        for peer in &peers {
+            text.push_str(&format!(
+                "    /// The `{id}` peer, resolved by name in `init()`.\n\
+                 \x20   spire::ActorRef<messages::{message}> {ident}_;\n",
+                id = peer.id,
+                message = peer.message,
+                ident = peer.ident,
+            ));
+        }
+        text
+    } else if !peers.is_empty() {
         let mut text = String::from("\nprivate:\n");
         for peer in &peers {
             text.push_str(&format!(
@@ -2023,6 +2495,9 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
     } else {
         String::new()
     };
+    // A cyclic actor's header includes `<registry.hpp>`: the `const spire::Registry&` it is built
+    // with and the `get<>` it resolves through are declared there, not in `<actor.hpp>`.
+    let registry_include = if on_a_cycle { "#include <registry.hpp>" } else { "" };
     let todo = if !peer_aware {
         "/// TODO: the state (as members) and what `on_message` does with a message. This actor is on a\n\
          /// **cycle** the design states, so the peer it cannot be constructed with is resolved by name\n\
@@ -2066,10 +2541,10 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
 #pragma once
 
 #include <actor.hpp>
-
+{registry_include}
 #include <messages.hpp>
 
-namespace {ident} {{
+namespace {ns} {{
 
 {intent}
 ///
@@ -2113,7 +2588,7 @@ protected:
     }}
 {members}}};
 
-}}  // namespace {ident}
+}}  // namespace {ns}
 "#
     )
 }
@@ -2127,6 +2602,7 @@ fn stage_unit_header(unit: &Unit) -> String {
     let ident = component_ident(&unit.id);
     let id = unit.id.as_str();
     let type_name = type_name(&ident);
+    let ns = unit_namespace(&ident);
     let ports = unit_ports(unit);
     let edges = if ports.is_empty() {
         "(the design states no port)".to_string()
@@ -2161,7 +2637,7 @@ fn stage_unit_header(unit: &Unit) -> String {
 
 #include <messages.hpp>
 
-namespace {ident} {{
+namespace {ns} {{
 
 {intent}
 ///
@@ -2219,7 +2695,7 @@ public:
             ));
         }
     }
-    text.push_str(&format!("}};\n\n}}  // namespace {ident}\n"));
+    text.push_str(&format!("}};\n\n}}  // namespace {ns}\n"));
     text
 }
 
@@ -2254,18 +2730,20 @@ fn actor_unit_test(application: &ApplicationSpec, unit: &Unit) -> String {
     let ident = component_ident(&unit.id);
     let id = unit.id.as_str();
     let type_name = type_name(&ident);
+    let ns = unit_namespace(&ident);
     let message = message_type_name(unit.message.as_deref().unwrap_or_default());
     let peers = actor_peers(application, unit);
     let peer_aware = !is_on_a_cycle(application, unit);
 
     // One recording double per peer: an actor on that peer's message that counts what arrives. It is the
     // simplest thing that proves the edge compiles, and it gives the fill's own cases something to assert
-    // against when it starts posting.
+    // against when it starts posting. A **cyclic** actor still needs its peers' doubles: `init()` resolves
+    // each peer from the registry **by name**, so the double has to be *spawned* (and so registered) before
+    // this actor — the ref is never passed, but the name is what `get<>` looks up.
     let mut doubles = String::new();
-    if peer_aware {
-        for peer in &peers {
-            doubles.push_str(&format!(
-                r#"
+    for peer in &peers {
+        doubles.push_str(&format!(
+            r#"
 /// The peer `{peer_id}`, as a **recording double**: the message the design gives that peer, and a count
 /// of what arrives. The real component is elsewhere; nothing about it belongs in this actor's test.
 class Fake{peer_type} final : public spire::Actor<messages::{peer_message}> {{
@@ -2279,19 +2757,20 @@ protected:
     }}
 }};
 "#,
-                peer_id = peer.id,
-                peer_type = peer.type_name,
-                peer_message = peer.message,
-            ));
-        }
+            peer_id = peer.id,
+            peer_type = peer.type_name,
+            peer_message = peer.message,
+        ));
     }
 
     // The peers first, in the order the constructor takes them — `main/` spawns a receiver before its
-    // sender for the same reason.
+    // sender for the same reason. A peer-aware actor is handed each ref (`peer_args`); a **cyclic** actor
+    // is spawned with `*scheduler.registry()` instead, and its `init()` resolves each double by name — so
+    // the doubles are spawned first but their refs are not passed.
     let mut spawn_peers = String::new();
     let mut peer_args = String::new();
-    if peer_aware {
-        for peer in &peers {
+    for peer in &peers {
+        if peer_aware {
             spawn_peers.push_str(&format!(
                 "    auto {ident} = scheduler.spawn<messages::{message}, Fake{peer_type}>(\"{peer_id}\", 4096, 5, tskNO_AFFINITY);\n",
                 ident = peer.ident,
@@ -2300,7 +2779,19 @@ protected:
                 peer_id = peer.id,
             ));
             peer_args.push_str(&format!(", {}", peer.ident));
+        } else {
+            // No `auto` binding: the ref is never passed, only looked up by name at `init()`, and an
+            // unused local would trip `-Wunused-variable` in the build.
+            spawn_peers.push_str(&format!(
+                "    scheduler.spawn<messages::{message}, Fake{peer_type}>(\"{peer_id}\", 4096, 5, tskNO_AFFINITY);\n",
+                message = peer.message,
+                peer_type = peer.type_name,
+                peer_id = peer.id,
+            ));
         }
+    }
+    if !peer_aware {
+        peer_args.push_str(", *scheduler.registry()");
     }
 
     format!(
@@ -2350,11 +2841,11 @@ void expect(bool ok, const char* what) {{
 int main() {{
     // The design's message on the design's actor. Every sender in this application is written against this
     // boundary — `ActorRef<messages::{message}>` — so it is worth a compile-time case of its own.
-    static_assert(std::is_base_of_v<spire::Actor<messages::{message}>, {ident}::{type_name}>,
+    static_assert(std::is_base_of_v<spire::Actor<messages::{message}>, {ns}::{type_name}>,
                   "`{id}` is an actor on `{message}` — the message the reviewed design named");
 
     spire::Scheduler scheduler;
-{spawn_peers}    auto ref = scheduler.spawn<messages::{message}, {ident}::{type_name}>("{id}", 4096, 5, tskNO_AFFINITY{peer_args});
+{spawn_peers}    auto ref = scheduler.spawn<messages::{message}, {ns}::{type_name}>("{id}", 4096, 5, tskNO_AFFINITY{peer_args});
     expect(scheduler.start(), "the actor starts");
     expect(ref.send(messages::{message}{{}}), "and its mailbox takes the message the design named");
     scheduler.stop();
@@ -2379,6 +2870,7 @@ fn stage_unit_test(unit: &Unit) -> String {
     let ident = component_ident(&unit.id);
     let id = unit.id.as_str();
     let type_name = type_name(&ident);
+    let ns = unit_namespace(&ident);
     let ports = unit_ports(unit);
     let mut text = format!(
         r#"// SPDX-License-Identifier: GPL-3.0-or-later
@@ -2416,7 +2908,7 @@ void expect(bool ok, const char* what) {{
 }}  // namespace
 
 int main() {{
-    {ident}::{type_name} stage;
+    {ns}::{type_name} stage;
 
     // The ports, as the types they have to be — the design's word for each edge, and the value on it:
 "#
@@ -3021,7 +3513,8 @@ pub fn framework_prompt_block(framework: Option<ApplicationFramework>) -> String
              produces the real handle is filled in, the driver reaches a null device.\n\
              - Spawn everything and wire it **before** `scheduler.start()` — the peers you were handed \
              by constructor injection, and the peers a constructor cannot reach by name in `init()`.\n\
-             - **Do not write a bare FreeRTOS loop.** No `while (true)` task and no `xTaskCreate` for the composition: the `spire::Scheduler` owns the tasks, and a `main/` that is one polling loop is the reviewed design ignored, not implemented.\n"
+             - **Do not write a bare FreeRTOS loop.** No `while (true)` task and no `xTaskCreate` for the composition: the `spire::Scheduler` owns the tasks, and a `main/` that is one polling loop is the reviewed design ignored, not implemented.\n\
+             - **A timed or sleeping actor is still a reaction, and this framework gives it no timer.** An actor does not own its loop (`spire::Scheduler` does) and `actors` exposes no periodic-wake or delay method, so a unit whose design says it wakes on a `timer` fires when a **message** arrives — the tick is delivered, not polled for. Do **not** include `<FreeRTOS.h>`, call `vTaskDelay`/`xTaskGetTickCount`, or reach for `esp_timer` inside an actor; leave the tick a `TODO` that names what delivers it. (If a wrapped *component* ever truly needs FreeRTOS, the include is `<freertos/FreeRTOS.h>`, never `<FreeRTOS.h>` — the `actors` component already includes it that way, so the path exists; `vTaskGetRunTimeCounter` is off unless the build enables runtime stats.)\n"
             .to_string(),
         Some(ApplicationFramework::Ramen) => "FRAMEWORK: `ramen` — already chosen and reviewed. Do \
              not choose again and do not mix.\n\
@@ -3098,7 +3591,25 @@ fn collect_headers(dir: &Path, prefix: &Path, found: &mut Vec<(String, String)>)
     }
 }
 
-/// The **headers** the composition includes, as prompt text: the framework's components and the ones
+/// A header, cut for a prompt — **char-safe**, and never in the middle of a UTF-8 sequence.
+///
+/// The plain `&header[..n]` this replaces would panic on a header whose doc comment puts an em dash or
+/// any multi-byte character across the cut, and a prompt is not worth a crash. The truncation note
+/// says where the rest is, so a model that needs more reads the file rather than inventing it.
+fn bounded_header(header: &str, per_header: usize) -> String {
+    if header.len() <= per_header {
+        return header.to_string();
+    }
+    let mut cut = per_header;
+    while cut > 0 && !header.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!(
+        "{}\n… (truncated — read the header itself for the rest)\n",
+        &header[..cut]
+    )
+}
+
 /// the design named.
 ///
 /// A live run of the loop is why this exists. It wrote `Sps30(i2c_port, address)` and `init()` against a
@@ -3132,8 +3643,7 @@ pub fn component_apis(root: &Path, application: &ApplicationSpec) -> String {
                 "\n### `{relative}` — include it as `#include <{relative}>`\n\n"
             ));
             if header.len() > PER_HEADER {
-                sections.push_str(&header[..PER_HEADER]);
-                sections.push_str("\n… (truncated — read the header itself for the rest)\n");
+                sections.push_str(&bounded_header(&header, PER_HEADER));
             } else {
                 sections.push_str(&header);
             }
@@ -3147,6 +3657,52 @@ pub fn component_apis(root: &Path, application: &ApplicationSpec) -> String {
         "THE HEADERS THIS COMPOSITION INCLUDES — the library's, exactly as they are: the framework's \
          own components first, then the components the design names. Do not invent an include path, a \
          constructor, a method or a namespace: write these.\n{sections}"
+    )
+}
+
+/// The **headers of the library components this unit wraps**, exactly as they are — the API a wrapping
+/// actor or stage calls, and the type names it must not invent.
+///
+/// The fill already sees these (`component_apis`), but the **repair** prompt did not: a wrong type name
+/// a fill introduces — `ble::Ble`, where the header declares `ble::Peripheral` — reached the compiler as
+/// an error the repair could not undo, because it was never shown the header that says otherwise. This
+/// is the same "give the edit the real contract" fix the cycle made for the registry: only the components
+/// `unit.uses` names *and* the library actually carries are included, so a name the design states but the
+/// library does not is left to the scaffold's own refusal rather than fabricated.
+fn unit_uses_apis(root: &Path, unit: &Unit) -> String {
+    // Generous on purpose: this is one unit's own components, not the whole library, and a header cut
+    // before its class declaration is exactly the failure this section exists to prevent — `ble.hpp`
+    // puts `class Peripheral` past the first 2 KB of doc comment. The repair is given the API whole.
+    const PER_HEADER: usize = 8000;
+    let library = component_names(root);
+    let mut sections = String::new();
+    for used in &unit.uses {
+        let ident = used.replace('-', "_");
+        if !library.contains(&ident) {
+            continue;
+        }
+        for (relative, header) in headers_of(root, &ident) {
+            sections.push_str(&format!(
+                "\n### `{relative}` — include it as `#include <{relative}>`\n\n"
+            ));
+            sections.push_str(&bounded_header(&header, PER_HEADER));
+            sections.push('\n');
+        }
+    }
+    sections
+}
+
+/// The rendered section that hands a unit's edit prompt the wrapped components' headers — empty when the
+/// unit wraps nothing, so an actor with no `uses` (a clock that keeps its own time) gains no noise.
+fn wrapped_components_section(ident: &str, uses_apis: &str) -> String {
+    if uses_apis.trim().is_empty() {
+        return String::new();
+    }
+    format!(
+        "## The components this unit wraps — their real headers\n\n\
+         The design says `{ident}` uses these library components. A call on one is the header's to \
+         declare — a type like `ble::Peripheral`, never a name you invent — so use exactly these:\n\n\
+         {uses_apis}\n"
     )
 }
 
@@ -3247,10 +3803,12 @@ pub fn composition_block(application: &ApplicationSpec) -> String {
                  where the call belongs, and let everything else in that unit be real code. A `TODO` may \
                  never stand where a **value** was needed: where a constructor wants an argument nothing \
                  can produce yet, declare a zero-initialised value of the type it takes \
-                 (`sps30::BusHandle sps30_handle{{}};`) and pass that, with the `TODO` on the line that \
-                 will fill it in — an empty brace list where an argument belongs does not compile either. \
-                 A component that is already in the library is the opposite: its header is the contract, \
-                 and it is called exactly as it is.\n",
+                 (`sps30::BusHandle sps30_handle{{}};`) and pass that — an empty brace list where an \
+                 argument belongs does not compile either. The `// TODO: <what fills it>` then goes on \
+                 the line that will fill it in, and that line is not optional: a value that is passed \
+                 and never filled is the one hole this file has, and a `main/` carrying no `TODO` at all \
+                 says the library is finished. A component that is already in the library is the \
+                 opposite: its header is the contract, and it is called exactly as it is.\n",
                 stubs.join(", ")
             ));
         }
@@ -3303,15 +3861,28 @@ pub fn composition_block(application: &ApplicationSpec) -> String {
             resource.roles.join(", ")
         ));
     }
-    // The **board facts** — a device's bus and address — are here now, on the devices, rather than in a
-    // block of their own: one device, one address, written once. What the old block *said* still has to
-    // be said: the literals are written into `main/`, and used from there.
-    if !application.resources.is_empty() {
-        text.push_str(
-            "\nWrite each device's bus and address into `main/` (a `board.hpp` is the usual place) \
-             and use it from there: a device that reaches no line in `main/` is a device this \
-             application does not have — one device, one address, written once.\n",
-        );
+    // The **board facts** — a device's address — are written by the scaffold into `main/board.hpp`, a
+    // structural header the fill includes rather than reproduces. A live run of the loop is why: asked
+    // to write "each device's bus and address into `main/`", a 27B model did so in about half its runs,
+    // and the runs that did not passed `sps30` a zero-initialised handle and let the design's `0x69`
+    // reach no line at all. The address is not a value a stub withholds — it is known now, from the
+    // spec — so the scaffold writes it once, in one place, and `main/main.cpp` reads it from there.
+    let addresses: Vec<String> = application
+        .resources
+        .iter()
+        .filter(|resource| !resource.address.trim().is_empty())
+        .map(|resource| format!("`board::k{}Address`", type_name(&ident_of(&resource.name))))
+        .collect();
+    if !addresses.is_empty() {
+        text.push_str(&format!(
+            "\n**The board facts are already written**: `main/board.hpp` holds each device's address — \
+             {} — with the bus it sits on. That header is the scaffold's: structural, so do not edit it, \
+             and `main/main.cpp` includes it and passes the constants on. An address declared a second \
+             time in `main.cpp` is a second place it can be wrong: one device, one address, written \
+             once. And a device that reaches no line in `main/` is a device this application does not \
+             have.\n",
+            addresses.join(", ")
+        ));
     }
 
     text.push_str(
@@ -3434,7 +4005,9 @@ pub fn composition_block(application: &ApplicationSpec) -> String {
              — the names are declared for you there, and the fields are yours to fill in wherever the \
              design did not state them. Where it declared a type's fields, they are already its members: \
              keep them as the design wrote them. `main/main.cpp` **{wiring}** only: \
-             it declares no {unit_word} class and no shared type of its own.\n"
+             it declares no {unit_word} class and no shared type of its own, and every class it names is \
+             the one in that header's namespace — `view::View`, `air_quality::AirQuality`, \
+             `messages::Report` — because a bare `View` resolves to nothing.\n"
         ));
     }
 
@@ -3455,7 +4028,11 @@ pub fn composition_block(application: &ApplicationSpec) -> String {
                  holds one to it, and a peer spawned later cannot be handed a ref at `spawn`. Do not \
                  construct those two with each other's ref: give each a `const spire::Registry&` \
                  **constructor parameter**, and have `main` pass `*scheduler.registry()` at `spawn` (the \
-                 scheduler returns a `std::shared_ptr<Registry>`, so dereference it). Resolve the peer \
+                 scheduler returns a `std::shared_ptr<Registry>`, so dereference it) — e.g. \
+                 `scheduler.spawn<messages::ReceiverInbox, receiver::Receiver>(\"receiver\", 4096, 5, \
+                 tskNO_AFFINITY, *scheduler.registry())`. Spawn **every** actor of the cycle in `main/` \
+                 first (each with `*scheduler.registry()`), then `scheduler.start()` once: that is when \
+                 each `init()` runs and the registry is complete. Resolve the peer \
                  **in `init()`**: `peer_ = \
                  registry_.get<PeerMessage>(\"peer-id\"); return peer_.valid();`. `init()` is the \
                  moment every spawn has happened and the registry is complete — and the registry is \
@@ -3481,18 +4058,19 @@ pub fn composition_block(application: &ApplicationSpec) -> String {
 /// here, by name, rather than three files away.
 fn unit_source(unit: &Unit) -> String {
     let ident = component_ident(&unit.id);
+    let ns = unit_namespace(&ident);
     format!(
         r#"// SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 NatureSense
 
 #include <{ident}.hpp>
 
-namespace {ident} {{
+namespace {ns} {{
 
 // TODO: the definitions that are not a template. Until there are any, this file is the header's compile
 // check — the same translation unit a chip build and the host test beside it both compile.
 
-}}  // namespace {ident}
+}}  // namespace {ns}
 "#
     )
 }
@@ -5162,6 +5740,14 @@ fn unit_edit_request(
         instruction.trim().to_string()
     };
     let unit_block = unit_design_block(&design, unit, kind);
+    // The library components this unit wraps, with their real headers — so a repair can correct a
+    // type name the fill invented (`ble::Ble` for `ble::Peripheral`) and write a call the header
+    // declares. Read from the **library** the application points at (`SPIRE_LIBRARY_DIR`), not the
+    // application's own tree: `ble`, `sen66` and `sd_card` are the library's components, and a unit that
+    // `uses` one calls the API in *that* component's `include/`. Empty when the unit wraps nothing or
+    // the library is not reachable from here.
+    let library_root = library_dir_of(root).unwrap_or_else(|| root.to_path_buf());
+    let uses_apis = wrapped_components_section(ident, &unit_uses_apis(&library_root, unit));
 
     Ok(match kind {
         ComponentKind::Actor => actor_unit_edit_request(
@@ -5172,6 +5758,8 @@ fn unit_edit_request(
             &unit_block,
             &framework,
             &what_the_user_says,
+            is_on_a_cycle(&design, unit),
+            &uses_apis,
         ),
         ComponentKind::Stage => stage_unit_edit_request(
             root,
@@ -5181,6 +5769,7 @@ fn unit_edit_request(
             &unit_block,
             &framework,
             &what_the_user_says,
+            &uses_apis,
         ),
         // Only a unit reaches this function: a caller that routed a driver or a library here is a bug in
         // the dispatch above, not a component to write with the wrong invariants.
@@ -5381,8 +5970,59 @@ fn actor_unit_edit_request(
     unit_block: &str,
     framework: &str,
     what_the_user_says: &str,
+    on_a_cycle: bool,
+    uses_apis: &str,
 ) -> String {
     let type_name = type_name(ident);
+    let ns = unit_namespace(ident);
+    // The constructor invariant is **not** the same on a cycle. Off a cycle the constructor is the
+    // edge list and is fixed by `main/` — the edit may move its body, never a parameter, and must not
+    // reach for the registry. On a cycle it is the opposite: the constructor takes the scheduler's
+    // `Registry`, that is what `main/` passes, and the peers are resolved **by name** in `init()`.
+    // Saying the off-cycle rule to a cyclic actor is the contradiction that left the build red.
+    let ctor_invariant = if on_a_cycle {
+        format!(
+            "* **this actor is on a cycle, so its constructor takes the scheduler's `Registry`, not peer \
+             refs** — the header already declares `explicit {type_name}(const spire::Registry& registry)`, \
+             and `main/main.cpp` passes `*scheduler.registry()` at `spawn` (a `std::shared_ptr<Registry>`, \
+             dereferenced). Keep that parameter **exactly**: do **not** add, remove or retype a parameter, \
+             and do **not** add a peer-ref parameter — a cycle cannot be handed refs. The peers it sends to \
+             are resolved **by name** in `init()` with `registry_.get<messages::PeerMessage>(\"peer-id\")`, \
+             and `init()` returns `false` if one is invalid. What may change is only where the constructor \
+             and `init()` *live*: their bodies move to the source, never a signature;"
+        )
+    } else {
+        format!(
+            "* **the constructor's parameters are already fixed by `main/`, which is not this edit's to \
+             move**: `main/main.cpp` already calls `scheduler.spawn<..., {ns}::{type_name}>(..., <the refs \
+             the header below declares>)`, so the declaration you were handed *is* the other half of that \
+             call. Keep its parameter list **exactly** as the header states it — do **not** add, remove, \
+             reorder or retype a parameter, do **not** add a default or a second constructor, and do **not** \
+             swap a peer ref for a registry lookup (this actor is not on a cycle). What may change is only \
+             where the constructor *lives*: its body moves to the source under the rule below, never its \
+             signature. A changed signature does not compile — `main/` is out of scope for this edit and \
+             still calls it the way the header declares;"
+        )
+    };
+    // The host-test shape follows the same split: a peer-aware actor is spawned with its peers' refs,
+    // a cyclic one with `*scheduler.registry()` and its doubles spawned first so `init()` can resolve
+    // them by name.
+    let test_shape = if on_a_cycle {
+        "* the scaffold test **spawns a recording double for every peer the header names**, then spawns \
+         this actor with `*scheduler.registry()` — `init()` resolves each double **by name**, so the \
+         doubles must be spawned first (their refs are never passed). Keep that shape: a peer added to \
+         the header needs its double in the test, spawned before the actor. The library's \
+         `components/actors/test/actors_test.cpp` (`LookingUpSampler`, \
+         `an_actor_resolves_a_peer_by_name`) is the worked example — its `init()` does \
+         `next_ = registry_.get<Alarm>(\"sink\")`;"
+    } else {
+        "* the scaffold test **already spawns a recording double for every peer the header names**, in the \
+         order the constructor takes them, and passes their refs at `spawn` — so its `spawn<...>(...)` call \
+         matches the header's constructor by construction. Keep that shape: a peer added to the header needs \
+         its double in the test, and the refs go in the same order as the parameters. The library's \
+         `components/actors/test/actors_test.cpp` (`an_actor_can_send_to_another`, `sink` before `sampler`) \
+         is the worked example;"
+    };
     format!(
         r#"Write `{ident}`, the **actor** `{type_name}`, one unit of the ESP-IDF application at {root}.
 
@@ -5421,6 +6061,7 @@ This unit, as the design states it:
 {header}
 ```
 
+{uses_apis}
 ## What the user says this actor should do
 
 {what_the_user_says}
@@ -5439,14 +6080,7 @@ This unit, as the design states it:
   *constructed* with the peers it reaches, and `main/` spawns each receiver **before** this actor and
   passes its ref at `spawn`. This class therefore never fetches a peer by name except for the one case the
   framework's rules above spell out: a **cycle**, resolved in `init()` through the scheduler's registry;
-* **the constructor's parameters are already fixed by `main/`, which is not this edit's to move**:
-  `main/main.cpp` already calls `scheduler.spawn<..., {ident}::{type_name}>(..., <the refs the header
-  below declares>)`, so the declaration you were handed *is* the other half of that call. Keep
-  its parameter list **exactly** as the header states it — do **not** add, remove, reorder or retype a
-  parameter, do **not** add a default or a second constructor, and do **not** swap a peer ref for a
-  registry lookup (this actor is not on a cycle). What may change is only where the constructor *lives*:
-  its body moves to the source under the rule below, never its signature. A changed signature does not
-  compile — `main/` is out of scope for this edit and still calls it the way the header declares;
+{ctor_invariant}
 * it reports a refusal by **returning `false`** — from `init()`, or by not posting — rather than by
   logging, and it blocks its own task for nobody;
 * **the header is the contract, the source is the code**: `components/{ident}/include/{ident}.hpp` carries
@@ -5474,12 +6108,7 @@ compiles and that test passes; otherwise every file is restored byte-for-byte.
 So the cases are part of the work, not an extra — and an actor's cases are about **what it does with a
 message** and the state it holds across them:
 
-* the scaffold test **already spawns a recording double for every peer the header names**, in the order
-  the constructor takes them, and passes their refs at `spawn` — so its `spawn<...>(...)` call matches
-  the header's constructor by construction. Keep that shape: a peer added to the header needs its double
-  in the test, and the refs go in the same order as the parameters. The library's
-  `components/actors/test/actors_test.cpp` (`an_actor_can_send_to_another`, `sink` before `sampler`) is
-  the worked example;
+{test_shape}
 * **a case observes, it does not reach in**: `spire::ActorRef<M>` exposes only `valid()`,
   `send(message, wait = 0)` and `waiting()` — there is no accessor into the actor (no `.ptr`, no `get()`,
   no member beyond those), so you see what an actor does only through what it *posts* to a ref you handed
@@ -5503,6 +6132,8 @@ message** and the state it holds across them:
 * an actor that wraps a library component, driven through the fake that component's own test build
   provides."#,
         root = root.display(),
+        ctor_invariant = ctor_invariant,
+        test_shape = test_shape,
     )
 }
 
@@ -5515,6 +6146,7 @@ fn stage_unit_edit_request(
     unit_block: &str,
     framework: &str,
     what_the_user_says: &str,
+    uses_apis: &str,
 ) -> String {
     let type_name = type_name(ident);
     format!(
@@ -5555,6 +6187,7 @@ This unit, as the design states it:
 {header}
 ```
 
+{uses_apis}
 ## What the user says this stage should do
 
 {what_the_user_says}
@@ -6704,6 +7337,19 @@ mod tests {
             ),
             "{messages}"
         );
+
+        // The board facts: the one device with an address is written down once — here — so the fill reads
+        // `board::kSen66Address` rather than re-deriving `0x6B` from the prose. The two devices that name
+        // only a bus get no constant, and the bus itself is a `TODO` the fill completes.
+        let board = file("main/board.hpp");
+        assert!(board.contains("namespace board {"), "{board}");
+        assert!(
+            board.contains("constexpr std::uint8_t kSen66Address = 0x6B;"),
+            "{board}"
+        );
+        assert!(!board.contains("kSdCardAddress"), "{board}");
+        assert!(!board.contains("kRadioAddress"), "{board}");
+        assert!(board.contains("TODO: open each bus"), "{board}");
 
         // A component per actor, named for its unit — including the two whose device ids the library
         // already owns, which is exactly why the actors are `sensor` and `hub`.
@@ -8334,6 +8980,70 @@ gmake[2]: *** [CMakeFiles/sps30_test.dir/all] Error 2
         assert!(!main_cpp.content.contains("// spire:include"));
     }
 
+    /// **The board facts are written from the spec, not remembered by the model.**
+    ///
+    /// A live run of the loop is why this file exists. Asked to write each device's address into
+    /// `main/`, a 27B model did so in about half its runs; the failures passed `sps30` a
+    /// zero-initialised handle and let the design's `0x69` reach no line at all. The address is the
+    /// *application's* — a driver is handed an open handle and knows none — so the scaffold writes it,
+    /// deterministically, into a header the fill includes but cannot rewrite.
+    #[test]
+    fn the_board_facts_are_written_from_the_spec_as_a_structural_header() {
+        use crate::build::application_spec::{examples, parse_spec};
+
+        let spec = parse_spec(examples::PM25_METER).expect("the worked example parses");
+        let out =
+            application_scaffold("pm25-meter", &[], "../sensors", Some(&spec)).expect("scaffolds");
+        let board = out
+            .files
+            .iter()
+            .find(|file| file.path == BOARD_FACTS_FILE)
+            .unwrap_or_else(|| panic!("{} is emitted", BOARD_FACTS_FILE));
+        // The addresses are the design's, verbatim, as `constexpr` values `main.cpp` can pass on.
+        assert!(board.structural, "the fill may not rewrite the board facts");
+        assert!(
+            board.content.contains("constexpr std::uint8_t kSps30Address = 0x69;"),
+            "{}",
+            board.content
+        );
+        assert!(
+            board.content.contains("constexpr std::uint8_t kSht20Address = 0x40;"),
+            "{}",
+            board.content
+        );
+        // The open work is disclosed where the facts are: no driver in a stubbed design opens a bus,
+        // so the header says so rather than reading as finished.
+        assert!(
+            board.content.contains("TODO: open each bus")
+                && board.content.contains("zero-initialised"),
+            "{}",
+            board.content
+        );
+        // Structural means it is not among the files the fill may write — the address is stated once.
+        assert!(
+            out.files
+                .iter()
+                .filter(|file| !file.structural)
+                .all(|file| file.path != BOARD_FACTS_FILE),
+            "the board facts are the scaffold's"
+        );
+
+        // A design whose devices state no address gets no header: a `#pragma once` and nothing else
+        // would be a file that says nothing.
+        let mut bare = parse_spec(examples::PM25_METER).expect("parses");
+        for resource in &mut bare.resources {
+            resource.address.clear();
+        }
+        assert!(
+            board_facts_file(Some(&bare)).is_none(),
+            "a design that states no address gets no board facts"
+        );
+        assert!(
+            board_facts_file(None).is_none(),
+            "and neither does a scaffold with no design"
+        );
+    }
+
     /// **Each actor is a component of its own**, and the message types are a component beside them.
     ///
     /// This is the layout the reviewed design implies: an actor is a message type, the state behind it,
@@ -8592,6 +9302,226 @@ gmake[2]: *** [CMakeFiles/sps30_test.dir/all] Error 2
         let header = file("components/view/include/view.hpp");
         assert!(header.contains("View() = default;"), "{header}");
         assert!(!header.contains("private:"), "{header}");
+    }
+
+    /// A **cyclic** actor — one a constructor cannot be handed its peer's ref for — is scaffolded with
+    /// the skeleton a cycle makes unavoidable: it is constructed with the scheduler's `Registry`, its
+    /// header includes `<registry.hpp>`, and `init()` resolves the peers it sends to **by name**. The host
+    /// test spawns the peers' doubles first (so the registry holds them) and then spawns the actor with
+    /// `*scheduler.registry()`. This is the shape the fill keeps, said in the header rather than left to
+    /// prose — an argument-less stub beside "pass `*scheduler.registry()`" is the contradiction that left
+    /// the recreation build red.
+    #[test]
+    fn a_cyclic_actor_is_scaffolded_with_the_registry_and_resolves_its_peer() {
+        use crate::build::application_spec::{examples, parse_spec};
+
+        // `sampler` and `touch` reach each other: a cycle, legal for actors and impossible to wire by
+        // constructor injection.
+        let cyclic = parse_spec(&examples::PM25_METER.replace(
+            r#""touch -> sampler""#,
+            r#""touch -> sampler", "sampler -> touch""#,
+        ))
+        .expect("the cyclic design parses");
+        let out =
+            application_scaffold("pm25-meter", &[], "../sensors", Some(&cyclic)).expect("scaffolds");
+        let file = |path: &str| -> String {
+            out.files
+                .iter()
+                .find(|file| file.path == path)
+                .unwrap_or_else(|| panic!("{path} is emitted"))
+                .content
+                .clone()
+        };
+
+        // `sampler` is on the cycle: constructed with the registry, its peer resolved by name in `init()`.
+        let header = file("components/sampler/include/sampler.hpp");
+        assert!(header.contains("#include <registry.hpp>"), "{header}");
+        assert!(
+            header.contains(
+                "explicit Sampler(const spire::Registry& registry) : registry_(registry) {}"
+            ),
+            "the constructor takes the registry, not a peer ref:\n{header}"
+        );
+        assert!(
+            header.contains("const spire::Registry& registry_;"),
+            "the registry is kept:\n{header}"
+        );
+        assert!(
+            header.contains("bool init() override"),
+            "and the peer is resolved in `init()`:\n{header}"
+        );
+        assert!(
+            header.contains("air_quality_ = registry_.get<messages::Reading>(\"air_quality\");"),
+            "the peer is looked up by name, in the message type a sender posts:\n{header}"
+        );
+        assert!(
+            header.contains("return air_quality_.valid();"),
+            "and a bad lookup refuses the start:\n{header}"
+        );
+        // No peer-ref constructor beside it: a cycle cannot be handed refs.
+        assert!(
+            !header.contains("spire::ActorRef<messages::Reading> air_quality)"),
+            "there is no peer-ref constructor for a cycle:\n{header}"
+        );
+
+        // `air_quality` is off the cycle: still a peer-ref constructor, and no registry include.
+        let aq = file("components/air_quality/include/air_quality.hpp");
+        assert!(
+            aq.contains("AirQuality(spire::ActorRef<messages::Report> view) : view_(view) {}"),
+            "an actor off the cycle is handed its ref:\n{aq}"
+        );
+        assert!(!aq.contains("#include <registry.hpp>"), "and needs no registry:\n{aq}");
+
+        // The host test spawns the peer's double first, then the actor with the registry.
+        let test = file("components/sampler/test/sampler_test.cpp");
+        assert!(
+            test.contains("class FakeAirQuality final : public spire::Actor<messages::Reading>"),
+            "the peer has a double, so `init()` can resolve it by name:\n{test}"
+        );
+        assert!(
+            test.contains(
+                "scheduler.spawn<messages::Reading, FakeAirQuality>(\"air_quality\", 4096, 5, tskNO_AFFINITY);"
+            ),
+            "the double is spawned (registered) first, with no unused local:\n{test}"
+        );
+        assert!(
+            test.contains(
+                "scheduler.spawn<messages::Tick, sampler::Sampler>(\"sampler\", 4096, 5, tskNO_AFFINITY, *scheduler.registry())"
+            ),
+            "and the actor is spawned with the registry, no peer ref:\n{test}"
+        );
+    }
+
+    /// The **edit** prompt for a cyclic actor says the opposite of the off-cycle rule: keep the
+    /// `Registry` constructor and resolve peers by name in `init()` — never "this actor is not on a
+    /// cycle". An off-cycle actor's prompt still carries the off-cycle rule.
+    #[test]
+    fn a_cyclic_actor_edit_is_told_its_constructor_takes_the_registry() {
+        use crate::build::application_spec::{examples, parse_spec};
+
+        let cyclic = parse_spec(&examples::PM25_METER.replace(
+            r#""touch -> sampler""#,
+            r#""touch -> sampler", "sampler -> touch""#,
+        ))
+        .expect("the cyclic design parses");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_scaffold(
+            root,
+            &application_scaffold("pm25-meter", &[], "../sensors", Some(&cyclic))
+                .expect("the application scaffolds"),
+        );
+
+        let request =
+            component_edit_request(root, "sampler", "count two ticks", "", &[]).expect("built");
+        assert!(
+            request.contains(
+                "this actor is on a cycle, so its constructor takes the scheduler's `Registry`"
+            ),
+            "the cycle rule, not the off-cycle one:\n{request}"
+        );
+        assert!(
+            request.contains("do **not** add a peer-ref parameter"),
+            "and it forbids a peer ref the cycle cannot carry:\n{request}"
+        );
+        assert!(
+            !request.contains("this actor is not on a cycle"),
+            "the off-cycle rule must not leak onto a cycle:\n{request}"
+        );
+        assert!(
+            request.contains("then spawns this actor with `*scheduler.registry()`"),
+            "and the test shape says how a cyclic actor is spawned:\n{request}"
+        );
+
+        // An off-cycle actor's request still carries the off-cycle rule.
+        let off = component_edit_request(root, "air_quality", "", "", &[]).expect("built");
+        assert!(off.contains("this actor is not on a cycle"), "{off}");
+        assert!(
+            off.contains("already spawns a recording double for every peer"),
+            "{off}"
+        );
+    }
+    /// A unit that **wraps a library component** is handed that component's real header in its
+    /// **repair** prompt, not only in the fill's.
+    ///
+    /// The live recreation build went red on `ble::Ble`, which `ble.hpp` never declares (it declares
+    /// `ble::Peripheral`): the fill had the header and still guessed, and the repair — the pass that turns
+    /// a red build green — was never shown it, so it could not undo the guess. The section is that fix, and
+    /// it is scoped to the components a unit `uses`, so an actor that wraps nothing (`clock`) gains no noise.
+    #[test]
+    fn a_unit_that_wraps_a_library_component_is_told_its_real_header() {
+        use crate::build::application_spec::parse_composition;
+
+        let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let library = crate_dir.join("../../../spire-esp32/idf");
+        let text =
+            std::fs::read_to_string(crate_dir.join("../../../sen66-reader/composition.spire"))
+                .expect("the SEN66 reader's composition is readable");
+        let spec = parse_composition(&text).expect("the SEN66 reader's composition parses");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_scaffold(
+            root,
+            &application_scaffold(
+                "sen66-reader",
+                &[],
+                library.to_str().expect("the library path is UTF-8"),
+                Some(&spec),
+            )
+            .expect("the application scaffolds"),
+        );
+
+        // `hub` uses `ble`, so its repair prompt carries the header `ble.hpp` — the real API, so a repair
+        // that sees `ble::Ble` can write the type the header actually declares.
+        let hub = component_edit_request(root, "hub", "Send the readings on.", "", &[])
+            .expect("hub is a unit of the design");
+        assert!(
+            hub.contains("## The components this unit wraps"),
+            "the wrapped component's API section is present: {hub}"
+        );
+        assert!(
+            hub.contains("#include <ble.hpp>"),
+            "the include path the header is included by: {hub}"
+        );
+        assert!(
+            hub.contains("class Peripheral"),
+            "the type the header really declares, not `ble::Ble`: {hub}"
+        );
+        assert!(
+            !hub.contains("class Ble {"),
+            "and no invented type is offered as if the header declared it: {hub}"
+        );
+        // `radio` is a *published* component the design names but the library does not carry, so there
+        // is no `<radio.hpp>` to fabricate — the section shows `ble` and stops.
+        assert!(
+            !hub.contains("#include <radio.hpp>"),
+            "a published component with no local header is not invented: {hub}"
+        );
+
+        // `sensor` uses `sen66`, whose `class Sen66` sits ~3 KB into a long doc comment — the case that
+        // the old 1800-byte cut silently truncated away. The raised cap is what keeps it.
+        let sensor = component_edit_request(root, "sensor", "Read the SEN66.", "", &[])
+            .expect("sensor is a unit of the design");
+        assert!(
+            sensor.contains("#include <sen66.hpp>") && sensor.contains("class Sen66"),
+            "the wrapped driver's real class is present, past its long header comment: {sensor}"
+        );
+
+        // `storage` uses `sd_card`, the same guarantee for a second component.
+        let storage = component_edit_request(root, "storage", "Write each sample.", "", &[])
+            .expect("storage is a unit of the design");
+        assert!(
+            storage.contains("#include <sd_card.hpp>") && storage.contains("class SdCard"),
+            "the wrapped component's class is present: {storage}"
+        );
+
+        // `clock` wraps nothing, so there is no section to add noise to its prompt.
+        let clock = component_edit_request(root, "clock", "", "", &[]).expect("clock is a unit");
+        assert!(
+            !clock.contains("## The components this unit wraps"),
+            "an actor that wraps nothing gains no API section: {clock}"
+        );
     }
 
     /// An actor that receives **more than one kind** of message: the design's set becomes a `std::variant`
@@ -8928,12 +9858,20 @@ gmake[2]: *** [CMakeFiles/sps30_test.dir/all] Error 2
         // The **devices**: the two sensors this application declares, each on its bus and — the SHT20 —
         // at its address, reached through the component of the same name.
         assert!(
-            text.contains("- `sht20` — sensing.temperature on i2c at 0x40")
-                && text.contains("- `sps30` — sensing.particulate on i2c at 0x69"),
+            text.contains("- `sht20` — sensing.temperature on grove.a at 0x40")
+                && text.contains("- `sps30` — sensing.particulate on grove.a at 0x69"),
             "the declared devices, with where they are, reach the block:\n{text}"
         );
-        // And the instruction the old board-facts section carried: the literals are written into
-        // `main/`, once.
+        // The **board facts** are written by the scaffold into `main/board.hpp`, so the fill is handed
+        // `board::kSps30Address` rather than asked to reproduce `0x69` — a live run reproduced it about
+        // half the time, and the failures let the design's address reach no line at all.
+        assert!(
+            text.contains("`main/board.hpp`")
+                && text.contains("`board::kSps30Address`")
+                && text.contains("`board::kSht20Address`")
+                && text.contains("do not edit it"),
+            "the board facts are written by the scaffold, and named:\n{text}"
+        );
         assert!(
             text.contains("one device, one address, written once"),
             "{text}"
@@ -8972,6 +9910,23 @@ gmake[2]: *** [CMakeFiles/sps30_test.dir/all] Error 2
             text.contains("never stand where a **value** was needed")
                 && text.contains("sps30::BusHandle sps30_handle{};"),
             "{text}"
+        );
+        // And the `TODO` that goes with it is required, not described: two live runs of the same design
+        // wrote the constants and the zero-initialised handles, one with the `TODO` on the bus line and one
+        // with none at all — the second is a `main/` that reads as finished.
+        assert!(
+            text.contains("`// TODO: <what fills it>` then goes on")
+                && text.contains("a `main/` carrying no `TODO` at all")
+                && text.contains("says the library is finished"),
+            "the disclosure a zero-initialised handle owes: {text}"
+        );
+        // And the names in `main/` are the ones in the components' namespaces — a bare `View` resolves to
+        // nothing, which is what the run that dropped the qualifier wrote.
+        assert!(
+            text.contains("every class it names is the one in that header's namespace")
+                && text.contains("`view::View`")
+                && text.contains("`messages::Report`"),
+            "the composition states how its units are named: {text}"
         );
         assert!(
             !text.contains("`rolling_average` has no API yet")
@@ -9059,7 +10014,7 @@ gmake[2]: *** [CMakeFiles/sps30_test.dir/all] Error 2
         // A device the application adds names the component that drives it, so the model reaches the
         // declared driver instead of writing one of its own.
         assert!(
-            text.contains("- `sps30` — sensing.particulate on i2c at 0x69")
+            text.contains("- `sps30` — sensing.particulate on grove.a at 0x69")
                 && text.contains("(reached through the `sps30` component above)"),
             "an added device is reached through the component the design named:\n{text}"
         );
@@ -9288,6 +10243,237 @@ gmake[2]: *** [CMakeFiles/sps30_test.dir/all] Error 2
             ]
         );
     }
+
+    /// A unit whose id is a name the C library already declares at global scope — `clock` — must **not**
+    /// become `namespace clock`: the compiler refuses it (`'namespace clock { }' redeclared as different
+    /// kind of entity`, against `::clock` from `<time.h>`, reached through `actor.hpp`). That is a defect
+    /// of the id, not of a fill, and it is how the SEN66 reader's `clock` actor failed to build at all.
+    /// So the **namespace** gains `_unit` while the directory, the header and the class keep the id, and
+    /// one name is used everywhere a fill reads it — the header and its own host test.
+    #[test]
+    fn a_unit_id_that_shadows_a_c_name_is_namespaced_apart() {
+        use crate::build::application_spec::{examples, parse_spec, UnitKind};
+
+        // The mapping: a C name is set aside, an ordinary id is left alone.
+        assert_eq!(unit_namespace("clock"), "clock_unit");
+        assert_eq!(unit_namespace("time"), "time_unit");
+        assert_eq!(unit_namespace("sensor"), "sensor");
+        assert_eq!(unit_namespace("air_quality"), "air_quality");
+
+        // And in the generated code: a `clock` actor is `namespace clock_unit`, still `class Clock`, and
+        // its host test spawns `clock_unit::Clock` — never `clock::Clock`.
+        let mut spec = parse_spec(examples::PM25_METER).expect("the worked example parses");
+        let idx = spec
+            .units
+            .iter()
+            .position(|unit| unit.kind == UnitKind::Actor)
+            .expect("the example has an actor");
+        spec.units[idx].id = "clock".to_string();
+
+        let header = actor_unit_header(&spec, &spec.units[idx]);
+        assert!(header.contains("namespace clock_unit {"), "{header}");
+        assert!(!header.contains("namespace clock {"), "{header}");
+        assert!(header.contains("class Clock final"), "{header}");
+
+        let test = actor_unit_test(&spec, &spec.units[idx]);
+        assert!(test.contains("clock_unit::Clock"), "{test}");
+        assert!(!test.contains("clock::Clock"), "{test}");
+        // The include is still the component's own file name — only the namespace moved.
+        assert!(test.contains("#include <clock.hpp>"), "{test}");
+    }
+
+    /// A fill reverts the things the scaffold already got right — the framework's include path and the
+    /// `_unit` namespace a colliding id needs — and drops the namespace's closing brace. Each has one
+    /// correct answer, so [`normalize_filled_cxx`] puts it back; the LIVE SEN66 rebuild's exact defects
+    /// are the fixture here, so this test is the collision not being allowed to return through a fill.
+    #[test]
+    fn a_fill_that_reverts_the_scaffolds_namespace_and_includes_is_repaired() {
+        // The header the model wrote for `clock`: `<spire/actor.hpp>` (a file that does not exist),
+        // `namespace clock` (which `::clock` from `<time.h>` refuses), and no closing brace.
+        let bad_header = "\
+#pragma once
+#include <spire/actor.hpp>
+#include <messages.hpp>
+
+namespace clock {
+class Clock final : public spire::Actor<messages::ClockInbox> {
+public:
+    bool init() override { return true; }
+};";
+        let header = normalize_filled_cxx("components/clock/include/clock.hpp", bad_header);
+        assert!(header.contains("#include <actor.hpp>"), "{header}");
+        assert!(!header.contains("spire/"), "{header}");
+        assert!(header.contains("namespace clock_unit {"), "{header}");
+        assert!(!header.contains("namespace clock {"), "{header}");
+        // The brace the model dropped is back, and the file balances.
+        assert!(header.contains("}  // namespace clock_unit"), "{header}");
+        assert_eq!(
+            header.matches('{').count(),
+            header.matches('}').count(),
+            "{header}"
+        );
+
+        // `main/` names the unit by its namespace — only the colliding one moves, and the `<spire/…>`
+        // include is set back to the path the library is actually included by.
+        let bad_main = "\
+#include <spire/scheduler.hpp>
+#include <clock.hpp>
+#include <sensor.hpp>
+extern \"C\" void app_main() {
+    auto clock = scheduler.spawn<messages::ClockInbox, clock::Clock>(\"clock\", 4096, 5, tskNO_AFFINITY);
+    auto sensor = scheduler.spawn<messages::SensorInbox, sensor::Sensor>(\"sensor\", 4096, 5, tskNO_AFFINITY);
+}";
+        let main = normalize_filled_cxx("main/main.cpp", bad_main);
+        assert!(main.contains("#include <scheduler.hpp>"), "{main}");
+        assert!(main.contains("clock_unit::Clock"), "{main}");
+        assert!(!main.contains("clock::Clock"), "{main}");
+        // An ordinary unit is untouched.
+        assert!(main.contains("sensor::Sensor"), "{main}");
+
+        // A well-formed ordinary unit comes back byte-for-byte: the normalizer is a safety net, not a
+        // reformatter, so it can run over every fill without exception.
+        let good = "namespace sensor {\nclass Sensor final {};\n}  // namespace sensor\n";
+        assert_eq!(
+            normalize_filled_cxx("components/sensor/include/sensor.hpp", good),
+            good
+        );
+    }
+    /// A `uses` that names a `published` component (`radio` → `espressif/esp_hosted`) is **not** a
+    /// `REQUIRES` — its build name is namespaced and injected by `main/idf_component.yml` — and it is C,
+    /// so there is no `<radio.hpp>` to include. The manifest says so, because the live SEN66 fill reached
+    /// for exactly that header and stopped the build at `radio.hpp: No such file or directory`.
+    #[test]
+    fn a_published_use_is_noted_but_not_required() {
+        let spec: ApplicationSpec = serde_yaml::from_str(
+            r#"
+framework: actors
+board:
+  chip: esp32p4
+units:
+  - id: hub
+    kind: actor
+    message: hub_inbox
+    uses: [radio, ble]
+  - id: radio
+    kind: component
+    source: published
+    registry: espressif/esp_hosted
+  - id: ble
+    kind: component
+    source: existing
+"#,
+        )
+        .expect("the composition parses");
+        let hub = spec
+            .units
+            .iter()
+            .find(|unit| unit.id == "hub")
+            .expect("the hub");
+
+        let manifest = actor_component_manifest(&spec, hub);
+
+        // The ordinary library component is a `REQUIRES`; the published one is not.
+        assert!(
+            manifest.contains("REQUIRES actors messages ble)"),
+            "the library component is named, the published one is not:\n{manifest}"
+        );
+        assert!(
+            !manifest.contains("REQUIRES actors messages ble radio"),
+            "a published component's build name is injected, not named here:\n{manifest}"
+        );
+
+        // And the omission is stated where a model reads it — by name, registry, and the header it
+        // must not include.
+        assert!(
+            manifest.contains("`radio` (`espressif/esp_hosted`)"),
+            "the published component is named with its registry:\n{manifest}"
+        );
+        assert!(
+            manifest.contains("**published** component"),
+            "and why it is a managed dependency:\n{manifest}"
+        );
+        assert!(
+            manifest.contains("no `<radio.hpp>`"),
+            "and that it has no unit header to include:\n{manifest}"
+        );
+    }
+
+    /// The board's chip is written into `sdkconfig.defaults`, so a bare `idf.py build` configures for it
+    /// rather than for whatever `IDF_TARGET` the caller exported — the line [`declared_idf_target`] reads
+    /// back. A scaffold with no design states no target and leaves the caller's own in place.
+    #[test]
+    fn an_application_writes_its_chip_into_the_sdkconfig_defaults() {
+        let spec: ApplicationSpec = serde_yaml::from_str(
+            r#"
+framework: actors
+board:
+  chip: esp32p4
+units: []
+"#,
+        )
+        .expect("the composition parses");
+
+        let out = application_scaffold("sen66-reader", &[], "../spire-idf", Some(&spec))
+            .expect("the application scaffolds");
+        let sdkconfig = out
+            .files
+            .iter()
+            .find(|file| file.path == CONFIG_FILE)
+            .expect("sdkconfig.defaults is emitted");
+        assert!(
+            sdkconfig.content.contains("CONFIG_IDF_TARGET=\"esp32p4\""),
+            "the board's chip is the default target:\n{}",
+            sdkconfig.content
+        );
+
+        // No design, no target: the ordinary blank-application scaffold says nothing about a chip.
+        let blank = application_scaffold("blank", &[], "../spire-idf", None).expect("scaffolds");
+        let blank_sdkconfig = blank
+            .files
+            .iter()
+            .find(|file| file.path == CONFIG_FILE)
+            .expect("sdkconfig.defaults is emitted");
+        assert!(
+            !blank_sdkconfig.content.contains("CONFIG_IDF_TARGET"),
+            "a blank scaffold invents no chip:\n{}",
+            blank_sdkconfig.content
+        );
+    }
+
+    /// A colliding id's namespace is renamed `clock` → `clock_unit`, and the **closing comment** moves
+    /// with it — a stale `}  // namespace clock` names a namespace the file no longer opens. A file that
+    /// already ends `}  // namespace clock_unit` is left alone (never `clock_unit_unit`).
+    #[test]
+    fn a_renamed_namespace_closes_with_its_own_name() {
+        let reverted = "#pragma once\nnamespace clock {\nclass Clock final {};\n}  // namespace clock\n";
+        let fixed = normalize_filled_cxx("components/clock/include/clock.hpp", reverted);
+        assert!(fixed.contains("namespace clock_unit {"), "{fixed}");
+        assert!(
+            fixed.contains("}  // namespace clock_unit"),
+            "the closing comment follows the namespace:\n{fixed}"
+        );
+        assert!(
+            !fixed.contains("// namespace clock\n"),
+            "no stale comment names the old id:\n{fixed}"
+        );
+
+        // The single-space spelling moves too.
+        let single = "namespace clock {\nclass Clock final {};\n} // namespace clock\n";
+        assert!(
+            normalize_filled_cxx("components/clock/include/clock.hpp", single)
+                .contains("} // namespace clock_unit"),
+            "the single-space closing comment moves too"
+        );
+
+        // Already-correct output is byte-for-byte, not `clock_unit_unit`.
+        let good = "namespace clock_unit {\nclass Clock final {};\n}  // namespace clock_unit\n";
+        let out = normalize_filled_cxx("components/clock/include/clock.hpp", good);
+        assert_eq!(out, good);
+        assert!(!out.contains("clock_unit_unit"), "{out}");
+    }
+
+
+
 
     /// A bus this does not know, and a name that cannot be a C++ identifier, are both refused —
     /// rather than producing a component that does not compile.
