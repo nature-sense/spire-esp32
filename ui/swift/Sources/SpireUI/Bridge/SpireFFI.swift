@@ -187,6 +187,58 @@ final class SpireFFIBackend: UIBackend, @unchecked Sendable {
     }
 }
 
+/// The command a host should run to attach a serial monitor to a board.
+///
+/// Asked of the core, not assembled here: the core already resolves ESP-IDF
+/// (`idf_env::resolve_idf_install`) for `build_flash`, and the monitor must run in the
+/// **same** environment that flashed the image — a second resolution in Swift could only
+/// disagree with the one that put the firmware on the board.
+///
+/// The answer is always a command, and always one a PTY can start. SwiftTerm starts its child
+/// with `execve`, which searches no `PATH` and writes nothing when it fails, so a `program` of
+/// `idf.py` would be a window that opens empty — the core answers the venv's `python` (or the
+/// script itself), and `/bin/zsh` only when nothing else can be named.
+enum SpireIdfMonitor {
+    struct Command {
+        /// The executable to start in the PTY: an absolute interpreter or script, else `/bin/zsh`.
+        let program: String
+        /// Its arguments, ending in `monitor`.
+        let args: [String]
+        /// `KEY=VALUE` additions to the app's environment.
+        let environment: [String]
+        /// The application root — `idf.py monitor` reads `sdkconfig`/`build/` from here.
+        let cwd: String
+    }
+
+    /// `nil` only when the core itself is unreachable, which is the one case where a
+    /// terminal would have nothing meaningful to run.
+    static func command(forProject project: String) -> Command? {
+        guard let (h, _) = SpireFFIBackend.resolveHandle() else { return nil }
+        guard let sym = dlsym(h, "spire_idf_monitor_command") else { return nil }
+        guard let freeSym = dlsym(h, "spire_free_string") else { return nil }
+        let commandFn = unsafeBitCast(
+            sym, to: (@convention(c) (UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?).self)
+        let freeFn = unsafeBitCast(
+            freeSym, to: (@convention(c) (UnsafeMutablePointer<CChar>?) -> Void).self)
+        guard let ptr = project.withCString({ commandFn($0) }) else { return nil }
+        defer { freeFn(ptr) }
+
+        guard let data = String(cString: ptr).data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let program = obj["program"] as? String, !program.isEmpty
+        else { return nil }
+
+        let args = obj["args"] as? [String] ?? []
+        let pairs = obj["env"] as? [[String]] ?? []
+        let environment = pairs.compactMap { pair -> String? in
+            guard pair.count == 2 else { return nil }
+            return "\(pair[0])=\(pair[1])"
+        }
+        let cwd = (obj["cwd"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? project
+        return Command(program: program, args: args, environment: environment, cwd: cwd)
+    }
+}
+
 /// Paths the host writes that belong to the core's scope.
 ///
 /// The core owns `~/.spire/<app>/` (see `spire-core`'s `config`), so the host

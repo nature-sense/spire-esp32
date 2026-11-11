@@ -2038,15 +2038,157 @@ pub unsafe extern "C" fn spire_library_root() -> *mut std::ffi::c_char {
         .unwrap_or(std::ptr::null_mut())
 }
 
+/// Whether `path` is a file this process may **exec** — the executable bit, not merely existence.
+///
+/// `execve` refuses the difference and writes nothing when it refuses, which is why this is
+/// checked rather than assumed: see [`monitor_command`].
+#[cfg(unix)]
+fn is_executable(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &std::path::Path) -> bool {
+    path.is_file()
+}
+
+/// One serial-console launch: what to `execve`, with what arguments, and the environment additions
+/// that make it run.
+struct MonitorCommand {
+    /// **Always a path that exists** — see [`monitor_command`].
+    program: String,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+}
+
+/// The monitor launch for `install` — the pure half, so all three answers are testable against a
+/// temporary install tree.
+///
+/// The program is absolute and checked, and that is not tidiness. The host starts the PTY child
+/// with `execve(2)` (SwiftTerm's `Pty.swift`), which searches no `PATH` and, when the exec fails,
+/// calls `_exit(127)` **without writing a byte**. So a `program` of `"idf.py"` is not a command that
+/// might not be found — it is a window that opens empty and never says why.
+///
+/// Three answers, in order:
+///
+/// 1. `<venv>/bin/python <IDF_PATH>/tools/idf.py` — the venv's interpreter is the one `idf.py`'s
+///    `#!/usr/bin/env python` shebang would pick, named rather than resolved;
+/// 2. `<IDF_PATH>/tools/idf.py` alone, when there is no venv: it is an executable script, and the
+///    `PATH` in `env` is what its shebang resolves `python` against;
+/// 3. `/bin/zsh -l -c 'exec idf.py monitor'` when there is no install, or no executable `idf.py` in
+///    it — a shell searches `PATH`, reads the person's profile, and **says** what went wrong,
+///    which is the one thing an empty terminal cannot do.
+fn monitor_command(install: Option<&crate::build::idf_env::IdfInstall>) -> MonitorCommand {
+    let Some(install) = install else {
+        return shell_monitor_command(Vec::new());
+    };
+    let env = install.env();
+    let idf_py = install.idf_py();
+    if !is_executable(&idf_py) {
+        // An install whose `tools/idf.py` cannot be exec'd cannot be named directly. The shell can,
+        // and the install's environment still goes with it — `IDF_PATH` is worth having.
+        return shell_monitor_command(env);
+    }
+    let idf_py = idf_py.to_string_lossy().to_string();
+    match install.python().filter(|python| is_executable(python)) {
+        Some(python) => MonitorCommand {
+            program: python.to_string_lossy().to_string(),
+            args: vec![idf_py, "monitor".to_string()],
+            env,
+        },
+        None => MonitorCommand {
+            program: idf_py,
+            args: vec!["monitor".to_string()],
+            env,
+        },
+    }
+}
+
+/// The last answer: a login shell, so `PATH` is searched — and a failure is a line in the terminal
+/// instead of an empty window.
+fn shell_monitor_command(env: Vec<(String, String)>) -> MonitorCommand {
+    MonitorCommand {
+        // `/bin/zsh` is what the host's other terminal launches, and it exists on every macOS this
+        // app runs on. `-l` so the person's profile is read; `exec` so Ctrl+] reaches the monitor
+        // rather than a shell waiting on it.
+        program: "/bin/zsh".to_string(),
+        args: vec![
+            "-l".to_string(),
+            "-c".to_string(),
+            "exec idf.py monitor".to_string(),
+        ],
+        env,
+    }
+}
+
+/// The command a host should run to **monitor** a board over serial: `idf.py monitor`, in the
+/// project root, with the ESP-IDF environment the *flash* uses.
+///
+/// The host's Monitor window is the app's own terminal (`LocalProcessTerminalView`), so it needs
+/// three things and nothing else: a program, its arguments, and the environment. Asking the core
+/// for all three is what keeps the monitor and `build_flash` on **one** resolution of ESP-IDF.
+///
+/// That resolution is [`crate::build::idf_env::resolve_idf_install`], **not**
+/// `install_for_build`: the latter answers *is there anything to add to this process's
+/// environment* and returns `None` for a process a shell already exported one into — which is how
+/// the host is normally started. `None` there means "nothing to add", not "no install", and reading
+/// it as the latter is what handed the PTY a bare `idf.py` and an empty window. The two agree on
+/// *which* install in every case, because the export check is made against the resolved install.
+///
+/// Answers JSON:
+///
+/// ```json
+/// {"program": ".../python", "args": [".../tools/idf.py", "monitor"], "env": [["IDF_PATH", "…"]], "cwd": "…"}
+/// ```
+///
+/// `program` is always something the PTY can `execve` — an absolute interpreter or script, else
+/// `/bin/zsh` (see [`monitor_command`]) — so no answer is a launch that fails silently.
+/// `project_path` is the application root (`idf.py monitor` reads `sdkconfig`/`build/` from the
+/// working directory); a null pointer answers an empty `cwd`, which the caller treats as "use the
+/// project it has".
+///
+/// # Safety
+///
+/// `project_path` must be null or a NUL-terminated C string. The returned pointer is a
+/// Rust-allocated C string the caller must release with [`spire_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn spire_idf_monitor_command(
+    project_path: *const std::ffi::c_char,
+) -> *mut std::ffi::c_char {
+    let cwd = if project_path.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(project_path) }
+            .to_string_lossy()
+            .to_string()
+    };
+    // `idf.py monitor` takes no build-only option: the port is auto-detected exactly as `flash`
+    // auto-detects it, and the baud comes from the project's `sdkconfig`.
+    let install = crate::build::idf_env::resolve_idf_install();
+    let command = monitor_command(install.as_ref());
+    let payload = serde_json::json!({
+        "program": command.program,
+        "args": command.args,
+        "env": command.env,
+        "cwd": cwd,
+    });
+    CString::new(payload.to_string())
+        .map(CString::into_raw)
+        .unwrap_or(std::ptr::null_mut())
+}
+
 /// Free a C string previously returned by one of the `spire_*` entry points.
 ///
 /// # Safety
 ///
 /// `ptr` must be either null or a pointer previously returned by
 /// `spire_send_json` / `spire_wait_for_event` / `spire_drain_build_events` /
-/// `spire_wait_for_build_event` / `spire_config_dir` / `spire_library_root` and
-/// not yet freed. Passing any other pointer, or freeing the same pointer twice,
-/// is undefined behaviour.
+/// `spire_wait_for_build_event` / `spire_config_dir` / `spire_library_root` /
+/// `spire_idf_monitor_command` and not yet freed. Passing any other pointer, or
+/// freeing the same pointer twice, is undefined behaviour.
 #[no_mangle]
 pub unsafe extern "C" fn spire_free_string(ptr: *mut std::ffi::c_char) {
     if !ptr.is_null() {
@@ -2841,5 +2983,186 @@ mod resolve_project_root_tests {
         std::fs::write(inner.join("Cargo.toml"), "[package]\n").unwrap();
 
         assert_eq!(resolve_project_root(&outer), inner);
+    }
+}
+
+/// The Monitor window runs the command this answers, so the answer is the contract: whatever
+/// `install_for_build` decides, the arguments must end in `monitor` and the working directory must
+/// be the project the caller named. These hold on a machine with no ESP-IDF at all (the `idf.py`
+/// by-name case), which is the point — the shape must not depend on the machine.
+#[cfg(test)]
+mod idf_monitor_command_tests {
+    use super::{is_executable, monitor_command, spire_idf_monitor_command};
+    use crate::build::idf_env::IdfInstall;
+    use std::ffi::{CStr, CString};
+    use tempfile::TempDir;
+
+    fn command_for(project: &str) -> serde_json::Value {
+        let c_project = CString::new(project).unwrap();
+        let ptr = unsafe { spire_idf_monitor_command(c_project.as_ptr()) };
+        assert!(!ptr.is_null(), "the answer is always a command");
+        let text = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().to_string();
+        unsafe { drop(CString::from_raw(ptr)) };
+        serde_json::from_str(&text).expect("valid JSON")
+    }
+
+    #[test]
+    fn the_monitor_command_names_monitor_and_the_project() {
+        let json = command_for("/tmp/sen66-reader");
+        assert_eq!(json["cwd"], "/tmp/sen66-reader");
+        let args: Vec<&str> = json["args"]
+            .as_array()
+            .expect("args")
+            .iter()
+            .filter_map(|a| a.as_str())
+            .collect();
+        // The subcommand is the last argument of a named interpreter or script — and the shell's
+        // `-c` word when nothing could be named, which is the fallback that says why.
+        assert!(
+            args.last()
+                .is_some_and(|last| *last == "monitor" || *last == "exec idf.py monitor"),
+            "{json}"
+        );
+        // No build-only options: the port is auto-detected exactly as `flash` auto-detects it, and
+        // the baud comes from the project's `sdkconfig`.
+        assert!(!args.contains(&"-p"), "{json}");
+        assert!(!args.iter().any(|arg| arg.starts_with("-D")), "{json}");
+    }
+
+    #[test]
+    fn the_answer_is_always_something_the_pty_can_exec() {
+        let json = command_for("/tmp/sen66-reader");
+        let program = json["program"].as_str().expect("program");
+        // The PTY child is started with `execve`, which starts a *path* — never a bare name — and
+        // says nothing when it cannot. A bare `idf.py` here is an empty Monitor window.
+        assert!(is_executable(std::path::Path::new(program)), "{json}");
+        assert_ne!(program, "idf.py", "{json}");
+    }
+
+    /// The tree an install leaves behind, with the two things [`monitor_command`] looks at:
+    /// `tools/idf.py` and, when asked for, a venv's `bin/python`. Both are written **executable**,
+    /// because that is the fact the selection turns on.
+    fn fake_install(with_venv: bool) -> (TempDir, IdfInstall) {
+        let temp = TempDir::new().unwrap();
+        let idf_path = temp.path().join("esp-idf");
+        std::fs::create_dir_all(idf_path.join("tools")).unwrap();
+        executable_file(&idf_path.join("tools").join("idf.py"));
+        let tools_path = temp.path().join("tools-root");
+        std::fs::create_dir_all(&tools_path).unwrap();
+        let python_env = with_venv.then(|| {
+            let venv = tools_path.join("python_env").join("idf5_py3_env");
+            std::fs::create_dir_all(venv.join("bin")).unwrap();
+            executable_file(&venv.join("bin").join("python"));
+            venv
+        });
+        (
+            temp,
+            IdfInstall {
+                idf_path,
+                tools_path,
+                python_env,
+            },
+        )
+    }
+
+    fn executable_file(path: &std::path::Path) {
+        std::fs::write(path, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_install_whose_venv_exists_runs_its_python_on_tools_idf_py() {
+        let (_tree, install) = fake_install(true);
+        let command = monitor_command(Some(&install));
+        assert_eq!(
+            command.program,
+            install.python().unwrap().to_string_lossy().to_string(),
+            "the venv's interpreter, named rather than left to the shebang"
+        );
+        assert_eq!(
+            command.args,
+            vec![
+                install.idf_py().to_string_lossy().to_string(),
+                "monitor".to_string()
+            ]
+        );
+        assert!(
+            command
+                .env
+                .iter()
+                .any(|(key, value)| key == "IDF_PATH"
+                    && *value == install.idf_path.to_string_lossy()),
+            "{:?}",
+            command.env
+        );
+    }
+
+    #[test]
+    fn an_install_with_no_venv_runs_the_script_itself() {
+        let (_tree, install) = fake_install(false);
+        let command = monitor_command(Some(&install));
+        assert_eq!(
+            command.program,
+            install.idf_py().to_string_lossy().to_string()
+        );
+        assert_eq!(command.args, vec!["monitor".to_string()]);
+    }
+
+    #[test]
+    fn no_install_at_all_is_a_shell_that_can_say_why() {
+        let command = monitor_command(None);
+        assert_eq!(command.program, "/bin/zsh");
+        assert_eq!(
+            command.args,
+            vec![
+                "-l".to_string(),
+                "-c".to_string(),
+                "exec idf.py monitor".to_string()
+            ]
+        );
+        assert!(command.env.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_script_that_cannot_be_exec_d_is_not_named_directly() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tree, install) = fake_install(true);
+        // Drop the executable bit: `execve` refuses the difference, and the refusal is silent.
+        std::fs::set_permissions(install.idf_py(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let command = monitor_command(Some(&install));
+        assert_eq!(
+            command.program, "/bin/zsh",
+            "a script the kernel will not start is a window with nothing in it"
+        );
+        assert!(
+            command.env.iter().any(|(key, _)| key == "IDF_PATH"),
+            "the install's environment still goes to the shell: {:?}",
+            command.env
+        );
+    }
+
+    #[test]
+    fn the_environment_is_key_value_pairs() {
+        let json = command_for("/tmp/sen66-reader");
+        for pair in json["env"].as_array().expect("env") {
+            let pair = pair.as_array().expect("a pair");
+            assert_eq!(pair.len(), 2, "a key and a value: {json}");
+            assert!(pair[0].as_str().is_some_and(|k| !k.is_empty()), "{json}");
+        }
+    }
+
+    #[test]
+    fn a_null_project_answers_an_empty_cwd_rather_than_failing() {
+        let ptr = unsafe { spire_idf_monitor_command(std::ptr::null()) };
+        assert!(!ptr.is_null());
+        let text = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().to_string();
+        unsafe { drop(CString::from_raw(ptr)) };
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["cwd"], "");
     }
 }
