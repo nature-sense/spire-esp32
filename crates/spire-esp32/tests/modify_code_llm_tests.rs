@@ -16,8 +16,8 @@
 use spire_actor::ActorSystem;
 use spire_core::subsystems::graph::memory_graph::MemoryGraphMessage;
 use spire_esp32::actors::{
-    ChatActor, CoordinatorActor, CoordinatorMessage, LlmActor, LlmConfig, McpClientActor,
-    SystemActor, ToolsActor,
+    ChatActor, CoordinatorActor, CoordinatorMessage, LlmActor, LlmConfig, LlmRoleConfigs,
+    McpClientActor, SystemActor, ToolsActor,
 };
 use spire_esp32::subsystems::build::build_manager::{BuildEventLogActor, BuildEventLogMessage};
 use tokio::sync::mpsc;
@@ -54,13 +54,15 @@ async fn app_with_activity(
     let (chat_tx, _) = system.spawn(ChatActor::new());
     let (tools_tx, _) = system.spawn(ToolsActor::new(mock_sender()));
     let (mcp_tx, _) = system.spawn(McpClientActor::new());
-    let (llm_tx, _) = system.spawn(LlmActor::new(LlmConfig {
+    // Every role on the one scripted endpoint: these tests hold the model's text
+    // constant, so which entry serves a request is not the subject.
+    let (llm_tx, _) = system.spawn(LlmActor::new(LlmRoleConfigs::all_from(LlmConfig {
         api_url: url.to_string(),
         // The actor refuses a request with no key, but never checks it against anything:
         // our endpoint does not care what it is.
         api_key: "test-key".to_string(),
         ..LlmConfig::default()
-    }));
+    })));
     let (system_tx, _) = system.spawn(SystemActor::new());
 
     let (coord_tx, _handle) = system.spawn(CoordinatorActor::new(

@@ -64,29 +64,16 @@ final class BuildPanelViewModel {
 
         do {
             let result = try await service.runTool(tool, path: path, language: language, package: package, platform: platform, target: target, prompt: prompt)
-            // The live event stream delivers lines incrementally while the tool runs.
-            // The result's buildEvents contains the same lines again (collected by the
-            // Rust build manager into the RPC payload) — only use them as a fallback
-            // if the live stream delivered nothing (e.g. consumer not started), to
-            // avoid showing the complete log twice.
-            // Meson lint/analyze puts its diagnostics in `output` (the
-            // buildEvents stream may only contain a synthetic "finished"
-            // event), so materialize the FULL output as visible build-log
-            // lines — otherwise the panel would only show one line.
-            // Do this unconditionally so the analyzer's findings always appear
-            // (lines that were already streamed are de-duplicated by ID).
+            // The classified lines arrive on `buildEvents`: the Rust side reads the run's output
+            // into severities now (`build::output_classify`), so a warning in a successful run is a
+            // warning and a failed run's reason is an error. Only a module that streams no per-line
+            // events leaves just the verdict line — and only then does `output` need reading, so the
+            // log is not shown twice and a warning is not re-added as information.
             var lines = result.buildEvents
-            let streamedIds = Set(lines.map(\.id))
-            for line in result.output.split(separator: "\n") {
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                if trimmed.isEmpty { continue }
-                let ev = SpireBridge.BuildEventLine(
-                    line: String(line),
-                    level: result.success ? "info" : "error",
-                    target: nil
-                )
-                if streamedIds.contains(ev.id) { continue }
-                lines.append(ev)
+            if !lines.contains(where: { $0.level != "finished" }) {
+                lines.append(contentsOf: BuildSurfacing.fallbackEvents(
+                    output: result.output, success: result.success
+                ))
             }
             liveEvents = lines
             state = .success(result)

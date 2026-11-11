@@ -336,6 +336,8 @@ Because the rules live in `validate` and not in a prompt, they are provable with
 
 The field-by-field reference for the file is `docs/composition-format.md`, and
 `docs/example-composition.spire` is a fully annotated composition that exercises nearly every field.
+The words themselves — library, component, unit, resource, `via:`, `source:` — are in
+`docs/glossary.md`, which is the page to hand someone who is about to write their first one.
 
 ### 3d. `createProject/Scaffold` — the skeleton, deterministic
 
@@ -350,7 +352,8 @@ composition there and so the caller's design *is* the design.
 - `CMakeLists.txt` — states `set(SPIRE_APPLICATION_FRAMEWORK …)`, read back by `declared_framework`
   (`src/build/application_spec.rs:1060`) so no later reader has to deduce the choice from the shape of
   `main/`;
-- `sdkconfig.defaults`, `main/CMakeLists.txt`, `main/main.cpp` — the blank entry point;
+- `sdkconfig.defaults`, `main/CMakeLists.txt`, and `main/main.cpp` — the blank entry point without a
+  design, and the **written wiring** with one (see [`application_main`] below);
 - `README.md`, the spec rendered as `composition.spire` (YAML — the file a person opens, and the **first**
   writing of it: a scaffold never renders over a composition that is already there), and re-serialized as
   `SPIRE.application.json` (`structural: true` — the record follows the composition, so changing the
@@ -424,6 +427,31 @@ warning that an *empty* list means the opposite of what it reads as — the guar
 "everything is writable" (`:453`). The component manifests are structural, so the model writes the
 headers and sources and nothing about the architecture.
 
+#### What `main/main.cpp` arrives with
+
+Writable, and **not blank**: `application_main` (`src/build/idf_projects.rs:693`) renders `app_main`
+from the composition, because the wiring is the one part of it a fill could not be trusted with. The
+SEN66 reader's live run is the evidence — five files, three distinct violations of one contract (a
+namespace renamed to `sen66_clock`, a peer ref declared `&&` where `main/` passed an lvalue, a registry
+handed to one actor and not to the peer that resolves it) — and each is a *disagreement between files*,
+which a repair loop that rewrites one file at a time cannot converge on. A constructor and its one call
+site are one decision, so both are written here:
+
+- the **spawn order** puts every receiver before its sender, and every actor on a **cycle** first — it
+  needs no ref, because `init()` resolves its peers by name, so it is handed `*scheduler.registry()`;
+- each call's **arguments are the header's parameter list** — the peers in `sends_to` order, or the
+  registry where the design states a cycle, then a `<driver>::BusHandle` per device the unit wraps;
+- a ref nobody reads is **not bound** to a local (an unused variable is a warning the build may refuse);
+- each device's handle is **open where the board states the pins**: `main/board.hpp` opens the bus on
+  those pins and adds the part at `board::k<Part>Address`, and `app_main` hands the unit what that
+  returned, in the position the header declares. Where the catalogue entry gives no pins the handle is
+  declared **value-initialised** with a `TODO` — the same placeholder a unit's own host test passes — so
+  the tree compiles before the last board fact is filled in, and the `TODO` says which one that is.
+
+`the_scaffolded_wiring_spawns_each_actor_with_the_constructor_its_header_declares` and the SEN66
+scaffold test compile the result with `-fsyntax-only` against the framework's include trees and its fake
+FreeRTOS, so a header and a call that drift apart fail in `cargo test` rather than in a device build.
+
 The **library** scaffold is the mirror image: `library_scaffold` (`:307`) writes the framework
 components and `SPIRE.md` structurally with `fill_roots: Vec::new()` (`:357`), because nothing is
 fillable at creation — a protocol component arrives later as a stub via `add_component` (`:1807`).
@@ -444,7 +472,8 @@ up as neither.
 
 ### 4a. Filling an application — `generate_fill_plan`
 
-`generate_fill_plan` (`src/subsystems/project/project_creation.rs:677`) asks the **planning** model for
+`generate_fill_plan` (`src/subsystems/project/project_creation.rs:677`) asks the model the **planning**
+role is assigned to (one profile: model + endpoint + key + budget) for
 a JSON list of steps (`write_source_file`, `create_directory`, `declare_dependencies`, `build`, `test`,
 `parse_and_validate`, `tool_call`) that it will then execute through `createProject/ExecutePlan`.
 
@@ -774,9 +803,10 @@ prompts. A design or a rewrite is recomputed from facts each time, which is what
 4. **Scaffold.** `application_scaffold` writes the four templates plus `composition.spire` — the
    decomposition as the YAML file a person opens — `SPIRE.application.json` beside it, stated from that
    same file, and `main/idf_component.yml` for the design's managed dependencies; all structural except
-   `main/main.cpp`. Nothing was generated by a model here that could drift. A composition the tree
-   **already** carries is left exactly as it is: the design is read from the file, and the `REQUIRES` of
-   `main/CMakeLists.txt` and the record are stated from what it says
+   `main/main.cpp`, which arrives carrying the **spawns** transcribed from the composition (see *What
+   `main/main.cpp` arrives with*). Nothing in the tree was generated by a model that could drift. A
+   composition the tree **already** carries is left exactly as it is: the design is read from the file,
+   and the `REQUIRES` of `main/CMakeLists.txt` and the record are stated from what it says
    (`idf_projects::design_for_scaffold`). When that file is what decides, the caller's dropped copy is
    **reported** on the scaffold's reply (`ScaffoldSpec.design_warning`) and the wizard shows the
    sentence verbatim: the rule is not silent, because a person who reviews one decomposition and is
@@ -790,7 +820,12 @@ prompts. A design or a rewrite is recomputed from facts each time, which is what
    protocol is writable; the gate is `components/pm_sensor/test` on the host.
 7. **Fill the application.** `createProject/GeneratePlan` builds the prompt from the composition, the
    components' real headers and the framework's idiom — and the composition is stated as *the
-   architecture, not advice*. `createProject/ExecutePlan` writes only under `main/`.
+   architecture, not advice*. The prompt says the spawns are already written and are not to be moved, so
+   `createProject/ExecutePlan` writes the unit classes, their `on_message` bodies, and — under `main/`
+   and `components/` — whatever the scaffold could **not** state: a bus whose pins the board's
+   catalogue entry does not give. Everything the entry does give is already code, because
+   `main/board.hpp` opens that bus on those pins and `main/main.cpp` hands each unit the handle it
+   returned.
 8. **Verify the composition landed.** `createProject/VerifyApplication` compares the design's framework
    and components against the sources the fill actually wrote — structural, because a fill that ignored
    the design still compiles. The design it compares against is **the tree's**, and a copy the caller is

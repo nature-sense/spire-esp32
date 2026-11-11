@@ -209,7 +209,7 @@ const ROWS: &[Row] = &[
     Row {
         name: "toolkit",
         kind: ComponentKind::Library,
-        description: "One loop on a FreeRTOS task of its own: the seam both application frameworks stand on.",
+        description: "One loop on a FreeRTOS task of its own, and the one logging seam: the seam both application frameworks stand on.",
         bus: None,
         provides: &[],
         fact: None,

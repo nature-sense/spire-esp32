@@ -330,8 +330,28 @@ impl Actor for IdfBuildModule {
                 ..
             } => {
                 let result = run_idf_build(&path, &opts).await;
-                // One synthetic finished line, mirroring how the other modules fall back when they
-                // cannot stream per-line. Worth knowing: the first build for a chip configures the
+                // `idf.py` is a batch invocation — its progress goes to a pipe this reads once the
+                // process exits — so there is nothing to stream *while* it runs. What there is to do
+                // afterwards is read the output into the severities the UI renders, line by line:
+                // the component manager's kconfig notices as warnings, a genuine failure's lines as
+                // errors (the exit status is the verdict that decides the second from the first),
+                // and the progress lines as progress. A run that failed before it started — a
+                // missing `REQUIRES` — has no output, and its message is the error.
+                match result.as_ref() {
+                    Ok(out) => {
+                        for ev in crate::build::output_classify::events_for_output(
+                            &out.output,
+                            !out.success,
+                        ) {
+                            let _ = event_tx.send(ev);
+                        }
+                    }
+                    Err(message) => {
+                        let _ =
+                            event_tx.send(crate::build::output_classify::refusal_event(message));
+                    }
+                }
+                // The verdict line, last. Worth knowing: the first build for a chip configures the
                 // whole IDF project, so it is minutes rather than seconds.
                 let _ = event_tx.send(BuildEvent {
                     line: format!(
@@ -371,12 +391,30 @@ impl Actor for IdfBuildModule {
                 reply_to,
                 ..
             } => {
+                // The board's **wiring** is resolved here, once, and handed to the scaffold: it is what
+                // turns `main/board.hpp` from an address list into the code that opens each bus and adds
+                // each device at that address. Resolved in the module that owns the message rather than
+                // in the scaffold, so the scaffold stays a transcription — `check_spec` is the same rule
+                // the design phase reviewed, and a scaffold forced to resolve it would read this
+                // machine's board catalogue on behalf of callers that have no business touching it.
+                //
+                // Leaving the open to the fill is what a live run of the SEN66 reader showed the cost
+                // of: a brief to open a bus with no pins and no API named, a placeholder left in place,
+                // and a sensor on a real board that returned nothing. The report **degrades** rather
+                // than fails — a design that names no board, or a board this machine's catalogue does
+                // not carry, comes back with no wiring and the placeholder stands. What is not
+                // acceptable is a *wrong* pin: `check_spec` never guesses, and neither does the
+                // scaffold.
+                let board = application
+                    .as_ref()
+                    .map(crate::build::board_compat::check_spec);
                 let _ = reply_to.send(scaffold_for(
                     structure,
                     &project_name,
                     &platforms,
                     library.as_deref(),
                     application.as_ref(),
+                    board.as_ref(),
                 ));
             }
 
@@ -405,6 +443,7 @@ fn scaffold_for(
     platforms: &[String],
     library: Option<&str>,
     application: Option<&crate::build::application_spec::ApplicationSpec>,
+    board: Option<&crate::build::board_compat::BoardReport>,
 ) -> Result<ScaffoldOutput, String> {
     use spire_core::build_types::ProjectStructure;
 
@@ -415,12 +454,20 @@ fn scaffold_for(
         // A library is not required to scaffold an application — an application with local
         // components is legitimate, if unusual — so an unnamed one is passed through and the
         // scaffold says in its `CMakeLists.txt` that nothing was named.
-        ProjectStructure::IdfApplication => crate::build::idf_projects::application_scaffold(
-            project_name,
-            platforms,
-            library.unwrap_or_default(),
-            application,
-        ),
+        //
+        // `board` is the resolved wiring, when the caller resolved one. The scaffold never resolves
+        // it itself: reading the board catalogue is a decision for the flow that owns the design, and
+        // `None` is answered honestly — a `TODO` in `board.hpp` and a placeholder handle, rather than
+        // a bus invented from a board this machine does not have.
+        ProjectStructure::IdfApplication => {
+            crate::build::idf_projects::application_scaffold_with_board(
+                project_name,
+                platforms,
+                library.unwrap_or_default(),
+                application,
+                board,
+            )
+        }
         other => Err(format!(
             "the esp-idf module scaffolds the two ESP-IDF project types ('{}' and '{}'); '{}' \
              belongs to the module that owns its build system",
@@ -674,8 +721,15 @@ mod tests {
     fn the_two_idf_project_types_are_scaffolded_and_nothing_else() {
         use spire_core::build_types::ProjectStructure;
 
-        let library = scaffold_for(ProjectStructure::IdfLibrary, "sensors", &[], None, None)
-            .expect("the library scaffolds");
+        let library = scaffold_for(
+            ProjectStructure::IdfLibrary,
+            "sensors",
+            &[],
+            None,
+            None,
+            None,
+        )
+        .expect("the library scaffolds");
         assert_eq!(library.structure, ProjectStructure::IdfLibrary);
         assert!(
             !library
@@ -696,6 +750,11 @@ mod tests {
             &[],
             Some("../sensors"),
             Some(&designed),
+            // No board report: this test is about the CMakeLists.txt and the design the scaffold
+            // carries, and resolving the wiring would read this machine's board catalogue. That path
+            // is covered where it belongs — `idf_projects` writes an opened bus from a report, and the
+            // module's own handler is what resolves one.
+            None,
         )
         .expect("the application scaffolds");
         assert_eq!(application.structure, ProjectStructure::IdfApplication);
@@ -724,6 +783,7 @@ mod tests {
             "pm25-meter",
             &[],
             Some("/opt/sensors"),
+            None,
             None,
         )
         .expect("an absolute library path is accepted");
@@ -762,7 +822,7 @@ mod tests {
             designed
         );
 
-        let refused = scaffold_for(ProjectStructure::Native, "notes-app", &[], None, None)
+        let refused = scaffold_for(ProjectStructure::Native, "notes-app", &[], None, None, None)
             .expect_err("refused");
         assert!(
             // The enum's own keys, so this asserts the wording a caller sees rather than a prettier

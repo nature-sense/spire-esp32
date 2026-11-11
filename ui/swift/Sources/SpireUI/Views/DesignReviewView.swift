@@ -49,7 +49,17 @@ struct DesignReviewView: View {
                 empty: "none — no device is reached at an address"
             )
 
-            Text("The board: \(design.board.chip), \(design.board.bsp)\(design.board.hal.map { ", \($0)" } ?? "")")
+            // **What the board says the wires are.** Resolved by the core against the board the
+            // design names (`createProject/ParseComposition`), so a reviewer reads the assignment
+            // rather than a bus name nobody can check against a schematic. Empty for a design read
+            // off a tree: nothing resolved it.
+            section(
+                "Proposed wiring",
+                lines: (design.proposedWiring ?? []).map { ($0.summary, "") },
+                empty: "none — no resource lands on a bus this board wires"
+            )
+
+            Text("The board: \(design.board.board.map { "\($0) — " } ?? "")\(design.board.chip), \(design.board.bsp)\(design.board.hal.map { ", \($0)" } ?? "")")
                 .font(.appMicro)
                 .foregroundStyle(theme.textTertiary)
                 .textSelection(.enabled)

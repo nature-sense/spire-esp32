@@ -410,13 +410,17 @@ pub fn install_for_build() -> Option<IdfInstall> {
 }
 
 /// Whether the process environment already carries `install`: its `IDF_PATH`, **and** its venv's
-/// directory already on `PATH`.
+/// directory as the one `python` on `PATH` `idf.py` will actually run.
 ///
 /// Both halves, because they are one arrangement rather than two settings. `export.sh` sets
 /// `IDF_PATH` *and* puts the venv first so that `idf.py` — a script whose shebang is
 /// `#!/usr/bin/env python` — resolves to the interpreter that has IDF's packages; the venv half is
 /// the one that makes the command work, so an `IDF_PATH` without it is not an environment we may
 /// stand on.
+///
+/// The venv must be *first*, not merely somewhere on `PATH`: the shebang resolves the first
+/// `python` it finds, so a venv behind another `python` — a Homebrew `python` with no `click`, say
+/// — is a venv `idf.py` never reaches. Presence alone is not enough to stand on.
 ///
 /// The comparison is `canonicalize`-tolerant because `/var/folders/…` and `/private/var/folders/…`
 /// are the same directory on macOS and only one of them is what a person typed.
@@ -436,20 +440,31 @@ fn is_exported_for(install: &IdfInstall, idf_path: Option<&str>, path: Option<&s
     else {
         return false;
     };
-    path_has_dir(path, &venv_bin)
+    match first_python_bin_dir(path) {
+        Some(resolved) => same_dir(&resolved, &venv_bin),
+        None => false,
+    }
 }
 
-/// Whether `PATH` lists `dir` as a whole entry — a substring test would let `/venv/bin` match
-/// `/venv/bin-old`, which is exactly the kind of near-miss this module exists to catch.
-fn path_has_dir(path: Option<&str>, dir: &Path) -> bool {
-    let Some(path) = path else {
-        return false;
+/// The first directory on `PATH` that provides `python` — the interpreter `idf.py`'s
+/// `#!/usr/bin/env python` shebang will actually run. `None` when no entry has one, so a venv that
+/// is nowhere near the front is not mistaken for the one in use.
+///
+/// The name is `python` on unix and `python.exe` on Windows, checked the same way
+/// [`IdfInstall::python`] checks it: a predicate that looked for `python` on Windows would find no
+/// entry at all, and so would call every exported environment half-built.
+fn first_python_bin_dir(path: Option<&str>) -> Option<PathBuf> {
+    let path = path?;
+    let interpreter = if cfg!(windows) {
+        "python.exe"
+    } else {
+        "python"
     };
     path.split(if cfg!(windows) { ';' } else { ':' })
-        .any(|entry| {
-            let entry = Path::new(entry.trim());
-            !entry.as_os_str().is_empty() && (entry == dir || same_dir(entry, dir))
-        })
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(PathBuf::from)
+        .find(|dir| dir.join(interpreter).is_file())
 }
 
 /// Whether two paths name the same directory once symlinks are resolved — `false` rather than a
@@ -1288,8 +1303,8 @@ Not using an unsupported version of tool ninja found in PATH: 1.13.2. To use it,
     }
 
     /// An environment is **exported** only when both halves are there: this install's `IDF_PATH`
-    /// *and* its venv already on `PATH`. Half an environment is not something a build may stand on —
-    /// that hand-built case is what this module exists to fill in.
+    /// *and* its venv as the `python` `idf.py` will actually run. Half an environment is not
+    /// something a build may stand on — that hand-built case is what this module exists to fill in.
     #[test]
     fn an_exported_environment_needs_both_halves() {
         let temp = fake_install(&["v5.5.5"], &["idf5.5_py3.14_env"]);
@@ -1309,18 +1324,24 @@ Not using an unsupported version of tool ninja found in PATH: 1.13.2. To use it,
             .expect("the interpreter is in a directory")
             .to_string_lossy()
             .to_string();
-        let path = format!("/usr/bin:{venv_bin}");
+        // A `python` ahead of the venv on `PATH` is the Homebrew one that has no `click`: the venv
+        // is present but never reached, which is exactly the environment that broke a build.
+        let competing = temp.path().join("homebrew-like").join("bin");
+        std::fs::create_dir_all(&competing).unwrap();
+        std::fs::write(competing.join("python"), "").unwrap();
+        let competing = competing.to_string_lossy().to_string();
+        let path = format!("{venv_bin}:{competing}:/usr/bin");
 
         assert!(
             is_exported_for(&install, Some(&idf_path), Some(&path)),
-            "`export.sh` arranges exactly this: IDF_PATH and the venv on PATH"
+            "`export.sh` arranges exactly this: IDF_PATH and the venv first on PATH"
         );
         assert!(
             !is_exported_for(&install, None, Some(&path)),
             "no IDF_PATH means nothing was exported"
         );
         assert!(
-            !is_exported_for(&install, Some(&idf_path), Some("/usr/bin")),
+            !is_exported_for(&install, Some(&idf_path), Some(&idf_path)),
             "IDF_PATH without the venv is the half-built environment a build cannot use"
         );
         assert!(
@@ -1330,6 +1351,14 @@ Not using an unsupported version of tool ninja found in PATH: 1.13.2. To use it,
         assert!(
             !is_exported_for(&install, Some(&idf_path), Some(&format!("{venv_bin}-old"))),
             "a near-miss directory is not the venv"
+        );
+        assert!(
+            !is_exported_for(
+                &install,
+                Some(&idf_path),
+                Some(&format!("{competing}:{venv_bin}")),
+            ),
+            "a venv behind another `python` on PATH is a venv `idf.py` never reaches"
         );
     }
 

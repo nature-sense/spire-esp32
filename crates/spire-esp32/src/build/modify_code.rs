@@ -90,6 +90,16 @@ pub trait CodeModifyBackend: Send + Sync {
     /// Run the target tests on the connected board. `None` when no board is connected
     /// for the selected platform, which is what makes verification host-only.
     async fn target_tests(&self) -> Option<bool>;
+
+    /// Start a fresh attempt: forget anything the *previous* attempt recorded about why it failed.
+    ///
+    /// [`run_code_modify_with_retry`] calls this before **every** attempt, so the compiler output it
+    /// hands back describes the attempt in hand rather than an earlier one. The coordinator keeps its
+    /// last failed build/test output across the whole run — that is what lets the retry read it after
+    /// a rollback — and without this an attempt that failed in a *different* way (a build error after
+    /// a test failure, or the other way round) would be answered with the stale text. A backend that
+    /// keeps no such record ignores it, and the single-attempt [`run_code_modify`] never calls it.
+    fn begin_attempt(&self) {}
 }
 
 /// The measured state of the project: what compiles, and whether the tests passed.
@@ -721,6 +731,80 @@ pub async fn run_code_modify(
     driver.into_report(spine.rounds)
 }
 
+/// How much of a compiler's or a test runner's output is folded back into a retry prompt. Long
+/// enough to carry several diagnostics; short enough that the prompt still reads as a request about
+/// the code rather than a log dump.
+const RETRY_FEEDBACK_LIMIT: usize = 8_000;
+
+/// The prompt a rejected attempt is re-asked with: the original request, then the gate's own words.
+///
+/// The model is not asked to guess what went wrong — the compiler (or `ctest`) says it in the text
+/// below, and a layout that padding made wrong is exactly the kind of failure whose fix the error
+/// names. A function of its own so the wording is pinned by a test rather than by the caller.
+pub fn retry_prompt(request: &str, failure: &str) -> String {
+    let failure = if failure.chars().count() > RETRY_FEEDBACK_LIMIT {
+        let head: String = failure.chars().take(RETRY_FEEDBACK_LIMIT).collect();
+        format!("{head}\n… (truncated)")
+    } else {
+        failure.to_string()
+    };
+    format!(
+        "{request}\n\n## The previous attempt was rejected\n\n\
+         This is the same request again: the previous attempt was written to the files and then \
+         rejected by the gate, because it did not compile or its test failed. Below are the build's \
+         and the test's own words — they name what is wrong. Rewrite the file(s) so they compile and \
+         their test passes, keeping everything else about this unit as the request above says.\n\n\
+         ```\n{failure}\n```\n"
+    )
+}
+
+/// Run [`run_code_modify`], re-asking the model when the gate **rejects the code** — not when the
+/// model cannot be reached.
+///
+/// One plan is one intent, so a rejection is normally the end: [`run_code_modify`] rolls back and the
+/// run fails. But the rejections that recur are *mechanical* — a record laid out as a struct and
+/// `static_assert`ed against a size that padding makes wrong — and the compiler names the fix. Handing
+/// that message back is the difference between a roll of the dice and a correction: the model is given
+/// the sentence that says what is wrong, instead of re-deriving a layout it had no reliable notion of
+/// the first time.
+///
+/// `failure_feedback` is read **after** a rejected attempt and only then, and it is the backend's own
+/// record of what the compiler or the test runner said (see [`CodeModifyBackend::begin_attempt`],
+/// which is what keeps that record describing the attempt in hand). Three outcomes are returned
+/// unchanged and never retried, because a second prompt cannot fix any of them: a run that landed on
+/// its first attempt, one the model could not be asked at all (a transport error), and one that
+/// proposed nothing. `max_attempts` counts the first attempt, and a run that cannot converge returns
+/// the last attempt's report — with the compiler's words still on it — rather than nothing.
+pub async fn run_code_modify_with_retry(
+    backend: &dyn CodeModifyBackend,
+    prompt: &str,
+    scope: &[PathBuf],
+    max_attempts: usize,
+    failure_feedback: impl Fn() -> Option<String>,
+) -> ModifyCodeReport {
+    let attempts = max_attempts.max(1);
+    let mut asked = prompt.to_string();
+    let mut attempt = 1;
+    loop {
+        // A clean slate for this attempt's record, so a failure is read as *this* one's.
+        backend.begin_attempt();
+        let report = run_code_modify(backend, &asked, scope, 1).await;
+        // Retry only a **code** rejection: the files were written, the gate judged them worse, and
+        // they were rolled back. A transport error (`report.error`) and a plan that proposed nothing
+        // are not things another prompt can fix.
+        let rejected_by_the_gate =
+            !report.success && report.error.is_none() && !report.files_reverted.is_empty();
+        if !rejected_by_the_gate || attempt >= attempts {
+            return report;
+        }
+        let Some(failure) = failure_feedback() else {
+            return report;
+        };
+        attempt += 1;
+        asked = retry_prompt(prompt, &failure);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1243,6 +1327,274 @@ mod tests {
         assert!(
             files_to_rewrite(&scope, "/etc/passwd\n", false).is_empty(),
             "the scope still bounds a free-text choice"
+        );
+    }
+
+    /// A backend that answers a **different** plan on each attempt and keeps the last failure it
+    /// reported, the way the coordinator does: `build` writes that failure and `begin_attempt` clears
+    /// it.
+    ///
+    /// The real backend keeps the compiler's and `ctest`'s output across a rollback — that is what
+    /// the retry reads — so the fake keeps it the same way, or the test would prove the loop against a
+    /// record the loop could never see.
+    struct Retrying {
+        plans: Mutex<Vec<Result<Option<Vec<PlannedChange>>, String>>>,
+        prompts: Mutex<Vec<String>>,
+        builds: Mutex<Vec<ErrorsByFile>>,
+        last_failure: Mutex<Option<String>>,
+        attempts: Mutex<usize>,
+    }
+
+    impl Retrying {
+        fn new(
+            plans: Vec<Result<Option<Vec<PlannedChange>>, String>>,
+            builds: Vec<ErrorsByFile>,
+        ) -> Self {
+            Self {
+                plans: Mutex::new(plans),
+                prompts: Mutex::new(Vec::new()),
+                builds: Mutex::new(builds),
+                last_failure: Mutex::new(None),
+                attempts: Mutex::new(0),
+            }
+        }
+
+        fn prompts(&self) -> Vec<String> {
+            self.prompts.lock().unwrap().clone()
+        }
+
+        fn attempts(&self) -> usize {
+            *self.attempts.lock().unwrap()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CodeModifyBackend for Retrying {
+        async fn plan(
+            &self,
+            prompt: &str,
+            _scope: &[PathBuf],
+        ) -> Result<Option<Vec<PlannedChange>>, String> {
+            self.prompts.lock().unwrap().push(prompt.to_string());
+            let mut plans = self.plans.lock().unwrap();
+            if plans.is_empty() {
+                return Ok(None);
+            }
+            plans.remove(0)
+        }
+
+        async fn build(&self) -> ErrorsByFile {
+            let errors = step(&self.builds);
+            // Only a failure writes, exactly as the coordinator does — so the clean re-measure taken
+            // after a rollback leaves the rejected round's words in place for the retry to read.
+            if let Some(first) = errors.values().flatten().next() {
+                *self.last_failure.lock().unwrap() = Some(first.message.clone());
+            }
+            errors
+        }
+
+        async fn host_tests(&self) -> Option<bool> {
+            Some(true)
+        }
+
+        async fn target_tests(&self) -> Option<bool> {
+            None
+        }
+
+        fn begin_attempt(&self) {
+            *self.attempts.lock().unwrap() += 1;
+            *self.last_failure.lock().unwrap() = None;
+        }
+    }
+
+    /// The whole point: an attempt the gate rejects is **re-asked with the compiler's own words**, and
+    /// the second attempt lands. Without this, the layout the model cannot reason about (a padded
+    /// struct) fails every run the same way, because nothing tells it what went wrong.
+    #[tokio::test]
+    async fn a_rejected_attempt_is_re_asked_with_the_compilers_words() {
+        let (tmp, file, name) = project("int original;\n");
+        let broken = "static_assert(sizeof(Sample) == 48);\n";
+        let fixed = "int fixed() { return 0; }\n";
+        let backend = Retrying::new(
+            vec![
+                Ok(Some(vec![PlannedChange {
+                    file: name.clone(),
+                    content: broken.to_string(),
+                }])),
+                Ok(Some(vec![PlannedChange {
+                    file: name.clone(),
+                    content: fixed.to_string(),
+                }])),
+            ],
+            // attempt 1: before clean, after broken; the clean re-measure after the rollback repeats
+            // the last scripted answer. attempt 2 starts clean and stays clean.
+            vec![errs(&[]), errs(&[("a.cpp", 1)]), errs(&[])],
+        );
+
+        let report = run_code_modify_with_retry(
+            &backend,
+            "write the record",
+            &[tmp.path().to_path_buf()],
+            3,
+            || backend.last_failure.lock().unwrap().clone(),
+        )
+        .await;
+
+        assert!(report.success, "{report:?}");
+        assert_eq!(report.files_changed, vec![name.clone()]);
+        assert!(report.files_reverted.is_empty(), "{report:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), fixed);
+
+        let prompts = backend.prompts();
+        assert_eq!(prompts.len(), 2, "the model is asked twice: {prompts:?}");
+        assert_eq!(
+            prompts[0], "write the record",
+            "the first ask is the request itself"
+        );
+        assert!(
+            prompts[1].contains("write the record")
+                && prompts[1].contains("## The previous attempt was rejected"),
+            "the retry carries the request and says it is a retry: {}",
+            prompts[1]
+        );
+        assert!(
+            prompts[1].contains("a.cpp:0:1: error: boom"),
+            "the compiler's own words reach the model: {}",
+            prompts[1]
+        );
+        assert_eq!(
+            backend.attempts(),
+            2,
+            "begin_attempt runs before each attempt, so a failure names its own attempt"
+        );
+    }
+
+    /// A change that lands on the first attempt is never re-asked: the retry is for a rejection, not a
+    /// habit that spends a second model call on every edit.
+    #[tokio::test]
+    async fn a_change_that_lands_first_time_is_never_re_asked() {
+        let (tmp, file, name) = project("int original;\n");
+        let backend = Retrying::new(
+            vec![Ok(Some(vec![PlannedChange {
+                file: name.clone(),
+                content: "int fixed() { return 0; }\n".to_string(),
+            }]))],
+            vec![errs(&[])],
+        );
+
+        let report =
+            run_code_modify_with_retry(&backend, "fix it", &[tmp.path().to_path_buf()], 3, || {
+                backend.last_failure.lock().unwrap().clone()
+            })
+            .await;
+
+        assert!(report.success, "{report:?}");
+        assert_eq!(backend.prompts().len(), 1, "one ask is enough");
+        assert_eq!(
+            backend.attempts(),
+            1,
+            "begin_attempt runs once, before the only attempt"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "int fixed() { return 0; }\n"
+        );
+    }
+
+    /// A model that could not be **asked** is not re-asked: the endpoint is what failed, and another
+    /// prompt spends the same failure again. `run_code_modify` already tells the two apart, and the
+    /// retry must not blur them back together.
+    #[tokio::test]
+    async fn an_unreachable_model_is_not_re_asked() {
+        let (tmp, _file, _name) = project("int original;\n");
+        let backend = Retrying::new(
+            vec![Err("error sending request".to_string())],
+            vec![errs(&[])],
+        );
+
+        let report =
+            run_code_modify_with_retry(&backend, "fix it", &[tmp.path().to_path_buf()], 3, || {
+                backend.last_failure.lock().unwrap().clone()
+            })
+            .await;
+
+        assert!(!report.success, "{report:?}");
+        assert!(
+            report
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("could not be reached"),
+            "{report:?}"
+        );
+        assert_eq!(
+            backend.prompts().len(),
+            1,
+            "a transport error is not fixed by asking again"
+        );
+    }
+
+    /// A run that cannot converge stops at the ceiling and still hands back the last attempt's
+    /// compiler output — a ceiling, not a silent give-up. The caller has the sentence that says what
+    /// is wrong even when the model could not act on it.
+    #[tokio::test]
+    async fn a_run_that_cannot_converge_reports_the_last_attempts_output() {
+        let (tmp, file, name) = project("int original;\n");
+        let broken = || -> Result<Option<Vec<PlannedChange>>, String> {
+            Ok(Some(vec![PlannedChange {
+                file: name.clone(),
+                content: "static_assert(sizeof(Sample) == 48);\n".to_string(),
+            }]))
+        };
+        let backend = Retrying::new(
+            vec![broken(), broken(), broken()],
+            // Each attempt measures before, after and once more after its rollback: clean, broken,
+            // clean — twice over.
+            vec![
+                errs(&[]),
+                errs(&[("a.cpp", 1)]),
+                errs(&[]),
+                errs(&[]),
+                errs(&[("a.cpp", 1)]),
+                errs(&[]),
+            ],
+        );
+
+        let report = run_code_modify_with_retry(
+            &backend,
+            "write the record",
+            &[tmp.path().to_path_buf()],
+            2,
+            || backend.last_failure.lock().unwrap().clone(),
+        )
+        .await;
+
+        assert!(!report.success, "{report:?}");
+        assert_eq!(
+            backend.prompts().len(),
+            2,
+            "the ceiling bounds the asks: {:?}",
+            backend.prompts()
+        );
+        assert_eq!(report.files_reverted, vec![name]);
+        assert_eq!(
+            report.build_errors_after, 1,
+            "the last attempt's count is what is reported: {report:?}"
+        );
+        assert_eq!(
+            report
+                .build_error_detail
+                .values()
+                .flatten()
+                .next()
+                .map(|d| d.message.as_str()),
+            Some("a.cpp:0:1: error: boom"),
+            "and the message behind it: {report:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "int original;\n",
+            "the rejected code is rolled back"
         );
     }
 }

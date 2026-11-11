@@ -149,9 +149,22 @@ paraphrased*:
   the board's own file stays the single description of the board. If the model still invents a pin,
   `design_that_holds_together` refuses it on the next pass — which is exactly the repair signal Gap 1
   consumes.
-- **As more validator rules.** Tempting, and wrong: it would make the core re-state what the board YAML
-  already says, in a second place, free to drift from it — the same failure as a second YAML reader in
+- **As more validator rules.** Tempting, and wrong *if it re-states the board*: a second description of
+  the pins in code is free to drift from the YAML, which is the same failure as a second YAML reader in
   Swift that `ApplicationAuthoring`'s own comment refuses.
+
+  **What `validate` still cannot do, and what was added instead (2026-06).** A composition now names the
+  board it is for — `board: {board: waveshare-esp32-p4-wifi6, …}` — and `board_compat::check` resolves
+  every resource against that board's **own file**, read through the same reader the seeder uses
+  (`platform_codec::capability_blocks`). It is a *query* — "is this bus one of your `pins:`?", "does one
+  of your `devices` hold this address?", "is your `timekeeping.rtc` a crystal or your own RC32K?" — not a
+  second statement of the board, so it cannot drift from it: there is one file and one parser. It runs
+  beside `validate` in `design_that_holds_together`, so an invented bus or a taken address is refused at
+  design time rather than discovered on hardware, and it answers with the **proposed wiring** so a
+  reviewer reads `sen66 on i2c (sda=GPIO7, scl=GPIO8) at 0x6B`. Rules that need only the spec stay in
+  `validate`; rules that need the board live there and nowhere else. Gap 2 stays a gap for a different
+  reason — a model that cannot *see* the board still invents it, and the refusal is the repair signal,
+  not a substitute for the prompt.
 
 The second fork is procedural, not structural: **is `compose` a new door, or `GenerateSpec` widened?**
 `createProject/GenerateSpec` already runs the full emit-and-repair loop, but against the SwiftUI/Rust

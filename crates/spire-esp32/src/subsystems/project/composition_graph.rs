@@ -154,6 +154,9 @@ const P_WIRING: &str = "wiring";
 const P_CHIP: &str = "chip";
 const P_BSP: &str = "bsp";
 const P_HAL: &str = "hal";
+/// The **catalogue id** of the board (`waveshare-esp32-p4-wifi6`) — which physical board, as opposed
+/// to which silicon (`chip`) and which support package (`bsp`), neither of which names one board.
+const P_BOARD: &str = "board";
 const P_BUS: &str = "bus";
 const P_ADDRESS: &str = "address";
 const P_FACET: &str = "facet";
@@ -357,9 +360,11 @@ pub fn decompose(spec: &ApplicationSpec) -> CompositionGraph {
     }
     g.nodes.push(anchor);
 
-    // Board: chip/bsp/hal — the silicon and the support package the application is written against.
+    // Board: which board (its catalogue id), and the chip/bsp/hal derived from it — the silicon and
+    // the support package the application is written against.
     g.nodes.push(
         CompositionNode::new(node::BOARD, BOARD_NAME)
+            .with(P_BOARD, json!(spec.board.board))
             .with(P_CHIP, json!(spec.board.chip))
             .with(P_BSP, json!(spec.board.bsp))
             .with(P_HAL, json!(spec.board.hal)),
@@ -553,6 +558,7 @@ pub fn reconstruct(g: &CompositionGraph) -> Result<ApplicationSpec, String> {
     let board_node = g.nodes.iter().find(|n| n.node_type == node::BOARD);
     let board = match board_node {
         Some(b) => BoardChoice {
+            board: prop_str(b, P_BOARD).unwrap_or_default(),
             chip: prop_str(b, P_CHIP).unwrap_or_default(),
             bsp: prop_str(b, P_BSP).unwrap_or_default(),
             hal: prop_str(b, P_HAL).unwrap_or_default(),
@@ -1088,6 +1094,21 @@ mod tests {
             );
         }
         assert_eq!(reconstruct(&g).expect("reconstruct"), spec);
+    }
+
+    /// **Which board survives the graph.** `chip` and `bsp` cannot stand in for it — two boards of one
+    /// family share both, and the resources are resolved against the board — so the catalogue id is a
+    /// property of the board node like any other fact it carries.
+    #[test]
+    fn the_boards_id_roundtrips_through_the_graph() {
+        let spec = pm25();
+        assert_eq!(
+            spec.board.board, "m5stack-core-s3",
+            "the worked example names the board its resources are resolved against"
+        );
+        let again = reconstruct(&decompose(&spec)).expect("reconstruct");
+        assert_eq!(again.board.board, "m5stack-core-s3");
+        assert_eq!(again, spec);
     }
 
     /// **The wire contract survives the graph.** The service and the characteristics are the

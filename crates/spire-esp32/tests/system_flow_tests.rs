@@ -18,8 +18,9 @@ use spire_core::modules::{FilesystemMessage, FilesystemModule};
 use spire_core::subsystems::graph::memory_graph::{MemoryGraphActor, MemoryGraphMessage};
 use spire_esp32::actors::{
     build_default_registry, BuildManagerActor, BuildManagerMessage, ChatActor, CoordinatorActor,
-    CoordinatorMessage, FfiSharedState, LlmActor, LlmConfig, McpClientActor, ProjectAnalyzerActor,
-    ProjectAnalyzerMessage, ProjectQueryMessage, SystemActor, ToolRouterActor, ToolsActor,
+    CoordinatorMessage, FfiSharedState, LlmActor, LlmConfig, LlmRoleConfigs, McpClientActor,
+    ProjectAnalyzerActor, ProjectAnalyzerMessage, ProjectQueryMessage, SystemActor,
+    ToolRouterActor, ToolsActor,
 };
 use spire_esp32::build::{BuildModuleMessage, CmakeBuildModule, IdfBuildModule};
 use spire_esp32::subsystems::project::project_creation::{
@@ -98,21 +99,23 @@ async fn register_build_module(
 
 /// The harness with the model replaced: same wiring, a scripted endpoint.
 async fn system(llm_url: &str) -> System {
-    system_with_llm(LlmConfig {
+    system_with_llm(LlmRoleConfigs::all_from(LlmConfig {
         api_url: llm_url.to_string(),
         api_key: "test-key".to_string(),
         ..LlmConfig::default()
-    })
+    }))
     .await
 }
 
-/// The same system, with whatever `LlmConfig` the caller supplies — including the REAL one
-/// from the app's own config (`~/.spire/<app>/llm-config.json`; `SPIRE_APP_NAME=spire-esp32`
-/// when running a *test* binary, which is not named `spire-esp32`). That is how the live-model
+/// The same system, with whatever LLM profile entries the caller supplies —
+/// including the REAL ones from the app's own store
+/// (`~/.spire/<app>/llm-profiles.json`; `SPIRE_APP_NAME=spire-esp32` when running
+/// a *test* binary, which is not named `spire-esp32`). That is how the live-model
 /// tests reach DeepSeek without a key ever appearing in this file:
-/// `load_global_llm_config()` is the same loader the app calls at startup
-/// (startup_phases.rs:1087), so the test sees exactly what the app sees.
-async fn system_with_llm(llm_config: LlmConfig) -> System {
+/// `resolve_llm_configs()` is the same loader the app calls at startup
+/// (startup_phases.rs), so the test sees exactly what the app sees — one entry
+/// per role, each with its own endpoint, key and model.
+async fn system_with_llm(configs: LlmRoleConfigs) -> System {
     let system = ActorSystem::new();
 
     // Real, because these two are what the Spine actually talks to: the graph the
@@ -123,8 +126,8 @@ async fn system_with_llm(llm_config: LlmConfig) -> System {
     let (chat_tx, _) = system.spawn(ChatActor::new());
     let (mcp_tx, _) = system.spawn(McpClientActor::new());
     // Read before the config moves into the LLM actor, and kept for the creation actor below.
-    let has_llm_key = !llm_config.api_key.is_empty();
-    let (llm_tx, _) = system.spawn(LlmActor::new(llm_config));
+    let has_llm_key = !configs.base.api_key.is_empty();
+    let (llm_tx, _) = system.spawn(LlmActor::new(configs));
     let (system_tx, _) = system.spawn(SystemActor::new());
     let creation_mcp_tx = mcp_tx.clone();
     let creation_llm_tx = llm_tx.clone();
@@ -575,8 +578,8 @@ async fn fix_and_verify_fixes_a_real_defect() {
 // Everything else in this file holds the model's text constant, so the plumbing is on trial.
 // This test inverts that: the plumbing is known good, and the model's QUALITY is the only
 // variable left. It is gated twice — `#[ignore]` so a plain `cargo test` never spends money or
-// network, and a runtime check so even `--ignored` skips cleanly with no key configured. The key
-// is read through `load_global_llm_config()`, the same call the app makes at startup.
+// network, and a runtime check so even `--ignored` skips cleanly with no key configured. The
+// entries are read through `resolve_llm_configs()`, the same call the app makes at startup.
 //
 //     SPIRE_APP_NAME=spire-esp32 cargo test -p spire-esp32 --test system_flow_tests -- --ignored
 // ─────────────────────────────────────────────────────────────────────────────────────
@@ -584,18 +587,18 @@ async fn fix_and_verify_fixes_a_real_defect() {
 #[tokio::test]
 async fn a_real_model_fixes_a_real_defect() {
     // ── The gate ──
-    let llm_config = spire_core::config::load_global_llm_config();
-    if llm_config.api_key.is_empty() {
+    let configs = spire_core::config::resolve_llm_configs();
+    if configs.base.api_key.is_empty() {
         eprintln!(
             "skipped: no api_key in {}\n             A test binary is not named `spire-esp32`, \
              so `SPIRE_APP_NAME=spire-esp32` is what points this at the app's own config dir.",
-            spire_core::config::llm_config_path().display()
+            spire_core::config::llm_profiles_path().display()
         );
         return;
     }
     eprintln!(
         "live model: {} at {}",
-        llm_config.coding_model, llm_config.api_url
+        configs.coding.model, configs.coding.api_url
     );
 
     let fixed = "int main() { return 0; }\n";
@@ -604,7 +607,7 @@ async fn a_real_model_fixes_a_real_defect() {
     let source = tmp.path().join("main.cpp");
 
     // The REAL config: real url, real key, real model. No scripted reply, no fake endpoint.
-    let sys = system_with_llm(llm_config).await;
+    let sys = system_with_llm(configs).await;
 
     // The baseline, in the order the system requires.
     sys.call("project/open", serde_json::json!({ "root": path }))
@@ -702,12 +705,12 @@ async fn a_real_model_designs_builds_and_fills_an_application() {
     use spire_esp32::build::application_spec::{validate, ApplicationSpec, UnitKind, UnitSource};
 
     // ── The gates ──
-    let llm_config = spire_core::config::load_global_llm_config();
-    if llm_config.api_key.is_empty() {
+    let configs = spire_core::config::resolve_llm_configs();
+    if configs.base.api_key.is_empty() {
         eprintln!(
             "skipped: no deepseek.api_key in {}\n             A test binary is not named `spire-esp32`, so `SPIRE_APP_NAME=spire-esp32` is what
              points this at the app's own config dir.",
-            spire_core::config::llm_config_path().display()
+            spire_core::config::llm_profiles_path().display()
         );
         return;
     }
@@ -734,12 +737,12 @@ async fn a_real_model_designs_builds_and_fills_an_application() {
     );
     eprintln!(
         "live: {} against {}, library {library_source} ({} components)",
-        llm_config.planning_model,
-        llm_config.api_url,
+        configs.planning.model,
+        configs.planning.api_url,
         spire_esp32::build::idf_projects::component_names(&library).len()
     );
 
-    let sys = system_with_llm(llm_config).await;
+    let sys = system_with_llm(configs).await;
 
     // ── 1. The design ──
     // The composition a person wrote, read through the door a `composition.spire` uses: the worked
@@ -953,7 +956,8 @@ async fn a_real_model_designs_builds_and_fills_an_application() {
     // invent them. The first live build failed on exactly that: `RollingAverage::push`, an initializer
     // the stub does not take, and a `uint8_t` address passed where a `BusHandle` is wanted. A `TODO`
     // where the call belongs is the shape that compiles, and the shape a person finishes after writing
-    // the protocol.
+    // the protocol. The scaffold writes one for the unopened bus into `main/board.hpp`, so `main/`
+    // carries the open work of a stubbed design whether or not the fill restated it.
     if spec.units.iter().any(|unit| {
         unit.kind == spire_esp32::build::application_spec::UnitKind::Component
             && !matches!(
@@ -964,12 +968,14 @@ async fn a_real_model_designs_builds_and_fills_an_application() {
     }) {
         assert!(
             composed.contains("TODO"),
-            "every component in this design is a stub, and `main/` invented their calls instead of \
-             leaving them open — which is a composition that cannot compile"
+            "every component in this design is a stub, so `main/` has an open protocol in it — and it \
+             discloses none: no `TODO` anywhere, which is the file claiming the library is finished"
         );
     }
     // A device's address is the *application's* — the rule the whole component library rests on — so it
-    // is in `main/`, which is where a reviewer looks for it. The address lives on the resource now.
+    // is in `main/`, which is where a reviewer looks for it. The address lives on the resource now, and
+    // the scaffold writes each addressed device into `main/board.hpp` (`board::kSps30Address = 0x69`),
+    // so the design's address reaches `main/` whether or not the fill passed it on.
     for resource in &spec.resources {
         if !resource.address.trim().is_empty() {
             assert!(
@@ -1171,6 +1177,374 @@ async fn a_real_model_designs_builds_and_fills_an_application() {
     eprintln!(
         "\n✓ the loop ran: designed → applied → scaffolded → filled → built, at {}",
         workspace.display()
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────
+// **Recreate an application, in place, from the composition a person already wrote.**
+//
+// The live run above designs from a worked example. This one takes a `composition.spire` a person
+// reviewed — the SEN66 reader's, the file that produced the real project — and runs the same loop
+// against a project directory that must not exist yet: parse → apply → scaffold → fill → execute →
+// verify → (build). It is the door `createProject/ParseComposition` opens, end to end, with a real
+// model — and the reason `main/board.hpp` exists: the address the design states (`0x6B`) has to
+// reach `main/` whether or not the model remembers to write it.
+//
+//   SPIRE_LIVE_COMPOSITION=<composition.spire>   the design to recreate from
+//   SPIRE_LIVE_LIBRARY=<component library>        the library it is built against (read, never written)
+//   SPIRE_LIVE_PROJECT=<application dir>          where the application is created (must not exist)
+//   SPIRE_LIVE_PROJECT_NAME=<name>                the project name (default: the directory's name)
+//   SPIRE_LIVE_BUILD_COMMAND=<cmd>                optional: builds in the project directory
+//   SPIRE_APP_NAME=spire-esp32                     so the loader finds the app's own config
+//
+// The library is copied before `idf_apply_design` runs, so the original is never written to; the
+// scaffold's `embeddedRoot` still names the **real** library, so the project it creates is built
+// against the real path and not the throwaway copy.
+// ─────────────────────────────────────────────────────────────────────────────────────
+#[ignore = "live model: spends real API calls and writes a real project — run explicitly with `--ignored`"]
+#[tokio::test]
+async fn a_reviewed_composition_recreates_an_application_in_place() {
+    use spire_esp32::build::application_spec::{validate, ApplicationSpec};
+
+    // ── The gates ──
+    let configs = spire_core::config::resolve_llm_configs();
+    if configs.base.api_key.is_empty() {
+        eprintln!(
+            "skipped: no api_key in {}",
+            spire_core::config::llm_profiles_path().display()
+        );
+        return;
+    }
+    let Ok(composition_path) = std::env::var("SPIRE_LIVE_COMPOSITION") else {
+        eprintln!("skipped: set SPIRE_LIVE_COMPOSITION to a composition.spire to recreate from");
+        return;
+    };
+    let Ok(library_source) = std::env::var("SPIRE_LIVE_LIBRARY") else {
+        eprintln!("skipped: set SPIRE_LIVE_LIBRARY to a component library to build against");
+        return;
+    };
+    let Ok(project_dir) = std::env::var("SPIRE_LIVE_PROJECT") else {
+        eprintln!("skipped: set SPIRE_LIVE_PROJECT to where the application should be created");
+        return;
+    };
+    let project_dir = std::path::PathBuf::from(project_dir);
+    let project_name = std::env::var("SPIRE_LIVE_PROJECT_NAME").unwrap_or_else(|_| {
+        project_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("application")
+            .to_string()
+    });
+    assert!(
+        !project_dir.exists(),
+        "{} already exists — a recreate is in place, so move the old tree aside first",
+        project_dir.display()
+    );
+    assert!(
+        std::path::Path::new(&library_source).is_dir(),
+        "{library_source} is not a library directory"
+    );
+    eprintln!(
+        "live: {} — recreating `{}` from {}",
+        configs.planning.model, project_name, composition_path
+    );
+
+    let text = std::fs::read_to_string(&composition_path).expect("the composition is readable");
+    let sys = system_with_llm(configs).await;
+
+    // ── 1. Read the composition through the door a person's own file uses ──
+    let parsed = sys
+        .call(
+            "createProject/ParseComposition",
+            serde_json::json!({ "text": text, "name": "composition.spire" }),
+        )
+        .await;
+    let spec: ApplicationSpec = serde_json::from_value(parsed["spec"].clone())
+        .unwrap_or_else(|e| panic!("the composition did not come back as a spec: {e}\n{parsed}"));
+    validate(&spec).expect("the parse door only returns a spec that passed the checks");
+    eprintln!(
+        "\n══ THE DESIGN READ FROM THE COMPOSITION ══\n{}\n",
+        serde_json::to_string_pretty(&spec).unwrap_or_default()
+    );
+
+    // ── 2. Apply the design to a **copy** of the library, so the library is never written to ──
+    let library = std::env::temp_dir().join(format!("spire-live-library-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&library);
+    copy_tree(std::path::Path::new(&library_source), &library);
+    let applied = sys
+        .tool(
+            "idf_apply_design",
+            serde_json::json!({ "root": library.to_string_lossy(), "application": spec }),
+        )
+        .await;
+    eprintln!(
+        "apply: {}",
+        serde_json::to_string_pretty(&applied).unwrap_or_default()
+    );
+    assert!(
+        applied
+            .get("errors")
+            .and_then(|errors| errors.as_array())
+            .map_or(true, |errors| errors.is_empty()),
+        "the design did not apply cleanly: {applied}"
+    );
+
+    // ── 3. Scaffold the application, from the same spec, into the real place ──
+    if let Some(parent) = project_dir.parent() {
+        std::fs::create_dir_all(parent).expect("create the project's parent directory");
+    }
+    let scaffolded = sys
+        .call(
+            "createProject/Scaffold",
+            serde_json::json!({
+                "projectName": project_name,
+                "rootDir": project_dir.to_string_lossy(),
+                "language": "C++",
+                "structure": "idf_application",
+                "embedded": true,
+                // The project is built against the **real** library, so it names the real path; the
+                // copy above existed only so `idf_apply_design` never wrote to the original.
+                "embeddedRoot": library_source,
+                "application": spec,
+                "verifyBackends": false,
+            }),
+        )
+        .await;
+    assert!(
+        scaffolded.get("error").is_none(),
+        "the application did not scaffold: {scaffolded}"
+    );
+
+    // The board facts are **the scaffold's**, not the fill's: the address the design states is in
+    // `main/board.hpp` before a model has written a line — and the `TODO` that opens the bus with it.
+    let board = std::fs::read_to_string(project_dir.join("main/board.hpp"))
+        .expect("the scaffold writes main/board.hpp from the design's addresses");
+    eprintln!("\n══ main/board.hpp ══\n{board}\n");
+    assert!(board.contains("namespace board {"), "{board}");
+    assert!(board.contains("TODO: open each bus"), "{board}");
+    for resource in spec
+        .resources
+        .iter()
+        .filter(|resource| !resource.address.trim().is_empty())
+    {
+        assert!(
+            board.contains(resource.address.trim()),
+            "the design states `{}` at {} and `main/board.hpp` does not: {board}",
+            resource.name,
+            resource.address
+        );
+    }
+
+    // ── 4. Fill: the model writes `main/` and the actors from the design it was given ──
+    let filled = sys
+        .call(
+            "createProject/Fill",
+            serde_json::json!({
+                "goal": spec.description,
+                "rootDir": project_dir.to_string_lossy(),
+                "spec": scaffolded,
+                "embeddedRoot": library_source,
+            }),
+        )
+        .await;
+    assert!(
+        filled.get("error").is_none(),
+        "the fill leg failed: {filled}"
+    );
+    let steps = filled
+        .get("plan")
+        .unwrap_or(&filled)
+        .get("steps")
+        .and_then(|steps| steps.as_array())
+        .unwrap_or_else(|| panic!("the fill returned no plan: {filled}"));
+    eprintln!("fill: {} steps", steps.len());
+    let writes: Vec<serde_json::Value> = steps
+        .iter()
+        .filter(|step| {
+            step.get("stepType").and_then(|t| t.as_str()) == Some("write_source_file")
+                || step.get("step_type").and_then(|t| t.as_str()) == Some("write_source_file")
+        })
+        .cloned()
+        .collect();
+    assert!(
+        !writes.is_empty(),
+        "a fill that writes nothing is not a fill: {filled}"
+    );
+
+    // ── 5. Write what it planned ──
+    let written = sys
+        .call(
+            "createProject/ExecutePlan",
+            serde_json::json!({
+                "rootDir": project_dir.to_string_lossy(),
+                "steps": writes,
+            }),
+        )
+        .await;
+    eprintln!(
+        "executed: {}",
+        serde_json::to_string_pretty(&written).unwrap_or_default()
+    );
+    let main_cpp = project_dir.join("main/main.cpp");
+    assert!(
+        main_cpp.is_file(),
+        "the plan said it would write `main/` and did not"
+    );
+    eprintln!(
+        "\n══ main/main.cpp ({} bytes) ══\n{}\n",
+        std::fs::metadata(&main_cpp).map(|m| m.len()).unwrap_or(0),
+        std::fs::read_to_string(&main_cpp).unwrap_or_default()
+    );
+
+    // ── 6. Is it the composition that was reviewed? ──
+    let verified = sys
+        .call(
+            "createProject/VerifyApplication",
+            serde_json::json!({
+                "rootDir": project_dir.to_string_lossy(),
+                "application": &spec,
+            }),
+        )
+        .await;
+    let gaps = verified["gaps"].as_array().cloned().unwrap_or_default();
+    eprintln!(
+        "verify: {} — {}",
+        if gaps.is_empty() {
+            "composed"
+        } else {
+            "NOT composed"
+        },
+        serde_json::to_string_pretty(&gaps).unwrap_or_default()
+    );
+    assert!(
+        gaps.is_empty(),
+        "the fill was handed the reviewed composition and did not write it:\n{}",
+        serde_json::to_string_pretty(&gaps).unwrap_or_default()
+    );
+
+    // ── 7. Build it, where this machine can — and repair it if it does not ──
+    //
+    // The build is inside the loop here for the same reason it is in the design run: a scaffold and a
+    // fill are only correct if a **compiler** reads them, and the first build is what finds what the
+    // fill got wrong. The repair turn is handed the compiler's own lines (notes included) and proposes
+    // the write through the same `createProject/ExecutePlan` door the fill's steps take, and the second
+    // build is the verdict. Two passes at most, because errors cascade: a syntax error hides the type
+    // errors behind it, so the second pass judges what the first could not see.
+    match std::env::var("SPIRE_LIVE_BUILD_COMMAND") {
+        Ok(command) => {
+            let mut log = build(&project_dir, &command);
+            let mut errors = compiler_errors(&log);
+            eprintln!(
+                "\n══ THE BUILD — {} ══",
+                if errors.is_empty() { "passed" } else { "failed" }
+            );
+            report_errors(&errors);
+
+            for pass in 1..=2 {
+                if errors.is_empty() {
+                    break;
+                }
+                let repaired = sys
+                    .call(
+                        "createProject/RepairFromBuild",
+                        serde_json::json!({
+                            "rootDir": project_dir.to_string_lossy(),
+                            "diagnostics": log,
+                            "spec": scaffolded,
+                        }),
+                    )
+                    .await;
+                let repair_steps = repaired
+                    .get("steps")
+                    .and_then(|steps| steps.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                eprintln!(
+                    "\n══ THE REPAIR (pass {pass}) ══\n  {} step(s); {} refused; {} outside what a repair \
+                     may touch",
+                    repair_steps.len(),
+                    repaired
+                        .get("refused")
+                        .and_then(|v| v.as_array())
+                        .map(Vec::len)
+                        .unwrap_or(0),
+                    repaired
+                        .get("unrepaired")
+                        .and_then(|v| v.as_array())
+                        .map(Vec::len)
+                        .unwrap_or(0),
+                );
+                for entry in repaired
+                    .get("unrepaired")
+                    .and_then(|v| v.as_array())
+                    .into_iter()
+                    .flatten()
+                {
+                    eprintln!("  not ours to fix: {}", entry.as_str().unwrap_or_default());
+                }
+                assert!(
+                    repaired.get("error").is_none(),
+                    "the repair leg failed: {repaired}"
+                );
+                // Nothing to rewrite means nothing will change on a rebuild, and re-asking the same
+                // question about the same log is a loop with no exit.
+                if repair_steps.is_empty() {
+                    break;
+                }
+                let applied = sys
+                    .call(
+                        "createProject/ExecutePlan",
+                        serde_json::json!({
+                            "rootDir": project_dir.to_string_lossy(),
+                            "steps": repair_steps,
+                        }),
+                    )
+                    .await;
+                eprintln!(
+                    "  applied: {}",
+                    serde_json::to_string(&applied).unwrap_or_default()
+                );
+                log = build(&project_dir, &command);
+                errors = compiler_errors(&log);
+                eprintln!(
+                    "\n══ THE BUILD AFTER REPAIR {pass} — {} ══",
+                    if errors.is_empty() { "passed" } else { "failed" }
+                );
+                report_errors(&errors);
+            }
+
+            // The one thing asserted about the *scaffold*: the application's own component reached the
+            // compiler, so cmake accepted the manifest the scaffold wrote (a leftover token, an absolute
+            // library path, or no `REQUIRES` at all would stop it before the compiler ever ran).
+            assert!(
+                log.contains("esp-idf/main/CMakeFiles/__idf_main")
+                    || log.contains("Project build complete"),
+                "the application's own component never reached the compiler, so cmake did not accept \
+                 what the scaffold wrote:\n{}",
+                log.lines().rev().take(30).collect::<Vec<_>>().join("\n")
+            );
+            // And the one thing asserted about the **loop**: it ends with a build that passes — which,
+            // for a recreated application, is the compiler's verdict on the design the model wrote.
+            assert!(
+                errors.is_empty(),
+                "the recreated application did not build after repair. The compiler said:\n  {}\n\n{}",
+                errors.join("\n  "),
+                log.lines().rev().take(40).collect::<Vec<_>>().join("\n")
+            );
+        }
+        Err(_) => eprintln!(
+            "\nbuild: skipped — SPIRE_LIVE_BUILD_COMMAND was not set, so nothing built {}. It is the \
+             command that builds in the application's directory (e.g. `. ~/esp/esp-idf/export.sh; \
+             idf.py build`).",
+            project_dir.display()
+        ),
+    }
+
+    eprintln!(
+        "\n✓ recreated `{}` in place from {} at {}",
+        project_name,
+        composition_path,
+        project_dir.display()
     );
 }
 

@@ -11,6 +11,11 @@ import Foundation
 /// reviewer who is confirming a choice should see the line itself rather than a summary of it.
 struct ApplicationDesign: Codable, Equatable {
     struct Board: Codable, Equatable {
+        /// The **catalogue id** of the physical board (`waveshare-esp32-p4-wifi6`) — what a design's
+        /// `resources` are resolved against (its pins, its fitted parts, what it realizes). Optional
+        /// only so a design written before the field existed still opens; a design that declares
+        /// resources and names none is refused by the core.
+        var board: String?
         let chip: String
         let bsp: String
         var hal: String?
@@ -19,10 +24,44 @@ struct ApplicationDesign: Codable, Equatable {
         /// abstraction's name (`m5unified`, `bsp`) and a blank string is not one.
         var json: [String: Any] {
             var out: [String: Any] = ["chip": chip, "bsp": bsp]
+            if let board, !board.trimmingCharacters(in: .whitespaces).isEmpty { out["board"] = board }
             if let hal, !hal.trimmingCharacters(in: .whitespaces).isEmpty { out["hal"] = hal }
             return out
         }
     }
+
+    /// One resource's **proposed wiring** — what the board says each declared bus lands on.
+    ///
+    /// The core resolves every `library`/`published` resource against the board's own `pins:` and
+    /// answers with the assignment (`sen66` → `i2c` → `sda=GPIO7, scl=GPIO8`). It travels beside the
+    /// spec rather than inside it: a composition's `wiring` is its **edges**, and this is the wires —
+    /// two different things that happen to share a word.
+    struct ProposedWiring: Codable, Equatable {
+        /// The resource it is for (`sen66`).
+        let resource: String
+        /// How its code is reached (`library`, `published`).
+        var via: String?
+        /// The board's `pins:` function it lands on (`i2c`, `sd`, `sdio`).
+        let bus: String
+        /// The assignment itself: `sda=GPIO7, scl=GPIO8`.
+        let pins: String
+        /// Its address, when it has one.
+        var address: String?
+
+        /// One line of the review: `sen66 on i2c — sda=GPIO7, scl=GPIO8 at 0x6B`.
+        var summary: String {
+            var text = "\(resource) on \(bus) — \(pins)"
+            if let address, !address.trimmingCharacters(in: .whitespaces).isEmpty {
+                text += " at \(address)"
+            }
+            return text
+        }
+    }
+
+    /// The proposed wiring, filled by the **bridge** from the answer envelope
+    /// (`createProject/ParseComposition` answers `wiring` beside the spec) and never by decoding a
+    /// composition: `nil` when the design was read off a tree, which has no resolution to show.
+    var proposedWiring: [ProposedWiring]?
 
     /// A device the *application* declares it composes against. `via` says how it is reached, and
     /// `bus`/`address` are the **board facts** — a bus and an address belong to the product, never to a

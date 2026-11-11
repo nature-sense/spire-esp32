@@ -86,9 +86,23 @@
   never makes one and never keeps one as a global; it is *handed* the scheduler's by reference. Resolve
   by name **only** in `init()`, never in the constructor: the registry is complete only after every
   `spawn`.
+
+  **`spire::ActorRef<M>` has four members and nothing else** — `valid()`, `send(const M&, TickType_t
+  wait = 0)`, `waiting()`, and `==`. It is a **value, never a pointer** (`ref.send(Reading{})`, never
+  `ref->send(...)`, and there is no `.get()`), and it is created **only** by `scheduler.spawn` or
+  `registry_.get<M>("name")` — a default-constructed ref is an *invalid* one, not one to set later, and
+  `new ActorRef<M>` does not exist. A ref also says nothing about what the receiver **did** with a
+  message: no `seen()`, no `count()`, no `size()`, no `received()`. A case that wants to know that
+  spawns a **recording double** (a `spire::Actor<M>` with a public counter it increments in
+  `on_message`) and reads the double's own member. And it **waits** for the change, because the actor
+  runs on its own task — `test/actors_test.cpp`'s `wait_for(...)` is that idiom, and asserting the
+  instant `send` returns asserts a race.
+
 - **`toolkit`** — `spire::Task`: one loop, on a task of its own, with a stated stack, priority and
   core. It is the **only** thing the two frameworks share: neither requires the other, and a component
-  requires neither.
+  requires neither. It also carries `SPIRE_LOGx` (`include/logging.hpp`) — the one logging seam, which
+  is `ESP_LOGx` on a chip and the same line on a host, so a unit's logs compile in its host test too.
+  See [Logging](#logging).
 
 **Components** — the payload. Add lines here as they arrive:
 
@@ -123,6 +137,19 @@ reader has to deduce it from the shape of `main/`.
 inputs, and it knows no pins, no addresses, no `Task` and no framework — that is what makes it
 reusable and what makes it testable on a host.
 
+**A driver takes a bus handle, so the application opens the bus.** A driver's constructor is handed its
+own `<ns>::BusHandle` and knows **no address**; the bus, the pins and each part's address are the
+*application's*, written in `main/board.hpp` (`board::kSen66Address`). A unit that wraps a driver
+therefore takes that handle as a **constructor argument** and holds the driver in a
+`std::optional<<ns>::<Part>>` set with `emplace(handle)` — a driver is non-copyable, so never a plain
+member and never an assignment. **`main/` opens the bus**, and the scaffold writes that open whenever the
+board's catalogue entry gives the bus's pins — `board::open_<part>()`: the bus on those pins, the part
+added at `board::k<Part>Address`, called from `app_main`. A bus the entry says nothing about is left as a
+value-initialised handle beside a `TODO`, which is the half a fill still owes; replacing that placeholder
+with the handle the opened bus returned (a storage medium mounted at its mount point instead) is what
+makes the unit hear the device. A tree that keeps the placeholder builds, spawns, and drives nothing:
+every read from that part returns nothing, and no compiler says a word about it.
+
 **An application holds the composition**: the board facts (pins, bus, addresses), the wiring, and the
 **units**. **A unit is a component of its own** — `components/<unit>/`: for an actor, a message type, the
 state behind it, a mailbox and a task; for a ramen stage, what it pulls, what it pushes and the code
@@ -153,6 +180,62 @@ never reports.
   test, a host tool) has to set it itself.
 - Anything else this library needs that no component can state: a config symbol, a compiler flag, a
   partition-table entry. Say it here, because nothing else in the tree carries it.
+
+## Logging
+
+**One seam, and it is `SPIRE_LOGx` from `toolkit`'s `include/logging.hpp`.** On a chip it is
+`ESP_LOGx`: a tag, a level, and the timestamp the console already prints. On this machine it is a
+`stderr` line of the **same shape** — `I (sensor) sample taken: pm2_5=4` — so a host test asserts on
+the line a person reads in the Monitor, rather than on a string that only exists in the test. A unit
+that logs therefore has one code path, and the path a test exercises is the path that runs.
+
+```cpp
+#include <logging.hpp>
+
+namespace {
+constexpr char kTag[] = "sensor";   // the unit's name in the monitor, once, in this file
+}
+
+bool Sensor::start() {
+    if (!driver_.start()) {
+        SPIRE_LOGE(kTag, "driver refused to start");   // refused → the error level
+        return false;
+    }
+    SPIRE_LOGI(kTag, "started");
+    return true;
+}
+```
+
+**The tag names the unit**, not a file, a class or a module: `clock`, `sensor`, `hub`, `storage`. It is
+a `static`/anonymous-namespace `constexpr char kTag[]` in the unit's own translation unit, so the
+string appears once and cannot drift from the unit it labels.
+
+**Who logs, and who must not:**
+
+- a **driver** never logs. It reports failure by returning `false` — or by a `bool`/`std::optional`
+  read — and the unit above it decides what that failure means. A driver that logs has decided for
+  every caller, and has done it in the one place a host test cannot see. (A driver's own invariants
+  say it: *it reports failure by returning `false`, never by logging*.)
+- a **unit** — an actor, a stage, `main/`'s composition — logs its **transitions**, not its chatter.
+  One line when it starts, one per event that changed something, and one when it refused.
+
+**Four levels, one meaning each:**
+
+| Macro | When |
+| --- | --- |
+| `SPIRE_LOGE` | it **refused**: a unit that will not start, a write that failed, a frame that never arrived |
+| `SPIRE_LOGW` | it **kept going, but not as asked**: a retry, a fallback, a sample dropped |
+| `SPIRE_LOGI` | **a state changed**: started, a sample taken, a session sealed |
+| `SPIRE_LOGD` | only useful while debugging; compiled out on the board at the default log level |
+
+**Never log in a loop without a change.** A sensor that prints every poll, at 1 Hz, over a 115200-baud
+UART, is a console nobody reads and a board that spends its time formatting text — and the Monitor
+window makes the cost visible. Log the event (the sample that was taken, the value that crossed a
+threshold), not the poll.
+
+**What this buys the person with the board.** `idf.py monitor` is the window these lines land in, and
+the app's **Monitor** tile starts it for the selected application — the same ESP-IDF install Flash
+used, so the firmware that prints is the firmware that was installed.
 
 ## Not provided
 

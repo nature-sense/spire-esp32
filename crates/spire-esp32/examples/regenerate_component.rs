@@ -223,10 +223,12 @@ async fn main() -> Result<()> {
     let library = spire_esp32::build::edit_history::library_name(&idf.to_string_lossy());
     let data_dir = idf.join(".spire").join("data");
 
-    let config = spire_core::config::load_global_llm_config();
-    if config.api_key.is_empty() {
+    // The concrete entry each role uses: coding generates the file, base runs the
+    // agent loop around it.
+    let configs = spire_core::config::resolve_llm_configs();
+    if configs.base.api_key.is_empty() {
         bail!(
-            "no LLM key in ~/.spire/spire-esp32/llm-config.json (or the scope SPIRE_APP_NAME names) \
+            "no LLM key in ~/.spire/spire-esp32/llm-profiles.json (or the scope SPIRE_APP_NAME names) \
              — this harness exists to spend a real request, so it has nothing to do without one"
         );
     }
@@ -234,7 +236,10 @@ async fn main() -> Result<()> {
     println!("library    {library}  ({})", idf.display());
     println!("component  {component}");
     println!("graph      {}", data_dir.display());
-    println!("model      {}  ({})", config.model, config.api_url);
+    println!(
+        "model      {}  ({})",
+        configs.coding.model, configs.coding.api_url
+    );
     println!(
         "asked      {}",
         if instruction.trim().is_empty() {
@@ -319,7 +324,7 @@ async fn main() -> Result<()> {
     let (chat_tx, _) = system.spawn(ChatActor::new());
     let (tools_tx, _) = system.spawn(ToolsActor::new(idle()));
     let (mcp_tx, _) = system.spawn(McpClientActor::new());
-    let (llm_tx, _) = system.spawn(LlmActor::new(config));
+    let (llm_tx, _) = system.spawn(LlmActor::new(configs));
     let (system_tx, _) = system.spawn(SystemActor::new());
     let (coord_tx, _) = system.spawn(CoordinatorActor::new(
         chat_tx,

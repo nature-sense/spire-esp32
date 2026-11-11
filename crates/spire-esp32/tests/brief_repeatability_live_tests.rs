@@ -165,11 +165,11 @@ async fn plan(llm_tx: &mpsc::Sender<LlmMessage>, prompt: String) -> Result<Strin
 #[tokio::test]
 async fn the_same_description_is_read_the_same_way_every_time() {
     // ── The gate: same as the other live tests, so `--ignored` on a machine with no key skips ──
-    let config = spire_core::config::load_global_llm_config();
-    if config.api_key.is_empty() {
+    let configs = spire_core::config::resolve_llm_configs();
+    if configs.base.api_key.is_empty() {
         eprintln!(
             "skipped: no deepseek.api_key in {}\n             A test binary is not named `spire-esp32`, so `SPIRE_APP_NAME=spire-esp32` is what\n             points this at the app's own config dir.",
-            spire_core::config::llm_config_path().display()
+            spire_core::config::llm_profiles_path().display()
         );
         return;
     }
@@ -179,14 +179,14 @@ async fn the_same_description_is_read_the_same_way_every_time() {
     eprintln!(
         "live model: {} at {}\ndescription: {} chars, read {runs} times, {} points, at most \
          {BRIEF_FORK_CEILING} fork(s)",
-        config.planning_model,
-        config.api_url,
+        configs.planning.model,
+        configs.planning.api_url,
         description.chars().count(),
         BRIEF_POINTS.len()
     );
 
     let system = ActorSystem::new();
-    let (llm_tx, _) = system.spawn(LlmActor::new(config));
+    let (llm_tx, _) = system.spawn(LlmActor::new(configs));
 
     let mut points_read: Vec<Vec<String>> = Vec::new();
     let mut decided: Vec<Vec<String>> = Vec::new();

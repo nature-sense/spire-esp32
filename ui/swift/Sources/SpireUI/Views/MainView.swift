@@ -597,6 +597,20 @@ struct ActionPanelView: View {
     /// Text for the chat prompt input box.
     @State private var chatInput: String = ""
 
+    /// The log's own content height, measured so a short log is a short box: it grows with its
+    /// lines up to `buildLogMaxHeight`, then scrolls, rather than reserving the full cap from the
+    /// first line. Mirrors `ActivityLogView`, which sizes its log the same way.
+    @State private var logContentHeight: CGFloat = 0
+
+    /// The live build log grows with its content up to this, then scrolls in place.
+    ///
+    /// It must not grow the *pane*: the pane is wrapped in a `ScrollView`
+    /// (`ContextActionPane.body`), which proposes an unbounded height to everything inside it. A
+    /// log whose `ScrollView` asks for `.infinity` there expands to fit every line instead of
+    /// scrolling, so the pane itself gets taller with each build. A cap keeps it a fixed region
+    /// (~15–18 lines) that scrolls internally; the content measurement keeps a short log short.
+    private static let buildLogMaxHeight: CGFloat = 320
+
     /// Lazily create the build panel VM from the bridge's **shared** service.
     ///
     /// Shared, not private: the pane's activity log reads the same stream, and the Rust side wakes
@@ -1063,8 +1077,24 @@ struct ActionPanelView: View {
                         }
                     }
                     .padding(4)
+                    .background(
+                        GeometryReader { geometry in
+                            Color.clear.preference(
+                                key: LogContentHeightKey.self,
+                                value: geometry.size.height
+                            )
+                        }
+                    )
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(maxWidth: .infinity)
+                // Grow with the content up to the cap, then hold and scroll. Until the first
+                // measurement arrives, hold the cap rather than collapsing. Bounded, not
+                // `.infinity`: nested in the pane's outer `ScrollView`, an unbounded height would
+                // let the log grow the pane line-by-line instead of scrolling.
+                .frame(height: logContentHeight > 0
+                       ? min(logContentHeight, Self.buildLogMaxHeight)
+                       : Self.buildLogMaxHeight)
+                .onPreferenceChange(LogContentHeightKey.self) { logContentHeight = $0 }
                 .onChange(of: bridge.buildEvents.count) { _, _ in
                     if let last = bridge.buildEvents.last {
                         // Instant scroll — animating every line blocks the main thread.
@@ -1224,6 +1254,17 @@ struct ActionPanelView: View {
                 if selectionSupportsFlash {
                     squareActionButton("Flash", systemImage: "square.and.arrow.down",
                                        tool: "build_flash", help: "Install the built firmware on the connected board (idf.py flash)")
+                    // The other half of the same loop: flash installs the image, monitor shows
+                    // what it prints. It is *not* a build tool — `idf.py monitor` never returns
+                    // — so the tile opens the app's terminal window instead of going through
+                    // `runTool` (`idf_monitor` is a tile identity, not a tool the manager has).
+                    squareActionButton("Monitor", systemImage: "dot.radiowaves.left.and.right",
+                                       tool: "idf_monitor",
+                                       help: "Show the board's serial console (idf.py monitor) in a terminal window",
+                                       action: {
+                                           guard let sub = selectedSubproject else { return }
+                                           MonitorPortal.open(project: sub.absolutePath(in: project.root))
+                                       })
                 }
                 // Free-text change: describe it, and it is applied and verified as one
                 // change (rolled back unless the project still builds).
@@ -1496,18 +1537,14 @@ struct ActionPanelView: View {
                 // status the backend just persisted for this target.
                 bridge.buildCompletionTick &+= 1
                 if let result = vm.state.value {
-                    // Populate the build log with ALL collected lines from the build.
-                    // For Meson lint/analyze the diagnostics live in `output`
-                    // (not the streaming events), so materialize them as lines
-                    // here — giving a persistent, visible build-log entry.
+                    // The build log: the classified lines the Rust side streamed. A module that
+                    // streams no per-line events leaves only the verdict line, and only then is the
+                    // run's `output` read into severities here. Warnings stay in this log — yellow,
+                    // where a person looks when they want them — and are not what the banner says.
                     var events = result.buildEvents
-                    for line in result.output.split(separator: "\n") {
-                        let trimmed = line.trimmingCharacters(in: .whitespaces)
-                        if trimmed.isEmpty { continue }
-                        events.append(SpireBridge.BuildEventLine(
-                            line: String(line),
-                            level: result.success ? "info" : "error",
-                            target: nil
+                    if !events.contains(where: { $0.level != "finished" }) {
+                        events.append(contentsOf: BuildSurfacing.fallbackEvents(
+                            output: result.output, success: result.success
                         ))
                     }
                     // Append this task's output to the persistent log with a
@@ -1524,18 +1561,23 @@ struct ActionPanelView: View {
                     logHistory.append(contentsOf: events)
                     buildViewModel?.liveEvents = []
                     bridge.buildEvents = logHistory
-                    // Surface the tool's actual output in the status banner so
-                    // lint/fix results are immediately visible, not buried.
-                    let preview = result.output.split(separator: "\n").prefix(25).joined(separator: "\n")
-                    flashResult((result.success ? "✅ \(verb) succeeded" : "❌ \(verb) failed") + "\n\n" + preview)
-                    // Also push the result into chat so the user can review full output,
-                    let msg = ChatMessage(
+                    // The banner and the chat say the verdict and the errors — never the warnings a
+                    // successful run printed, because a generated project has no line to fix and a
+                    // warning shown as a problem is a request nobody can answer.
+                    let summary = BuildSurfacing.summary(
+                        verb: verb,
+                        success: result.success,
+                        durationSecs: result.durationSecs,
+                        events: events,
+                        error: result.error
+                    )
+                    flashResult(summary.bannerText)
+                    bridge.messages.append(ChatMessage(
                         id: UUID().uuidString,
                         role: .system,
-                        content: (result.success ? "✅ \(verb) succeeded" : "❌ \(verb) failed") + "\n\n```\n" + result.output + "\n```",
+                        content: summary.chatContent,
                         timestamp: Date()
-                    )
-                    bridge.messages.append(msg)
+                    ))
                 } else {
                     flashResult("No response from backend")
                 }

@@ -44,6 +44,19 @@ struct ProjectNavigator: View {
     /// moves the gate just as a kept one does, so the tick is bumped for both.
     private var statusKey: String { "\(project.root)|\(bridge.componentStatusTick)" }
 
+    /// **The app's overall build state**, aggregated across every platform it builds for — the one
+    /// fact the project row could not previously say: whether what is on disk is built, or a build is
+    /// owed (e.g. after a clean), or the last build failed.
+    @State private var appBuildState: AppBuildState = .neverBuilt
+    /// Whether there is anything to aggregate: a project with no platforms gets no badge, and the row
+    /// reads exactly as it did before.
+    @State private var hasAppBuildTargets = false
+
+    /// Re-read when the project changes, or after any completed build action (build / clean / flash)
+    /// — the tick the right pane bumps once an action finishes.
+    private var buildStateKey: String { "\(project.root)|\(bridge.buildCompletionTick)" }
+
+
     /// The list is the analyzer's (`project.components`), split by what the library owns: its own work,
     /// and what the tree merely holds — the framework's, and anything stating no kind — which is listed
     /// apart and opens a describing pane (see `ProjectInfo.ownComponents`).
@@ -104,6 +117,8 @@ struct ProjectNavigator: View {
             for status in found { byName[status.name] = status }
             statuses = byName
         }
+        // The app's overall build state, read once for the row and reduced from every platform.
+        .task(id: buildStateKey) { await loadBuildState() }
     }
 
     // MARK: - The project
@@ -130,6 +145,9 @@ struct ProjectNavigator: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
+                if hasAppBuildTargets {
+                    appBuildBadge
+                }
                 if isProjectSelected {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.appSmall)
@@ -157,6 +175,51 @@ struct ProjectNavigator: View {
             return "No build system detected"
         }
         return project.buildSystems.joined(separator: " · ")
+    }
+
+    // MARK: - The app's build state
+
+    /// The badge itself: a dot and a two-word verdict, small enough to sit in the row.
+    private var appBuildBadge: some View {
+        HStack(spacing: 3) {
+            Image(systemName: appBuildState.symbol)
+                .font(.appSize(10))
+                .foregroundStyle(appBuildState.color(theme))
+            Text(appBuildState.label)
+                .font(.appMicro)
+                .foregroundStyle(theme.textTertiary)
+                .lineLimit(1)
+        }
+        .help("Build status of the whole app: \(appBuildState.label)")
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Build status: \(appBuildState.label)")
+    }
+
+    /// The build-status keys whose states add up to the app's overall verdict — resolved by
+    /// `BuildStatusResolver.keys(for:)`, which mirrors how the manager keyed each run.
+    private var buildStatusKeys: [BuildStatusResolver.Key] {
+        BuildStatusResolver.keys(for: project)
+    }
+
+    /// Read each platform's last build and last clean, and reduce them to one state.
+    ///
+    /// The clean is what makes a **successful** clean show as "build needed": the build record is
+    /// never rewritten by a clean, so only a comparison of the two says whether the artifacts still
+    /// exist (`BuildStatusResolver`).
+    private func loadBuildState() async {
+        let keys = buildStatusKeys
+        hasAppBuildTargets = !keys.isEmpty
+        guard !keys.isEmpty else {
+            appBuildState = .neverBuilt
+            return
+        }
+        var states: [AppBuildState] = []
+        for key in keys {
+            let build = await bridge.fetchBuildStatus(path: key.path, target: key.target)
+            let clean = await bridge.fetchBuildStatus(path: key.path, target: key.target, kind: "clean")
+            states.append(BuildStatusResolver.state(build: build, clean: clean))
+        }
+        appBuildState = BuildStatusResolver.aggregate(states)
     }
 
     // MARK: - Components (ESP-IDF)

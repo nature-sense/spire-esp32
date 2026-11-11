@@ -341,8 +341,13 @@ struct ActorAssignmentState: Equatable {
     /// The board as the spec carries it: the silicon and its support package — read off the
     /// platform the board step chose. `chip`/`bsp` are always written, because the reader decodes
     /// them as non-optional keys.
+    /// The board as the spec carries it: **which board**, the silicon and its support package — read
+    /// off the platform the board step chose. `chip`/`bsp` are always written, because the reader
+    /// decodes them as non-optional keys; `board` is the catalogue id, which is what the core
+    /// resolves the resources against (and what it refuses a resource declaration without).
     private var boardJSON: [String: Any] {
         [
+            "board": board?.id ?? "",
             "chip": board?.chip ?? "",
             "bsp": board?.bsp ?? "",
         ]

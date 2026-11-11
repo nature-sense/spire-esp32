@@ -794,3 +794,116 @@ Gates at Phase 12:
 | `cargo test -p spire-esp32` (every target) | 21 test binaries + the doctest target: 687 passed, 0 failed, 14 ignored |
 | `cargo fmt --check` | clean |
 
+## Phase 13 — the medium a unit is handed, and the design that said `stub`
+
+The SEN66 reader is the first application to run the whole pipeline in one go — design, scaffold, fill,
+build, host test — and it is the run that found the last of the scaffold's wiring defects. Its
+`storage` unit wraps `sd_card`, and `sd_card` is a **medium**: its driver is
+`SdCard(const char* mount_point)` with `FileHandle` for a seam, so there is no `sd_card::BusHandle` to
+hand over — that type has never been in `sd_card.hpp`. The scaffold read the unit's `storage.*` role
+through the device path and wrote a bus handle anyway; the fill wrote that handle for real, and the
+`storage` host build went red.
+
+The fix has two halves, and the second is what makes the first fire. `unit_devices` now resolves a
+driver whose resource states a `storage.*` capability to the **mount point** its constructor takes, on
+all four sites: the header takes `const char* sd_card_mount_point`, `board.hpp` states
+`constexpr const char* kSdCardMountPoint = "/sdcard"`, `main/` reads it and passes it at `spawn`, and
+the host test passes `"/sdcard"` in the same position. The fill's rules say the same thing in the same
+words, so a repair cannot reintroduce the type. But a unit is only wired to its parts when the part is
+one the **library carries** — `source: existing` — and the design said `stub`. So the medium path never
+ran on the real design; only the prompt carve-out reached the fill, and the fill had to invent the
+wiring the scaffold should have written. The design now says `existing`, which is the same fact its
+resource already stated as `via: library`, and the library does carry it (`idf/components/sd_card`).
+A unit declared `stub` still leaves its driver to the fill — that is what the word means — but the two
+words have to agree with the resource, or the scaffold resolves a part the opposite way from the design.
+
+Gates at Phase 13:
+
+| Gate | Result |
+| --- | --- |
+| `cargo test -p spire-esp32 --lib` | 608 passed, 0 failed, 10 ignored |
+| `the_sen66_reader_composition_scaffolds_into_the_tree_it_states` | scaffolds `sen66-reader/composition.spire` as it is — no in-memory flip — and compiles `main/main.cpp` and all four host tests against the real library, `sd_card/include` among the includes |
+| `a_unit_that_wraps_a_storage_medium_is_scaffolded_with_its_mount_point` | the medium's four sites, and the scaffolded `storage.hpp`/`storage_test.cpp` compile against the real `sd_card.hpp` |
+| `sen66-reader` end-to-end run | firmware builds clean, host tests pass; `storage.hpp` takes the mount point, `board.hpp` states `kSdCardMountPoint`, `main.cpp` passes `board::kSdCardMountPoint` |
+
+## Phase 14 — where a `source` comes from, and why the word has to agree with the library
+
+Phase 13 fixed the wiring and then fixed the *data*: `sen66-reader/composition.spire` was edited to say
+`source: existing` for `sd_card`. The edit did not hold. A design is kept in the memory graph and
+re-serialized from it, so the next run put `stub` back — and the run that wrote the correct tree
+(`board.hpp` with `kSdCardMountPoint`, `storage.hpp` taking the mount point, `main.cpp` passing it)
+did so against a composition that still said `stub` on disk. A fix that lives in a file the tool
+rewrites is not a fix, and the test that pinned it went red the moment the graph was written out again.
+
+The root cause is that `source` is a **claim about a library**, and nothing held it against one:
+
+* the design step guesses it (`brief_request` is read before a library is chosen, and the composition
+  is authored without the library's components in hand);
+* `component_plan` reads `stub` + "the library has it" as `present` and says nothing — which is right,
+  because a stub an earlier round wrote is the ordinary state, so nothing surfaced the contradiction;
+* `unit_devices` writes a unit's device handle **only** for a component that is `existing`, so the
+  wrong word is exactly what leaves a device unreached.
+
+The rule is now in code rather than in any file. `application_spec::reconcile_sources` sets every
+component unit that is not `existing` or `published`, whose same-named resource is reached
+`via: library`, and whose name the library carries, to `existing` — and **returns** each correction
+instead of swallowing it. `idf_projects::reconcile_sources_with_library` gives it the only library a
+tree can name (`set(SPIRE_LIBRARY_DIR …)` in the application's own `CMakeLists.txt`; no namesake, no
+correction) and the sentence to report. `resolve_design` applies it to **both** designs it compares,
+so one word out of date is not read as "a different design", and then:
+
+* `application_scaffold` writes `REQUIRES`, the board facts, the record and the wiring from the
+  corrected design, so the medium's four sites fire because the design now says `existing`;
+* `store_accepted_design` stores the corrected design in the graph — the durable half: the word no
+  longer comes back on the next run;
+* `ScaffoldDesign::reconciled` tells the person, through the wizard's `design_warning`, which component
+  was corrected and which file states it. The composition's text is left exactly as written, because
+  it is the person's file and rendering over it would lose their comments; what changed is what the
+  tool *concludes* from it, and now it says so.
+
+The authoring half is `ComponentPlan::notices`: `idf_apply_design` answers the model that wrote the
+design with "the library already contains `sd_card`, but this design marks it as still to be written —
+mark it `source: existing` so it gets connected". A notice rather than a problem, and deliberately not a
+refusal: the apply is idempotent, and a design whose stubs an earlier round wrote is in the ordinary
+state — the *word* is what is out of date, and this is the one point where the design is authored with
+the library's facts in hand.
+
+### The words, and a file that learns
+
+Two things were still wrong with the phase above, and both were about the person reading it rather than
+the rule. The first was the **wording**: "its `source` claims were set against the library before
+anything was written" is a sentence for someone who already knows what a `source`, a claim and the
+library are — which is exactly the person who does not need it. The report now says what happened and
+what to do in the words the file itself uses: a component marked `stub` that the library already
+contains is `existing`, so the file should say so, because **a component left as a `stub` is never
+connected and the device would be silently missing**. The same rewrite reached `idf_apply_design`'s
+notice and `SourceCorrection::sentence`, so the wizard, the log and the model are told one thing in one
+way.
+
+The second was that the correction never **landed**. It was made in memory, stored in the graph and
+reported — while `composition.spire` went on saying `stub`, because the scaffold's rule is that a
+composition a person may have edited is never rendered over. That rule is right and stays (a comment
+cannot survive `serde_yaml`); what it needed was the distinction it was missing: **a file that renders
+back byte for byte holds nothing but the design** (`parse_composition` then `render_composition`), so
+there is nothing of a person's in it to lose. `resolve_design` answers that as
+`ScaffoldDesign::heals_composition`; `project_creation::materialize_scaffold_files` writes the corrected
+design over the file only when it is true; and the report says which happened — so a person is never
+told to change a file that was already changed, and never told it is done when it is not.
+
+`docs/glossary.md` is the third piece: the vocabulary in the words the messages use, so a message that
+says "component", a directory that says `components/` and a design that says `source:` are the same
+three things said once.
+
+Gates at Phase 14:
+
+| Gate | Result |
+| --- | --- |
+| `cargo test -p spire-esp32 --lib` | 613 passed, 0 failed, 10 ignored |
+| `cargo test -p spire-esp32` (every target) | 24 binaries + the doctest target: 780 passed, 0 failed, 20 ignored |
+| `a_component_the_library_carries_is_resolved_as_existing` | a tree whose composition says `stub` for a component the library carries resolves to `existing`, reports it, and scaffolds `kSdCardMountPoint` into `board.hpp`, the mount point into `storage.hpp` and `main.cpp`; with no library named, nothing is corrected and the design is left as written |
+| `a_stub_the_library_carries_is_set_to_existing` | the rule, its idempotence, and the sentence it reports — which names the component, the word to write, and what leaving it costs |
+| `a_source_is_only_corrected_against_the_library_the_design_reaches` | `via: board` is not a claim about the library, `published` is a managed dependency, and an unstated source is corrected as unstated |
+| `a_composition_the_tool_wrote_is_the_one_it_corrects_in_place` | the flag that lets the write correct the file: a composition rendered by this tool does not carry a comment, so `heals_composition` is true and the report says the change is already made; the same design with one comment appended is the person's, so the flag is false and the report asks them |
+| `a_composition_that_is_the_tools_own_render_is_corrected_in_place` | the write itself: the corrected design is written over a canonical composition, the file parses back to it, and it stays locked for the fill phase |
+| `the_sen66_reader_composition_scaffolds_into_the_tree_it_states` | resolves the real design against the real library, so it now fails if the **rule** regresses rather than if a file's word drifts |
+| `cargo fmt --check` | clean |

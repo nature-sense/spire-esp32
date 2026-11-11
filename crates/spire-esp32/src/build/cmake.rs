@@ -124,9 +124,22 @@ impl Actor for CmakeBuildModule {
                 event_tx,
                 reply_to,
             } => {
-                // Not yet streaming for this module — fall back to a batch build
-                // and emit a single synthetic "finished" event.
+                // A batch build under CMake: read its output into the severities the UI renders,
+                // then the verdict line. See `output_classify` for why a warning is not an error.
                 let result = self.build(&path, &opts).await;
+                match result.as_ref() {
+                    Ok(out) => {
+                        for ev in crate::build::output_classify::events_for_output(
+                            &out.output,
+                            !out.success,
+                        ) {
+                            let _ = event_tx.send(ev);
+                        }
+                    }
+                    Err(message) => {
+                        let _ = event_tx.send(super::output_classify::refusal_event(message));
+                    }
+                }
                 let _ = event_tx.send(super::BuildEvent {
                     line: format!(
                         "Finished {} in {:?}s",

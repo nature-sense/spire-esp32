@@ -236,10 +236,32 @@ pub struct Unit {
     pub network_role: Option<String>,
 }
 
-/// The board an application is built for: the silicon, its support package, and the abstraction the
-/// application is written against.
+/// The board an application is built for: **which board** (a catalogue id), the silicon it carries,
+/// its support package, and the abstraction the application is written against.
+///
+/// The three derived answers used to be the whole object, and that was one answer short: two boards
+/// of one family share a chip *and* a BSP — the two ESP32-P4 boards this tree supports both declare
+/// `bsp: waveshare/esp32_p4_platform` — so a design naming only `chip`/`bsp` named no board at all,
+/// and its resources could not be resolved against the wiring of the board it would run on. `board`
+/// is the missing answer: the catalogue id, which is what names one physical board.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardChoice {
+    /// The **board**, as the catalogue names it — the `id` of a `boards/<id>.yaml` entry
+    /// (`m5stack-core-s3`, `waveshare-esp32-p4-wifi6`).
+    ///
+    /// This is what a design's `resources` are resolved against: the board's `pins`, the parts it
+    /// `devices`, the companions it `carries` and the capabilities it `realized`. `chip` and `bsp`
+    /// are *derived* answers and cannot play that role — one chip serves several boards, and the BSP
+    /// is already shared across a family.
+    ///
+    /// **Optional in the wire format, refused by the resolution that needs it.** A record written
+    /// before this field existed still parses (so an old `SPIRE.application.json` opens), and a spec
+    /// that declares no resources depends on no wiring, so it is complete without one. What cannot
+    /// be answered without it — "is this part on a bus this board has, at an address nothing else
+    /// holds?" — is asked in [`crate::build::board_compat`], which refuses a design that declares
+    /// resources and names no board.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub board: String,
     /// `esp32s3`, `esp32p4`… — decides the compile target and the IDF version.
     pub chip: String,
     /// The BSP, as the registry names it (`espressif/m5stack_core_s3`, `waveshare/esp32_p4_nano`). It
@@ -1500,7 +1522,11 @@ fn finish(problems: Vec<String>) -> Result<(), Vec<String>> {
 }
 
 /// `from -> to`, both non-empty.
-fn parse_edge(edge: &str) -> Option<(&str, &str)> {
+///
+/// `pub(crate)` for the same reason [`find_cycle`] is: the scaffold asks the same question of the same
+/// edges — it walks them to decide which actors can be handed a ref and which have to resolve a peer by
+/// name — and an edge it read differently from `validate` would be a constructor `main/` could not call.
+pub(crate) fn parse_edge(edge: &str) -> Option<(&str, &str)> {
     let (from, to) = edge.split_once("->")?;
     let (from, to) = (from.trim(), to.trim());
     if from.is_empty() || to.is_empty() {
@@ -2252,6 +2278,18 @@ pub fn board_from_json(value: &serde_json::Value) -> Result<BoardChoice, String>
             "`board` is not a board ({e}): it needs a `chip`, and a `bsp` when the board has one"
         )
     })?;
+    // The **catalogue id**, when the caller knows one. Checked for shape and not for existence: an
+    // id is `boards/<id>.yaml`'s `id`, so a space or a slash in it is a name no catalogue entry can
+    // have — while whether *this machine* holds the entry is a catalogue question, asked where the
+    // board's wiring is read (`crate::build::board_compat`).
+    if !board.board.trim().is_empty() && !is_identifier(board.board.trim()) {
+        return Err(format!(
+            "`board.board` is not a board id: '{}' — it is the `id` of an entry in the board \
+             catalogue (`boards/<id>.yaml`, such as `m5stack-core-s3`), and it is what a design's \
+             resources are resolved against",
+            board.board.trim()
+        ));
+    }
     if board.chip.trim().is_empty() {
         return Err(
             "`board` needs a `chip` — it decides the compile target, and a guess at it is a build that \
@@ -2401,8 +2439,111 @@ pub struct ComponentPlan {
     /// **Managed dependencies** resolved from the registry: the components the design marked
     /// `published`. They belong to the application's manifest, not to the library.
     pub published: Vec<PublishedComponent>,
+    /// The design's `source` claims the library **contradicts** — a component it says it still has to
+    /// write, that the library already carries.
+    ///
+    /// A notice rather than a problem, and the distinction is the whole of it: writing the stub is
+    /// *idempotent*, so a design whose stubs were written in an earlier round is in the ordinary state
+    /// here and nothing has gone wrong. What is wrong is the word: the scaffold's wiring is written
+    /// only for a component that already exists (`idf_projects::unit_devices`), so a design that goes
+    /// on calling it a `stub` is how a device loses its handle. Said here — where the library's answer
+    /// and the design's claim are both in hand — so the author can state `existing` and
+    /// [`reconcile_sources`] has less to correct.
+    #[serde(default)]
+    pub notices: Vec<String>,
     /// The design and the library disagree. Stated, never resolved.
     pub problems: Vec<String>,
+}
+
+/// One `source` claim a library **contradicted**: the component, and what the design said about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceCorrection {
+    /// The unit, as `uses`, the wiring and the component directory spell it.
+    pub id: String,
+    /// What the design said before it was corrected — `Some(Stub)`, or `None` for a component whose
+    /// source was left unstated. Never `existing` or `published`: neither is a claim about this
+    /// library. Kept so the report can say *what* was wrong rather than only that something was.
+    pub stated: Option<UnitSource>,
+}
+
+impl SourceCorrection {
+    /// The rule, in one sentence — one wording, so the wizard, the log and the author's next read all
+    /// say the same thing about the same correction.
+    ///
+    /// Plain words, deliberately: the person reading this is not the person who wrote the enum. What
+    /// the design said, what is true, the one word to change — and, once, *why the word matters*,
+    /// because "a component left as a `stub` is never connected" is the reason this is not cosmetic.
+    pub fn sentence(&self) -> String {
+        let stated = match self.stated {
+            Some(UnitSource::Stub) => "`stub` (\"still to be written\")",
+            None => "with no `source` stated",
+            // Not reachable: `reconcile_sources` only corrects a claim that is not already `existing`
+            // and never touches a `published` dependency. Stated rather than panicked, because a
+            // report is not a place to fail a build.
+            Some(UnitSource::Existing | UnitSource::Published) => "`existing`",
+        };
+        format!(
+            "`{}` is marked {stated} in the design, but the library already contains a component \
+             with that name — so it is `existing`. Change its `source` to `existing`: a component \
+             left as a `stub` is never connected, so the device it names would be silently missing.",
+            self.id
+        )
+    }
+}
+
+/// **Set a design's `source` claims against the library it is built against**, and say what moved.
+///
+/// A design states, for every component it names, whether the library already has it (`existing`) or
+/// whether it is a `stub` to be written. That is a claim about a tree, and a claim can be wrong. The
+/// expensive direction is the one this fixes: a component the library **does** carry, that the design
+/// calls a stub. Nothing refuses it — a stub an earlier round wrote is an ordinary state — but the
+/// scaffold's wiring is written only for a component that exists (`idf_projects::unit_devices`), so
+/// the device silently loses its handle and the application compiles against a constructor nothing
+/// calls. That is not a wording problem; it is a product that cannot reach its own hardware.
+///
+/// So every **component** unit that
+///
+/// * is not already `existing` and is not `published`,
+/// * whose same-named resource is reached `via: library`, and
+/// * whose name `has` says the library carries,
+///
+/// is set to `existing`, and returned so the caller can say so rather than correct it in silence.
+///
+/// Two things are deliberately out of reach. A `published` component is a **managed dependency**, not
+/// a component of this library, so a library that has a directory by that name is a *conflict*
+/// [`component_plan`] reports — not a `source` to rewrite. And a resource reached any other way
+/// (`via: board`, or a unit with no resource at all) makes no claim about this library.
+pub fn reconcile_sources(
+    application: &mut ApplicationSpec,
+    has: impl Fn(&str) -> bool,
+) -> Vec<SourceCorrection> {
+    // Read before the mutable walk: a unit's resource is what decides whether its `source` is a claim
+    // about this library at all, and the two lists cannot be borrowed at once.
+    let library_parts: Vec<String> = application
+        .resources
+        .iter()
+        .filter(|resource| resource.via == Some(ResourceVia::Library))
+        .map(|resource| resource.name.clone())
+        .collect();
+
+    let mut corrected = Vec::new();
+    for unit in &mut application.units {
+        if unit.kind != UnitKind::Component
+            || unit.source == Some(UnitSource::Existing)
+            || unit.source == Some(UnitSource::Published)
+        {
+            continue;
+        }
+        if !library_parts.iter().any(|name| *name == unit.id) || !has(&unit.id) {
+            continue;
+        }
+        corrected.push(SourceCorrection {
+            id: unit.id.clone(),
+            stated: unit.source,
+        });
+        unit.source = Some(UnitSource::Existing);
+    }
+    corrected
 }
 
 /// Reconcile a design's components with the library they belong to.
@@ -2462,6 +2603,20 @@ pub fn component_plan(application: &ApplicationSpec, has: impl Fn(&str) -> bool)
             continue;
         };
         if has(&unit.id) {
+            // The library carries it, so there is nothing to write — and that is the answer whether
+            // the design said `existing` or not, because a stub an earlier round wrote is ordinary.
+            // What is *not* ordinary is the word the design still uses: the scaffold's wiring is
+            // written only for `existing` (`idf_projects::unit_devices`), so a design that goes on
+            // calling a component the library carries a `stub` is how a device loses its handle. Said
+            // as a notice rather than a problem — nothing here is wrong, and `reconcile_sources` is
+            // what settles it — so the author can state `existing` where it is true.
+            if unit.source != Some(UnitSource::Existing) {
+                plan.notices.push(format!(
+                    "the library already contains '{}', but this design marks it as still to be \
+                     written — mark it `source: existing` so it gets connected",
+                    unit.id
+                ));
+            }
             plan.present.push(unit.id.clone());
             continue;
         }
@@ -2502,12 +2657,12 @@ pub mod examples {
     {
       "framework": "actors",
       "justification": "a touch UI, a reading a second and a battery gauge — interactive, human timescale",
-      "board": { "chip": "esp32s3", "bsp": "m5stack_core_s3", "hal": "m5unified" },
+      "board": { "board": "m5stack-core-s3", "chip": "esp32s3", "bsp": "m5stack_core_s3", "hal": "m5unified" },
       "resources": [
         { "name": "sps30", "role": "sensing.particulate", "via": "library",
-          "bus": "i2c", "address": "0x69" },
+          "bus": "grove.a", "address": "0x69" },
         { "name": "sht20", "role": "sensing.temperature", "via": "library",
-          "bus": "i2c", "address": "0x40" }
+          "bus": "grove.a", "address": "0x40" }
       ],
       "units": [
         { "id": "sps30", "kind": "component", "role": "driver", "source": "stub",
@@ -3138,6 +3293,40 @@ mod tests {
     }
 
     #[test]
+    fn a_board_names_which_board_and_its_id_is_a_catalogue_name() {
+        use serde_json::json;
+
+        // **Which board**, beside the silicon: two boards of one family share a chip *and* a BSP (both
+        // ESP32-P4 boards here declare `waveshare/esp32_p4_platform`), so `chip`/`bsp` alone name no
+        // board — and the resources are resolved against the board, not against the silicon.
+        let board = board_from_json(&json!({
+            "board": "waveshare-esp32-p4-wifi6", "chip": "esp32p4", "bsp": "waveshare/esp32_p4_platform"
+        }))
+        .expect("a catalogue id is a board");
+        assert_eq!(board.board, "waveshare-esp32-p4-wifi6");
+
+        // Absent is absent rather than a parse failure: a record written before the field existed
+        // still opens, and a spec with no resources depends on no wiring.
+        let old = board_from_json(&json!({ "chip": "esp32s3", "bsp": "m5stack_core_s3" }))
+            .expect("an older board object parses");
+        assert_eq!(old.board, "");
+
+        // And it is a **catalogue id**, so a name no `boards/<id>.yaml` could have is refused — a
+        // space or a slash there is a board that cannot be found.
+        for id in ["waveshare esp32", "boards/p4", ""] {
+            let refused = board_from_json(&json!({
+                "board": id, "chip": "esp32p4", "bsp": ""
+            }));
+            if id.is_empty() {
+                assert!(refused.is_ok(), "an empty id is an absent one: {refused:?}");
+            } else {
+                let refused = refused.expect_err("a space or a slash is not an id");
+                assert!(refused.contains("is not a board id"), "{refused}");
+            }
+        }
+    }
+
+    #[test]
     fn a_board_whose_names_are_not_names_is_refused() {
         use serde_json::json;
 
@@ -3293,6 +3482,118 @@ mod tests {
         let plan = component_plan(&app_one, complete);
         assert!(plan.add.is_empty() && plan.problems.is_empty());
         assert_eq!(plan.present, vec!["sps30", "sht20", "rolling_average"]);
+        // The two the design calls stubs are in the library, so the *word* is out of date — said as a
+        // notice rather than a problem, because it is also the ordinary state of a design whose stubs
+        // an earlier round wrote. `rolling_average` already says `existing`, so there is nothing to say.
+        assert_eq!(plan.notices.len(), 2, "{plan:?}");
+        assert!(
+            plan.notices[0].contains("'sps30'") && plan.notices[1].contains("'sht20'"),
+            "{:?}",
+            plan.notices
+        );
+    }
+
+    /// **A component the library already carries is `existing`, whatever the design says** — the rule
+    /// that keeps one stale word from dropping a device's wiring.
+    ///
+    /// The failure this is written against is not cosmetic. `idf_projects::unit_devices` writes a
+    /// unit's device handle only for a component whose `source` is `existing`, so a design that calls a
+    /// component the library carries a `stub` scaffolds an application that compiles against a
+    /// constructor nothing calls: the SEN66 run's `storage` actor had no SD card at all.
+    #[test]
+    fn a_stub_the_library_carries_is_set_to_existing() {
+        let mut design = spec(PM25_METER);
+
+        // The library carries `sps30` and nothing else.
+        let has_sps30 = |name: &str| name == "sps30";
+        let corrected = reconcile_sources(&mut design, has_sps30);
+        assert_eq!(
+            corrected,
+            vec![SourceCorrection {
+                id: "sps30".to_string(),
+                stated: Some(UnitSource::Stub),
+            }]
+        );
+        assert_eq!(
+            design.units[0].source,
+            Some(UnitSource::Existing),
+            "the design's claim is a claim about the library, and the library answered"
+        );
+        // `sht20` is a stub the library does not have: the design is right about it, and it stays one.
+        assert_eq!(design.units[1].source, Some(UnitSource::Stub));
+        // `rolling_average` already says `existing`: nothing was claimed and nothing was corrected.
+        assert_eq!(design.units[2].source, Some(UnitSource::Existing));
+
+        // Idempotent, which is what lets it run on every read of a design rather than once.
+        assert!(reconcile_sources(&mut design, has_sps30).is_empty());
+
+        // The sentence names the component, the claim it made and the one to write instead — a
+        // report that only said "something was corrected" is one a person cannot act on.
+        let sentence = SourceCorrection {
+            id: "sd_card".to_string(),
+            stated: Some(UnitSource::Stub),
+        }
+        .sentence();
+        assert!(
+            sentence.contains("`sd_card`")
+                && sentence.contains("`existing`")
+                && sentence.contains("`stub`"),
+            "{sentence}"
+        );
+        // Said in words a person who does not know the vocabulary can act on: what the design said,
+        // the word to change, and why leaving it matters.
+        assert!(
+            sentence.contains("Change its `source` to `existing`")
+                && sentence.contains("never connected"),
+            "{sentence}"
+        );
+    }
+
+    /// **Only a claim about this library is corrected**: a resource reached another way says nothing
+    /// about it, and a managed dependency is not a component of it at all.
+    #[test]
+    fn a_source_is_only_corrected_against_the_library_the_design_reaches() {
+        // `via: board` — the board's own support code reaches the part, so no component of the library
+        // is what the design named, whatever a directory of that name happens to hold.
+        let mut board_part = spec(PM25_METER);
+        for resource in &mut board_part.resources {
+            if resource.name == "sps30" {
+                resource.via = Some(ResourceVia::Board);
+            }
+        }
+        let corrected = reconcile_sources(&mut board_part, |_| true);
+        assert!(
+            corrected.iter().all(|entry| entry.id != "sps30"),
+            "a part of the board is not a component of the library: {corrected:?}"
+        );
+        assert_eq!(board_part.units[0].source, Some(UnitSource::Stub));
+        // The *other* stub is still `via: library` and still contradicted, which is what makes the
+        // assertion above about `sps30` and not about the whole design.
+        assert!(
+            corrected.iter().any(|entry| entry.id == "sht20"),
+            "{corrected:?}"
+        );
+
+        // `published` — a managed dependency. The library having a directory by that name is a
+        // *conflict* `component_plan` reports; rewriting the `source` would turn a dependency into a
+        // local component, which is a different application.
+        let mut published = spec(INSECT_TRAP);
+        assert!(reconcile_sources(&mut published, |_| true).is_empty());
+
+        // An unstated source is the same claim as `stub` — a component nobody asked to be written is
+        // exactly what this rule is about — and it is reported as unstated rather than as a stub, so
+        // the person is told what their design actually said.
+        let mut unstated = spec(PM25_METER);
+        unstated.units[0].source = None;
+        let corrected = reconcile_sources(&mut unstated, |name| name == "sps30");
+        assert_eq!(
+            corrected,
+            vec![SourceCorrection {
+                id: "sps30".to_string(),
+                stated: None,
+            }]
+        );
+        assert_eq!(unstated.units[0].source, Some(UnitSource::Existing));
     }
 
     #[test]
@@ -4076,7 +4377,7 @@ mod tests {
 
     /// The **SEN66 reader**'s composition — the design as it lives in the application's own repository,
     /// `sen66-reader/composition.spire`. Read from disk for the same reason the canonical example is: it
-    /// *is* a file, and a design of this size (four actors, four devices, ten kinds, eight edges) is
+    /// *is* a file, and a design of this size (four actors, three devices, ten kinds, eight edges) is
     /// exactly the one that drifts when nobody opens it.
     fn sen66_reader_composition() -> String {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -4109,10 +4410,14 @@ mod tests {
         assert_eq!(actors, vec!["clock", "sensor", "hub", "storage"]);
 
         // Ownership is 1:1 — one actor per device, and the component that drives it is the one the
-        // resource names.
+        // resource names. The clock is the exception the board forces: there is no RTC part to own, so
+        // it keeps the wall time itself and uses no device.
         assert_eq!(by_id("sensor").uses, vec!["sen66".to_string()]);
         assert_eq!(by_id("storage").uses, vec!["sd_card".to_string()]);
-        assert_eq!(by_id("clock").uses, vec!["rtc".to_string()]);
+        assert!(
+            by_id("clock").uses.is_empty(),
+            "the clock checks no device — it keeps its own time (no RTC part on this board)"
+        );
         assert_eq!(
             by_id("hub").uses,
             vec!["radio".to_string(), "ble".to_string()]
@@ -4131,7 +4436,8 @@ mod tests {
             "readings and status in, commands out"
         );
 
-        // The four devices, each reached the way this board actually reaches it.
+        // The three devices, each reached the way this board actually reaches it. No RTC resource: the
+        // board has no RTC part, so the clock keeps its own time rather than declaring one.
         let sen66 = spec.resource("sen66").expect("the sensor is declared");
         assert_eq!(sen66.address, "0x6B");
         assert_eq!(
@@ -4142,8 +4448,10 @@ mod tests {
         let radio = spec.resource("radio").expect("the companion is declared");
         assert_eq!(radio.roles, vec!["radio.bluetooth".to_string()]);
         assert_eq!(radio.via, Some(ResourceVia::Published));
-        let rtc = spec.resource("rtc").expect("the RTC is the chip's own");
-        assert_eq!(rtc.via, Some(ResourceVia::Board));
+        assert!(
+            spec.resource("rtc").is_none(),
+            "there is no RTC part on this board to declare"
+        );
         assert_eq!(
             spec.resource("sd_card")
                 .expect("the card is declared")
@@ -4151,9 +4459,16 @@ mod tests {
             vec!["storage.sd".to_string()]
         );
 
-        // The recorder is net-new work, so it is a stub — not an `existing` component the library does
-        // not have.
-        assert_eq!(by_id("sd_card").source, Some(UnitSource::Stub));
+        // The card's driver is the library's: the resource is `via: library` and the library carries
+        // `sd_card.hpp` (`SdCard(const char* mount_point)`), so the unit must be `existing`. What a
+        // composition alone can say is `stub`; whether that word is true is a fact about the tree, so
+        // the assertion lives where the design is set against the library
+        // (`idf_projects::a_component_the_library_carries_is_resolved_as_existing`).
+        assert_eq!(
+            spec.resource("sd_card").expect("the card is declared").via,
+            Some(ResourceVia::Library),
+            "a card the library drives is reached `via: library`, which is the claim that decides it"
+        );
 
         // And the rest of the settled story: no power reporting (there is no sense to report), the card
         // as the medium, and retention left unstated because it is still an open item.
@@ -4722,7 +5037,7 @@ mod tests {
             // leaves the driver reached by a `uses` but with nowhere its address is stated.
             let problems = rewritten(
                 r#"        { "name": "sps30", "role": "sensing.particulate", "via": "library",
-          "bus": "i2c", "address": "0x69" },
+          "bus": "grove.a", "address": "0x69" },
 "#,
                 "",
             );

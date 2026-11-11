@@ -1561,12 +1561,22 @@ final class SpireBridge {
         }
         let source = json["source"] as? String
         do {
-            let design = try MessageSerializer.decode(Data(
+            var design = try MessageSerializer.decode(Data(
                 try JSONSerialization.data(withJSONObject: spec)
             )) as ApplicationDesign
+            // **The board's answer, beside the spec.** `ParseComposition` resolves every resource
+            // against the board the design names and answers the assignment it would use; it is not
+            // part of the spec (a composition's `wiring` is its edges), so it is attached for reading
+            // here and never travels back with the design.
+            if let wiring = json["wiring"] as? [[String: Any]],
+               let data = try? JSONSerialization.data(withJSONObject: wiring),
+               let resolved: [ApplicationDesign.ProposedWiring] = try? MessageSerializer.decode(data) {
+                design.proposedWiring = resolved
+            }
             Self.logScaffold(
                 "createProject/ParseComposition OK: framework=\(design.framework), "
-                    + "\(design.units.count) units, source=\(source ?? "?")"
+                    + "\(design.units.count) units, source=\(source ?? "?"), "
+                    + "\(design.proposedWiring?.count ?? 0) device(s) wired"
             )
             return (design, spec, source, nil)
         } catch {
@@ -1651,8 +1661,13 @@ final class SpireBridge {
     ///
     /// A *structural* check, and it exists because a fill that ignores the design still **compiles**: a
     /// live run was handed the reviewed decomposition and answered with one flat FreeRTOS poll loop
-    /// instead, and nothing else would have noticed. Empty `gaps` means "not obviously absent" — never
-    /// "correct"; the build and a reader are what say that.
+    /// instead, and nothing else would have noticed. It reads one thing more than the design, for the
+    /// same reason: a `main/` that kept the scaffold's value-initialised bus handle compiles, spawns every
+    /// unit and starts, with nothing behind the handle to read from — see
+    /// `idf_projects::unopened_bus_seams` — and a `main/` that **invented** a `…::BusHandle` for a
+    /// `published` component names a type the build does not have — see
+    /// `idf_projects::invented_bus_seams`. Empty `gaps` means "not obviously absent" — never "correct";
+    /// the build and a reader are what say that.
     ///
     /// `projectName` is the **same name this sheet handed `scaffoldProject`**, carried back with the
     /// request: the core files the design's decision under that name, and the tree's own directory is
@@ -2067,7 +2082,13 @@ final class SpireBridge {
 
     // MARK: - LLM Settings
 
-    /// Load LLM settings from the Rust core via `config/getAll`.
+    /// Load the **base profile's** settings from the Rust core via
+    /// `config/getAll`.
+    ///
+    /// `config/getAll` answers in the flat `deepseek.*` spellings, and those keys
+    /// address the profile assigned to the `base` role — the one the agent loop,
+    /// chat and tools use. The per-role pointers live in `llmAssignment`, filled
+    /// by [`fetchLlmProfiles`].
     func fetchLlmConfig() async {
         llmConfigLoading = true
         defer { llmConfigLoading = false }
@@ -2079,8 +2100,11 @@ final class SpireBridge {
                 ?? "https://api.deepseek.com/v1/chat/completions"
             llmConfig.apiKey = dict["deepseek.api_key"] as? String ?? ""
             llmConfig.model = dict["deepseek.model"] as? String ?? "deepseek-chat"
-            llmConfig.planningModel = dict["deepseek.planning_model"] as? String ?? "deepseek-chat"
-            llmConfig.codingModel = dict["deepseek.coding_model"] as? String ?? "deepseek-chat"
+            llmConfig.maxTokens = dict["deepseek.max_tokens"] as? String ?? "4096"
+            llmConfig.temperature = dict["deepseek.temperature"] as? String ?? "0.7"
+            llmConfig.disableThinking = dict["deepseek.disable_thinking"] as? String ?? "false"
+            llmConfig.disableRepetitionPenalties =
+                dict["deepseek.disable_repetition_penalties"] as? String ?? "false"
             llmConfig.tavilyApiKey = dict["tavily.api_key"] as? String ?? ""
         } catch {
             // silent: print("[fetchLlmConfig] error: \(error)")
@@ -2103,29 +2127,169 @@ final class SpireBridge {
         }
     }
 
-    /// Save all LLM settings (endpoint + models + Tavily web-search key).
+    /// Save the **base profile's** settings (endpoint + model + budget + sampling
+    /// + Tavily web-search key) through the per-key writer.
     ///
-    /// Works with any OpenAI-compatible backend: `deepseek.*` is the core's
-    /// transport namespace, not a provider restriction.
+    /// `deepseek.*` is the core's transport namespace, not a provider restriction:
+    /// the same keys point at a local OpenAI-compatible server. They address the
+    /// profile assigned to `base`, so this edits that one entry. The settings screen
+    /// does not use it — it points roles at profiles through `config/setAssignment`
+    /// and the model-profiles dialog edits any profile through `config/saveProfile` —
+    /// so this remains the one-call writer for "edit the base profile's six keys".
     ///
-    /// **The cache is updated with the file.** `LLMSettingsView` opens on
-    /// `bridge.llmConfig` rather than re-reading the core, so a save that wrote
-    /// `llm-config.json` and left the cache alone handed the next open the value
-    /// from *before* the save — a URL that had been persisted looked like it had
-    /// been ignored. Assigning only on full success keeps the cache from claiming
-    /// a write the core rejected.
+    /// **The cache is updated with the file.** `LLMSettingsView` reads the web-search
+    /// key from `bridge.llmConfig` rather than re-reading the core, so a save that
+    /// wrote the store and left the cache alone handed the next open the value from
+    /// *before* the save — a URL that had been persisted looked like it had been
+    /// ignored. Assigning only on full success keeps the cache from claiming a
+    /// write the core rejected.
     func saveLlmConfig(_ config: LLMConfig) async -> Bool {
         let urlOk = await saveLlmConfigKey("deepseek.api_url", config.apiUrl)
         let keyOk = await saveLlmConfigKey("deepseek.api_key", config.apiKey)
         let modelOk = await saveLlmConfigKey("deepseek.model", config.model)
-        let planningOk = await saveLlmConfigKey("deepseek.planning_model", config.planningModel)
-        let codingOk = await saveLlmConfigKey("deepseek.coding_model", config.codingModel)
+        let maxTokensOk = await saveLlmConfigKey("deepseek.max_tokens", config.maxTokens)
+        let temperatureOk = await saveLlmConfigKey("deepseek.temperature", config.temperature)
+        let disableThinkingOk = await saveLlmConfigKey("deepseek.disable_thinking", config.disableThinking)
+        let disablePenaltiesOk = await saveLlmConfigKey(
+            "deepseek.disable_repetition_penalties", config.disableRepetitionPenalties)
         let tavilyOk = await saveLlmConfigKey("tavily.api_key", config.tavilyApiKey)
-        let allSaved = urlOk && keyOk && modelOk && planningOk && codingOk && tavilyOk
+        let allSaved = urlOk && keyOk && modelOk && maxTokensOk && temperatureOk
+            && disableThinkingOk && disablePenaltiesOk && tavilyOk
         if allSaved {
             llmConfig = config
         }
         return allSaved
+    }
+
+    // MARK: - LLM Profiles
+
+    /// Every named profile, in name order — each one a model connection.
+    ///
+    /// The core owns the store (`llm-profiles.json`); this is its last answer,
+    /// refreshed by [`fetchLlmProfiles`] and after every profile command.
+    var llmProfiles: [LLMProfile] = []
+    /// Which profile each role uses. `""` for a role means the store has nothing
+    /// assigned there yet, which the settings UI shows as "select…".
+    var llmAssignment = LLMAssignment()
+
+    /// The profile a role points at, resolved against the cached list.
+    ///
+    /// `nil` when the role has nothing assigned, or when the name is not in the last
+    /// `config/listProfiles` answer — a store that has not been read yet, or a pointer
+    /// the core repaired away. The settings screen shows both as "Not assigned"
+    /// rather than inventing a model for them.
+    func profile(for role: LLMRole) -> LLMProfile? {
+        let name = llmAssignment.name(for: role)
+        guard !name.isEmpty else { return nil }
+        return llmProfiles.first { $0.name == name }
+    }
+
+    /// The model a role's profile serves — what the settings screen's three rows are
+    /// about. Empty when the role is unassigned, so a row can fall back to its
+    /// description instead of showing a blank model.
+    func model(for role: LLMRole) -> String {
+        profile(for: role)?.config.model ?? ""
+    }
+
+    /// Load every named profile plus the role assignment
+    /// (`config/listProfiles`).
+    func fetchLlmProfiles() async {
+        do {
+            let command = try MessageSerializer.encode(command: "config/listProfiles")
+            let reply = try await backend.send(command)
+            guard let root = try JSONSerialization.jsonObject(with: reply) as? [String: Any]
+            else { return }
+            llmAssignment = LLMAssignment(
+                core: root["assignment"] as? [String: Any] ?? [:])
+            let entries = root["profiles"] as? [[String: Any]] ?? []
+            llmProfiles = entries.compactMap { entry in
+                guard let name = entry["name"] as? String,
+                      let config = entry["config"] as? [String: Any]
+                else { return nil }
+                return LLMProfile(name: name, config: LLMConfig(core: config))
+            }
+        } catch {
+            // silent: print("[fetchLlmProfiles] error: \(error)")
+        }
+    }
+
+    /// Send one profile command and hand back the core's reply.
+    private func sendProfileCommand(
+        _ method: String,
+        params: [String: Any]
+    ) async -> [String: Any] {
+        do {
+            let body: [String: Any] = ["method": method, "params": params]
+            let data = try JSONSerialization.data(withJSONObject: body)
+            let reply = try await backend.send(data)
+            return try JSONSerialization.jsonObject(with: reply) as? [String: Any] ?? [:]
+        } catch {
+            // silent: print("[sendProfileCommand] error: \(error)")
+            return [:]
+        }
+    }
+
+    /// Save one named profile (`config/saveProfile`).
+    ///
+    /// Saving the **active** profile also hot-swaps the running LLM actor, so the
+    /// new settings are in force on the next call; editing a profile that is not
+    /// live leaves the running one alone.
+    func saveLlmProfile(name: String, config: LLMConfig) async -> Bool {
+        let reply = await sendProfileCommand(
+            "config/saveProfile",
+            params: ["name": name, "config": config.corePayload]
+        )
+        return reply["success"] as? Bool ?? false
+    }
+
+    /// Delete a named profile (`config/deleteProfile`).
+    ///
+    /// The core refuses to delete the active one, so a delete can never strand
+    /// the LLM on the compiled-in defaults — activate another profile first.
+    func deleteLlmProfile(name: String) async -> Bool {
+        let reply = await sendProfileCommand("config/deleteProfile", params: ["name": name])
+        return reply["success"] as? Bool ?? false
+    }
+
+    /// Point one role at a profile (`config/setAssignment`).
+    ///
+    /// The core re-resolves all three entries and pushes them into the running
+    /// LLM actor, so the change is live on the next call — no restart, and no
+    /// second copy of the store for this side to keep in step. The assignment the
+    /// core answers with is adopted here rather than the one sent, because the
+    /// core is the only thing that knows what a repair of a dangling pointer did.
+    func setLlmAssignment(role: LLMRole, name: String) async -> Bool {
+        let reply = await sendProfileCommand(
+            "config/setAssignment",
+            params: ["role": role.rawValue, "name": name]
+        )
+        guard reply["success"] as? Bool == true else { return false }
+        if let assignment = reply["assignment"] as? [String: Any] {
+            llmAssignment = LLMAssignment(core: assignment)
+        } else {
+            llmAssignment.setName(name, for: role)
+        }
+        return true
+    }
+
+    /// Make a named profile live for **every** role (`config/setActiveProfile`).
+    ///
+    /// The pre-profile store had exactly one active configuration for all roles;
+    /// this is that gesture. The settings screen assigns roles individually, so
+    /// this exists for a caller that only wants "use this one everywhere".
+    func setActiveLlmProfile(name: String) async -> Bool {
+        let reply = await sendProfileCommand("config/setActiveProfile", params: ["name": name])
+        guard reply["success"] as? Bool == true else { return false }
+        if let assignment = reply["assignment"] as? [String: Any] {
+            llmAssignment = LLMAssignment(core: assignment)
+        }
+        if let config = reply["config"] as? [String: Any] {
+            var adopted = LLMConfig(core: config)
+            // The web-search key is global, so it survives a profile swap.
+            adopted.tavilyApiKey = llmConfig.tavilyApiKey
+            llmConfig = adopted
+        }
+        return true
     }
 
     /// Fetch every available tool from all backends (core modules + build

@@ -20,6 +20,10 @@ reviews in a pull request, and a tool checks before a line of C++ exists. The wh
 design is **data a reviewer can read and a check can hold**, rather than prose a model has to
 reinterpret.
 
+New to the vocabulary — *library*, *component*, *unit*, *resource*, *`via:`*, *`source:`*, *scaffold*,
+*fill* — `docs/glossary.md` says what each word points at, and which of them decide whether a device is
+wired at all.
+
 It is the **source of truth** for the design. `SPIRE.application.json`, written beside it, is a
 *generated record* of the same spec: the composition is parsed and the record is rewritten from it
 whenever the two disagree (`idf_projects::read_application_and_sync_record`), so the record cannot go
@@ -60,7 +64,8 @@ framework: actors         # actors | ramen            (required)
 justification: a touch UI at human timescale           # one line (optional)
 
 board:                    # required
-  chip: esp32s3           # the compile target
+  board: m5stack-core-s3  # which board: its catalogue id (required when `resources` are)
+  chip: esp32s3           # the compile target (derived from the board)
   bsp: m5stack_core_s3    # the BSP, as the registry names it (optional)
   hal: m5unified          # the board abstraction (optional)
 
@@ -114,7 +119,7 @@ Every key of `ApplicationSpec`, in the order `render_composition` writes them:
 | `description` | no | multi-line string | the application **in English** — see [Prose](#prose-the-description-fields) |
 | `framework` | **yes** | `actors` \| `ramen` | the composition idiom the whole file is written for |
 | `justification` | no | one line | why this framework, for the person confirming it |
-| `board` | **yes** | mapping | chip, BSP, HAL — see [`board`](#board) |
+| `board` | **yes** | mapping | which board, its chip, BSP and HAL — see [`board`](#board) |
 | `resources` | no | list | the devices declared — see [`resources`](#resources) |
 | `messages` | no | list | the shapes stated once — types and sets — see [`messages`](#messages) |
 | `units` | **yes** | list | the units of work — see [`units`](#units) |
@@ -154,14 +159,33 @@ produces.
 
 ## `board`
 
-The board an application is built for: the silicon, its support package, and the abstraction the
-application is written against.
+The board an application is built for: **which board**, the silicon it carries, its support package,
+and the abstraction the application is written against.
 
 | key | required | notes |
 | --- | --- | --- |
+| `board` | **yes, when `resources` are declared** | the catalogue `id` of one physical board (`m5stack-core-s3`, `waveshare-esp32-p4-wifi6`) — a `boards/<id>.yaml` entry |
 | `chip` | **yes** | `esp32s3`, `esp32p4`, `esp32c3`… — decides the compile target and the IDF version |
 | `bsp` | no | the BSP as the registry names it: `espressif/m5stack_core_s3` or `m5stack_core_s3` |
 | `hal` | no | the board **abstraction** the code is written against — `m5unified`, `bsp`, or empty for none |
+
+**`board` is the answer the other three cannot give.** `chip` names silicon — one chip serves several
+boards — and `bsp` is often shared across a whole family: both ESP32-P4 boards in the catalogue declare
+`bsp: waveshare/esp32_p4_platform`, so a design naming only `chip` and `bsp` names no board at all. The
+`resources` block is resolved against the board *it will run on* — is this part on a bus this board
+wires, is its address one a fitted part already answers, does the board realize the capability at all —
+and that resolution needs the one name that picks out a physical board.
+
+`chip` and `bsp` are **derived** from it in practice (the board's entry carries both), and are written
+here as the build's own statement of them: the target `idf.py` compiles for, and the dependency key the
+manifest carries.
+
+**Refused when a resource needs it and it is absent.** A composition with no `resources` reaches no
+hardware, so it depends on no wiring and is complete without a board id. One that declares them is not:
+*"the design declares 2 resource(s) but names no board … its bus, its address and its roles are checked
+against nothing"*. The check itself is
+[`board_compat::check_spec`](#what-the-board-refuses), run beside `validate` by
+`design_that_holds_together`.
 
 **`bsp` is optional, and that is not laxity.** Most boards have no published BSP, and an empty one means
 *Spire generates its own backend*, which is a real answer rather than a gap. A BSP, when stated, becomes
@@ -222,11 +246,14 @@ interchangeable downstream:
   Component Registry.
 
 `bus` is the wiring **function** the part is reached on, not a protocol: a driver's own `bus` is the
-protocol it speaks (`i2c`), while a resource's is where the wires are (`grove.a`). And `address` is the
-one place a device's address is stated — the driver component takes a bus handle and knows no address, so
-the address, like the wiring function, lives here, in the one place that knows the product. Addresses are
-quoted by convention (`"0x69"`): the reader keeps a scalar's text in a string field either way, but a
-quoted address means the same thing in every YAML parser and reads as text rather than a number.
+protocol it speaks (`i2c`), while a resource's is where the wires are (`grove.a`) — a function of the
+board's `pins:`, which is why it is resolved against [`board.board`](#board) when the design is read
+(`sdmmc` resolves to the catalogue's `sd`, one wire under the protocol's name and the peripheral's). And
+`address` is the one place a device's address is stated — the driver component takes a bus handle and
+knows no address, so the address, like the wiring function, lives here, in the one place that knows the
+product. Addresses are quoted by convention (`"0x69"`): the reader keeps a scalar's text in a string
+field either way, but a quoted address means the same thing in every YAML parser and reads as text
+rather than a number.
 
 ## `messages`
 
@@ -363,6 +390,13 @@ A `published` component is a **managed dependency** of the application, not a co
 the scaffold writes it into the application's `main/idf_component.yml`, and the `id` stays the local
 name the composition and the wiring speak. A `stub` is the opposite: a component this project writes,
 generated from a datasheet or a description and gated by its own host test.
+
+**A `source` is a claim about the library, so the library is asked.** `existing` says the component is
+already there, `stub` says this project writes it — and when a design calls `stub` a component the
+library carries, the library wins: the unit is resolved as `existing`, which is what gets it wired to
+its device, and the correction is reported rather than refused. A stub an earlier round wrote is an
+ordinary state; the word is the only thing out of date. Which of the three words gets a device wired to
+it is the one distinction worth knowing before writing a design — `docs/glossary.md`.
 
 ### An `actor` — the `actors` framework
 
@@ -669,6 +703,44 @@ per component is the cheap gate that catches it before a chip build. It also doe
 `sends_to` to each other — a `sends_to` target with no matching edge, and a receiver named twice, are both
 accepted; see [Messages across units](#messages-across-units-one-type-many-actors).
 
+## What the board refuses
+
+`validate` is a pure function of the spec: it holds the composition together *structurally*, and it
+cannot say whether the hardware the design declares is hardware its board has. That is
+`board_compat::check` (`build/board_compat.rs`), and `design_that_holds_together` runs it **beside**
+`validate` — same refusal, same list, same file in the sentence:
+
+> `composition.spire` states a design that does not hold together, so it is not one this project can be
+> built from:
+>   - …
+
+A resource is resolved against `board.board`'s catalogue entry — its `pins`, the parts it `devices`, the
+companions it `carries`, and what it `realized` — and three things are refused:
+
+1. **A reaching that is not there.** A `via: board` resource must name a capability the board realizes (or
+   a part it fits): *"the board '…' neither realizes nor fits 'power.battery'"*. A `library`/`published`
+   resource's `bus` must be a bus the board wires — a `pins:` function, a dotted port (`grove.a`), or a
+   companion's link bus — and the refusal lists the ones it has. `sdmmc` resolves to the catalogue's `sd`
+   (the protocol and the peripheral's function are one wire); anything else has to match as written.
+2. **An address that is taken.** A bus is multi-drop, so *sharing* it is normal — the SEN66 at `0x6B` and
+   the ES8311 at `0x18` live on one I²C and do not know about each other. Sharing an **address** is not:
+   a resource whose address a fitted part already answers on that bus is refused, naming the part, and
+   so are two resources that state one address.
+3. **A property that contradicts the design.** A capability path says a thing *is*, not how well it does
+   it. `timekeeping.rtc` is the one role with a property the design depends on: the WIFI6 board realizes
+   an RTC from the P4's internal RC32K (`source: rc`), which drifts and stops at power-off — so a
+   resource declared as a wall clock is refused, naming `source: rc`, and told to carry a battery-backed
+   part (`via: library`) or stop depending on one.
+
+What it answers with besides the problems is the **proposed wiring**: one line per resource with a bus,
+`sen66 on i2c (sda=GPIO7, scl=GPIO8) at 0x6B`, from the board's own `pins:`. `createProject/ParseComposition`
+returns it as `wiring`, so the review shows the assignment rather than assuming it.
+
+**A board this machine's catalogue does not hold is a note, not a refusal** (`board_resolved: false`):
+the catalogue is a fact about the machine, and refusing a design for what a machine lacks would make the
+check noise. A design that names **no** board while declaring resources is the refusal — there is
+nothing to resolve against.
+
 ## Reading and writing
 
 | where | what |
@@ -678,7 +750,7 @@ accepted; see [Messages across units](#messages-across-units-one-type-many-actor
 | `idf_projects::render_composition` | render an `ApplicationSpec` back to YAML — what the scaffold writes |
 | `idf_projects::read_application` | read a project's design **without writing**: `composition.spire` when it is there, otherwise `SPIRE.application.json` |
 | `idf_projects::read_application_and_sync_record` | the same, and rewrite the record from the composition when they disagree |
-| `idf_projects::design_that_holds_together` | parse-then-`validate`, refusing by file name with every broken rule listed |
+| `idf_projects::design_that_holds_together` | parse-then-`validate` **and** the board resolution (`board_compat`), refusing by file name with every broken rule listed |
 
 **Nothing regenerates over what a person wrote.** The composition is written **once**, by the scaffold,
 from the *validated* spec — never echoed from the text it was read from, because a file written from

@@ -108,6 +108,96 @@ pub struct PlanScaffoldResult {
     pub spec: crate::subsystems::build::build_manager::ScaffoldSpec,
 }
 
+/// How many characters of the library's `SPIRE.md` reach the fill prompt.
+///
+/// The two sections that grow with the library — the `SPIRE.md` hints and the component headers —
+/// are what make the fill prompt *useful*, and also what make it as large as ~39,000 characters on
+/// `spire-esp32/idf`. A model server's window is **prompt + answer**: the local Rapid-MLX box caps
+/// `max_model_len` at 10,239 (read from `/v1/models` on 2026-11-07), and a ~11,000-token prompt
+/// leaves ~1,000 for the plan, which then truncates at `finish_reason=length` no matter how large
+/// `max_tokens` is. The hints are prose and their head is the architecture (what the library is, how
+/// to use it, which framework to choose), so they are the honest section to bound; the headers are
+/// API and are left whole.
+const LIBRARY_HINTS_BUDGET: usize = 7_000;
+
+/// A backstop on the header dump: the typical design names ~4 components (~18,000 characters at
+/// [`crate::build::idf_projects::component_apis`]'s per-header cap) and is untouched by this. Only a
+/// design that names many components is trimmed, and then the truncation is announced in the prompt.
+const COMPONENT_APIS_BUDGET: usize = 20_000;
+
+/// A backstop on the **worked examples** section of the fill prompt — the one part that grows with a
+/// corpus rather than with the design.
+///
+/// The corpus and the retrieval that will fill it are the deferred half of the R-C-T-F-R-E
+/// restructure (see `docs/esp-idf-generation-strategy.md`). The budget is here now so the section
+/// cannot grow unbounded when they land; until then its body is empty and the heading is dropped,
+/// because a heading with nothing under it states a fact of its own that is not true.
+const EXAMPLES_BUDGET: usize = 6_000;
+
+/// Bound a prompt section to `budget` **characters**, keeping its head and saying plainly that the
+/// rest was dropped.
+///
+/// A cap that bites is dangerous: silently hiding the API a plan needs is how a model invents one. So
+/// the truncation is written into the prompt itself, where the model reads it, rather than being a
+/// quiet `truncate()` the model cannot see. Cutting on a character boundary keeps a hint file that is
+/// not pure ASCII from panicking mid-UTF-8.
+fn cap_section(mut section: String, budget: usize, what: &str) -> String {
+    if section.chars().count() <= budget {
+        return section;
+    }
+    let end = section
+        .char_indices()
+        .nth(budget)
+        .map(|(byte, _)| byte)
+        .unwrap_or(section.len());
+    section.truncate(end);
+    section.push_str(&format!(
+        "\n… truncated at {budget} characters so this prompt fits the model's context window — the \
+         rest of this {what} is on disk in the library.\n"
+    ));
+    section
+}
+
+/// One section of the fill prompt, under one of the **R-C-T-F-R-E** headings.
+///
+/// The headings are the contract a person reads the prompt by — role, task, format, context, rules,
+/// examples — and they are structural on purpose: a prompt that buries the task inside a wall of
+/// prose is read as prose, and a wall of prose is where a fill forgets what it was asked for. Each
+/// body is the text that already carried that job, so the reorganisation is one heading per job and
+/// not a rewrite of what the jobs say.
+struct FillSection {
+    heading: &'static str,
+    body: String,
+}
+
+impl FillSection {
+    fn new(heading: &'static str, body: impl Into<String>) -> Self {
+        Self {
+            heading,
+            body: body.into(),
+        }
+    }
+}
+
+/// Render the sections as `HEADING` + body pairs, in the order they are given.
+///
+/// An empty body is **dropped, heading and all**: a heading with nothing under it states a fact of
+/// its own that is not true — there is no EXAMPLES section until a corpus exists — and the headings
+/// that remain are the contract the fill is read by.
+fn render_sections(sections: &[FillSection]) -> String {
+    let mut out = String::new();
+    for section in sections {
+        if section.body.trim().is_empty() {
+            continue;
+        }
+        out.push_str(section.heading);
+        out.push('\n');
+        out.push_str(&section.body);
+        out.push_str("\n\n");
+    }
+    out
+}
+
 /// Map a step-type string to its enum (shared by both plan shapes).
 fn parse_step_type(s: &str) -> Option<CreationStepType> {
     Some(match s {
@@ -761,16 +851,20 @@ impl ProjectCreationActor {
             spire_core::build_types::ProjectStructure::IdfApplication => library_root,
             _ => None,
         };
-        let library_hints = hints_root
-            .and_then(crate::build::idf_projects::library_hints)
-            .map(|hints| {
-                format!(
-                    "LIBRARY HINTS — how the library this project builds on says it is meant to be\n\
-                     used. Its author wrote this down, it is the architecture, and it is not in the\n\
-                     code. Follow it.\n\n{hints}\n"
-                )
-            })
-            .unwrap_or_default();
+        let library_hints = cap_section(
+            hints_root
+                .and_then(crate::build::idf_projects::library_hints)
+                .map(|hints| {
+                    format!(
+                        "LIBRARY HINTS — how the library this project builds on says it is meant to be\n\
+                         used. Its author wrote this down, it is the architecture, and it is not in the\n\
+                         code. Follow it.\n\n{hints}\n"
+                    )
+                })
+                .unwrap_or_default(),
+            LIBRARY_HINTS_BUDGET,
+            "library hints (SPIRE.md)",
+        );
         // The **decomposition** the composition states, which is what stops the model choosing a
         // framework again *and* inventing a composition. It matters only for an application: a library
         // builds against nothing and states neither, which is exactly what the library scaffold
@@ -842,15 +936,19 @@ impl ProjectCreationActor {
         };
         // The interfaces the composition has to call. A design says which components exist; only the
         // headers say what to call on them, and a live run wrote a plausible API that did not exist.
-        let component_apis = match (&designed, library_root) {
-            (Some(application), Some(root))
-                if planned_structure
-                    == spire_core::build_types::ProjectStructure::IdfApplication =>
-            {
-                crate::build::idf_projects::component_apis(root, application)
-            }
-            _ => String::new(),
-        };
+        let component_apis = cap_section(
+            match (&designed, library_root) {
+                (Some(application), Some(root))
+                    if planned_structure
+                        == spire_core::build_types::ProjectStructure::IdfApplication =>
+                {
+                    crate::build::idf_projects::component_apis(root, application)
+                }
+                _ => String::new(),
+            },
+            COMPONENT_APIS_BUDGET,
+            "header list",
+        );
         // The composition is the **architecture, not advice**, and this is the failure it guards
         // against: a live run was handed the reviewed `actors` decomposition, the framework's idiom and
         // the library's own headers, and answered with one flat FreeRTOS poll loop plus its own
@@ -867,64 +965,109 @@ impl ProjectCreationActor {
              component named `name` publishes `#include <name.hpp>`. Do **not** declare your own class \
              in `main/` for a component the design names: a second copy of the same driver is free to \
              disagree with the first.\n\
-             - **Use only the methods the headers declare.** A component whose header offers only what a stub offers — `probe()`, `run()` — has **no read API yet**: write the `TODO` where the call belongs, exactly as the bus opening is left open, and **do not invent** `read(...)`, `push(...)` or any other method. A call the library does not declare is a file that does not compile, and the headers above are the whole API.\n"
+             - **Use only the methods the headers declare.** A component whose header offers only what a stub offers — `probe()`, `run()` — has **no read API yet**: write the `TODO` where the call belongs, and **do not invent** `read(...)`, `push(...)` or any other method. A call the library does not declare is a file that does not compile, and the headers above are the whole API. The **bus** is not one of those `TODO`s — opening it is `main/`'s own work, and the fill closes that one rather than leaving it.\n\
+             - **A published component has no header to include and no handle to pass.** If the design says a component is *published* — a managed dependency from the registry — its header is the registry's own: there is no `<name.hpp>` in this library and no `name::BusHandle` to declare. Reach it through its upstream API, or through the library component that already talks to it; an `#include` or a `BusHandle` invented for it is a build that does not start.\n\
+             - **Log the transitions, through the framework's own seam.** A unit that logs includes \
+             `<logging.hpp>` from `toolkit` — which the application already REQUIRES — and names \
+             itself once: `namespace { constexpr char kTag[] = \"sensor\"; }`, then \
+             `SPIRE_LOGI(kTag, \"...\")` for a state change (started, sample taken, session sealed) \
+             and `SPIRE_LOGE(kTag, \"...\")` for a refusal. Do **not** call `ESP_LOGx` directly — it \
+             does not exist in the unit's host test, and the seam is what makes one line compile in \
+             both builds. Do **not** log a poll: log the event that changed something.\n"
                 .to_string()
         };
-        let prompt = format!(
-            r#"You are filling an already-scaffolded {bs} project. The structure is LOCKED.
-Write a JSON object of the form {{"steps": [...]}} where each step is one of
+        // **The fill prompt, under the R-C-T-F-R-E headings.** The sentences below are the ones that
+        // were already here; what is new is that each one sits under the heading that names its job, so
+        // the answer format is stated before the design it acts on and a person can audit one section
+        // at a time. The text is not rewritten — moving it under a heading is the change.
+        let bs = &spec.build_system;
+        let bs_lower = spec.build_system.to_lowercase();
+        let root_display = root_dir.display();
+        let source_dir = spec
+            .fill_roots
+            .first()
+            .map(String::as_str)
+            .unwrap_or("main");
+
+        // ROLE — who the model is in this round trip, and the one fact that bounds it.
+        let role =
+            format!("You are filling an already-scaffolded {bs} project. The structure is LOCKED.");
+        // TASK — the goal, and where the two sections that answer "how" and "with what" are. This is
+        // also where the orphaned "to implement the goal INSIDE the existing skeleton" line belongs:
+        // it was a sentence with no subject, dangling after the format example.
+        let task = format!(
+            "Implement the goal INSIDE the existing skeleton: project `{project_name}`, at \
+             `{root_display}`, whose goal is `{goal}`. The CONTEXT below is the reviewed design and \
+             the library's real API, and it is what the files are written from. FORMAT says what an \
+             answer looks like; RULES says what you may touch."
+        );
+        // FORMAT — the JSON shape, stated once. The `<>` note is the thing a model got wrong twice:
+        // it is the shape of a step, never content.
+        let format_body = format!(
+            r#"Respond with a JSON object of the form {{"steps": [...]}}, where each step is one of
 (write_source_file / create_directory / declare_dependencies / build / test / parse_and_validate / tool_call).
 A step is {{"type": "<one of those>", ...its own fields}} — a `write_source_file` carries "path" and
 "content", a `create_directory` carries "path". For example:
 
   {{"steps": [
-    {{"type": "write_source_file", "path": "{source_dir}/main.cpp", "content": "// the composition goes here\n"}},
+    {{"type": "write_source_file", "path": "{source_dir}/main.cpp", "content": "<the file's whole source>"}},
     {{"type": "build"}}
   ]}}
 
-The step's fields sit BESIDE "type", not wrapped in another object.
-to implement the goal INSIDE the existing skeleton.
-
-STRUCTURE CONTRACT:
-{structure}
-
-{framework_block}
-{composition_block}
-{composition_rules}
-{component_apis}
-{framework_hints}
-{library_hints}
-
-RULES:
-- You may write/modify files ONLY under the fill roots and create subdirectories beneath them.
+The step's fields sit BESIDE "type", not wrapped in another object. The `<>` above marks where a
+file's source goes — it is the SHAPE of a step, never content: every file you write is real code for
+THIS design, and a body that is only a comment (`// the composition goes here`) is a failed answer."#
+        );
+        // CONTEXT — the locked structure, the framework, the reviewed design, the headers and the
+        // library's hints. Each is gated where it is built, so an absent one is absent here too rather
+        // than an empty heading.
+        let context = format!(
+            "STRUCTURE CONTRACT:\n{structure}\n\n{framework_block}\n{composition_block}\n\
+             {composition_rules}\n{component_apis}\n{framework_hints}\n{library_hints}"
+        );
+        // RULES — what may be touched and how a plan is kept whole. CONCISION and NEVER-loop are here
+        // because a truncated or looping answer is a hard failure, not a style preference.
+        let rules = format!(
+            r#"- You may write/modify files ONLY under the fill roots and create subdirectories beneath them.
 - You may NOT write structural files.
 - Dependencies may ONLY be added via declare_dependencies (server build/{bs_lower}, tool declare_dependencies, arguments: {{"path": "<root>/{dep_section}", "dependencies": [{{"name": "...", "version": "..."}}]}}).
 - Declare each dependency exactly ONCE, against the single dependency manifest above — do NOT add the same dependency to multiple manifests.
 - Respond with ONLY the JSON object {{"steps": [...]}} — no other text.
 - CONCISION: keep the plan SMALL (at most ~8 steps). If the goal needs files, limit each write_source_file to its ESSENTIAL content: write each use/import line EXACTLY ONCE and NEVER repeat any block of lines.
 - NEVER loop: if part of a file's source repeats a previous block verbatim, stop and emit it only once — a truncated or looping response is a hard failure.
-- Keep each content string under ~1500 characters.
+- Keep each content string under ~1200 characters."#
+        );
+        // EXAMPLES — the hook, and the one section with no body yet: the corpus and its retrieval are
+        // the deferred half of this restructure. `render_sections` drops an empty body, so the prompt
+        // states no examples rather than an EXAMPLES heading with nothing under it.
+        let examples = cap_section(String::new(), EXAMPLES_BUDGET, "worked examples");
 
-Project: name={project_name}, root={root}, goal={goal}
-"#,
-            bs = spec.build_system,
-            bs_lower = spec.build_system.to_lowercase(),
-            root = root_dir.display(),
-            framework_block = framework_block,
-            composition_block = composition_block,
-            composition_rules = composition_rules,
-            component_apis = component_apis,
-            framework_hints = framework_hints,
-            library_hints = library_hints,
-            source_dir = spec
-                .fill_roots
-                .first()
-                .map(String::as_str)
-                .unwrap_or("main"),
+        let prompt = format!(
+            "{}\nProject: name={project_name}, root={root_display}, goal={goal}\n",
+            render_sections(&[
+                FillSection::new("ROLE", role),
+                FillSection::new("TASK", task),
+                FillSection::new("FORMAT", format_body),
+                FillSection::new("CONTEXT", context),
+                FillSection::new("RULES", rules),
+                FillSection::new("EXAMPLES", examples),
+            ])
         );
         info!(
             "[ProjectCreation] Fill: requesting LLM fill plan for {} (spec bs={}, platforms={:?})",
             project_name, spec.build_system, spec.platform_targets
+        );
+        // A model server's window bounds prompt **plus** answer, so the size of this prompt is what
+        // decides whether a plan can come back whole. Logged at the one place the prompt is complete:
+        // a truncating fill (`finish_reason=length`) is unreadable without the number that caused it,
+        // and this is the number that says whether the headings above were capped (see
+        // `LIBRARY_HINTS_BUDGET` / `COMPONENT_APIS_BUDGET`). ~3.6 chars/token is measured on this prompt.
+        info!(
+            "[ProjectCreation] Fill: prompt is {} chars (~{} tokens) — hints {} chars, headers {} chars",
+            prompt.len(),
+            prompt.len() / 4,
+            library_hints.len(),
+            component_apis.len()
         );
 
         // NO artificial client-side timeout. The LlmActor's HTTP client owns
@@ -1023,27 +1166,13 @@ Project: name={project_name}, root={root}, goal={goal}
                             "[ProjectCreation] Fill: retrying once with compaction (previous {} chars unusable)",
                             response.len()
                         );
-                        let retry_prompt = format!(
-                            "{prompt}\n\nIMPORTANT: your previous answer was truncated or unusable. \
-Reply with a much SMALLER plan: at most 5 steps, each content string under 600 characters, \
-and NEVER repeat any line or block."
-                        );
-                        let (t2, r2) = tokio::sync::oneshot::channel();
-                        let _ = llm_tx
-                            .send(LlmMessage::Complete {
-                                prompt: retry_prompt,
-                                role: spire_core::subsystems::llm::llm::LlmModelRole::Planning,
-                                reply_to: t2,
-                            })
-                            .await;
-                        if let Ok(Ok(retry_resp)) = r2.await {
-                            if let Some(parsed2) = parse_fill_steps(&retry_resp) {
+                        match Self::retry_fill_with_compaction(&llm_tx, &prompt).await {
+                            Some(parsed2) => {
                                 info!(
-                                    "[ProjectCreation] Fill: retry parsed {} steps ({} chars)",
-                                    parsed2.len(),
-                                    retry_resp.len()
+                                    "[ProjectCreation] Fill: retry parsed {} steps",
+                                    parsed2.len()
                                 );
-                                return Ok(PlanGenerationResult {
+                                Ok(PlanGenerationResult {
                                     goal: goal.to_string(),
                                     language: spec.build_system.clone(),
                                     root_dir: root_dir.to_string_lossy().to_string(),
@@ -1053,19 +1182,83 @@ and NEVER repeat any line or block."
                                         "First response was truncated/unusable; retried with a smaller plan"
                                             .to_string(),
                                     ),
-                                });
+                                })
                             }
+                            None => Err(
+                                "LLM produced a truncated/unusable plan (even after a compaction retry). \
+                                 Nothing was scaffolded."
+                                    .to_string(),
+                            ),
                         }
-                        Err(
-                            "LLM produced a truncated/unusable plan (even after a compaction retry). \
-                             Nothing was scaffolded."
-                                .to_string(),
-                        )
                     }
                 }
             }
-            Ok(Err(e)) => Err(format!("LLM planning failed: {}", e)),
+            Ok(Err(e)) => {
+                // A reply that stopped at the token ceiling (finish_reason=length)
+                // arrives here as an Err, not as a parse failure. Route it through
+                // the same compaction retry so a plan the model never finished gets
+                // one smaller second chance instead of failing outright.
+                if !e.to_string().contains("truncated") {
+                    return Err(format!("LLM planning failed: {}", e));
+                }
+                warn!(
+                    "[ProjectCreation] Fill: LLM reply truncated ({}); retrying once with compaction",
+                    e
+                );
+                match Self::retry_fill_with_compaction(&llm_tx, &prompt).await {
+                    Some(parsed2) => {
+                        info!(
+                            "[ProjectCreation] Fill: truncation retry parsed {} steps",
+                            parsed2.len()
+                        );
+                        Ok(PlanGenerationResult {
+                            goal: goal.to_string(),
+                            language: spec.build_system.clone(),
+                            root_dir: root_dir.to_string_lossy().to_string(),
+                            steps: parsed2,
+                            is_template: false,
+                            fallback_reason: Some(
+                                "First response was truncated (finish_reason=length); retried with a smaller plan"
+                                    .to_string(),
+                            ),
+                        })
+                    }
+                    None => Err(format!(
+                        "LLM planning failed: {} (even after a compaction retry). Nothing was scaffolded.",
+                        e
+                    )),
+                }
+            }
             Err(_) => Err("LLM reply channel dropped while planning".to_string()),
+        }
+    }
+
+    /// One compaction retry for the fill planner.
+    ///
+    /// Re-asks the Planning model for a much smaller plan when the first reply
+    /// was truncated (`finish_reason=length`) or unparseable. Both the
+    /// unparseable-body path and the truncation-error path call this, so a reply
+    /// the model never finished is retried exactly like one it mangled.
+    async fn retry_fill_with_compaction(
+        llm_tx: &mpsc::Sender<LlmMessage>,
+        prompt: &str,
+    ) -> Option<Vec<CreationStep>> {
+        let retry_prompt = format!(
+            "{prompt}\n\nIMPORTANT: your previous answer was truncated or unusable. \
+Reply with a much SMALLER plan: at most 5 steps, each content string under 600 characters, \
+and NEVER repeat any line or block."
+        );
+        let (t, r) = tokio::sync::oneshot::channel();
+        let _ = llm_tx
+            .send(LlmMessage::Complete {
+                prompt: retry_prompt,
+                role: spire_core::subsystems::llm::llm::LlmModelRole::Planning,
+                reply_to: t,
+            })
+            .await;
+        match r.await {
+            Ok(Ok(resp)) => parse_fill_steps(&resp),
+            _ => None,
         }
     }
 
@@ -2149,12 +2342,24 @@ Project:
                         });
                     }
                 }
-                let content = step
+                let mut content = step
                     .parameters
                     .get("content")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
+                // A fill is a model writing code, and in a C++ unit it reliably reverts the few things
+                // the scaffold already got right: the framework's include path (`<spire/actor.hpp>`
+                // for `<actor.hpp>`), the `_unit` namespace a colliding id needs (`namespace clock`
+                // for `namespace clock_unit`, which a chip build refuses against `::clock` from
+                // `<time.h>`), and the closing brace of that namespace. None has more than one correct
+                // answer, so they are repaired here, over whatever the model wrote, rather than shipped
+                // and caught by a build. See `idf_projects::normalize_filled_cxx`.
+                if matches!(step.step_type, CreationStepType::WriteSourceFile)
+                    && is_cxx_source(&path)
+                {
+                    content = crate::build::idf_projects::normalize_filled_cxx(&path, &content);
+                }
                 info!(
                     "[ProjectCreation] TOOL call filesystem_write path={} content_len={}",
                     path,
@@ -2688,7 +2893,15 @@ impl Actor for ProjectCreationActor {
                         // rather than the caller, decided is taken here too, because the report below
                         // consumes it.
                         let accepted = design.spec.clone();
+                        // Everything the person in front of the wizard has to hear about the design
+                        // that was resolved: a dropped decomposition, a `source` the library
+                        // contradicted, or both. Read before the fields below are moved out of it.
+                        let design_report = design.report();
                         let design_dropped = design.dropped.is_some();
+                        // Whether the composition on disk holds nothing but the design, so the
+                        // corrected design may be written over it (see `ScaffoldDesign::
+                        // heals_composition`). Taken before `spec` is moved out of `design` below.
+                        let heals_composition = design.heals_composition;
                         let application = design.spec;
                         let (t, r) = oneshot::channel();
                         self.build_manager_tx
@@ -2725,11 +2938,17 @@ impl Actor for ProjectCreationActor {
                             structure: out.structure,
                             embedded: out.embedded,
                             // When the tree already stated a design, this is the sentence the
-                            // wizard shows: the design just reviewed was not the one used.
-                            design_warning: design.dropped,
+                            // wizard shows: the design just reviewed was not the one used — and
+                            // when the library contradicted a `source`, that too.
+                            design_warning: design_report,
                         };
                         std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-                        materialize_scaffold_files(&root, &out.files, &mut spec)?;
+                        materialize_scaffold_files(
+                            &root,
+                            &out.files,
+                            &mut spec,
+                            heals_composition,
+                        )?;
                         // Legacy single-file scaffold fallback.
                         if out.files.is_empty() {
                             let p = root.join(&out.build_file);
@@ -2842,7 +3061,7 @@ impl Actor for ProjectCreationActor {
                     // A plan is a scaffold in waiting, so it carries the same report the write does:
                     // a person told at the plan what will not be applied cannot be surprised by the
                     // tree — and the plan is what the sheet's log reads first.
-                    spec.design_warning = design.dropped;
+                    spec.design_warning = design.report();
                     self.active_spec = Some(spec.clone());
                     let plan = self
                         .generate_fill_plan(
@@ -2942,6 +3161,16 @@ impl Actor for ProjectCreationActor {
             }
         }
     }
+}
+
+/// A path the C++ normalizer has anything to say about — a header or a source. Rust, Swift and a
+/// manifest are left exactly as written, so `normalize_filled_cxx` is never asked about them.
+fn is_cxx_source(path: &str) -> bool {
+    let lowered = path.to_ascii_lowercase();
+    lowered.ends_with(".hpp")
+        || lowered.ends_with(".h")
+        || lowered.ends_with(".cpp")
+        || lowered.ends_with(".cc")
 }
 
 /// Turn a scaffold spec's files into a creation plan: one write step per file (structural →
@@ -3047,7 +3276,8 @@ fn scaffold_plan_from_spec(
     }
 }
 
-/// Materialize a scaffold's files under `root`, **leaving a composition that is already there alone**.
+/// Materialize a scaffold's files under `root`, **leaving a composition that is already there alone**
+/// unless it is the tool's own render and the design it states needed correcting.
 ///
 /// Everything the scaffold emits is the tool's to write: the build files, the record, the stub the fill
 /// phase replaces. [`COMPOSITION_FILE`](crate::build::idf_projects::COMPOSITION_FILE) is the exception,
@@ -3057,6 +3287,16 @@ fn scaffold_plan_from_spec(
 /// byte for byte, and the record beside it is written from the design that was read out of it, which is
 /// what keeps the two stating the same thing.
 ///
+/// **`heal_composition` is the one exception, and it is narrow on purpose.** A composition that holds
+/// nothing but the design — it parses and renders back byte for byte, so no comment and no hand edit is
+/// in it — carries nothing this write could destroy, and the design it states may have been corrected
+/// against the library (`idf_projects::reconcile_sources_with_library`). Leaving it alone there is what
+/// made the same correction necessary on every run forever, so the corrected design is written over it:
+/// the file is the tool's, it learns the word, and the report says so. A file with a comment does not
+/// render back, `heals_composition` is false, and it is kept byte for byte — the person's, as before.
+/// Even when it may write, it writes only if the text differs, so a tree that is already right is not
+/// touched.
+///
 /// Every structural path is recorded whether or not it was written: locked is a fact about the file, not
 /// about what this loop happened to do to it just now — and a path that is on disk and not recorded is a
 /// file the fill phase would then be free to overwrite.
@@ -3064,6 +3304,7 @@ fn materialize_scaffold_files(
     root: &Path,
     files: &[crate::build::ScaffoldFile],
     spec: &mut crate::subsystems::build::build_manager::ScaffoldSpec,
+    heal_composition: bool,
 ) -> Result<(), String> {
     for file in files {
         let path = root.join(&file.path);
@@ -3071,7 +3312,15 @@ fn materialize_scaffold_files(
             spec.structural_files.push(file.path.clone());
         }
         if file.path == crate::build::idf_projects::COMPOSITION_FILE && path.is_file() {
-            continue;
+            // Kept as it is — unless the file is the tool's own render *and* it does not already say
+            // what the corrected design says. The second half matters as much as the first: a
+            // composition that is already right is not rewritten, so a scaffold run over a designed
+            // tree leaves the file (and its timestamp) alone.
+            let already_says_it =
+                std::fs::read_to_string(&path).is_ok_and(|existing| existing == file.content);
+            if !heal_composition || already_says_it {
+                continue;
+            }
         }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -3096,6 +3345,111 @@ mod tests {
 
     fn dummy_mcp() -> mpsc::Sender<McpClientMessage> {
         mpsc::channel(4).0
+    }
+
+    /// A section under the budget is handed back untouched — the cap must never edit a prompt that
+    /// already fits, or every small library would carry a truncation note that says nothing.
+    #[test]
+    fn cap_section_leaves_a_section_that_fits_alone() {
+        let text = "LIBRARY HINTS\n\nCall `sensors::begin()` once.\n".to_string();
+        let capped = cap_section(
+            text.clone(),
+            LIBRARY_HINTS_BUDGET,
+            "library hints (SPIRE.md)",
+        );
+        assert_eq!(capped, text);
+        assert!(!capped.contains("truncated"));
+    }
+
+    /// Over the budget the **head** survives and the drop is announced *inside* the prompt: a silent
+    /// cut is how a model is handed a prompt with no API and no warning, and then invents one.
+    #[test]
+    fn cap_section_keeps_the_head_and_says_what_it_dropped() {
+        let head = "THE ARCHITECTURE. ";
+        let mut text = String::from(head);
+        text.push_str(&"filler ".repeat(2_000));
+        assert!(text.chars().count() > LIBRARY_HINTS_BUDGET);
+
+        let capped = cap_section(text, LIBRARY_HINTS_BUDGET, "library hints (SPIRE.md)");
+        assert!(
+            capped.starts_with(head),
+            "the head is what carries the architecture"
+        );
+        assert!(
+            capped.contains("truncated at 7000 characters"),
+            "the cut is stated in the prompt: {capped}"
+        );
+        assert!(
+            capped.contains("library hints (SPIRE.md)"),
+            "what was dropped is named: {capped}"
+        );
+        assert!(
+            capped.chars().count() < LIBRARY_HINTS_BUDGET + 400,
+            "the result is the budget plus a short note, not the original"
+        );
+    }
+
+    /// Cutting on a character boundary matters because `SPIRE.md` is prose: a byte-slice at the budget
+    /// would panic on a multi-byte character that straddles it.
+    #[test]
+    fn cap_section_cuts_on_a_character_boundary() {
+        // Every char here is two bytes, and there are more than the budget, so a naive byte cut at an
+        // odd index would panic; a char-boundary cut does not.
+        let text = "é".repeat(8_000);
+        let capped = cap_section(text, LIBRARY_HINTS_BUDGET, "library hints (SPIRE.md)");
+        assert!(capped.starts_with('é'));
+        assert!(capped.contains("truncated at 7000 characters"));
+    }
+
+    /// The fill prompt is **read by its sections**: the R-C-T-F-R-E headings, in order, each over the
+    /// body that does that job — and an empty section dropped rather than left as a heading with
+    /// nothing under it.
+    ///
+    /// The headings are the contract because the alternative is what this prompt was: one wall of
+    /// prose in which the answer format, the design and the prohibitions all read alike. The EXAMPLES
+    /// body is empty until the corpus lands, so the prompt states no examples rather than an empty
+    /// section — a heading with nothing under it states a fact of its own that is not true.
+    #[test]
+    fn the_fill_prompt_has_an_rc_tfr_e_section_contract() {
+        let all = render_sections(&[
+            FillSection::new("ROLE", "who the model is"),
+            FillSection::new("TASK", "what to do"),
+            FillSection::new("FORMAT", "what an answer looks like"),
+            FillSection::new("CONTEXT", "the design and the API"),
+            FillSection::new("RULES", "what may be touched"),
+            FillSection::new("EXAMPLES", "a worked file"),
+        ]);
+        // Every heading stands alone on its line, in the order a reader walks them.
+        let headings: Vec<&str> = all
+            .lines()
+            .filter(|line| {
+                matches!(
+                    *line,
+                    "ROLE" | "TASK" | "FORMAT" | "CONTEXT" | "RULES" | "EXAMPLES"
+                )
+            })
+            .collect();
+        assert_eq!(
+            headings,
+            vec!["ROLE", "TASK", "FORMAT", "CONTEXT", "RULES", "EXAMPLES"],
+            "{all}"
+        );
+        assert!(all.starts_with("ROLE\nwho the model is\n\n"), "{all}");
+        assert_eq!(
+            all.matches("\n\n").count(),
+            6,
+            "one blank line after each body:\n{all}"
+        );
+        assert!(all.ends_with("EXAMPLES\na worked file\n\n"), "{all}");
+
+        // No body, no heading: the section is dropped rather than stated empty. This is the shape the
+        // fill prompt itself has today, with its EXAMPLES body still to be retrieved.
+        let without = render_sections(&[
+            FillSection::new("ROLE", "who"),
+            FillSection::new("EXAMPLES", ""),
+        ]);
+        assert_eq!(without, "ROLE\nwho\n\n");
+        assert!(!without.contains("EXAMPLES"), "{without}");
     }
 
     /// The shared builder behind the two fixed-shape structures: every file the spec carries
@@ -3308,13 +3662,32 @@ mod tests {
                 && actors.contains("`spire::ActorRef<b::Message>`"),
             "{actors}"
         );
-        // And *where a component lives*, which the next build asked for: a driver's handle does not exist
-        // until `init()` opens the bus, and a non-copyable component cannot be kept as a plain member or
-        // assigned — `sps30_ = sps30::Sps30(handle);` was the error.
+        // And *where a component lives*: a driver takes an **open bus handle** and knows no address, so
+        // `main/` is what opens the bus and the unit takes the handle as a constructor argument; a
+        // non-copyable component cannot be kept as a plain member or assigned —
+        // `sps30_ = sps30::Sps30(handle);` was the error.
         assert!(
-            actors.contains("driver's argument usually does not exist until `init()`")
-                && actors.contains("std::optional<sps30::Sps30>")
+            actors.contains("`main/` is what opens the bus")
+                && actors.contains("std::optional")
+                && actors.contains("BusHandle")
                 && actors.contains("non-copyable"),
+            "{actors}"
+        );
+        // **The API a ref really has**, and the idiom that observes a peer: a fill invented
+        // `ActorRef::seen()`, which does not exist — a ref says nothing about what the receiver did with
+        // a message. So the prompt names the thing that *is* readable: the scaffold's own test gives every
+        // peer double a `std::atomic<unsigned> p_seen` the test owns, and a case reads that.
+        assert!(
+            actors.contains("`spire::ActorRef<M>` is a value with four members")
+                && actors.contains("no `seen()`")
+                && actors.contains("recording double")
+                && actors.contains("`std::atomic<unsigned> p_seen{0};`")
+                && actors.contains("never** `p.seen` or `p->seen`"),
+            "{actors}"
+        );
+        // And it **waits**, because an actor runs on a task of its own.
+        assert!(
+            actors.contains("poll for it") && actors.contains("wait_for(...)"),
             "{actors}"
         );
         // The composition itself: the units, what they use, how they are wired and where the devices
@@ -3327,7 +3700,7 @@ mod tests {
             "uses sps30, sht20",
             "sends to air_quality",
             "Wiring: sampler -> air_quality; air_quality -> view",
-            "`sps30` — sensing.particulate on i2c at 0x69",
+            "`sps30` — sensing.particulate on grove.a at 0x69",
         ] {
             assert!(
                 actors.contains(expected),
@@ -3354,7 +3727,7 @@ mod tests {
             "a declared part of the board reaches the fill prompt:\n{devices}"
         );
         assert!(
-            devices.contains("- `sps30` — sensing.particulate on i2c at 0x69"),
+            devices.contains("- `sps30` — sensing.particulate on grove.a at 0x69"),
             "and a device the application adds, with its wiring function and address:\n{devices}"
         );
 
@@ -3452,7 +3825,7 @@ mod tests {
         let from_disk = prompt_for(&spec, None, None, built.path());
         assert!(
             from_disk.contains("FRAMEWORK: `actors`")
-                && from_disk.contains("`sps30` — sensing.particulate on i2c at 0x69"),
+                && from_disk.contains("`sps30` — sensing.particulate on grove.a at 0x69"),
             "the application's own file is the source once it exists:
 {from_disk}"
         );
@@ -3518,6 +3891,25 @@ mod tests {
             !library_prompt.contains("FRAMEWORK:") && !library_prompt.contains("THE DESIGN"),
             "a library is offered no framework and no application's design:
 {library_prompt}"
+        );
+
+        // And the whole prompt is **read by its headings**: ROLE, TASK, FORMAT, CONTEXT and RULES, in
+        // that order — the R-C-T-F-R-E contract — with EXAMPLES absent until a corpus exists. A prompt
+        // whose sections are only implied is the wall of prose this restructure is meant to end.
+        let headings: Vec<&str> = actors
+            .lines()
+            .map(str::trim)
+            .filter(|line| {
+                matches!(
+                    *line,
+                    "ROLE" | "TASK" | "FORMAT" | "CONTEXT" | "RULES" | "EXAMPLES"
+                )
+            })
+            .collect();
+        assert_eq!(
+            headings,
+            vec!["ROLE", "TASK", "FORMAT", "CONTEXT", "RULES"],
+            "the fill prompt states its sections under the R-C-T-F-R-E headings:\n{actors}"
         );
     }
 
@@ -4517,9 +4909,20 @@ mod tests {
         // …and the report the leg threads onto it, from the same resolution — so the wizard's banner
         // has something to show on exactly this run, the one where the reviewed design was dropped.
         spec.design_warning = resolved.dropped;
+        // The file carries a comment, so it does not render back and is not the tool's to rewrite:
+        // the resolution says so, and the write below is told the same thing.
+        assert!(
+            !resolved.heals_composition,
+            "a composition with a comment in it is the person's, not the tool's"
+        );
         spec.structural_files.clear();
-        materialize_scaffold_files(root.path(), &out.files, &mut spec)
-            .expect("the scaffold is written");
+        materialize_scaffold_files(
+            root.path(),
+            &out.files,
+            &mut spec,
+            resolved.heals_composition,
+        )
+        .expect("the scaffold is written");
 
         // The composition is the person's, byte for byte — comment and all.
         assert_eq!(
@@ -4602,8 +5005,13 @@ mod tests {
         .expect("the application scaffolds");
         let mut spec = spec_from_scaffold_output(out.clone(), "C++");
         spec.structural_files.clear();
-        materialize_scaffold_files(root.path(), &out.files, &mut spec)
-            .expect("the scaffold is written");
+        materialize_scaffold_files(
+            root.path(),
+            &out.files,
+            &mut spec,
+            resolved.heals_composition,
+        )
+        .expect("the scaffold is written");
 
         assert_eq!(
             parse_composition(
@@ -4613,5 +5021,66 @@ mod tests {
             design,
             "the composition is written when there is none, and it is the reviewed design"
         );
+    }
+
+    /// **A composition that holds nothing but the design is corrected in place** — the half that makes
+    /// the correction stop recurring. A canonical file (this tool's own render, no comment) carries
+    /// nothing a rewrite could lose, so the corrected design is written over it and the person has
+    /// nothing left to do; a file with a comment in it is the person's and is kept, which is the test
+    /// above.
+    ///
+    /// The design handed to the scaffold is already the corrected one — `existing` where the file says
+    /// `stub` — because that is what `idf_projects::resolve_design` produces against a library that
+    /// carries the component. This test is about the **write**; the rule that produces the corrected
+    /// design has its own (`a_stub_the_library_carries_is_set_to_existing`).
+    #[test]
+    fn a_composition_that_is_the_tools_own_render_is_corrected_in_place() {
+        use crate::build::application_spec::{examples, parse_composition, parse_spec, UnitSource};
+        use crate::build::idf_projects::{
+            application_scaffold, render_composition, COMPOSITION_FILE,
+        };
+
+        // The file exactly as this tool writes it: the reviewed design, no comment, nothing of a
+        // person's in it.
+        let stated = parse_spec(examples::PM25_METER).expect("the worked example parses");
+        let on_disk = render_composition(&stated).expect("the design renders");
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join(COMPOSITION_FILE), &on_disk).unwrap();
+
+        // The same application after a library was consulted, which carries `sps30`.
+        let mut corrected = stated.clone();
+        corrected.units[0].source = Some(UnitSource::Existing);
+
+        let out = application_scaffold("pm25-meter", &[], "../sensor-library", Some(&corrected))
+            .expect("the application scaffolds");
+        let mut spec = spec_from_scaffold_output(out.clone(), "C++");
+        spec.structural_files.clear();
+        // `true` is what `resolve_design` answers for a file that renders back byte for byte.
+        materialize_scaffold_files(root.path(), &out.files, &mut spec, true)
+            .expect("the scaffold is written");
+
+        let written = std::fs::read_to_string(root.path().join(COMPOSITION_FILE)).unwrap();
+        assert_eq!(
+            parse_composition(&written).expect("the corrected file is still a composition"),
+            corrected,
+            "the file learns the correction instead of reporting it on every run: {written}"
+        );
+        assert!(
+            written.contains("source: existing"),
+            "and it says the word the library answered with: {written}"
+        );
+        assert!(
+            spec.structural_files.iter().any(|p| p == COMPOSITION_FILE),
+            "still locked, whether or not this run rewrote it"
+        );
+
+        // A second run over a file that already says the corrected thing writes **nothing**: the file
+        // is made read-only first, so an attempted write would fail instead of passing unnoticed.
+        let path = root.path().join(COMPOSITION_FILE);
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        materialize_scaffold_files(root.path(), &out.files, &mut spec, true)
+            .expect("a composition that is already right is left alone, not rewritten");
     }
 }

@@ -62,9 +62,9 @@ pub use crate::subsystems::project::project_test::{ProjectTestActor, ProjectTest
 pub use spire_core::actors::{
     Actor, ActorError, ActorSystem, ChatActor, ChatMessage, FileChangeKind, FileChangeNotification,
     FileEventBatch, FileEventInfo, FileWatcherActor, FileWatcherMessage, LlmActor, LlmConfig,
-    LlmMessage, McpClientActor, McpClientMessage, MemoryGraphActor, MemoryGraphMessage,
-    ProgressActor, ProgressMessage, ProgressStatus, ProgressUpdate, PromptContext,
-    PromptHandlerActor, PromptHandlerMessage, RagActor, RagMessage, SystemPromptActor,
-    SystemPromptMessage, ToolInfo, ToolMessage, ToolOrchestrator, ToolOrchestratorMessage,
-    ToolRouterActor, ToolRouterMessage, ToolsActor, ToolsMessage,
+    LlmMessage, LlmRoleConfigs, McpClientActor, McpClientMessage, MemoryGraphActor,
+    MemoryGraphMessage, ProgressActor, ProgressMessage, ProgressStatus, ProgressUpdate,
+    PromptContext, PromptHandlerActor, PromptHandlerMessage, RagActor, RagMessage,
+    SystemPromptActor, SystemPromptMessage, ToolInfo, ToolMessage, ToolOrchestrator,
+    ToolOrchestratorMessage, ToolRouterActor, ToolRouterMessage, ToolsActor, ToolsMessage,
 };

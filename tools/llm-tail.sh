@@ -9,9 +9,15 @@
 #
 #   [COORDINATOR] → TOOL_REQUEST ...
 #   [LLM] Complete: role=Coding, model=qwen3.8-27b-4bit, prompt_len=46123, max_tokens=8192
+#   [LLM] prompt saved to ~/.spire/spire-esp32/logs/prompts/1762345678901-coding-46123.txt
 #   [LLM] Response status: 200 OK
 #   [LLM] Complete response: 3891 chars (role=Coding, prompt_tokens=13204, completion_tokens=937, finish_reason=stop, 61.4s)
 #   [COORDINATOR] plan_rewrites: include/sht20.hpp: the rewrite came back 3891 bytes (parses: true)
+#
+# The prompt line carries the length; the text it measured is the file it names.
+# Every outgoing prompt is written there (the newest 40 are kept), so "what did
+# we actually ask?" is answered by opening that path rather than by re-running
+# the request and hoping the log kept enough.
 #
 # Usage: llm-tail.sh [-n N] [-a] [-p PATTERN] [--once] [-h]
 #   -n, --back N     print the last N matching lines before following
@@ -58,6 +64,8 @@ Follow what the LLM is doing, live — one line per exchange.
 The componentStatus poll the UI makes every ~2 s is hidden by default.
 
 Log: ~/.spire/spire-esp32/logs/spire-ui.log (override with SPIRE_UI_LOG).
+Sent prompts: ~/.spire/spire-esp32/logs/prompts/ — one file per request, newest
+40 kept; each `[LLM] prompt saved to` line names its own.
 EOF
 }
 

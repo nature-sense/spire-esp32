@@ -136,6 +136,20 @@ entries) is:
    increments with zero `not in the vocabulary` refusals; query
    `python3 tools/spire_rpc.py capabilities/profile '{"board":"<id>"}' target/release/libspire_esp32.dylib`
    (app must be closed — the graph is single-writer).
+
+**A board's `id` is now what an application design resolves against**, so a new entry is not
+"documentation" — it is the thing that answers *is this part on a bus this board has, at an address
+nothing else holds, and does the board realize the capability the design asks for?* for every
+composition that names it (`build/board_compat.rs`, run beside `validate`). Two consequences worth
+knowing when writing one:
+
+- **`chip` and `bsp` do not identify a board.** Several boards share a chip, and a family BSP is shared
+  by the whole family (both P4 boards here use `waveshare/esp32_p4_platform`), so an app that names only
+  those two names no board and is refused as soon as it declares a resource.
+- **`pins` is a bus vocabulary, so name it as a design would.** A Grove port written as a tree
+  (`grove: { a: { i2c: [GPIO2, GPIO1] } }`) is addressed as `grove.a`; an SDMMC slot written `sd` also
+  answers a design that says `sdmmc` (the protocol alias lives in `board_compat`). Anything else must
+  match exactly, and a mismatch is refused by name with the board's real buses listed.
 4. If the board shares a capability with another board through a different companion,
    check the resolved `via` is the right chip (see the `via_chip` carried-companion fix in
    `src/capabilities.rs`).

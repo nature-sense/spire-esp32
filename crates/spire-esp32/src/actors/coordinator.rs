@@ -1616,9 +1616,40 @@ impl CoordinatorActor {
             failed_build_output: std::sync::Mutex::new(None),
             failed_test_output: std::sync::Mutex::new(None),
         };
-        // One plan, one round: writing a protocol is a single intent.
-        let mut report =
-            crate::build::modify_code::run_code_modify(&backend, &request, &backend.scope, 1).await;
+        // A plan is one intent, but a rejection is not always the end of the run. The failures that
+        // recur here are *mechanical* — a record laid out as a struct and `static_assert`ed against a
+        // size that padding makes wrong — and the compiler names the fix, so re-asking with its words
+        // is a correction rather than another roll of the dice. `COMPONENT_EDIT_MAX_ATTEMPTS` is a
+        // ceiling, not a target: a normal fill lands on the first attempt. The backend is reused on
+        // purpose, so its `failed_build_output`/`failed_test_output` hold the rejected attempt's own
+        // text — which `begin_attempt` keeps from bleeding into the *next* attempt's diagnosis.
+        let mut report = crate::build::modify_code::run_code_modify_with_retry(
+            &backend,
+            &request,
+            &backend.scope,
+            COMPONENT_EDIT_MAX_ATTEMPTS,
+            || {
+                let failure = backend
+                    .failed_build_output()
+                    .or_else(|| backend.failed_test_output());
+                // The retry is only reached here, so the pane can say what is about to happen
+                // instead of the user watching a second build appear for no stated reason.
+                if failure.is_some() {
+                    backend.coord.activity(
+                        "llm",
+                        "plan",
+                        "warning",
+                        format!(
+                            "↻ {}: the gate rejected that attempt — re-asking with the compiler's own words",
+                            backend.name
+                        ),
+                        None,
+                    );
+                }
+                failure
+            },
+        )
+        .await;
         // A rejection the counts do not explain, named before the result is printed: the source uses
         // members its header does not declare and the header was never part of the change, so what
         // is missing is half of the pair rather than a detail of the code. Pushed here, ahead of
@@ -2407,6 +2438,15 @@ impl crate::build::modify_code::CodeModifyBackend for CoordinatorComponentModify
         self.coord.activity("build", "compile", level, line, None);
         passed
     }
+
+    fn begin_attempt(&self) {
+        // A retry must diagnose *its own* attempt. `build` and `host_tests` each write their field
+        // only when they fail, so a clean re-measure leaves the previous failure standing — which is
+        // what keeps the text alive across a rollback, and also what would hand a later attempt the
+        // wrong error if it were not cleared here first.
+        *self.failed_build_output.lock().unwrap() = None;
+        *self.failed_test_output.lock().unwrap() = None;
+    }
 }
 
 impl CoordinatorComponentModify<'_> {
@@ -2424,6 +2464,15 @@ impl CoordinatorComponentModify<'_> {
         self.failed_test_output.lock().unwrap().clone()
     }
 }
+
+/// How many times `idf_component_edit` re-asks the model after the gate rejects its code.
+///
+/// One is the old behaviour: a rejected plan was discarded and the run failed — which made a
+/// systematically bad habit in the model (a `static_assert` on a padded `struct`'s size) a coin flip
+/// on every run. Three is a ceiling rather than a target: a normal fill lands on the first attempt,
+/// and a run that cannot converge still returns the last attempt's report with the compiler's own
+/// words on it, which is what the caller needs to act.
+const COMPONENT_EDIT_MAX_ATTEMPTS: usize = 3;
 
 /// Bridges `modify/code` ([`crate::build::modify_code`]) to the real LLM, build and
 /// device actors.
@@ -2607,6 +2656,82 @@ impl Actor for CoordinatorActor {
             }
         }
     }
+}
+
+/// Build an `LlmConfig` from a JSON object, over `base`.
+///
+/// Accepts both spellings a caller may use — the serde field names an entry is
+/// stored with (`api_url`) and the camelCase the older LLM RPCs take (`apiUrl`)
+/// — and leaves an absent field at `base`, so a partial object edits the entry
+/// instead of resetting it to the defaults.
+///
+/// An entry is one model connection, so there is no `planning_model`/
+/// `coding_model` here: a role points at an entry through the store's
+/// `assignment` (`config/setAssignment`), not through a field inside one.
+fn llm_config_from_rpc(
+    value: &serde_json::Value,
+    base: &spire_core::subsystems::llm::llm::LlmConfig,
+) -> Option<spire_core::subsystems::llm::llm::LlmConfig> {
+    let obj = value.as_object()?;
+    let string_of = |snake: &str, camel: &str| -> Option<String> {
+        obj.get(snake)
+            .or_else(|| obj.get(camel))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    };
+    let u32_of = |snake: &str, camel: &str| -> Option<u32> {
+        let v = obj.get(snake).or_else(|| obj.get(camel))?;
+        match v {
+            serde_json::Value::Number(n) => n.as_u64().map(|n| n as u32),
+            other => other.as_str().and_then(|s| s.trim().parse::<u32>().ok()),
+        }
+    };
+    let f32_of = |snake: &str, camel: &str| -> Option<f32> {
+        let v = obj.get(snake).or_else(|| obj.get(camel))?;
+        match v {
+            serde_json::Value::Number(n) => n.as_f64().map(|n| n as f32),
+            other => other.as_str().and_then(|s| s.trim().parse::<f32>().ok()),
+        }
+    };
+    let bool_of = |snake: &str, camel: &str| -> Option<bool> {
+        let v = obj.get(snake).or_else(|| obj.get(camel))?;
+        match v {
+            serde_json::Value::Bool(b) => Some(*b),
+            other => other.as_str().map(|s| {
+                matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "true" | "1" | "yes" | "on"
+                )
+            }),
+        }
+    };
+
+    let mut config = base.clone();
+    if let Some(v) = string_of("api_url", "apiUrl") {
+        config.api_url = v;
+    }
+    if let Some(v) = string_of("api_key", "apiKey") {
+        config.api_key = v;
+    }
+    if let Some(v) = string_of("model", "model") {
+        config.model = v;
+    }
+    if let Some(v) = u32_of("max_tokens", "maxTokens") {
+        config.max_tokens = v;
+    }
+    if let Some(v) = f32_of("temperature", "temperature") {
+        config.temperature = v;
+    }
+    if let Some(v) = bool_of("disable_thinking", "disableThinking") {
+        config.disable_thinking = v;
+    }
+    if let Some(v) = bool_of("disable_repetition_penalties", "disableRepetitionPenalties") {
+        config.disable_repetition_penalties = v;
+    }
+    if let Some(v) = bool_of("strict_mode", "strictMode") {
+        config.strict_mode = v;
+    }
+    Some(config)
 }
 
 impl CoordinatorActor {
@@ -3955,13 +4080,6 @@ impl CoordinatorActor {
                     .get("maxTokens")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(4096) as u32;
-                let coding_max_tokens = params
-                    .get("codingMaxTokens")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(
-                        spire_core::subsystems::llm::llm::LlmConfig::default().coding_max_tokens
-                            as u64,
-                    ) as u32;
                 let temperature = params
                     .get("temperature")
                     .and_then(|v| v.as_f64())
@@ -3970,23 +4088,43 @@ impl CoordinatorActor {
                     .get("strictMode")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                // Off unless the settings UI turns it on: a provider that rejects the field keeps
+                // receiving the body it always did (see `LlmConfig::disable_thinking`).
+                let disable_thinking = params
+                    .get("disableThinking")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(
+                        spire_core::subsystems::llm::llm::LlmConfig::default().disable_thinking,
+                    );
+                // Also off unless asked for: the penalties are the DeepSeek-era guard, and a local
+                // Qwen3 collapses with them (see `LlmConfig::disable_repetition_penalties`).
+                let disable_repetition_penalties = params
+                    .get("disableRepetitionPenalties")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(
+                        spire_core::subsystems::llm::llm::LlmConfig::default()
+                            .disable_repetition_penalties,
+                    );
                 let (tx, rx) = tokio::sync::oneshot::channel();
+                // One entry, every role: this RPC predates the role assignment and
+                // carries no profile name, so it means "use this connection for
+                // everything" and leaves the store alone (a runtime-only change,
+                // as it always was). Profiles are edited through config/saveProfile
+                // and pointed at through config/setAssignment.
+                let entry = spire_core::subsystems::llm::llm::LlmConfig {
+                    api_key,
+                    model,
+                    api_url,
+                    max_tokens,
+                    temperature,
+                    strict_mode,
+                    disable_thinking,
+                    disable_repetition_penalties,
+                };
                 if self
                     .llm_tx
                     .send(LlmMessage::UpdateConfig {
-                        config: spire_core::subsystems::llm::llm::LlmConfig {
-                            api_key,
-                            model,
-                            api_url,
-                            max_tokens,
-                            coding_max_tokens,
-                            temperature,
-                            strict_mode,
-                            planning_model: spire_core::subsystems::llm::llm::LlmConfig::default()
-                                .planning_model,
-                            coding_model: spire_core::subsystems::llm::llm::LlmConfig::default()
-                                .coding_model,
-                        },
+                        configs: spire_core::subsystems::llm::llm::LlmRoleConfigs::all_from(entry),
                         reply_to: tx,
                     })
                     .await
@@ -4316,16 +4454,17 @@ impl CoordinatorActor {
                 if !key.starts_with("deepseek.") && !key.starts_with("tavily.") {
                     return serde_json::json!({"error": "Only deepseek.* and tavily.* keys supported"});
                 }
-                let new_config =
-                    match spire_core::config::set_global_llm_config_key(key, &value_str) {
-                        Ok(cfg) => cfg,
-                        Err(e) => return serde_json::json!({"error": e}),
-                    };
+                if let Err(e) = spire_core::config::set_global_llm_config_key(key, &value_str) {
+                    return serde_json::json!({"error": e});
+                }
+                // A `deepseek.*` key edits the base entry and a `*_profile` key
+                // re-points a role, so the resolved triple is re-read either way:
+                // pushing it is what makes the change live on the next call.
                 let (tx_llm, rx_llm) = tokio::sync::oneshot::channel();
                 if self
                     .llm_tx
                     .send(crate::actors::LlmMessage::UpdateConfig {
-                        config: new_config,
+                        configs: spire_core::config::resolve_llm_configs(),
                         reply_to: tx_llm,
                     })
                     .await
@@ -4334,6 +4473,133 @@ impl CoordinatorActor {
                     let _ = rx_llm.await;
                 }
                 serde_json::json!({"success": true})
+            }
+
+            // ── Named LLM profiles ──
+            //
+            // Several entries kept side by side — each one a model + endpoint +
+            // key + settings — and an `assignment` naming the entry each role
+            // uses. Editing an entry or re-pointing a role pushes the resolved
+            // triple into the running `LlmActor`, so a change takes effect on the
+            // next call: no restart, and no second copy for the caller to keep in
+            // step.
+            "config/listProfiles" => spire_core::config::llm_profiles_json(),
+            "config/getProfile" => {
+                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                match spire_core::config::load_llm_profile(name) {
+                    Some(config) => serde_json::json!({
+                        "name": name,
+                        "config": config,
+                        "roles": spire_core::config::roles_using_llm_profile(name),
+                    }),
+                    None => serde_json::json!({"error": format!("unknown profile: {name}")}),
+                }
+            }
+            "config/saveProfile" => {
+                let name = params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                // Over the profile's own settings, not the defaults: a caller
+                // that sends only what it changed edits rather than resets.
+                let base = spire_core::config::load_llm_profile(&name).unwrap_or_default();
+                let config = match params
+                    .get("config")
+                    .and_then(|v| llm_config_from_rpc(v, &base))
+                {
+                    Some(config) => config,
+                    None => {
+                        return serde_json::json!(
+                            {"error": "config/saveProfile expects a config object"}
+                        )
+                    }
+                };
+                if let Err(e) = spire_core::config::save_llm_profile(&name, &config) {
+                    return serde_json::json!({"error": e});
+                }
+                // Hot-swap only when a role uses the saved entry: editing an entry
+                // nothing points at must not take the process away from the ones
+                // that are live.
+                let roles = spire_core::config::roles_using_llm_profile(&name);
+                if !roles.is_empty() {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    if self
+                        .llm_tx
+                        .send(crate::actors::LlmMessage::UpdateConfig {
+                            configs: spire_core::config::resolve_llm_configs(),
+                            reply_to: tx,
+                        })
+                        .await
+                        .is_ok()
+                    {
+                        let _ = rx.await;
+                    }
+                }
+                serde_json::json!({
+                    "success": true,
+                    "config": config,
+                    "roles": roles,
+                    "assignment": spire_core::config::llm_profiles().assignment,
+                })
+            }
+            "config/deleteProfile" => {
+                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                match spire_core::config::delete_llm_profile(name) {
+                    Ok(()) => serde_json::json!({"success": true}),
+                    Err(e) => serde_json::json!({"error": e}),
+                }
+            }
+            // Point ONE role at a profile: `{"role":"planning","name":"local"}`.
+            "config/setAssignment" => {
+                let role = params.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let assignment = match spire_core::config::assign_llm_role(role, name) {
+                    Ok(assignment) => assignment,
+                    Err(e) => return serde_json::json!({"error": e}),
+                };
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                if self
+                    .llm_tx
+                    .send(crate::actors::LlmMessage::UpdateConfig {
+                        configs: spire_core::config::resolve_llm_configs(),
+                        reply_to: tx,
+                    })
+                    .await
+                    .is_ok()
+                {
+                    let _ = rx.await;
+                }
+                serde_json::json!({"success": true, "assignment": assignment})
+            }
+            // Point EVERY role at one profile — "use this configuration
+            // everywhere". The pre-entry store had exactly one active profile for
+            // all roles and this is that gesture; the settings UI uses
+            // config/setAssignment, so this exists for an older client.
+            "config/setActiveProfile" => {
+                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let assignment = match spire_core::config::assign_all_llm_roles(name) {
+                    Ok(assignment) => assignment,
+                    Err(e) => return serde_json::json!({"error": e}),
+                };
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                if self
+                    .llm_tx
+                    .send(crate::actors::LlmMessage::UpdateConfig {
+                        configs: spire_core::config::resolve_llm_configs(),
+                        reply_to: tx,
+                    })
+                    .await
+                    .is_ok()
+                {
+                    let _ = rx.await;
+                }
+                serde_json::json!({
+                    "success": true,
+                    "active": name,
+                    "assignment": assignment,
+                    "config": spire_core::config::load_llm_profile(name),
+                })
             }
 
             // ── Config Sync (flush WAL) ──
@@ -7066,6 +7332,14 @@ impl CoordinatorActor {
     /// board. The answer carries the spec, the marker line the application will state its framework
     /// with, and the door itself (`composition_file`), which is the one thing about a design a spec
     /// cannot say.
+    ///
+    /// It also carries the **board's answer** — `board`, `board_resolved`, `wiring` — because a design
+    /// is held against the board it names
+    /// ([`board_compat`](crate::build::board_compat)): a resource on a bus the board does not wire, or
+    /// on an address a fitted part already holds, is refused above; the wiring that *does* resolve is
+    /// shown here, so the review reads `sen66 on i2c (sda=GPIO7, scl=GPIO8) at 0x6B` rather than a bus
+    /// name nobody can check. A board this machine's catalogue does not hold is `board_resolved: false`
+    /// with a note, not an error: the catalogue is a fact about the machine.
     fn handle_create_project_parse_composition(params: &serde_json::Value) -> serde_json::Value {
         use crate::build::application_spec::parse_composition;
         use crate::build::idf_projects::{design_that_holds_together, COMPOSITION_FILE};
@@ -7103,6 +7377,13 @@ impl CoordinatorActor {
             Err(e) => return serde_json::json!({ "error": e }),
         };
 
+        // **What the board says about it.** The refusal above already carries every problem; what is
+        // left is the answer a reviewer *wants* — the pins this board gives each resource's bus, so
+        // the wiring is read against a schematic rather than assumed. A board this machine's catalogue
+        // does not hold answers `board_resolved: false` with a note, rather than an empty list with no
+        // explanation.
+        let report = crate::build::board_compat::check_spec(&spec);
+
         // The marker and the door travel with the spec: the marker is the exact CMake line the
         // scaffold writes, and the door is what the scaffold records as the decision behind the
         // composition. Nothing is written here — the decision is recorded where the design is
@@ -7113,6 +7394,10 @@ impl CoordinatorActor {
                 "spec": spec,
                 "marker": marker,
                 "source": DesignSource::CompositionFile.as_str(),
+                "board": report.board,
+                "board_resolved": report.resolved,
+                "note": report.note,
+                "wiring": report.wiring,
             }),
             Err(e) => serde_json::json!({
                 "error": format!("the composition could not be serialized: {e}")
@@ -7406,8 +7691,12 @@ impl CoordinatorActor {
     /// A *structural* check, and the reason it exists is a live run: the fill was handed the reviewed
     /// `actors` decomposition, the framework's own idiom and the library's headers, and answered with one
     /// flat FreeRTOS poll loop and its own `Sps30`/`Sht20` classes. Nothing caught it, because a flat loop
-    /// **compiles** — so the two things that *are* checkable without reading the code as a person would
-    /// are checked here, and the caller is told rather than handed a plausible wrong application.
+    /// **compiles** — so the four things that *are* checkable without reading the code as a person
+    /// would are checked here: the framework's idiom, a component of the design re-declared in `main/`
+    /// (see `idf_projects::composition_gaps`), a bus the tree never opened (see
+    /// `idf_projects::unopened_bus_seams`), and a bus handle the fill **invented** for a published
+    /// component (see `idf_projects::invented_bus_seams`). The caller is told rather than handed a
+    /// plausible wrong application.
     ///
     /// It writes nothing and repairs nothing: what to do about a gap is the caller's, and a second fill is
     /// not obviously the answer (see `idf_projects::composition_gaps`).
@@ -7446,7 +7735,22 @@ impl CoordinatorActor {
         }
         let root = std::path::PathBuf::from(root);
         let spec = Self::application_for_pass(params, "createProject/VerifyApplication", &root)?;
-        let gaps = crate::build::idf_projects::composition_gaps(&root, &spec);
+        let mut gaps = crate::build::idf_projects::composition_gaps(&root, &spec);
+        // And the bus the tree was supposed to open. It is a gap of the same kind — a structural fact
+        // about the sources rather than a judgement of their style — and it is the one a fill leaves
+        // with **no other symptom**: the application compiles, spawns every unit, starts, and reads
+        // nothing, so nothing but this can tell a caller that it never connected. See
+        // `idf_projects::unopened_bus_seams`.
+        gaps.extend(
+            crate::build::idf_projects::unopened_bus_seams(&root, &spec)
+                .into_iter()
+                .map(|seam| seam.message()),
+        );
+        // And the handle a fill **invented**: a `published` component is a managed dependency with no
+        // `<id>.hpp` and no `BusHandle`, so a `radio::BusHandle` in `main/` is not a seam to open but a
+        // type nothing declares — a build failure waiting for the fill. The two are reported apart
+        // because the fix is different, and because a tree can have both, as the live `sen66-reader` did.
+        gaps.extend(crate::build::idf_projects::invented_bus_seams(&root, &spec));
         Ok((root, spec, gaps))
     }
 
@@ -8806,6 +9110,23 @@ mod composition_params_tests {
         );
         assert!(answer.get("spec").is_some(), "and the design comes with it");
         assert!(answer.get("marker").is_some());
+        // **And the board's answer.** The worked example names `m5stack-core-s3`, so the two sensors
+        // on its Grove port are resolved to that port's pins — the wiring a reviewer checks against
+        // the schematic rather than assuming. Guarded on `board_resolved`: the catalogue is a fact
+        // about the machine this runs on, and the resolution itself is pinned by
+        // `board_compat`'s own tests, which write the board they test against.
+        assert_eq!(answer["board"], "m5stack-core-s3", "{answer}");
+        let wiring = answer["wiring"]
+            .as_array()
+            .unwrap_or_else(|| panic!("the board's wiring comes with the design: {answer}"));
+        if answer["board_resolved"] == serde_json::json!(true) {
+            assert!(
+                wiring
+                    .iter()
+                    .any(|entry| entry["resource"] == "sps30" && entry["bus"] == "grove.a"),
+                "{answer}"
+            );
+        }
     }
 
     /// `designSource` is read, refused **by name** when it is not one, and absent means absent.
@@ -8926,6 +9247,155 @@ mod verify_application_tests {
             .unwrap_err()["error"]
                 .is_string(),
             "something that is not a spec: an error, never a pass"
+        );
+    }
+
+    /// **A bus nobody opened is a gap in the pass**, not something a build finds later: the placeholder
+    /// handle compiles and starts the application, so a tree can be exactly the design that was reviewed
+    /// and still not be wired to anything.
+    #[test]
+    fn a_main_that_never_opened_its_bus_is_a_gap_beside_the_compositions() {
+        use crate::build::application_spec::{examples, parse_spec};
+
+        let spec = parse_spec(examples::PM25_METER).expect("the worked example parses");
+        let root = tempfile::tempdir().expect("a temp dir");
+        let main = root.path().join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        // The framework's idiom is there — so the composition gate has nothing to say — and the bus is
+        // the `TODO` a fill left behind.
+        std::fs::write(
+            main.join("main.cpp"),
+            "#include <actor.hpp>\n\
+             class Sampler : public spire::Actor<Tick> {\n\
+              public:\n\
+               void on_message(const Tick &tick) override {}\n\
+             };\n\
+             namespace {\n\
+             sps30::BusHandle sps30_handle{};  // TODO: open the i2c bus\n\
+             }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path()
+                .join(crate::build::idf_projects::COMPOSITION_FILE),
+            crate::build::idf_projects::render_composition(&spec).unwrap(),
+        )
+        .unwrap();
+
+        let (_, _, gaps) = CoordinatorActor::verify_application_against(&serde_json::json!({
+            "rootDir": root.path().to_string_lossy(),
+        }))
+        .expect("the check runs against the file");
+        assert_eq!(gaps.len(), 1, "the bus, and nothing else: {gaps:?}");
+        assert!(
+            gaps[0].contains("main/main.cpp:7") && gaps[0].contains("`sps30_handle`"),
+            "the placeholder is named where it is: {gaps:?}"
+        );
+        assert!(
+            !gaps[0].contains("uses no `spire::Actor"),
+            "the framework is there, in its idiom: {gaps:?}"
+        );
+
+        // Opened instead of declared, and the pass is quiet: `ok` is the tree's, and the tree is wired.
+        std::fs::write(
+            main.join("main.cpp"),
+            "#include <actor.hpp>\n\
+             class Sampler : public spire::Actor<Tick> {\n\
+              public:\n\
+               void on_message(const Tick &tick) override {}\n\
+             };\n\
+             namespace {\n\
+             const sps30::BusHandle sps30_handle = open_i2c_bus();\n\
+             }\n",
+        )
+        .unwrap();
+        let (_, _, gaps) = CoordinatorActor::verify_application_against(&serde_json::json!({
+            "rootDir": root.path().to_string_lossy(),
+        }))
+        .expect("the check runs again");
+        assert!(gaps.is_empty(), "{gaps:?}");
+    }
+    /// **The handle a fill invented**, in the answer the caller reads. A `published` component is a
+    /// managed dependency — no `<id>.hpp`, no `BusHandle` — so `radio::BusHandle` is a type no bus could
+    /// open, and the sentence has to say that rather than claim the scaffold left a placeholder behind.
+    /// The live `sen66-reader` fill wrote exactly this beside a real seam, so the two have to be told
+    /// apart in one pass.
+    #[test]
+    fn a_bus_handle_for_a_published_component_is_a_gap_and_not_an_unopened_seam() {
+        let root = tempfile::tempdir().expect("a temp dir");
+        let main = root.path().join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        // The framework's idiom is there, so the composition gate has nothing to say; the radio is a
+        // `published` component, so the only thing wrong is the handle the fill invented for it.
+        std::fs::write(
+            main.join("main.cpp"),
+            "#include <actor.hpp>\n\
+             namespace {\n\
+             radio::BusHandle radio_handle{};\n\
+             }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path()
+                .join(crate::build::idf_projects::COMPOSITION_FILE),
+            r#"framework: actors
+board:
+  board: waveshare-esp32-p4-wifi6
+  chip: esp32p4
+  bsp: waveshare/esp32_p4_platform
+  hal: bsp
+resources:
+  - name: radio
+    roles:
+      - radio.bluetooth
+    via: published
+    bus: sdio
+units:
+  - id: radio
+    kind: component
+    role: driver
+    source: published
+    registry: espressif/esp_hosted
+    provides: the radio
+    bus: sdio
+  - id: hub
+    kind: actor
+    message: HubInbox
+    state: the link
+    uses:
+      - radio
+    sends_to:
+      - view
+  - id: view
+    kind: actor
+    message: Report
+    state: the screen
+wiring:
+  - hub -> view
+"#,
+        )
+        .unwrap();
+
+        let (_, _, gaps) = CoordinatorActor::verify_application_against(&serde_json::json!({
+            "rootDir": root.path().to_string_lossy(),
+        }))
+        .expect("the check runs against the file");
+        assert_eq!(
+            gaps.len(),
+            1,
+            "the invented handle, and nothing else: {gaps:?}"
+        );
+        assert!(
+            gaps[0].contains("main/main.cpp:3") && gaps[0].contains("`radio::radio_handle`"),
+            "the invented handle is named where it is: {gaps:?}"
+        );
+        assert!(
+            gaps[0].contains("published component (`espressif/esp_hosted`)"),
+            "and the component it was invented for: {gaps:?}"
+        );
+        assert!(
+            !gaps[0].contains("value-initialised") && !gaps[0].contains("Open the bus"),
+            "it is not the scaffold's placeholder, and there is no bus to open: {gaps:?}"
         );
     }
 

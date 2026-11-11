@@ -32,21 +32,26 @@ use spire_core::subsystems::llm::llm::{LlmActor, LlmModelRole};
 #[tokio::test]
 async fn the_configured_endpoint_answers_planning_and_coding() {
     // ── The gate: same as the other live tests, so `--ignored` on a machine with no key skips ──
-    let config = spire_core::config::load_global_llm_config();
-    if config.api_key.is_empty() {
+    let configs = spire_core::config::resolve_llm_configs();
+    if configs.base.api_key.is_empty() {
         eprintln!(
             "skipped: no deepseek.api_key in {}\n             A test binary is not named `spire-esp32`, so `SPIRE_APP_NAME=spire-esp32` is what\n             points this at the app's own config dir.",
-            spire_core::config::llm_config_path().display()
+            spire_core::config::llm_profiles_path().display()
         );
         return;
     }
 
     eprintln!(
-        "live endpoint: {}\n  planning={} coding={} base={}",
-        config.api_url, config.planning_model, config.coding_model, config.model
+        "live endpoints:\n  planning={} at {}\n  coding={} at {}\n  base={} at {}",
+        configs.planning.model,
+        configs.planning.api_url,
+        configs.coding.model,
+        configs.coding.api_url,
+        configs.base.model,
+        configs.base.api_url
     );
 
-    let actor = LlmActor::new(config);
+    let actor = LlmActor::new(configs);
 
     // Planning: the plan has to land in `content` as JSON — the shape the plan parser reads.
     let started = Instant::now();

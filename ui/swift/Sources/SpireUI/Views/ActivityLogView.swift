@@ -226,8 +226,9 @@ struct ActivityLogView: View {
 }
 
 /// The log's content height, measured so its box can be as tall as what it holds rather than a
-/// fixed 200 pt.
-private struct LogContentHeightKey: PreferenceKey {
+/// fixed cap. Shared by every log that sizes itself to its lines — `ActivityLogView` here, and the
+/// build log in `ActionPanelView`, which grows to its content up to its own cap and then scrolls.
+struct LogContentHeightKey: PreferenceKey {
     static let defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         value = max(value, nextValue())

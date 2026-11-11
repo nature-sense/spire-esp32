@@ -27,6 +27,9 @@ struct PlatformBuildStatusList: View {
 
     /// Last-action status per target name, one map per action kind.
     @State private var buildStatuses: [String: BuildStatus] = [:]
+    /// Last **clean** per target: a successful clean newer than the build removed the artifacts, so
+    /// the row must read "build needed" even though the build record still says "succeeded".
+    @State private var cleanStatuses: [String: BuildStatus] = [:]
     @State private var lintStatuses: [String: BuildStatus] = [:]
     @State private var testStatuses: [String: BuildStatus] = [:]
     @State private var loading = false
@@ -107,25 +110,37 @@ struct PlatformBuildStatusList: View {
 
     private func status(_ target: BuildTarget) -> BuildStatus? { buildStatuses[target.name] }
 
-    private func dotSymbol(_ target: BuildTarget) -> String {
-        switch status(target)?.success {
-        case .some(true):  return "checkmark.circle.fill"
-        case .some(false): return "xmark.circle.fill"
-        default:           return "circle.dashed"
-        }
+    /// What the target's build state actually is now — a successful clean newer than the build
+    /// means the artifacts are gone, so "succeeded" would be a lie.
+    private func state(_ target: BuildTarget) -> AppBuildState {
+        BuildStatusResolver.state(build: buildStatuses[target.name], clean: cleanStatuses[target.name])
     }
 
-    private func dotColor(_ target: BuildTarget) -> Color {
-        switch status(target)?.success {
-        case .some(true):  return .green
-        case .some(false): return .red
-        default:           return theme.textSecondary
-        }
-    }
+    private func dotSymbol(_ target: BuildTarget) -> String { state(target).symbol }
+
+    private func dotColor(_ target: BuildTarget) -> Color { state(target).color(theme) }
 
     private func subtitle(_ target: BuildTarget) -> String {
-        guard let s = status(target) else { return "never built" }
-        var parts = [s.success == true ? "succeeded" : "failed"]
+        switch state(target) {
+        case .neverBuilt:
+            return "never built"
+        case .needsBuild:
+            if let cleaned = cleanStatuses[target.name]?.lastBuild {
+                return "cleaned \(Self.relative(cleaned)) · build needed"
+            }
+            return "build needed"
+        case .failed:
+            return verdictSubtitle("failed", target)
+        case .built:
+            return verdictSubtitle("succeeded", target)
+        }
+    }
+
+    /// The build record's own verdict, its date and duration — the detail under a state that is
+    /// either `built` or `failed`.
+    private func verdictSubtitle(_ verdict: String, _ target: BuildTarget) -> String {
+        guard let s = status(target) else { return verdict }
+        var parts = [verdict]
         if let d = s.lastBuild { parts.append(Self.relative(d)) }
         if let dur = s.durationSecs { parts.append(String(format: "%.1fs", dur)) }
         return parts.joined(separator: " · ")
@@ -135,6 +150,7 @@ struct PlatformBuildStatusList: View {
         var lines = ["\(target.name) — platform '\(target.platform)'"]
         for (label, s) in [
             ("build", buildStatuses[target.name]),
+            ("clean", cleanStatuses[target.name]),
             ("lint", lintStatuses[target.name]),
             ("test", testStatuses[target.name]),
         ] {
@@ -166,11 +182,15 @@ struct PlatformBuildStatusList: View {
     private func load() async {
         loading = true
         var build: [String: BuildStatus] = [:]
+        var clean: [String: BuildStatus] = [:]
         var lint: [String: BuildStatus] = [:]
         var test: [String: BuildStatus] = [:]
         for target in subproject.buildTargets {
             if let s = await bridge.fetchBuildStatus(path: absPath, target: target.name) {
                 build[target.name] = s
+            }
+            if let s = await bridge.fetchBuildStatus(path: absPath, target: target.name, kind: "clean") {
+                clean[target.name] = s
             }
             if let s = await bridge.fetchBuildStatus(path: absPath, target: target.name, kind: "lint") {
                 lint[target.name] = s
@@ -180,6 +200,7 @@ struct PlatformBuildStatusList: View {
             }
         }
         buildStatuses = build
+        cleanStatuses = clean
         lintStatuses = lint
         testStatuses = test
         loading = false

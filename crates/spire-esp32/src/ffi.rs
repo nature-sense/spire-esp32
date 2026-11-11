@@ -26,7 +26,7 @@ use crate::{BuildModuleMessage, CmakeBuildModule, IdfBuildModule, ModuleCapabili
 use spire_core::actors::rag::{RagActor, RagMessage};
 use spire_core::actors::tool_providers::ToolRouterActor;
 use spire_core::actors::{
-    ActorSystem, ChatActor, ChatMessage, LlmActor, LlmConfig, LlmMessage, McpClientActor,
+    ActorSystem, ChatActor, ChatMessage, LlmActor, LlmMessage, LlmRoleConfigs, McpClientActor,
     McpClientMessage, MemoryGraphActor, MemoryGraphMessage, ProgressActor, ProgressMessage,
     SystemPromptActor, SystemPromptMessage, ToolsActor,
 };
@@ -376,8 +376,8 @@ fn init_actor_system() {
         ));
         let (intent_router_tx, _) = system.spawn(IntentRouterActor::new(memory_graph_tx.clone()));
         // ── LLM actor (used by ProjectCreation for plan/source generation) ──
-        let mut llm_config = LlmConfig::default();
-        let (llm_tx, _) = system.spawn(LlmActor::new(llm_config.clone()));
+        let mut llm_configs = LlmRoleConfigs::default();
+        let (llm_tx, _) = system.spawn(LlmActor::new(llm_configs.clone()));
 
         // ── Register core services in the shared registry ──
         // Child actor systems look these up by name and cache the sender during init.
@@ -398,14 +398,16 @@ fn init_actor_system() {
         // writer lock, and `project/open` on the library itself needs that store),
         // and releases it again for exactly that case.
 
-        // ── Load persisted global LLM config from ~/.spire/llm-config.json ──
-        // Shared across all projects — independent of any project's graph.
+        // ── Load persisted global LLM profiles from ~/.spire/<app>/llm-profiles.json ──
+        // Shared across all projects — independent of any project's graph. The
+        // store keeps named entries plus the role assignment, so all three
+        // resolved entries go to the actor in one message.
         {
-            llm_config = spire_core::config::load_global_llm_config();
+            llm_configs = spire_core::config::resolve_llm_configs();
             let (ltx, lrx) = tokio::sync::oneshot::channel();
             if llm_tx
                 .send(LlmMessage::UpdateConfig {
-                    config: llm_config.clone(),
+                    configs: llm_configs.clone(),
                     reply_to: ltx,
                 })
                 .await
@@ -539,10 +541,10 @@ fn init_actor_system() {
             bm_tx.clone(),
             mcp_client_tx.clone(),
         );
-        // Only wire the LLM when an API key is configured — with an empty
-        // default key, `LlmConfig::default()` would hang/fail on HTTP and
-        // block plan generation. Without llm_tx, the template path is used.
-        if !llm_config.api_key.is_empty() {
+        // Only wire the LLM when the base entry has a key configured — with an
+        // empty key, every request would fail on HTTP and block plan generation.
+        // Without llm_tx, the template path is used.
+        if !llm_configs.base.api_key.is_empty() {
             project_creation.set_llm(llm_tx.clone());
         }
         // The memory graph is the system's single source of truth — always

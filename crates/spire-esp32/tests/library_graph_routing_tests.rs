@@ -27,7 +27,7 @@ use spire_actor::ActorSystem;
 use spire_core::actors::{Actor, MemoryGraphMessage as MgMsg};
 use spire_core::subsystems::graph::memory_graph::MemoryGraphActor;
 use spire_esp32::actors::{
-    ChatActor, CoordinatorActor, CoordinatorMessage, FfiSharedState, LlmActor, LlmConfig,
+    ChatActor, CoordinatorActor, CoordinatorMessage, FfiSharedState, LlmActor, LlmRoleConfigs,
     McpClientActor, SystemActor, ToolsActor,
 };
 use spire_esp32::build::edit_history;
@@ -135,7 +135,7 @@ async fn the_components_library_reads_its_own_store_before_any_project_is_opened
     let (chat_tx, _) = system.spawn(ChatActor::new());
     let (tools_tx, _) = system.spawn(ToolsActor::new(mock_sender()));
     let (mcp_tx, _) = system.spawn(McpClientActor::new());
-    let (llm_tx, _) = system.spawn(LlmActor::new(LlmConfig::default()));
+    let (llm_tx, _) = system.spawn(LlmActor::new(LlmRoleConfigs::default()));
     let (system_tx, _) = system.spawn(SystemActor::new());
     let (coord, _) = system.spawn(CoordinatorActor::new(
         chat_tx,

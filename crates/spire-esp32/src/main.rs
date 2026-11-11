@@ -23,8 +23,8 @@ use tracing::{error, info, warn};
 
 use spire_core::actors::tool_providers::ToolRouterActor;
 use spire_core::actors::{
-    ActorSystem, ChatActor, LlmActor, LlmConfig, McpClientActor, MemoryGraphActor, ProgressActor,
-    SystemPromptActor, ToolOrchestrator, ToolsActor,
+    ActorSystem, ChatActor, LlmActor, LlmRoleConfigs, McpClientActor, MemoryGraphActor,
+    ProgressActor, SystemPromptActor, ToolOrchestrator, ToolsActor,
 };
 use spire_core::embedder::candle_embedder::CandleEmbedder;
 use spire_core::models::embedding::Embedder;
@@ -223,12 +223,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mcp_client_tx, _mcp_client_handle) =
         system.spawn(McpClientActor::with_progress(progress_tx.clone()));
 
-    // Spawn the LLM actor
-    let (llm_tx, _llm_handle) = system.spawn(LlmActor::new(LlmConfig {
-        planning_model: LlmConfig::default().planning_model,
-        coding_model: LlmConfig::default().coding_model,
-        ..LlmConfig::default()
-    }));
+    // Spawn the LLM actor. It starts on the compiled-in defaults and is given the
+    // persisted profiles by the startup LLM-config phase; each role gets its own
+    // entry (base, planning, coding), so they are pushed together.
+    let (llm_tx, _llm_handle) = system.spawn(LlmActor::new(LlmRoleConfigs::default()));
 
     // Spawn the system actor
     let (system_tx, _system_handle) = system.spawn(SystemActor::new());

@@ -31,6 +31,11 @@ framework: actors
 justification: a touch UI, a reading a second and a battery gauge — interactive, human timescale
 
 board:
+  # **Which board.** The catalogue entry's `id` (`boards/m5stack-core-s3.yaml`), and the answer the
+  # `resources` below are resolved against: its `pins`, the parts it `devices`, and what it
+  # `realized`. `chip` and `bsp` cannot stand in for it — one chip serves several boards, and a
+  # family's BSP is shared — so they are **derived** from this and carried along for the build.
+  board: m5stack-core-s3
   chip: esp32s3
   bsp: m5stack_core_s3
   hal: m5unified
@@ -76,13 +81,13 @@ resources:
   - name: sps30
     roles: [sensing.particulate]
     via: library
-    bus: i2c
+    bus: grove.a
     address: "0x69"
 
   - name: sht20
     roles: [sensing.temperature, sensing.humidity]
     via: library
-    bus: i2c
+    bus: grove.a
     address: "0x40"
 
 # The **messages**: the shapes the design states once, in one list (the way `units` holds components and

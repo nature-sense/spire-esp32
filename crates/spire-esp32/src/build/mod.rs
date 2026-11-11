@@ -31,9 +31,15 @@ pub mod ast_printer;
 pub mod autofix;
 pub mod idf;
 pub mod modify_code;
+/// The severity a line of build output carries — the one place that decides a warning from an
+/// error, so a surface shows the second and not the first.
+pub mod output_classify;
 pub mod targeted_edit;
 pub use idf::IdfBuildModule;
 pub mod application_spec;
+/// **The board's wiring, held against a design**: every resource resolved against the board the
+/// design names — the half `validate` cannot see, because the board is not in the spec.
+pub mod board_compat;
 /// `idf_component_edit`'s history: the instruction and the gate verdict, as queryable graph nodes.
 pub mod edit_history;
 /// Where this machine keeps the tools a build shells out to — searched in `$PATH` **and** the

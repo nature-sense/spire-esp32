@@ -15,7 +15,7 @@
 use std::sync::atomic::Ordering;
 
 use spire_core::subsystems::llm::llm::LlmModelRole;
-use spire_esp32::actors::{LlmActor, LlmConfig};
+use spire_esp32::actors::{LlmActor, LlmConfig, LlmRoleConfigs};
 
 mod common;
 
@@ -23,11 +23,11 @@ use common::{flaky_llm, refusing_llm};
 
 /// An actor pointed at `url`, with the key the endpoint never checks.
 fn actor(url: &str) -> LlmActor {
-    LlmActor::new(LlmConfig {
+    LlmActor::new(LlmRoleConfigs::all_from(LlmConfig {
         api_url: url.to_string(),
         api_key: "test-key".to_string(),
         ..LlmConfig::default()
-    })
+    }))
 }
 
 /// The wake-from-sleep case: the first connections are refused, the retry lands.

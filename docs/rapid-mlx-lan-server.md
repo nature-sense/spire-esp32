@@ -38,8 +38,9 @@ as much as a quality one. The candidates were compared by serving each on
 Qwen3.5-4B won because it is the only candidate that answers a prompt in
 seconds rather than minutes, and a slower model makes edits whose reply
 arrives after the person has moved on. The choice is recorded where it is
-used — `~/.spire/spire-esp32/llm-config.json` names
-`mlx-community/Qwen3.5-4B-MLX-4bit` for the base, planning and coding roles —
+used — `~/.spire/spire-esp32/llm-profiles.json` keeps a profile per model
+(`mlx-community/Qwen3.5-4B-MLX-4bit` for the local entry) and its `assignment`
+points the base, planning and coding roles at the profiles they should use —
 and the name is offered as a preset in the app's LLM settings sheet.
 
 ## How a request travels

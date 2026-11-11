@@ -162,11 +162,11 @@ fn percent_saved_guards_zero() {
 #[tokio::test]
 async fn targeted_edit_costs_less_than_a_whole_file_rewrite_on_the_real_model() {
     // ── The gate: same as the other live tests, so `--ignored` on a machine with no key skips ──
-    let config = spire_core::config::load_global_llm_config();
-    if config.api_key.is_empty() {
+    let configs = spire_core::config::resolve_llm_configs();
+    if configs.base.api_key.is_empty() {
         eprintln!(
             "skipped: no deepseek.api_key in {}\n             A test binary is not named `spire-esp32`, so `SPIRE_APP_NAME=spire-esp32`\n             points this at the app's own config dir.",
-            spire_core::config::llm_config_path().display()
+            spire_core::config::llm_profiles_path().display()
         );
         return;
     }
@@ -182,8 +182,12 @@ async fn targeted_edit_costs_less_than_a_whole_file_rewrite_on_the_real_model() 
     let edit_prompt = warning_edit_prompt(&path, line1, col1, node, &warning);
 
     eprintln!(
-        "live endpoint: {}\n  coding={} base={}",
-        config.api_url, config.coding_model, config.model
+        "live endpoint: {}\n  coding={} at {}\n  base={} at {}",
+        configs.coding.api_url,
+        configs.coding.model,
+        configs.coding.api_url,
+        configs.base.model,
+        configs.base.api_url
     );
     eprintln!(
         "scenario: {path} ({} lines) · node at {line1}:{col1} `{}`\n  warning: {warning}",
@@ -191,7 +195,7 @@ async fn targeted_edit_costs_less_than_a_whole_file_rewrite_on_the_real_model() 
         preview(node)
     );
 
-    let actor = LlmActor::new(config);
+    let actor = LlmActor::new(configs);
 
     // ── Whole-file: the model must re-emit the file ──
     let whole = actor
@@ -312,12 +316,12 @@ async fn targeted_edit_costs_less_than_a_whole_file_rewrite_on_the_real_model() 
 #[ignore]
 #[tokio::test]
 async fn the_real_model_fixes_a_warning_through_the_whole_loop() {
-    let config = spire_core::config::load_global_llm_config();
-    if config.api_key.is_empty() {
+    let configs = spire_core::config::resolve_llm_configs();
+    if configs.base.api_key.is_empty() {
         eprintln!(
             "skipped: no api key in {} (SPIRE_APP_NAME=spire-esp32 points a test binary at the \
              app's config dir)",
-            spire_core::config::llm_config_path().display()
+            spire_core::config::llm_profiles_path().display()
         );
         return;
     }
@@ -347,11 +351,11 @@ async fn the_real_model_fixes_a_warning_through_the_whole_loop() {
         "loop: {name} ({} lines) · node at {line}:{col} `{}` · endpoint {}",
         source.lines().count(),
         preview(&node),
-        config.api_url
+        configs.coding.api_url
     );
 
     let driver = LoopDriver {
-        llm: LlmActor::new(config),
+        llm: LlmActor::new(configs),
         warnings: Mutex::new(warnings),
         calls: Mutex::new(Vec::new()),
     };

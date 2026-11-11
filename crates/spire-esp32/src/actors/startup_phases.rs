@@ -1166,17 +1166,20 @@ impl StartupPhase for LlmConfigPhase {
             StartupTask::new(
                 "llm_config",
                 async move {
-                    // Load global LLM config from ~/.spire/llm-config.json (shared across all projects).
-                    let llm_config = spire_core::config::load_global_llm_config();
-                    if !llm_config.api_key.is_empty() {
+                    // Load the global LLM profiles and the role assignment from
+                    // ~/.spire/<app>/llm-profiles.json (shared across all projects).
+                    // `resolve_llm_configs` gives the concrete entry each role
+                    // uses, so the actor is handed all three at once.
+                    let configs = spire_core::config::resolve_llm_configs();
+                    if !configs.base.api_key.is_empty() {
                         info!(
-                            "LlmConfigPhase: loading persisted DeepSeek config: model={}",
-                            llm_config.model
+                            "LlmConfigPhase: loading persisted LLM profiles: base={}, planning={}, coding={}",
+                            configs.base.model, configs.planning.model, configs.coding.model
                         );
                         let (ltx, lrx) = oneshot::channel();
                         if llm_tx
                             .send(LlmMessage::UpdateConfig {
-                                config: llm_config,
+                                configs,
                                 reply_to: ltx,
                             })
                             .await
@@ -1185,7 +1188,7 @@ impl StartupPhase for LlmConfigPhase {
                             let _ = lrx.await;
                         }
                     } else {
-                        info!("LlmConfigPhase: no persisted DeepSeek config found, using defaults");
+                        info!("LlmConfigPhase: no persisted LLM profile with a key found, using defaults");
                     }
                     info!("LlmConfigPhase: LLM config loaded");
                     let _ = tx.send(());

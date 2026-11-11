@@ -466,16 +466,17 @@ final class ApplicationAuthoring {
                 if !gaps.isEmpty {
                     progress = nil
                     finish(
-                        "Not the reviewed composition: \(gaps.count) gap(s)",
+                        "Composition not finished: \(gaps.count) gap(s)",
                         since: verifyStarted,
                         kind: .failed
                     )
                     return stop(
-                        "The tree was filled, but not with the reviewed composition:\n• "
+                        "The tree was filled, but the composition is not finished:\n• "
                             + gaps.joined(separator: "\n• ")
-                            + "\n\nThe project is on disk. Write `main/` yourself, or take the project "
-                            + "somewhere nothing has been written yet and create it again — a second "
-                            + "fill over this one would add to it rather than replace it."
+                            + "\n\nEach gap names the file and the line it is on, and every one is a "
+                            + "line of `main/`: a bus handle is the value the bus's open-and-add call "
+                            + "returned, and a handle a published component does not have is a line to "
+                            + "delete. Fix them, then check the tree again."
                     )
                 }
                 finish("Composition matches the design", since: verifyStarted)
