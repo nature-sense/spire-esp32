@@ -34,7 +34,7 @@ struct TerminalView: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> LocalProcessTerminalView {
-        let term = LocalProcessTerminalView(frame: .zero)
+        let term = OwnedTerminalView(frame: .zero)
         switch launch {
         case .loginShell(let cwd):
             let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
@@ -100,6 +100,70 @@ struct TerminalView: NSViewRepresentable {
             byKey[String(entry[..<split])] = String(entry[entry.index(after: split)...])
         }
         return byKey.map { "\($0.key)=\($0.value)" }
+    }
+}
+
+/// A SwiftTerm view that **owns the lifetime of its child**: when its window closes, the child is
+/// terminated.
+///
+/// `TerminalPortal.present` keeps a closed window alive (`isReleasedWhenClosed = false`, so the
+/// view is not deallocated under its own delegate), which also keeps the PTY master open — and so
+/// keeps the child running. SwiftTerm does not kill the child on deallocation, so closing the
+/// window used to leave an `idf.py monitor` behind, holding the board's serial port: the next
+/// Monitor, or a flash, then failed with `Resource temporarily unavailable`. Killing the child when
+/// its window closes is what a terminal emulator does, and `idf.py monitor` exits on it exactly as
+/// it does on Ctrl+D.
+///
+/// The tree follows the terminal, not just the direct child: `terminate()` closes the PTY master,
+/// so anything the child spawned around that terminal sees EOF and exits (which is how
+/// `idf_monitor` and its `esp_idf_monitor` child leave), and it signals the process it started.
+private final class OwnedTerminalView: LocalProcessTerminalView {
+    /// Set once the window has been observed: `viewDidMoveToWindow` also fires when the view
+    /// *leaves* its window, and the guard keeps that from registering a second observer.
+    private var windowObserver: NSObjectProtocol?
+
+    /// Close and `deinit` can both ask for the kill; once is enough.
+    private var hasTerminated = false
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard windowObserver == nil, let window else { return }
+        windowObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: window, queue: .main
+        ) { [weak self] _ in
+            self?.terminateOnce()
+        }
+    }
+
+    /// Backstop for a view torn down without its window closing (app quit, view replaced).
+    deinit {
+        terminateOnce()
+    }
+
+    private func terminateOnce() {
+        guard !hasTerminated else { return }
+        hasTerminated = true
+        let pid = process?.shellPid ?? 0
+        terminate()
+        reap(pid)
+    }
+
+    /// SwiftTerm's `terminate()` signals the child but nothing reaps it — it cancels its own exit
+    /// monitor first — so without this a closed window leaves a `<defunct>` entry behind for the
+    /// life of the app, one per Monitor/terminal opened. We are the parent, so the `waitpid` is
+    /// ours to do; polling in the background keeps the main thread out of it.
+    private func reap(_ pid: pid_t) {
+        guard pid > 0 else { return }
+        DispatchQueue.global(qos: .utility).async {
+            for _ in 0..<40 {
+                var status: Int32 = 0
+                let reaped = waitpid(pid, &status, WNOHANG)
+                // `ECHILD` is someone else (SwiftTerm) having got there first, which is just as
+                // good a result as our own.
+                if reaped == pid || (reaped == -1 && errno == ECHILD) { return }
+                usleep(50_000)
+            }
+        }
     }
 }
 
