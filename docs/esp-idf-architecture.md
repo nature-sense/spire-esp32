@@ -828,11 +828,12 @@ prompts. A design or a rewrite is recomputed from facts each time, which is what
    returned.
 8. **Verify the composition landed.** `createProject/VerifyApplication` compares the design's framework
    and components against the sources the fill actually wrote — structural, because a fill that ignored
-   the design still compiles. The design it compares against is **the tree's**, and a copy the caller is
-   still holding is used only for a tree that states none (`idf_projects::design_in_force`, the same rule
-   the scaffold resolves by, so a pass never reports on a project checked against a design it does not
-   have). `createProject/FinalizeManifest` then corrects `main/idf_component.yml` against what the
-   sources reach for.
+   the design still compiles, and one that rewrote a `scheduler.spawn` line compiles too, until the
+   constructor it no longer matches. The design it compares against is **the tree's**, and a copy the
+   caller is still holding is used only for a tree that states none (`idf_projects::design_in_force`,
+   the same rule the scaffold resolves by, so a pass never reports on a project checked against a design
+   it does not have). `createProject/FinalizeManifest` then corrects `main/idf_component.yml` against
+   what the sources reach for.
 9. **Build.** `idf_plan` produces `idf.py build` with `IDF_TARGET=esp32s3`. If it fails,
    `createProject/RepairFromBuild` runs the bounded fix loop; a diagnostic in a file outside the fill
    roots is reported *as a person's job*.

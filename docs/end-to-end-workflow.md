@@ -1017,14 +1017,15 @@ mistakes in the live SEN66 build, in that order.
 The writing pass is over and the tree compiles? Then the interesting question begins, because a **flat
 FreeRTOS poll loop compiles**. A live run was handed the reviewed `actors` decomposition, the framework's own
 idiom and the library's headers, and answered with one flat loop and its own `Sps30`/`Sht20` classes —
-and nothing caught it. So `createProject/VerifyApplication` checks the four things that *are* checkable
-without reading the code as a person would (`coordinator.rs:7714`) — from three pure checks:
+and nothing caught it. So `createProject/VerifyApplication` checks the five things that *are* checkable
+without reading the code as a person would (`coordinator.rs:7714`) — from four pure checks:
 
 | Check | Catches |
 |---|---|
 | `composition_gaps` | the framework's own markers absent from `main/` and `components/` (one flat loop, no spawns), or a component the **library** owns re-declared in the tree |
 | `unopened_bus_seams` | a `…::BusHandle x{};` nobody opened — **builds, starts, reads nothing** |
 | `invented_bus_seams` | a `…::BusHandle` for a `published` component: a type nothing declares |
+| `spawn_argument_gaps` | a `scheduler.spawn<…>` whose arguments no longer match the constructor its header declares — added, dropped, reordered or retyped |
 
 The second is the one worth dwelling on, because it has **no other symptom**. The application compiles,
 spawns every unit, starts, and every read returns nothing. The sentence it emits names the file, the line,
@@ -1134,8 +1135,8 @@ than a promise.
 
 A run is finished when all three are true, and each one is a separate answer from a separate check:
 
-- `ok` from `VerifyApplication` — the tree's structure holds: actors spawned, no re-declared component, no
-  open placeholder, no invented type;
+- `ok` from `VerifyApplication` — the tree's structure holds: actors spawned with the arguments their
+  headers declare, no re-declared component, no open placeholder, no invented type;
 - a clean `idf.py build` — the compiler's silence, not the model's confidence;
 - the manifest lists exactly the dependencies the sources reach for.
 

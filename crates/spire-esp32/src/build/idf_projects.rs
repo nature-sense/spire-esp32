@@ -596,6 +596,23 @@ pub fn application_scaffold_with_board(
                     }
                     content.push_str(&format!("CONFIG_IDF_TARGET=\"{chip}\"\n"));
                 }
+                // What the design itself decides for its hardware — a silicon-revision floor, say —
+                // written after the target so a re-scaffold does not drop it. The field is
+                // `skip_serializing_if = "Vec::is_empty"`, so a design with no statement emits nothing
+                // here and its `sdkconfig.defaults` is the template plus the target alone.
+                if let Some(spec) = application {
+                    for line in &spec.board.sdkconfig {
+                        let line = line.trim();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        if !content.ends_with('\n') {
+                            content.push('\n');
+                        }
+                        content.push_str(line);
+                        content.push('\n');
+                    }
+                }
             }
             ScaffoldFile {
                 path: path.to_string(),
@@ -793,24 +810,10 @@ fn application_main(
     for unit in actor_spawn_order(application, &actors) {
         let id = unit.id.as_str();
         let ident = component_ident(id);
-        let mut args: Vec<String> = Vec::new();
-        if is_on_a_cycle(application, unit) {
-            // A cycle cannot be handed refs, so the registry is what `main/` passes: `init()` resolves
-            // each peer by name once every spawn has happened.
-            args.push("*scheduler.registry()".to_string());
-        } else {
-            for peer in actor_peers(application, unit) {
-                args.push(ref_name(&component_ident(&peer.id)));
-            }
-        }
-        for device in unit_devices(application, unit) {
-            args.push(device.param.clone());
-        }
+        let args = expected_spawn_args(application, unit);
         let call = format!(
-            "scheduler.spawn<messages::{message}, {ns}::{type_name}>(\"{id}\", 4096, 5, tskNO_AFFINITY{args})",
-            message = message_type_name(unit.message.as_deref().unwrap_or_default()),
-            ns = unit_namespace(&ident),
-            type_name = type_name(&ident),
+            "{prefix}\"{id}\", 4096, 5, tskNO_AFFINITY{args})",
+            prefix = spawn_call_prefix(unit),
             args = if args.is_empty() {
                 String::new()
             } else {
@@ -934,6 +937,45 @@ fn application_main(
         "}\n",
     ));
     Some(format!("{head}{body}"))
+}
+
+/// The arguments a unit's `spawn` call passes to its constructor, in the order the header declares them.
+///
+/// One list, assembled once. [`application_main`] writes it into `main/main.cpp` after the four
+/// structural arguments (the name, the stack, the priority and the affinity), and
+/// [`spawn_argument_gaps`] holds the written line to it after the fill. It is a function rather than
+/// two loops for the reason the scaffold writes the wiring at all: a header's constructor and the one
+/// call site that matches it are a single decision, and a list assembled in two places is two
+/// decisions free to drift.
+fn expected_spawn_args(application: &ApplicationSpec, unit: &Unit) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    if is_on_a_cycle(application, unit) {
+        // A cycle cannot be handed refs, so the registry is what `main/` passes: `init()` resolves each
+        // peer by name once every spawn has happened.
+        args.push("*scheduler.registry()".to_string());
+    } else {
+        for peer in actor_peers(application, unit) {
+            args.push(ref_name(&component_ident(&peer.id)));
+        }
+    }
+    for device in unit_devices(application, unit) {
+        args.push(device.param.clone());
+    }
+    args
+}
+
+/// The head of a unit's `scheduler.spawn<…>(` call: the message it receives and the type it constructs.
+///
+/// [`application_main`] writes the call from it and [`spawn_argument_gaps`] finds the call by it, so the
+/// tokens the check looks for are the tokens the scaffold emitted rather than a second guess at them.
+fn spawn_call_prefix(unit: &Unit) -> String {
+    let ident = component_ident(&unit.id);
+    format!(
+        "scheduler.spawn<messages::{message}, {ns}::{type_name}>(",
+        message = message_type_name(unit.message.as_deref().unwrap_or_default()),
+        ns = unit_namespace(&ident),
+        type_name = type_name(&ident),
+    )
 }
 
 /// The **board facts**, as a header: the address each device this application declares answers at.
@@ -4869,6 +4911,146 @@ pub fn invented_bus_seams(root: &Path, application: &ApplicationSpec) -> Vec<Str
         .collect()
 }
 
+/// Every `spawn` in `main/main.cpp` whose arguments disagree with the constructor the scaffold wrote.
+///
+/// The wiring is emitted once, by [`application_main`], and every token in it is a decision the design
+/// already made: a device's handle rides beside the registry, a receiver is named before the sender that
+/// holds it, and an actor on a cycle takes the registry instead of refs it cannot be handed. A fill that
+/// rewrites the line breaks that agreement — the live `sen66-reader` run rewrote it three ways in five
+/// files — and the only thing downstream that notices is a compiler, on a `spawn` whose error names a
+/// template argument rather than the file a person has to edit.
+///
+/// This is that notice, earlier and in words: the arguments after the four structural ones
+/// (`name`, `stack`, `priority`, `affinity`) are compared against [`expected_spawn_args`], and a
+/// disagreement is reported as the file and the line of the call, with both lists — what the call
+/// passes and what the constructor takes.
+///
+/// Deliberately not a compiler, and in the same direction as [`composition_gaps`]: it holds the line to
+/// the list the scaffold wrote, so it catches an argument **added, dropped, reordered or retyped** on
+/// this one line. A fill that changes the header and the call together, consistently, is a decision this
+/// cannot see and the build's to judge.
+///
+/// `main/` only. A component's host test spawns the same actor to exercise it, and the arguments there
+/// are the test's own — a fake device, the harness's construction — so holding them to the application's
+/// wiring would refuse a harness for being a harness. A `TODO`-marked placeholder `main/` legitimately
+/// carries is a different check's business: [`unopened_bus_seams`] reports it as the seam it is, and this
+/// one only asks whether the argument *names* still line up.
+///
+/// A unit with no `spawn` line at all is **not** reported. There is no argument list to hold to anything,
+/// and the call is found by the exact tokens the scaffold writes: a fill that re-spelled the same call
+/// (a line break inside the template arguments, say) would be reported as an absence it is not — a
+/// sentence about a unit the tree does spawn. Silence there is the honest answer; what refuses a tree
+/// whose composition is not this design's is [`composition_gaps`].
+pub fn spawn_argument_gaps(root: &Path, application: &ApplicationSpec) -> Vec<String> {
+    // A `ramen` design has no `spawn` at all — its stages are pumped, one task down the chain — so there
+    // is no argument list here to compare with, and none this function knows how to read.
+    if application.framework != ApplicationFramework::Actors
+        || application
+            .units
+            .iter()
+            .any(|unit| unit.kind == UnitKind::Stage)
+    {
+        return Vec::new();
+    }
+    let file = "main/main.cpp";
+    // A tree with no `main.cpp` has no wiring to disagree with, and `composition_gaps` already says so
+    // in the one sentence a caller can act on. Saying it twice is two gaps for one absence.
+    let Ok(source) = std::fs::read_to_string(root.join(file)) else {
+        return Vec::new();
+    };
+    let mut gaps: Vec<String> = Vec::new();
+    for unit in application
+        .units
+        .iter()
+        // The same units [`application_main`] spawns: an actor on a message it can name. A unit whose
+        // `message` does not resolve has no `spawn` to check, and `validate` refuses such a design before
+        // it reaches a scaffold.
+        .filter(|unit| unit.kind == UnitKind::Actor)
+        .filter(|unit| !message_type_name(unit.message.as_deref().unwrap_or_default()).is_empty())
+    {
+        let prefix = spawn_call_prefix(unit);
+        let expected = expected_spawn_args(application, unit);
+        // No call under those tokens: nothing to compare, and not this check's to report — see the doc
+        // comment above for why a re-spelled call must not be read as an absent one.
+        let Some(at) = source.find(&prefix) else {
+            continue;
+        };
+        let line = source[..at].matches('\n').count() + 1;
+        // Everything the call passes, from just past its `(` to the `)` that closes it.
+        let opened = &source[at + prefix.len()..];
+        let Some(closed) = matching_close_paren(opened) else {
+            gaps.push(format!(
+                "{}:{line} opens `{}` and never closes it, so the arguments it passes cannot be read",
+                file,
+                prefix.trim_end_matches('('),
+            ));
+            continue;
+        };
+        // The constructor's arguments are what follows the four structural ones; no design states those,
+        // and no unit is in a position to change them.
+        let passed: Vec<String> = opened[..closed]
+            .split_once("tskNO_AFFINITY")
+            .map(|(_, tail)| tail)
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|argument| !argument.is_empty())
+            .map(str::to_string)
+            .collect();
+        if passed == expected {
+            continue;
+        }
+        let ident = component_ident(&unit.id);
+        gaps.push(format!(
+            "{file}:{line} passes ({passed}) to `{ns}::{type_name}`, but its constructor takes \
+             ({expected}) — the arguments are the header's parameters in the same order, and a fill that \
+             adds, drops, reorders or retypes one leaves the call site and the header disagreeing",
+            passed = arguments_or_none(&passed),
+            expected = arguments_or_none(&expected),
+            ns = unit_namespace(&ident),
+            type_name = type_name(&ident),
+        ));
+    }
+    gaps
+}
+
+/// An argument list as a sentence reads it: each token backticked, or `nothing` when there is none — the
+/// shape a unit whose constructor takes only the registry, and one that takes nothing at all, both need.
+fn arguments_or_none(arguments: &[String]) -> String {
+    if arguments.is_empty() {
+        "nothing".to_string()
+    } else {
+        arguments
+            .iter()
+            .map(|argument| format!("`{argument}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// The index of the `)` that closes a call whose `(` the caller has already stepped over, or `None` when
+/// the call is never closed.
+///
+/// A `spawn` call's arguments are identifiers, one registry deref and a comma between each, so paren
+/// depth is all the structure there is to track. A `)` inside a string literal would only make the walk
+/// miss a close that is there — reported as unreadable, never as something the call does not say.
+fn matching_close_paren(text: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    for (index, character) in text.char_indices() {
+        match character {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// A `…::BusHandle` declaration found in `main/`, with the file and line it is on — what both the
 /// unopened and the invented seam read, which is why one walk collects it and the design decides how it
 /// is reported.
@@ -6472,11 +6654,17 @@ fn application_manifests(app_root: &Path) -> Vec<(String, PathBuf)> {
 /// without saying which manifest asked or that the *design* named a module the library does not
 /// have. Answering the question here is three directories and a handful of files.
 ///
-/// The universe is IDF's: the application's `components/`, the library's `components/`, and the
-/// **ESP-IDF install's** `components/`. The third one is not optional — `freertos`, `driver` and
-/// every `esp_*` name live there, and without it every one of them would read as missing. So a
-/// caller with no install gets an empty answer rather than a page of false positives: a build
-/// cannot run without an install anyway, and the environment report says so in its own words.
+/// The universe is IDF's: the application's `components/`, the library's `components/`, the
+/// application's `managed_components/` — where the component manager installs what an
+/// `idf_component.yml` asks for, `esp_hosted` among them — and the **ESP-IDF install's**
+/// `components/`. A component is known by its directory name *and* by the name its own manifest
+/// declares (`idf_component_register(NAME …)`), because for a managed component those two differ
+/// and a `REQUIRES` may spell either. See [`declared_component_name`].
+///
+/// The install is not optional — `freertos`, `driver` and every `esp_*` name live there, and
+/// without it every one of them would read as missing. So a caller with no install gets an empty
+/// answer rather than a page of false positives: a build cannot run without an install anyway, and
+/// the environment report says so in its own words.
 ///
 /// Empty when everything resolves — the common case, and the one that must stay silent.
 pub fn resolve_application_requirements(
@@ -6489,10 +6677,17 @@ pub fn resolve_application_requirements(
     };
 
     let mut known = vec!["main".to_string()];
-    known.extend(component_names_in(&app_root.join("components")));
+    known.extend(resolved_component_names_in(&app_root.join("components")));
     if let Some(library_dir) = library_dir {
-        known.extend(component_names_in(&library_dir.join("components")));
+        known.extend(resolved_component_names_in(&library_dir.join("components")));
     }
+    // Read from the *application*, because that is where the component manager writes: an
+    // `idf_component.yml` names `espressif/esp_hosted`, the manager installs it as
+    // `managed_components/espressif__esp_hosted/`, and the manifest inside declares `NAME
+    // esp_hosted`. All three spellings describe one component, and the build answers to it.
+    known.extend(resolved_component_names_in(
+        &app_root.join("managed_components"),
+    ));
     known.extend(component_names_in(idf_components));
 
     let mut missing: Vec<MissingDependency> = Vec::new();
@@ -6537,7 +6732,10 @@ pub fn describe_missing_dependencies(
         .collect();
     named.sort();
 
-    let mut resolvable = vec![app_root.join("components").display().to_string()];
+    let mut resolvable = vec![
+        app_root.join("components").display().to_string(),
+        app_root.join("managed_components").display().to_string(),
+    ];
     if let Some(library_dir) = library_dir {
         resolvable.push(library_dir.join("components").display().to_string());
     }
@@ -6545,9 +6743,10 @@ pub fn describe_missing_dependencies(
     format!(
         "a `REQUIRES` in this application names a component that does not exist: {}. \
          A name there must be a component in {} (or one ESP-IDF provides); a component is a \
-         directory with its own `CMakeLists.txt`. This is refused before `idf.py` runs, because \
-         CMake stops at `Failed to resolve component`, which names neither the manifest nor the \
-         design that wrote it.",
+         directory with its own `CMakeLists.txt`, and a managed component also answers to the \
+         name its manifest declares (`idf_component_register(NAME …)`). This is refused before \
+         `idf.py` runs, because CMake stops at `Failed to resolve component`, which names neither \
+         the manifest nor the design that wrote it.",
         named.join(", "),
         resolvable.join(" or ")
     )
@@ -6579,47 +6778,55 @@ pub fn library_dir_of(app_root: &Path) -> Option<PathBuf> {
     })
 }
 
-/// The dependency list `requires_in_cmake` reads — split out so the reading itself can be tested
-/// without a tree to write.
+/// The arguments `idf_component_register` accepts that take a value of their own.
 ///
-/// `#` comments are dropped first: these manifests explain their `REQUIRES` in prose right beside the
-/// call (`components/sps30/CMakeLists.txt` begins *"REQUIRES names the IDF driver…"*), and a comment is
-/// not an argument.
-fn requires_in_cmake(cmake: &str) -> Vec<String> {
-    // The arguments `idf_component_register` accepts that take a value of their own. One of these ends
-    // the list being collected, which is what keeps `SRCS "src/x.cpp" REQUIRES a INCLUDE_DIRS "inc"`
-    // from reading `INCLUDE_DIRS` and `inc` as requirements.
-    const KEYWORDS: [&str; 14] = [
-        "SRCS",
-        "SRC_DIRS",
-        "EXCLUDE_SRCS",
-        "INCLUDE_DIRS",
-        "PRIV_INCLUDE_DIRS",
-        "REQUIRES",
-        "PRIV_REQUIRES",
-        "LDFRAGMENTS",
-        "REQUIRED_IDF_TARGETS",
-        "WHOLE_ARCHIVE",
-        "EMBED_FILES",
-        "EMBED_TXTFILES",
-        "KCONFIG",
-        "KCONFIG_PROJBUILD",
-    ];
+/// One of these ends the list being collected, which is what keeps
+/// `SRCS "src/x.cpp" REQUIRES a INCLUDE_DIRS "inc"` from reading `INCLUDE_DIRS` and `inc` as
+/// requirements. `NAME` belongs here for that reason and one more: its value *is* a component name
+/// (see [`declared_component_name`]), so it has to end a `REQUIRES` list rather than be read as a
+/// member of one.
+const REGISTER_KEYWORDS: [&str; 15] = [
+    "SRCS",
+    "SRC_DIRS",
+    "EXCLUDE_SRCS",
+    "INCLUDE_DIRS",
+    "PRIV_INCLUDE_DIRS",
+    "REQUIRES",
+    "PRIV_REQUIRES",
+    "LDFRAGMENTS",
+    "REQUIRED_IDF_TARGETS",
+    "WHOLE_ARCHIVE",
+    "EMBED_FILES",
+    "EMBED_TXTFILES",
+    "KCONFIG",
+    "KCONFIG_PROJBUILD",
+    "NAME",
+];
 
-    let uncommented: String = cmake
+/// `cmake` with every `#` comment removed.
+///
+/// These manifests explain their `REQUIRES` in prose right beside the call
+/// (`components/sps30/CMakeLists.txt` begins *"REQUIRES names the IDF driver…"*), and a comment is
+/// not an argument.
+fn without_comments(cmake: &str) -> String {
+    cmake
         .lines()
         .map(|line| line.split('#').next().unwrap_or(""))
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("\n")
+}
 
+/// The dependency list `requires_in_cmake` reads — split out so the reading itself can be tested
+/// without a tree to write.
+fn requires_in_cmake(cmake: &str) -> Vec<String> {
     let mut requires: Vec<String> = Vec::new();
-    for call in register_calls(&uncommented) {
+    for call in register_calls(&without_comments(cmake)) {
         let mut collecting = false;
         for token in call.split(|c: char| c.is_whitespace() || c == '"') {
             if token.is_empty() {
                 continue;
             }
-            if KEYWORDS.contains(&token) {
+            if REGISTER_KEYWORDS.contains(&token) {
                 collecting = matches!(token, "REQUIRES" | "PRIV_REQUIRES");
                 continue;
             }
@@ -6632,6 +6839,71 @@ fn requires_in_cmake(cmake: &str) -> Vec<String> {
         }
     }
     requires
+}
+
+/// The name a manifest **declares** for its own component, when it declares one:
+/// `idf_component_register(NAME esp_hosted …)`.
+///
+/// This is the name a `REQUIRES` may use instead of the directory's, and a managed component is
+/// where the two part company: the component manager installs `espressif/esp_hosted` into
+/// `managed_components/espressif__esp_hosted/`, and the manifest it ships declares `NAME
+/// esp_hosted` — so `REQUIRES esp_hosted` is what esp_hosted's own examples write, and what the
+/// build resolves. An audit that knew only directory names would call that a missing component.
+///
+/// `None` for the ordinary manifest, which declares nothing and is named by its directory.
+fn declared_component_name(cmake: &str) -> Option<String> {
+    for call in register_calls(&without_comments(cmake)) {
+        let mut after_name = false;
+        for token in call.split(|c: char| c.is_whitespace() || c == '"') {
+            if token.is_empty() {
+                continue;
+            }
+            if REGISTER_KEYWORDS.contains(&token) {
+                after_name = token == "NAME";
+                continue;
+            }
+            // A CMake variable is the build's to resolve, exactly as it is in a `REQUIRES`.
+            if after_name && !token.contains("${") {
+                return Some(token.to_string());
+            }
+            after_name = false;
+        }
+    }
+    None
+}
+
+/// The component names `dir` provides: every directory's own name, **plus** the name its manifest
+/// declares (`idf_component_register(NAME …)`, see [`declared_component_name`]).
+///
+/// A directory *is* a component in IDF and its name is the build name unless its own manifest says
+/// otherwise, so both spellings have to be in the universe — the installed
+/// `espressif__esp_hosted` and the declared `esp_hosted` are one component, and a `REQUIRES` may use
+/// either.
+fn resolved_component_names_in(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut components: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir() && path.join("CMakeLists.txt").is_file())
+        .collect();
+    components.sort();
+
+    let mut names: Vec<String> = Vec::new();
+    for component in components {
+        if let Some(name) = component.file_name() {
+            names.push(name.to_string_lossy().to_string());
+        }
+        if let Ok(cmake) = std::fs::read_to_string(component.join("CMakeLists.txt")) {
+            if let Some(declared) = declared_component_name(&cmake) {
+                names.push(declared);
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// The argument text of every `idf_component_register(…)` call in `text`.
@@ -9504,6 +9776,28 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
         assert!(!board.contains("kRadioAddress"), "{board}");
         assert!(board.contains("TODO: open each bus"), "{board}");
 
+        // **The `sdkconfig.defaults` this unit's silicon needs.** The reader's P4 is a v1.3 part and
+        // ESP-IDF's P4 default is v3.x, so the composition states the revision floor as its own build
+        // facts — and the generated defaults is where those lines land, after the target, so a
+        // re-scaffold writes them instead of overwriting a hand-edit with the template alone.
+        let defaults = file("sdkconfig.defaults");
+        assert!(
+            defaults.contains("CONFIG_IDF_TARGET=\"esp32p4\""),
+            "the board's chip is the target:\n{defaults}"
+        );
+        let target_at = defaults
+            .find("CONFIG_IDF_TARGET")
+            .expect("the target is stated");
+        for line in [
+            "CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y",
+            "CONFIG_ESP32P4_REV_MIN_100=y",
+        ] {
+            let at = defaults
+                .find(line)
+                .unwrap_or_else(|| panic!("{line} is not in:\n{defaults}"));
+            assert!(at > target_at, "{line} follows the target:\n{defaults}");
+        }
+
         // A component per actor, named for its unit — including the two whose device ids the library
         // already owns, which is exactly why the actors are `sensor` and `hub`.
         for unit in ["clock", "sensor", "hub", "storage"] {
@@ -9853,6 +10147,14 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
             unopened_bus_seams(tmp.path(), &spec).is_empty(),
             "every bus the board states is open, so the fill has nothing to close"
         );
+        // And the wiring check agrees with the wiring: every `spawn` passes its constructor's parameters
+        // in the order the header declares them, so a fill that leaves the lines alone has nothing to
+        // repair here either.
+        assert!(
+            spawn_argument_gaps(tmp.path(), &spec).is_empty(),
+            "the scaffold's own spawns are the constructor's parameters, in order: {:?}",
+            spawn_argument_gaps(tmp.path(), &spec)
+        );
 
         // And it compiles: `board.hpp` against the IDF types it names, and `main.cpp` against the
         // header — with the framework's own fake FreeRTOS underneath.
@@ -9868,6 +10170,131 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
                 panic!("the opened bus does not compile into `main.cpp`:\n{errors}")
             });
         }
+    }
+
+    /// The fill's **rewrite** of a `spawn` line, caught before a compiler sees it — and reported on the
+    /// line that wrote it rather than on the constructor it does not match.
+    ///
+    /// The scaffold passes each constructor its parameters in the order its header declares them, which is
+    /// the one order a compiler accepts. A fill that swaps two of them produces `no matching function for
+    /// call to sensor::Sensor(i2c_master_dev_t*, spire::Registry&)` and names neither the file nor the
+    /// line, which is exactly the error the Stamp-P4 run came back with. The scaffold knows both, so the
+    /// same disagreement is reported as those two lines rather than as a type.
+    #[test]
+    fn a_fill_that_rewrites_a_spawn_leaves_the_call_and_the_header_disagreeing() {
+        let spec = sen66_reader_design();
+        let out = application_scaffold("sen66-reader", &[], "../spire-esp32/idf", Some(&spec))
+            .expect("the application scaffolds");
+        let tmp = tempfile::tempdir().expect("a temp dir");
+        write_files(&tmp.path().join("."), &out).expect("the tree is written");
+        let main = tmp.path().join(&out.source_file);
+        let written = std::fs::read_to_string(&main).expect("main.cpp is written");
+
+        // As written, every line agrees with the header beside it.
+        assert!(
+            spawn_argument_gaps(tmp.path(), &spec).is_empty(),
+            "{:?}",
+            spawn_argument_gaps(tmp.path(), &spec)
+        );
+
+        // The swap the live run produced. Both are arguments whose *types* the constructor could accept,
+        // which is why the compiler's complaint was about types rather than about a missing argument.
+        let swapped = written.replace(
+            "*scheduler.registry(), sen66_handle);",
+            "sen66_handle, *scheduler.registry());",
+        );
+        assert_ne!(
+            swapped, written,
+            "the sensor spawn is in the tree:\n{written}"
+        );
+        std::fs::write(&main, &swapped).expect("main.cpp is rewritten");
+
+        let gaps = spawn_argument_gaps(tmp.path(), &spec);
+        assert_eq!(
+            gaps.len(),
+            1,
+            "one line was rewritten, so one gap: {gaps:?}"
+        );
+        let gap = &gaps[0];
+        assert!(
+            gap.starts_with("main/main.cpp:"),
+            "the file is named: {gap}"
+        );
+        assert!(
+            gap.contains("`sensor::Sensor`"),
+            "the constructor is named: {gap}"
+        );
+        assert!(
+            gap.contains("passes (`sen66_handle`, `*scheduler.registry()`)"),
+            "{gap}"
+        );
+        assert!(
+            gap.contains("takes (`*scheduler.registry()`, `sen66_handle`)"),
+            "{gap}"
+        );
+
+        // And the shape the generator itself once wrote: the registry alone, with the handle the header
+        // requires left out. A dropped argument is the same disagreement, reported the same way.
+        let dropped = written.replace(
+            "*scheduler.registry(), sen66_handle);",
+            "*scheduler.registry());",
+        );
+        std::fs::write(&main, &dropped).expect("main.cpp is rewritten");
+        let gaps = spawn_argument_gaps(tmp.path(), &spec);
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert!(
+            gaps[0].contains("takes (`*scheduler.registry()`, `sen66_handle`)"),
+            "{:?}",
+            gaps[0]
+        );
+    }
+
+    /// The **other half of the argument list**: a design with no cycle, where the constructor's parameters
+    /// are peer refs rather than the registry, and a ref the design names is what the call site passes.
+    ///
+    /// The cyclic case above is the one a fill broke, but the peer-ref arm is the one most applications
+    /// use — every unit of `PM25_METER` is spawned with the refs its `sends_to` states — and a check that
+    /// read `*scheduler.registry()` as an argument name would call a correct DAG's wiring wrong.
+    #[test]
+    fn a_dag_spawns_are_held_to_the_refs_its_headers_declare() {
+        use crate::build::application_spec::{examples, parse_spec};
+
+        let spec = parse_spec(examples::PM25_METER).expect("the worked example parses");
+        let out = application_scaffold("pm25-meter", &[], "../sensors", Some(&spec))
+            .expect("the application scaffolds");
+        let tmp = tempfile::tempdir().expect("a temp dir");
+        write_files(&tmp.path().join("."), &out).expect("the tree is written");
+        let main = tmp.path().join(&out.source_file);
+        let written = std::fs::read_to_string(&main).expect("main.cpp is written");
+
+        // Nothing here is resolved by name, and nothing is reported.
+        assert!(
+            !written.contains("registry()"),
+            "the example states no cycle:\n{written}"
+        );
+        assert!(
+            spawn_argument_gaps(tmp.path(), &spec).is_empty(),
+            "{:?}",
+            spawn_argument_gaps(tmp.path(), &spec)
+        );
+
+        // `touch` sends to `view` and `sampler`; swap the two refs and the header's order is broken.
+        let swapped = written.replace(", view, sampler);", ", sampler, view);");
+        assert_ne!(swapped, written, "{written}");
+        std::fs::write(&main, &swapped).expect("main.cpp is rewritten");
+        let gaps = spawn_argument_gaps(tmp.path(), &spec);
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert!(gaps[0].contains("`touch::Touch`"), "{:?}", gaps[0]);
+        assert!(
+            gaps[0].contains("passes (`sampler`, `view`)"),
+            "{:?}",
+            gaps[0]
+        );
+        assert!(
+            gaps[0].contains("takes (`view`, `sampler`)"),
+            "{:?}",
+            gaps[0]
+        );
     }
 
     /// **The live case, end to end**: the SEN66 reader's design resolved against the board catalogue
@@ -13361,6 +13788,41 @@ units: []
             sdkconfig.content
         );
 
+        // What the design states for its own silicon lands **after** the target, so a re-scaffold
+        // writes it rather than dropping the hand-added lines it replaced.
+        let mut with_facts = spec.clone();
+        with_facts.board.sdkconfig = vec![
+            "CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y".to_string(),
+            "CONFIG_ESP32P4_REV_MIN_100=y".to_string(),
+        ];
+        let out = application_scaffold("sen66-reader", &[], "../spire-idf", Some(&with_facts))
+            .expect("the application scaffolds");
+        let stated = out
+            .files
+            .iter()
+            .find(|file| file.path == CONFIG_FILE)
+            .expect("sdkconfig.defaults is emitted");
+        let target_at = stated
+            .content
+            .find("CONFIG_IDF_TARGET")
+            .expect("the target is stated");
+        let facts_at = stated
+            .content
+            .find("CONFIG_ESP32P4_REV_MIN_100=y")
+            .expect("the design's own setting is written");
+        assert!(
+            facts_at > target_at,
+            "the design's facts follow the target:\n{}",
+            stated.content
+        );
+        assert!(
+            stated
+                .content
+                .contains("CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y"),
+            "and every line is written:\n{}",
+            stated.content
+        );
+
         // No design, no target: the ordinary blank-application scaffold says nothing about a chip.
         let blank = application_scaffold("blank", &[], "../spire-idf", None).expect("scaffolds");
         let blank_sdkconfig = blank
@@ -14937,6 +15399,70 @@ wiring:
         assert!(
             resolve_application_requirements(&app, Some(&library), Some(&idf)).is_empty(),
             "a resolvable application reports nothing"
+        );
+    }
+
+    /// **A managed component answers the name its manifest declares** — the exact false positive this
+    /// check shipped with for `esp_hosted`: the component manager installs
+    /// `espressif/esp_hosted` as `managed_components/espressif__esp_hosted/`, its manifest declares
+    /// `NAME esp_hosted`, and `cp_ota`'s `REQUIRES esp_hosted` is answered by it. Not by a directory
+    /// in either `components/`, which is why the audit called it missing.
+    #[test]
+    fn a_managed_component_answers_the_name_its_manifest_declares() {
+        let dir = tempfile::tempdir().expect("a tree");
+        let app = dir.path().join("app");
+        let managed = app.join("managed_components").join("espressif__esp_hosted");
+        std::fs::create_dir_all(&managed).expect("the managed component's directory");
+        std::fs::write(
+            managed.join("CMakeLists.txt"),
+            "idf_component_register(NAME esp_hosted\n\
+             \x20   INCLUDE_DIRS host/compat/include\n\
+             \x20   REQUIRES esp_event log)\n",
+        )
+        .expect("the managed component's manifest");
+        write_manifest(
+            &app.join("components").join("cp_ota"),
+            &["esp_hosted", "esp_common"],
+        );
+        write_manifest(&app.join("main"), &["cp_ota"]);
+        let idf = dir.path().join("esp-idf").join("components");
+        write_manifest(&idf.join("esp_common"), &[]);
+        write_manifest(&idf.join("esp_event"), &[]);
+        write_manifest(&idf.join("log"), &[]);
+
+        assert_eq!(
+            resolve_application_requirements(&app, None, Some(&idf)),
+            Vec::new(),
+            "a managed component's declared name resolves, and `NAME` is not read as a requirement"
+        );
+    }
+
+    /// Without a declared `NAME` a managed component is known by its **installed** name, namespace
+    /// and all — that is the spelling IDF resolves, so the bare one stays missing rather than being
+    /// invented.
+    #[test]
+    fn a_managed_component_without_a_declared_name_is_known_by_its_directory() {
+        let dir = tempfile::tempdir().expect("a tree");
+        let app = dir.path().join("app");
+        write_manifest(
+            &app.join("managed_components")
+                .join("espressif__esp_tinyusb"),
+            &[],
+        );
+        write_manifest(
+            &app.join("main"),
+            &["espressif__esp_tinyusb", "esp_tinyusb"],
+        );
+        let idf = dir.path().join("esp-idf").join("components");
+        std::fs::create_dir_all(&idf).expect("the IDF components directory");
+
+        assert_eq!(
+            resolve_application_requirements(&app, None, Some(&idf)),
+            vec![MissingDependency {
+                required: "esp_tinyusb".to_string(),
+                required_by: "main".to_string(),
+            }],
+            "the namespaced directory name is the name the build resolves; the bare one is not"
         );
     }
 

@@ -154,6 +154,10 @@ const P_WIRING: &str = "wiring";
 const P_CHIP: &str = "chip";
 const P_BSP: &str = "bsp";
 const P_HAL: &str = "hal";
+/// The **build facts** a design states for its own silicon — `KEY=VALUE` lines the generator writes
+/// into `sdkconfig.defaults`. Carried so a graph round trip keeps them: `reconstruct(decompose(spec))`
+/// is the identity, and a design's revision floor is a fact a re-scaffold must not drop.
+const P_SDKCONFIG: &str = "sdkconfig";
 /// The **catalogue id** of the board (`waveshare-esp32-p4-wifi6`) — which physical board, as opposed
 /// to which silicon (`chip`) and which support package (`bsp`), neither of which names one board.
 const P_BOARD: &str = "board";
@@ -362,13 +366,17 @@ pub fn decompose(spec: &ApplicationSpec) -> CompositionGraph {
 
     // Board: which board (its catalogue id), and the chip/bsp/hal derived from it — the silicon and
     // the support package the application is written against.
-    g.nodes.push(
-        CompositionNode::new(node::BOARD, BOARD_NAME)
-            .with(P_BOARD, json!(spec.board.board))
-            .with(P_CHIP, json!(spec.board.chip))
-            .with(P_BSP, json!(spec.board.bsp))
-            .with(P_HAL, json!(spec.board.hal)),
-    );
+    let mut board_node = CompositionNode::new(node::BOARD, BOARD_NAME)
+        .with(P_BOARD, json!(spec.board.board))
+        .with(P_CHIP, json!(spec.board.chip))
+        .with(P_BSP, json!(spec.board.bsp))
+        .with(P_HAL, json!(spec.board.hal));
+    // The build facts, when the design states any: absent rather than empty, so a graph of an
+    // ordinary board is unchanged.
+    if !spec.board.sdkconfig.is_empty() {
+        board_node = board_node.with(P_SDKCONFIG, json!(spec.board.sdkconfig));
+    }
+    g.nodes.push(board_node);
     g.edges.push(edge(edge::HAS_BOARD, ROOT, BOARD_NAME));
 
     // Resources: the devices the application declares it composes against, in declaration order.
@@ -562,6 +570,7 @@ pub fn reconstruct(g: &CompositionGraph) -> Result<ApplicationSpec, String> {
             chip: prop_str(b, P_CHIP).unwrap_or_default(),
             bsp: prop_str(b, P_BSP).unwrap_or_default(),
             hal: prop_str(b, P_HAL).unwrap_or_default(),
+            sdkconfig: prop_list(b, P_SDKCONFIG),
         },
         None => BoardChoice::default(),
     };
@@ -1108,6 +1117,38 @@ mod tests {
         );
         let again = reconstruct(&decompose(&spec)).expect("reconstruct");
         assert_eq!(again.board.board, "m5stack-core-s3");
+        assert_eq!(again, spec);
+    }
+
+    /// **The board's build facts survive the graph.** A design's `sdkconfig` lines are what the
+    /// generator writes into the generated `sdkconfig.defaults`; dropping them on a graph round trip
+    /// would drop the revision floor the design states — the exact loss the field exists to stop.
+    #[test]
+    fn the_boards_sdkconfig_survives_the_graph() {
+        let mut spec = pm25();
+        assert!(
+            spec.board.sdkconfig.is_empty(),
+            "the worked example states none, so an ordinary board's graph is unchanged"
+        );
+        spec.board.sdkconfig = vec![
+            "CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y".to_string(),
+            "CONFIG_ESP32P4_REV_MIN_100=y".to_string(),
+        ];
+
+        let graph = decompose(&spec);
+        let board = graph
+            .nodes
+            .iter()
+            .find(|n| n.node_type == node::BOARD)
+            .expect("the board node");
+        assert_eq!(
+            prop_list(board, P_SDKCONFIG),
+            spec.board.sdkconfig,
+            "the facts are a property of the board node"
+        );
+
+        let again = reconstruct(&graph).expect("reconstruct");
+        assert_eq!(again.board.sdkconfig, spec.board.sdkconfig);
         assert_eq!(again, spec);
     }
 

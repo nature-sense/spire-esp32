@@ -7691,12 +7691,13 @@ impl CoordinatorActor {
     /// A *structural* check, and the reason it exists is a live run: the fill was handed the reviewed
     /// `actors` decomposition, the framework's own idiom and the library's headers, and answered with one
     /// flat FreeRTOS poll loop and its own `Sps30`/`Sht20` classes. Nothing caught it, because a flat loop
-    /// **compiles** — so the four things that *are* checkable without reading the code as a person
-    /// would are checked here: the framework's idiom, a component of the design re-declared in `main/`
-    /// (see `idf_projects::composition_gaps`), a bus the tree never opened (see
-    /// `idf_projects::unopened_bus_seams`), and a bus handle the fill **invented** for a published
-    /// component (see `idf_projects::invented_bus_seams`). The caller is told rather than handed a
-    /// plausible wrong application.
+    /// **compiles** — so the five things that *are* checkable without reading the code as a person would
+    /// are checked here: the framework's idiom, a component of the design re-declared in `main/` (see
+    /// `idf_projects::composition_gaps`), a bus the tree never opened (see
+    /// `idf_projects::unopened_bus_seams`), a bus handle the fill **invented** for a published component
+    /// (see `idf_projects::invented_bus_seams`), and a `spawn` whose arguments disagree with the
+    /// constructor it calls (see `idf_projects::spawn_argument_gaps`). The caller is told rather than
+    /// handed a plausible wrong application.
     ///
     /// It writes nothing and repairs nothing: what to do about a gap is the caller's, and a second fill is
     /// not obviously the answer (see `idf_projects::composition_gaps`).
@@ -7751,6 +7752,14 @@ impl CoordinatorActor {
         // type nothing declares — a build failure waiting for the fill. The two are reported apart
         // because the fix is different, and because a tree can have both, as the live `sen66-reader` did.
         gaps.extend(crate::build::idf_projects::invented_bus_seams(&root, &spec));
+        // And the wiring's agreement with itself: each `spawn` passes its constructor's parameters in the
+        // order the header declares them, and a fill that adds, drops, reorders or retypes one leaves the
+        // call site and the header disagreeing — a disagreement only a compiler would otherwise report, as
+        // an error on a template argument rather than on the line that wrote it. See
+        // `idf_projects::spawn_argument_gaps`.
+        gaps.extend(crate::build::idf_projects::spawn_argument_gaps(
+            &root, &spec,
+        ));
         Ok((root, spec, gaps))
     }
 
@@ -9315,6 +9324,65 @@ mod verify_application_tests {
         .expect("the check runs again");
         assert!(gaps.is_empty(), "{gaps:?}");
     }
+    /// **A `spawn` whose arguments were rewritten is a gap in the pass.** The wiring is the scaffold's
+    /// transcription of the design, so a line that no longer matches the header beside it is a build
+    /// failure — one the compiler reports as a type, on a template argument, and this reports as the file
+    /// and the line a person has to edit.
+    #[test]
+    fn a_spawn_whose_arguments_were_rewritten_is_a_gap() {
+        use crate::build::application_spec::{examples, parse_spec};
+        use crate::build::idf_projects::application_scaffold;
+
+        let spec = parse_spec(examples::PM25_METER).expect("the worked example parses");
+        let out = application_scaffold("pm25-meter", &[], "../sensors", Some(&spec))
+            .expect("the application scaffolds");
+        let root = tempfile::tempdir().expect("a temp dir");
+        for file in &out.files {
+            let path = root.path().join(&file.path);
+            std::fs::create_dir_all(path.parent().expect("every scaffold file has a parent"))
+                .unwrap();
+            std::fs::write(&path, &file.content).unwrap();
+        }
+        // The scaffolded tree passes on its own …
+        let (_, _, gaps) = CoordinatorActor::verify_application_against(&serde_json::json!({
+            "rootDir": root.path().to_string_lossy(),
+            "application": spec,
+        }))
+        .expect("the check runs");
+        assert!(gaps.is_empty(), "the scaffold's own wiring: {gaps:?}");
+
+        // … and one rewritten line is the one gap: `touch` sends to `view` and `sampler`, and its header
+        // declares them in that order.
+        let main = root.path().join(&out.source_file);
+        let written = std::fs::read_to_string(&main).unwrap();
+        let swapped = written.replace(", view, sampler);", ", sampler, view);");
+        assert_ne!(
+            swapped, written,
+            "the rewritten line is in the tree:\n{written}"
+        );
+        std::fs::write(&main, &swapped).unwrap();
+
+        let (_, _, gaps) = CoordinatorActor::verify_application_against(&serde_json::json!({
+            "rootDir": root.path().to_string_lossy(),
+            "application": spec,
+        }))
+        .expect("the check runs again");
+        assert_eq!(
+            gaps.len(),
+            1,
+            "the rewritten spawn, and nothing else: {gaps:?}"
+        );
+        assert!(
+            gaps[0].contains("main/main.cpp:") && gaps[0].contains("`touch::Touch`"),
+            "the line and the constructor it no longer matches: {gaps:?}"
+        );
+        assert!(
+            gaps[0].contains("passes (`sampler`, `view`)")
+                && gaps[0].contains("takes (`view`, `sampler`)"),
+            "both lists, so the repair is the order rather than a type: {gaps:?}"
+        );
+    }
+
     /// **The handle a fill invented**, in the answer the caller reads. A `published` component is a
     /// managed dependency — no `<id>.hpp`, no `BusHandle` — so `radio::BusHandle` is a type no bus could
     /// open, and the sentence has to say that rather than claim the scaffold left a placeholder behind.

@@ -282,6 +282,16 @@ pub struct BoardChoice {
     /// none. Free rather than an enum: these are vendor names, and a new one costs no code.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub hal: String,
+    /// Raw `KEY=VALUE` lines this project's `sdkconfig.defaults` needs **beyond its target** — what the
+    /// design itself decides for the silicon it will run on (a revision floor, say), written into the
+    /// generated `sdkconfig.defaults` so a re-scaffold does not drop them.
+    ///
+    /// Here rather than in the board catalogue because the fact is **per project**: two applications on
+    /// one board may target different silicon, and the revision a given unit carries is the unit's, not
+    /// the model's. Empty — the shape every design without a statement has, and what a record written
+    /// before this field existed reads as — means the design asks for nothing beyond `CONFIG_IDF_TARGET`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sdkconfig: Vec<String>,
 }
 
 /// How a declared [`Resource`] is reached by the composition.
@@ -2325,7 +2335,40 @@ pub fn board_from_json(value: &serde_json::Value) -> Result<BoardChoice, String>
             board.bsp.trim()
         ));
     }
+    // **The build facts**, which the generator copies **verbatim** into `sdkconfig.defaults`: one
+    // `KEY=VALUE` per line, and nothing that could end a line early. A stray newline in an entry is
+    // not a formatting quirk — it is a second, unintended symbol in a file `idf.py` reads, which is
+    // why the shape is checked rather than trusted.
+    for line in &board.sdkconfig {
+        if !is_kconfig_line(line) {
+            return Err(format!(
+                "`board.sdkconfig` has a line that is not a Kconfig setting: {line:?} — each is one \
+                 `KEY=VALUE` (`CONFIG_ESP32P4_REV_MIN_100=y`), written to `sdkconfig.defaults`, so a \
+                 missing `=` or an embedded newline is a build that configures something else"
+            ));
+        }
+    }
     Ok(board)
+}
+
+/// Whether `text` is one **Kconfig setting**: `KEY=VALUE`, on one line.
+///
+/// The generated `sdkconfig.defaults` takes these verbatim, so what is refused here is a line that
+/// would not be one setting once written: no `=`, a key that is not a symbol, nothing after the `=`,
+/// or a control character (a newline, a tab) that ends the line early and turns the rest into a
+/// second symbol.
+fn is_kconfig_line(text: &str) -> bool {
+    let line = text.trim();
+    let Some((key, value)) = line.split_once('=') else {
+        return false;
+    };
+    let key = key.trim();
+    !key.is_empty()
+        && !value.trim().is_empty()
+        && key
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+        && !line.chars().any(char::is_control)
 }
 
 /// A chip, or one half of a component name: letters, digits, `.`, `_`, `-`. Nothing else.
@@ -3366,6 +3409,42 @@ mod tests {
         assert!(board_from_json(&json!({ "chip": "esp32s3", "bsp": "m5stack/cores3" })).is_ok());
     }
 
+    /// The build facts a design states for its own silicon: `KEY=VALUE` lines the generator copies
+    /// into `sdkconfig.defaults`. One that is not a single setting is refused here, because written
+    /// verbatim it would be a second, unintended symbol in a file `idf.py` reads.
+    #[test]
+    fn a_board_states_its_sdkconfig_as_one_setting_per_line() {
+        use serde_json::json;
+
+        // Absent is the ordinary design: nothing beyond `CONFIG_IDF_TARGET`.
+        let plain = board_from_json(&json!({ "chip": "esp32p4" })).expect("a chip is a board");
+        assert!(plain.sdkconfig.is_empty(), "no statement is no lines");
+
+        let stated = board_from_json(&json!({
+            "chip": "esp32p4",
+            "sdkconfig": ["CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y", "CONFIG_ESP32P4_REV_MIN_100=y"]
+        }))
+        .expect("two settings are a statement");
+        assert_eq!(stated.sdkconfig.len(), 2);
+
+        // What is refused: no `=`, an empty value, a key that is not a symbol, a control character
+        // (which would end the line early and start a second setting), and the empty line.
+        for line in [
+            "CONFIG_ESP32P4_REV_MIN_100",
+            "CONFIG_ESP32P4_REV_MIN_100=",
+            "CONFIG-ESP32P4=y",
+            "CONFIG_X=y\nCONFIG_Y=n",
+            "",
+        ] {
+            let refused = board_from_json(&json!({ "chip": "esp32p4", "sdkconfig": [line] }))
+                .expect_err("that is not one setting");
+            assert!(
+                refused.contains("is not a Kconfig setting"),
+                "{line:?}: {refused}"
+            );
+        }
+    }
+
     #[test]
     fn a_framework_name_is_pinned_or_refused_by_name() {
         assert_eq!(
@@ -4393,9 +4472,21 @@ mod tests {
         validate(&spec).expect("the SEN66 reader's composition validates");
 
         assert_eq!(spec.framework, ApplicationFramework::Actors);
+        assert_eq!(spec.board.board, "waveshare-esp32-p4-nano");
         assert_eq!(spec.board.chip, "esp32p4");
-        assert_eq!(spec.board.bsp, "waveshare/esp32_p4_platform");
+        assert_eq!(spec.board.bsp, "waveshare/esp32_p4_nano");
         assert_eq!(spec.board.hal, "bsp");
+        // The **build facts** the composition states for the unit's own silicon: this reader's P4 is a
+        // v1.3 part and ESP-IDF's P4 default is v3.x, so the revision floor is written here rather than
+        // hand-added to a `sdkconfig.defaults` a re-scaffold would overwrite.
+        assert_eq!(
+            spec.board.sdkconfig,
+            vec![
+                "CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y".to_string(),
+                "CONFIG_ESP32P4_REV_MIN_100=y".to_string(),
+            ],
+            "the composition carries the revision floor the generated `sdkconfig.defaults` needs"
+        );
 
         // Four actors. `sensor` and `hub` are named for what they do rather than for the part they wrap,
         // because `sen66` and `ble` are the library's component ids and a unit may not share one with a
@@ -4695,6 +4786,37 @@ mod tests {
             "a unit's prose survives the render"
         );
         assert_eq!(spec, again, "a render and reparse is the identity");
+    }
+
+    /// A design's `sdkconfig` lines survive a render and a reparse, so a re-scaffold writes them into
+    /// `sdkconfig.defaults` instead of dropping them; and a design with no statement renders none at
+    /// all, so every other composition stays byte-identical.
+    #[test]
+    fn the_sdkconfig_lines_survive_a_render_and_reparse() {
+        use crate::build::idf_projects::render_composition;
+        let mut spec = parse_composition(&composition_file()).expect("the composition parses");
+        spec.board.sdkconfig = vec![
+            "CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y".to_string(),
+            "CONFIG_ESP32P4_REV_MIN_100=y".to_string(),
+        ];
+        let rendered = render_composition(&spec).expect("the composition renders");
+        assert!(
+            rendered.contains("CONFIG_ESP32P4_REV_MIN_100=y"),
+            "the design's own setting is written:\n{rendered}"
+        );
+        let again = parse_composition(&rendered).expect("the rendered composition parses");
+        assert_eq!(
+            spec.board.sdkconfig, again.board.sdkconfig,
+            "the build facts survive the render"
+        );
+
+        // No statement, no key: the field is skipped rather than written empty.
+        spec.board.sdkconfig.clear();
+        let rendered = render_composition(&spec).expect("the composition renders");
+        assert!(
+            !rendered.contains("sdkconfig:"),
+            "a design with no facts renders no key:\n{rendered}"
+        );
     }
 
     #[test]
