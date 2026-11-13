@@ -11,6 +11,7 @@
 
 #include <scheduler.hpp>
 
+#include <logging.hpp>
 #include <task.hpp>
 
 #include <string>
@@ -96,6 +97,15 @@ struct Scheduler::Entry {
         // that keeps wiring order irrelevant — would be impossible. Messages posted before `start()`
         // wait in the queue and are handled on the loop's first iteration.
         opened_ = mailbox_->open();
+        // The one line a boot trace needs from the framework: the actor's name and the mailbox it
+        // was given. `D` because this is machinery rather than a unit's transition — an application
+        // that asks for debug is asking for exactly this.
+        if (opened_) {
+            SPIRE_LOGD(name_.c_str(), "mailbox open (%u slots)", static_cast<unsigned>(depth));
+        } else {
+            SPIRE_LOGE(name_.c_str(), "mailbox could not be created (%u slots)",
+                       static_cast<unsigned>(depth));
+        }
     }
 
     ~Entry() {
@@ -121,11 +131,15 @@ struct Scheduler::Entry {
             opened_ = false;
             return false;
         }
+        SPIRE_LOGD(name_.c_str(), "init ok");
         if (!task_.start(name_.c_str(), stack_bytes_, priority_, core_, &Entry::trampoline, this)) {
+            SPIRE_LOGE(name_.c_str(), "task could not be started");
             mailbox_->close();
             opened_ = false;
             return false;
         }
+        SPIRE_LOGD(name_.c_str(), "task running (stack %u B, prio %u)",
+                   static_cast<unsigned>(stack_bytes_), static_cast<unsigned>(priority_));
         started_ = true;
         return true;
     }
