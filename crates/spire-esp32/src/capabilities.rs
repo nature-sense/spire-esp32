@@ -45,8 +45,8 @@ fn values(edge: &GraphEdge) -> Value {
 /// The seeder moves each `via` off the board's `realizes` edge and onto the **capability** node — an
 /// edge from the capability to a chip — so the edge is not scoped to the board that declared it. That
 /// is unambiguous while one board realizes a capability, and wrong as soon as two do through
-/// different silicon: the P4-Nano takes its radio from an ESP32-C5 and the P4-WIFI6 from an ESP32-C6,
-/// and both realizations land on the one `radio.wifi` node.
+/// different silicon: a radio a board carries as an **ESP32-C6 companion** and one a board has on its
+/// own die both land on the one `radio.wifi` node.
 ///
 /// So the board's own answer is the one naming a chip it **carries** — a companion is a board fact,
 /// so a `via` pointing at one belongs to that board and to no other. A `via` naming anything else

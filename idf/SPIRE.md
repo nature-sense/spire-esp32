@@ -154,13 +154,13 @@
   bridge is used, an application that makes a `Display`.
 - **`ble`** — a **GATT peripheral**: services and characteristics over the nimBLE host, with a
   characteristic's value as the bytes of one FlatBuffers message. It is the one component here whose
-  radio is *not* on the chip it runs on — this board's is an **ESP32-C5** behind `esp_hosted` over
+  radio is *not* on the chip it runs on — this board's is an **ESP32-C6** behind `esp_hosted` over
   SDIO — so the stack sits behind a **seam** (`Host`, like a driver's bus) and the model is
   host-tested against a fake that records every registration and plays a peer's write. nimBLE needs
   the whole GATT table **up front**, and that is the shape a caller sees: `add_characteristic`
   *records* and `start()` is the one call that registers anything. FlatBuffers comes through
   `idf_component.yml` — the first **managed dependency** here — and only `ble_flatbuffers.hpp`
-  includes it, so the model stays testable without it. Bringing the radio up — the C5, the SDIO
+  includes it, so the model stays testable without it. Bringing the radio up — the C6, the SDIO
   link, `CONFIG_BT_NIMBLE_ENABLED` — is the application's, where the board facts are.
 
 ## Choosing a framework

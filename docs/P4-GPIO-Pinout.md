@@ -6,7 +6,7 @@
 |  GPIO3 | GPIO3       | Reserved pad / pin header                                   | Expansion header GPIO3                                       |
 |  GPIO4 | GPIO4       | Reserved pad / pin header                                   | Expansion header GPIO4                                       |
 |  GPIO5 | GPIO5       | Reserved pad / pin header                                   | Expansion header GPIO5                                       |
-|  GPIO6 | GPIO        | Expansion header / ESP32-C5-MINI-1U                         | C5 IO02                                                      |
+|  GPIO6 | GPIO        | Expansion header / ESP32-C6-MINI-1                          | C6 IO02                                                      |
 |  GPIO7 | I2C SDA     | ES8311, GT911, LCD backlight, camera SCCB, expansion header | Shared I2C SDA                                               |
 |  GPIO8 | I2C SCL     | ES8311, GT911, LCD backlight, camera SCCB, expansion header | Shared I2C SCL                                               |
 |  GPIO9 | I2S DOUT    | ES8311 DSDIN                                                | Audio playback data                                          |
@@ -14,12 +14,12 @@
 | GPIO11 | I2S DIN     | ES8311 ASDOUT                                               | Audio capture data                                           |
 | GPIO12 | I2S SCLK    | ES8311 SCLK                                                 | Audio bit clock                                              |
 | GPIO13 | I2S MCLK    | ES8311 MCLK                                                 | Audio master clock                                           |
-| GPIO14 | GPIO14      | ESP32-C5-MINI-1U                                            | C5 SDIO D0                                                   |
-| GPIO15 | GPIO15      | ESP32-C5-MINI-1U                                            | C5 SDIO D1                                                   |
-| GPIO16 | GPIO16      | ESP32-C5-MINI-1U                                            | C5 SDIO D2                                                   |
-| GPIO17 | GPIO17      | ESP32-C5-MINI-1U                                            | C5 SDIO D3                                                   |
-| GPIO18 | GPIO18      | ESP32-C5-MINI-1U                                            | C5 SDIO CLK                                                  |
-| GPIO19 | GPIO19      | ESP32-C5-MINI-1U                                            | C5 SDIO CMD                                                  |
+| GPIO14 | GPIO14      | ESP32-C6-MINI-1                                             | C6 SDIO D0                                                   |
+| GPIO15 | GPIO15      | ESP32-C6-MINI-1                                             | C6 SDIO D1                                                   |
+| GPIO16 | GPIO16      | ESP32-C6-MINI-1                                             | C6 SDIO D2                                                   |
+| GPIO17 | GPIO17      | ESP32-C6-MINI-1                                             | C6 SDIO D3                                                   |
+| GPIO18 | GPIO18      | ESP32-C6-MINI-1                                             | C6 SDIO CLK                                                  |
+| GPIO19 | GPIO19      | ESP32-C6-MINI-1                                             | C6 SDIO CMD                                                  |
 | GPIO20 | GPIO20      | Reserved pad / pin header                                   | Expansion header GPIO20                                      |
 | GPIO21 | GPIO21      | Reserved pad / pin header                                   | Expansion header GPIO21                                      |
 | GPIO22 | GPIO22      | Reserved pad / pin header                                   | Expansion header GPIO22                                      |
@@ -54,7 +54,7 @@
 | GPIO51 | GPIO51      | IP101GRI PHY RESET                                          | PHY hardware reset control, ESP32-P4 → PHY (GPIO output)     |
 | GPIO52 | GPIO52      | IP101GRI SMI MDIO                                           | PHY management interface data, bidirectional                 |
 | GPIO53 | PA_CTRL     | NS4150B enable / expansion header                           | Active high; not recommended for general-purpose use while audio function is active |
-| GPIO54 | C5_CHIP_PU  | ESP32C5 enable / expansion header                           | High to enable, low to reset                                 |
+| GPIO54 | C6_CHIP_PU  | ESP32C6 enable / expansion header                           | High to enable, low to reset                                 |
 
 | Signal     | GPIO / Signal  | Description                                             |
 | ---------- | -------------- | ------------------------------------------------------- |
