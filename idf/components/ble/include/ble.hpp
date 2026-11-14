@@ -81,6 +81,16 @@ public:
     /// characteristic is unknown or the host refused.
     bool publish(const Uuid& characteristic, const Value& value, bool notify = true);
 
+    /// Be told when a peer **connects or disconnects**. `callback` runs on the host's own task, so it
+    /// must not block; one callback per peripheral, and the last one registered is the one called.
+    ///
+    /// This is what turns a link into a command: the product decides what a connection *means*, and this
+    /// layer only says that it happened.
+    void on_link_change(Host::LinkCallback callback, void* context) {
+        on_link_ = callback;
+        on_link_context_ = context;
+    }
+
     /// Stop the stack and release it.
     void stop();
 
@@ -97,10 +107,13 @@ private:
 
     static void on_host_write(void* context, std::uint32_t characteristic,
                               const std::uint8_t* data, std::size_t size);
+    static void on_host_link(void* context, bool connected);
 
     Host& host_;
     std::vector<ServiceEntry> services_;
     std::vector<Entry> characteristics_;
+    Host::LinkCallback on_link_ = nullptr;
+    void* on_link_context_ = nullptr;
     bool started_ = false;
 };
 

@@ -56,6 +56,25 @@ pub enum CreationStepType {
     ToolCall,
 }
 
+impl CreationStepType {
+    /// **Can a step of this type lose source?**
+    ///
+    /// The snapshot is taken before a step to keep what the step overwrites, and three of these types
+    /// overwrite nothing a snapshot holds: `build` and `test` write under `build/`, which is not kept in
+    /// the first place, and `parse_and_validate` reads. Copying the tree for one of them would be the
+    /// whole cost of the guard and none of its value — charged again for every build round-trip in a
+    /// plan, which is most of its steps.
+    ///
+    /// `tool_call` is **not** in the list: an MCP tool is arbitrary, and "it only builds" is exactly the
+    /// assumption a guard does not get to make.
+    pub fn touches_source(&self) -> bool {
+        !matches!(
+            self,
+            CreationStepType::Build | CreationStepType::Test | CreationStepType::ParseAndValidate
+        )
+    }
+}
+
 /// Execution status of a step.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -966,7 +985,7 @@ impl ProjectCreationActor {
              in `main/` for a component the design names: a second copy of the same driver is free to \
              disagree with the first.\n\
              - **Use only the methods the headers declare.** A component whose header offers only what a stub offers — `probe()`, `run()` — has **no read API yet**: write the `TODO` where the call belongs, and **do not invent** `read(...)`, `push(...)` or any other method. A call the library does not declare is a file that does not compile, and the headers above are the whole API. The **bus** is not one of those `TODO`s — opening it is `main/`'s own work, and the fill closes that one rather than leaving it.\n\
-             - **A published component has no header to include and no handle to pass.** If the design says a component is *published* — a managed dependency from the registry — its header is the registry's own: there is no `<name.hpp>` in this library and no `name::BusHandle` to declare. Reach it through its upstream API, or through the library component that already talks to it; an `#include` or a `BusHandle` invented for it is a build that does not start.\n\
+             - **A published component has no header in this library and no handle to pass.** If the design says a component is *published* — a managed dependency from the registry — there is no `<name.hpp>` here and no `name::BusHandle` to declare: its real headers arrive with the managed component at **build** time, so they are not among the headers above. Where the composition block writes its entry point down (an `#include` and a call, as it does for this board's `esp_hosted` radio), write **exactly** that and no other call from that registry; where it does not, reach it through its upstream API, or through the library component that already talks to it. An `#include`, a `BusHandle` or a signature invented for a published component is a build that does not start.\n\
              - **Log the transitions, through the framework's own seam.** A unit that logs includes \
              `<logging.hpp>` from `toolkit` — which the application already REQUIRES — and names \
              itself once: `namespace { constexpr char kTag[] = \"sensor\"; }`, then \
@@ -3131,6 +3150,33 @@ impl Actor for ProjectCreationActor {
                 reply_to,
             } => {
                 let mut results = Vec::new();
+                // **What the tree looked like before this plan touched it.** A plan is whole-file
+                // writes and neither leg merges, so a fill that answers with a plausible application
+                // instead of the reviewed one replaces hand-won source with a stub — and nothing about
+                // the write is wrong enough to refuse. The copy is taken here, by the leg that writes,
+                // so it is not something a caller can forget: see
+                // [`crate::subsystems::project::snapshot`] for what is kept and why the build output is
+                // not. A failure to take it **stops the plan**: what follows is a write nobody could
+                // undo, which is the one outcome this is for.
+                let snapshot = match crate::subsystems::project::snapshot::take(
+                    &root_dir,
+                    crate::subsystems::project::snapshot::PLAN_LABEL,
+                ) {
+                    Ok(snapshot) => snapshot,
+                    Err(e) => {
+                        warn!("[ProjectCreation] refusing to execute the plan: {e}");
+                        let _ = reply_to.send(Err(anyhow::Error::msg(format!(
+                            "the plan was not executed: the tree could not be snapshotted first ({e})"
+                        ))));
+                        return;
+                    }
+                };
+                if let Some(snapshot) = &snapshot {
+                    info!(
+                        "[ProjectCreation] tree snapshotted: {}",
+                        snapshot.describe()
+                    );
+                }
                 for step in &steps {
                     info!(
                         "[ProjectCreation] EXECUTING step[{}] type={:?} desc=\"{}\"",
@@ -3156,6 +3202,33 @@ impl Actor for ProjectCreationActor {
                 step,
                 reply_to,
             } => {
+                // The same guard as `ExecutePlan`, for the caller that writes one step at a time: a
+                // single `WriteSourceFile` is just as capable of replacing a file nobody kept. Taken
+                // before the step, so the copy holds the tree the step is about to change — and not
+                // taken at all for a step that cannot change it (see [`CreationStepType::touches_source`]).
+                let snapshot = if step.step_type.touches_source() {
+                    match crate::subsystems::project::snapshot::take(
+                        &root_dir,
+                        crate::subsystems::project::snapshot::STEP_LABEL,
+                    ) {
+                        Ok(snapshot) => snapshot,
+                        Err(e) => {
+                            warn!("[ProjectCreation] refusing to execute the step: {e}");
+                            let _ = reply_to.send(Err(anyhow::Error::msg(format!(
+                                "the step was not executed: the tree could not be snapshotted first ({e})"
+                            ))));
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some(snapshot) = &snapshot {
+                    info!(
+                        "[ProjectCreation] tree snapshotted: {}",
+                        snapshot.describe()
+                    );
+                }
                 let r = self.execute_step(&root_dir, &step).await;
                 let _ = reply_to.send(r.map_err(anyhow::Error::msg));
             }
@@ -3345,6 +3418,36 @@ mod tests {
 
     fn dummy_mcp() -> mpsc::Sender<McpClientMessage> {
         mpsc::channel(4).0
+    }
+
+    /// The snapshot is the guard that keeps what a step overwrites, so it is taken for the steps that
+    /// overwrite source — and **not** for the ones that cannot, or a plan's build round-trips would each
+    /// copy a tree that no build can lose. `tool_call` stays on the writing side: an MCP tool is
+    /// arbitrary.
+    #[test]
+    fn a_step_that_cannot_touch_source_is_not_snapshotted_for() {
+        for writing in [
+            CreationStepType::CreateDirectory,
+            CreationStepType::WriteBuildConfig,
+            CreationStepType::AddDependency,
+            CreationStepType::WriteSourceFile,
+            CreationStepType::ToolCall,
+        ] {
+            assert!(
+                writing.touches_source(),
+                "{writing:?} can change the tree, so the copy is taken before it"
+            );
+        }
+        for reading in [
+            CreationStepType::Build,
+            CreationStepType::Test,
+            CreationStepType::ParseAndValidate,
+        ] {
+            assert!(
+                !reading.touches_source(),
+                "{reading:?} writes nothing the snapshot keeps, so copying for it is pure cost"
+            );
+        }
     }
 
     /// A section under the budget is handed back untouched — the cap must never edit a prompt that

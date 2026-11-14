@@ -47,6 +47,7 @@ public:
     bool set_value(std::uint32_t characteristic, const std::uint8_t* data,
                    std::size_t size, bool notify) override;
     void on_write(std::uint32_t characteristic, void* context, WriteCallback callback) override;
+    void on_link(void* context, LinkCallback callback) override;
     void stop() override;
 
     /// The binding's state. Public only so this file's static C callbacks - nimBLE is a singleton

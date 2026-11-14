@@ -17,6 +17,7 @@
 #include "sen66.hpp"
 
 #include <cmath>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <vector>
@@ -173,6 +174,76 @@ int main() {
            "it sent the stop-measurement command");
     expect(sen66::fake_delays() == std::vector<std::uint32_t>{1400},
            "it waited the device's 1400 ms spin-down after stopping");
+
+    // ---- the accuracy commands -------------------------------------------------
+    // The SHT heater: 200 mW for one second, which decontaminates the humidity sensor and reverses the
+    // creep a long spell at high humidity leaves in it. Idle only, and the twenty seconds after it are
+    // the *product's* wait, not the driver's — so the driver waits only the part's reply gap.
+    sen66::fake_reset();
+    expect(device.activate_sht_heater(), "activating the SHT heater reads true");
+    expect(sen66::fake_written() == std::vector<uint8_t>{0x67, 0x65},
+           "it sent the activate-SHT-heater command");
+    expect(sen66::fake_delays() == std::vector<std::uint32_t>{20},
+           "it waited the device's 20 ms before the next command");
+
+    // The pair the humidity sensor took as the heater switched off — the same two words the ambient
+    // sample carries, because it is the same sensor at the same scales: 45.67 %RH and 20.0 °C.
+    sen66::fake_reset();
+    answer({0x11, 0xD7, 0x88, 0x0F, 0xA0, 0xE4});
+    sen66::Sen66::HeaterMeasurement heater;
+    expect(device.read_heater_measurement(heater), "the heater's own pair reads true");
+    expect(sen66::fake_written() == std::vector<uint8_t>{0x67, 0x90},
+           "it asked for the SHT heater measurements");
+    expect(close_to(heater.humidity, 45.67f), "the heater humidity is 45.67 %RH");
+    expect(close_to(heater.temperature, 20.0f), "the heater temperature is 20.0 °C");
+
+    // Before the heating has finished the part answers `0x7FFF` for both — "not available", not a pair —
+    // and 32767 / 200 is a temperature no room has. That is no reading, and the caller keeps its own.
+    sen66::fake_reset();
+    answer({0x7F, 0xFF, 0x8F, 0x7F, 0xFF, 0x8F});
+    heater.humidity = 99.0f;
+    expect(!device.read_heater_measurement(heater), "an unavailable heater pair reads false");
+    expect(close_to(heater.humidity, 99.0f), "and leaves the caller's pair untouched");
+
+    // The fan cleaning: the fan at maximum for ten seconds, then the part stops it on its own.
+    sen66::fake_reset();
+    expect(device.start_fan_cleaning(), "starting the fan cleaning reads true");
+    expect(sen66::fake_written() == std::vector<uint8_t>{0x56, 0x07},
+           "it sent the fan-cleaning command");
+    expect(sen66::fake_delays() == std::vector<std::uint32_t>{20},
+           "it waited the device's 20 ms before the next command");
+
+    // ---- the VOC algorithm's state ---------------------------------------------
+    // Four checksummed words out: the eight bytes a warm start is made of, in the order the part sends
+    // them. This is what makes a booted device skip the week the algorithm spends learning a room.
+    sen66::fake_reset();
+    answer({0x12, 0x34, 0x37, 0x56, 0x78, 0x7D, 0x9A, 0xBC, 0xE0, 0xDE, 0xF0, 0xAA});
+    sen66::Sen66::VocState state;
+    expect(device.read_voc_state(state), "the VOC algorithm state reads true");
+    expect(sen66::fake_written() == std::vector<uint8_t>{0x61, 0x81},
+           "it asked for the VOC algorithm state");
+    expect(state.bytes ==
+               std::array<std::uint8_t, 8>{0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0},
+           "the state is the eight data bytes, with their checksums left on the wire");
+
+    // A state whose word does not check is no state — and the caller's is not half-overwritten.
+    sen66::fake_reset();
+    answer({0x12, 0x34, 0x00, 0x56, 0x78, 0x7D, 0x9A, 0xBC, 0xE0, 0xDE, 0xF0, 0xAA});
+    expect(!device.read_voc_state(state), "a corrupt VOC state reads false");
+    expect(state.bytes ==
+               std::array<std::uint8_t, 8>{0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0},
+           "a failed read leaves the caller's state untouched");
+
+    // Writing it back is the same command word with the eight bytes as its argument: each two-byte word
+    // carries its own checksum, and the command word does not — fourteen bytes on the wire, twelve of
+    // information. No reply, so no gap after it.
+    sen66::fake_reset();
+    expect(device.write_voc_state(state), "writing the VOC state reads true");
+    expect(sen66::fake_written() ==
+               std::vector<uint8_t>{0x61, 0x81, 0x12, 0x34, 0x37, 0x56, 0x78,
+                                    0x7D, 0x9A, 0xBC, 0xE0, 0xDE, 0xF0, 0xAA},
+           "it sent the command and the four checksummed words");
+    expect(sen66::fake_delays().empty(), "and waited for nothing, because nothing answers");
 
     if (failures != 0) {
         std::printf("%d case(s) failed\n", failures);

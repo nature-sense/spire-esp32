@@ -1131,7 +1131,54 @@ the caller should do next. The caller then re-runs the build and decides whether
 — the loop is **bounded by the caller**, not by this pass, which is why the reply carries `next` rather
 than a promise.
 
-### 6.5 What "done" means
+### 6.5 One call for the whole tail
+
+Sections 6.1–6.4 are four legs in a row, and every caller that wanted a *built* application had to hold
+them in the right order itself — the SwiftUI sheet did, and a person at a terminal could not. So the four
+are also one door, `createProject/BuildComposition` (`handle_build_composition`, `coordinator.rs:7960`):
+
+```json
+{ "rootDir": "…/sen66-ble", "force": false, "settle": true, "repair": true, "rounds": 2 }
+```
+
+It answers with `ok`, the `phase` that answered — **`composition` | `manifest` | `built` | `build`**, which
+says *which leg refused* — and `gaps`, `platform`, `manifest`, `build` as each leg produced them.
+
+The order is the point, and two of the choices in it are refusals:
+
+- **verify first, and refuse on a gap** — a tree that does not match its design is built anyway by anyone
+  who starts with `idf.py`, so the first thing this door does is the thing that says no. `force: true` is
+  the only way past it, and it is the caller *saying* they know;
+- **settle the manifest second**, because `finalize_application_manifest` decides from the sources as they
+  are — after a repair, not before;
+- **build third, repair fourth, and re-verify between rounds** — the repair loop is bounded by `rounds`
+  here rather than by a caller's judgement, and a round that does not move the compiler's error count ends
+  the loop instead of spending the next one on the same text.
+
+`repair: false` stops at the first build's verbatim output, which is what a caller who wants to read it
+themselves asks for — the same `build_build` leg, no pass over it.
+
+### 6.6 A command that needs no client
+
+`spire-esp32 --build-composition <dir>` is the same door from a shell: it starts the same actors (the
+coordinator, the ToolRouter, the BuildManager, the LLM leg), makes the one request, prints the answer as
+pretty JSON and exits `0` or `1` on `ok`. It is deliberately one-shot — it announces no port and waits for
+no client, and the process ends when the answer arrives — so the pipeline can be run in CI, or against a
+checkout, by someone who is not in the app. That is more than tidiness: `accept()` waits for a connection,
+so a run that took the ordinary startup path would sit silent and forever at a socket nobody is going to
+open.
+
+```
+spire-esp32 --build-composition ../sen66-ble                  # verify, settle, build, repair up to 2 rounds
+spire-esp32 --build-composition ../sen66-ble --force          # build even though the tree has gaps
+spire-esp32 --build-composition ../sen66-ble --no-repair      # stop at the first build's output
+spire-esp32 --build-composition ../sen66-ble --no-settle      # leave the manifest exactly as written
+spire-esp32 --build-composition ../sen66-ble --rounds 4       # more repair rounds before giving up
+```
+
+`ok: false` exits `1` and the answer is still printed, because the gaps are the useful part of a failure.
+
+### 6.7 What "done" means
 
 A run is finished when all three are true, and each one is a separate answer from a separate check:
 

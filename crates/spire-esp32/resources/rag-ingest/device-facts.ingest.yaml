@@ -45,7 +45,15 @@ pipeline:
     # `tests/rag_bundle_manifests.rs` fails if a document outgrows it rather than letting one split
     # silently into two retrievable halves. Details (citations, provenance) are what fill it; a
     # document that needs more than this is stating more than a protocol's facts.
-    chunk_size: 3000
+    #
+    # 8192, and the number serves that rule rather than the rule serving the number: a part with more
+    # commands than a humidity sensor is still **one** protocol. `sen66.md` states its heater, its fan
+    # cleaning and its VOC algorithm state, which is a protocol's facts by any reading, and it does not
+    # fit in 3000 — under the old budget it split into two chunks and the seam was handed half a
+    # device. The price of a bigger chunk is paid in prompt size (the reference section shows whole
+    # documents), which is why this stays a bound a document has to fit inside, not a length to write
+    # up to: `sps30.md` and its neighbours are still written to ~3000.
+    chunk_size: 8192
     chunk_overlap: 0
     embedding_model: ""
   domains:

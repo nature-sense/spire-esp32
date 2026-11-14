@@ -59,6 +59,11 @@ struct NimbleHost::Impl {
     ble_uuid_any_t advertised{};
     std::uint16_t conn_handle = BLE_HS_CONN_HANDLE_NONE;
 
+    /// The product's link callback, and the argument it is called with — stored here because the stack's
+    /// own callback is a free function and this is the object it reaches.
+    Host::LinkCallback on_link = nullptr;
+    void* on_link_context = nullptr;
+
     std::vector<Svc> services;
     std::vector<Char> chars;
 
@@ -168,12 +173,18 @@ int gap_event(struct ble_gap_event* event, void* arg) {
         case BLE_GAP_EVENT_CONNECT:
             if (event->connect.status == 0) {
                 s->conn_handle = event->connect.conn_handle;
+                if (s->on_link != nullptr) {
+                    s->on_link(s->on_link_context, true);
+                }
             } else {
                 start_advertising(*s);  // a failed connection leaves the device unadvertised
             }
             return 0;
         case BLE_GAP_EVENT_DISCONNECT:
             s->conn_handle = BLE_HS_CONN_HANDLE_NONE;
+            if (s->on_link != nullptr) {
+                s->on_link(s->on_link_context, false);
+            }
             start_advertising(*s);  // stay reachable across a dropped link
             return 0;
         default:
@@ -357,6 +368,14 @@ void NimbleHost::on_write(std::uint32_t characteristic, void* context, WriteCall
     }
     impl_->chars[characteristic - 1].on_write = callback;
     impl_->chars[characteristic - 1].context = context;
+}
+
+void NimbleHost::on_link(void* context, LinkCallback callback) {
+    if (impl_ == nullptr) {
+        return;
+    }
+    impl_->on_link = callback;
+    impl_->on_link_context = context;
 }
 
 void NimbleHost::stop() {

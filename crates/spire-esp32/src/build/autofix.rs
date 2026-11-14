@@ -216,6 +216,16 @@ pub struct AutofixReport {
     pub completion_tokens_estimate: usize,
     /// Built executable, when the final build succeeded and it can be named.
     pub artifact: Option<String>,
+    /// The exit of the last build the loop ran: `Some(true)` completed, `Some(false)` failed, `None`
+    /// when the host reported none.
+    ///
+    /// `success` alone cannot say this, and the two are not the same claim. `success` is
+    /// `errors_after == 0`, and a build that fails **before it reads a source file** leaves no
+    /// diagnostic for that count to see — a missing toolchain, a tree that has never been
+    /// configured, or the wrong invocation (`cmake --build` where `idf.py build` was wanted) all
+    /// fail in milliseconds naming no file. Zero errors is then what "never compiled" looks like
+    /// too, which is how a run with no `build/` directory anywhere reported compiles-clean.
+    pub build_ok: Option<bool>,
     /// Platform the run was verified against; None when it could not be resolved
     /// (the build then used whichever directory discovery returned).
     pub platform: Option<String>,
@@ -252,9 +262,16 @@ impl AutofixReport {
             None => "platform: none selected — the build used the discovered build directory\n"
                 .to_string(),
         });
-        match &self.artifact {
-            Some(artifact) => out.push_str(&format!("built:    {artifact}\n")),
-            None => out.push_str("built:    no artifact (the build did not succeed)\n"),
+        match (self.build_ok, &self.artifact) {
+            // The build's own exit comes first: it is the only line that explains a run with
+            // nothing to fix, and printing `built:` alone would read as if the tree simply had no
+            // output to name.
+            (Some(false), _) => out.push_str(
+                "build:    failed — the build itself did not complete, so no compiler error was \
+                 reported (see the build output)\n",
+            ),
+            (_, Some(artifact)) => out.push_str(&format!("built:    {artifact}\n")),
+            (_, None) => out.push_str("built:    no artifact (the build did not succeed)\n"),
         }
         if !self.files_fixed.is_empty() {
             out.push_str(&format!(
@@ -298,10 +315,19 @@ impl AutofixReport {
             out.push('\n');
         }
         if !self.success {
-            out.push_str(&format!(
-                "Result: {} error(s) still reported — see the Build tab for the files that need attention.",
-                self.errors_after
-            ));
+            // Two different failures read the same in `errors_after`, and only one of them is about
+            // the code: a build that never completed has nothing for a person to fix in a file.
+            if self.errors_after == 0 {
+                out.push_str(
+                    "Result: the build did not complete — no compiler error was reported, so there \
+                     was nothing to fix; see the build output.",
+                );
+            } else {
+                out.push_str(&format!(
+                    "Result: {} error(s) still reported — see the Build tab for the files that need attention.",
+                    self.errors_after
+                ));
+            }
         } else if self.safe_warnings_after == 0 && self.warnings_held.is_empty() {
             out.push_str("Result: clean — no errors, no warnings.");
         } else {
@@ -1853,6 +1879,41 @@ mod tests {
             report.summary().contains("left for review"),
             "the summary must surface them: {}",
             report.summary()
+        );
+    }
+
+    /// **A build that never completed is not a clean tree.** `success` is `errors_after == 0`, and a
+    /// build that fails before it reads a file leaves no error to count — a missing toolchain, an
+    /// unconfigured tree, `cmake --build build` where `idf.py build` was wanted. The report carries
+    /// the build's own exit as well, and the summary leads with it: this is the shape a run with no
+    /// `build/` directory anywhere produced, and it read "✓ compiles".
+    #[test]
+    fn a_build_that_never_completed_is_not_reported_as_compiles() {
+        let failed = AutofixReport {
+            build_ok: Some(false),
+            ..AutofixReport::default()
+        };
+        let summary = failed.summary();
+        assert!(
+            summary.contains("the build itself did not complete"),
+            "the build's own exit must be named: {summary}"
+        );
+        assert!(
+            summary.contains("the build did not complete — no compiler error was reported"),
+            "and the result line must not read as a clean tree: {summary}"
+        );
+
+        // The other half: a build that did complete still names what it wrote.
+        let compiled = AutofixReport {
+            success: true,
+            build_ok: Some(true),
+            artifact: Some("build/app.bin".to_string()),
+            ..AutofixReport::default()
+        };
+        assert!(
+            compiled.summary().contains("built:    build/app.bin"),
+            "{}",
+            compiled.summary()
         );
     }
 

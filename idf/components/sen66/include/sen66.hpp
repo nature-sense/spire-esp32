@@ -5,6 +5,9 @@
 
 #include <sen66_bus.hpp>
 
+#include <array>
+#include <cstddef>
+
 namespace sen66 {
 
 /// A Sensirion **SEN66** environmental sensor — the SEN6x generation's all-in-one part, read by command.
@@ -103,6 +106,56 @@ public:
     /// only when `data_ready()` has said so; reading early returns the previous sample, which the
     /// device keeps until the next one replaces it.
     bool read(Measurement& measurement);
+
+    /// One **humidity-sensor measurement taken by the SHT heater**: what the part's own humidity sensor
+    /// read at the moment the heater switched off. Scaled exactly like the ambient pair above.
+    struct HeaterMeasurement {
+        float humidity = 0.0f;     ///< Relative humidity  [%RH]
+        float temperature = 0.0f;  ///< Temperature        [°C]
+    };
+
+    /// The VOC algorithm's **learning state**: the part's own eight opaque bytes, stored and handed back
+    /// unchanged. It is not a reading and has no scale — it is what makes a warm start a warm start.
+    struct VocState {
+        static constexpr std::size_t kBytes = 8;
+        std::array<std::uint8_t, kBytes> bytes{};
+    };
+
+    /// Pulse the **SHT heater** — 200 mW for one second — which decontaminates the humidity sensor and
+    /// reverses the creep a long spell at high humidity leaves in it.
+    ///
+    /// **Idle only**: the part will not take it while measuring, so `stop_measurement()` comes first and
+    /// `start_measurement()` after. And the heater's own consequence has to fade before the ambient
+    /// temperature means anything again — the part's driver asks for **at least twenty seconds** — which
+    /// is a wait in the *product's* cycle rather than a gap in an exchange, so this driver does not spend
+    /// it: it waits only the twenty-millisecond gap the device needs before its next command, and the
+    /// caller owns the rest.
+    bool activate_sht_heater();
+
+    /// The humidity sensor's own reading, taken when the last heater pulse finished.
+    ///
+    /// Valid only after `activate_sht_heater()` and its heating window: that is when the part has a pair
+    /// to give. Until then the device answers `0x7FFF` for each value — *unknown*, not a number — and
+    /// that is reported as **false** here rather than as 163 °C, because a value the part cannot yet give
+    /// is not one to hand on.
+    bool read_heater_measurement(HeaterMeasurement& measurement);
+
+    /// Run the part's **fan cleaning**: the fan is driven at maximum speed for ten seconds and then stops
+    /// on its own. Idle only, and **at least ten seconds** must pass before measuring again — the same
+    /// shape as the heater's twenty, and the caller's to wait for the same reason.
+    bool start_fan_cleaning();
+
+    /// Read the VOC algorithm's **learning state**, so a later boot can hand it back with
+    /// `write_voc_state()` instead of spending the week the algorithm needs to learn this room again.
+    ///
+    /// Available while measuring and while idle (then it is the state the measurement stopped with). The
+    /// bytes are the caller's to keep: this driver is handed a bus, not a partition.
+    bool read_voc_state(VocState& state);
+
+    /// Give the VOC algorithm its state back. **Idle only**, and it takes effect when the next
+    /// measurement starts — in measure mode the part accepts the command and ignores it, which is the
+    /// device's own rule rather than one this driver adds.
+    bool write_voc_state(const VocState& state);
 
 private:
     BusHandle device_;

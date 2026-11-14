@@ -39,3 +39,4 @@ pub mod project_sync;
 pub use project_sync::{ChangeType, ProjectSyncActor, ProjectSyncMessage, SyncResult};
 pub mod project_test;
 pub use project_test::{ProjectTestActor, ProjectTestMessage};
+pub mod snapshot;

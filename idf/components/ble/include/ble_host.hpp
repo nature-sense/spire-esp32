@@ -47,6 +47,16 @@ public:
     virtual void on_write(std::uint32_t characteristic, void* context,
                           WriteCallback callback) = 0;
 
+    /// The callback the host invokes when the **link** comes up or goes down — `connected` is the whole
+    /// of the event. Runs on the host's own task, so it must not block.
+    ///
+    /// It is here because a peripheral's behaviour is usually the link's: a product that reads while a
+    /// phone is listening and stops when it is not needs to know which of the two happened, and a stack
+    /// knows it before anything else in the system does. A model that had to poll for a connection would
+    /// be one with no answer until it guessed.
+    using LinkCallback = void (*)(void* context, bool connected);
+    virtual void on_link(void* context, LinkCallback callback) = 0;
+
     virtual void stop() = 0;
 };
 

@@ -237,6 +237,46 @@ void test_refusals() {
 
 }  // namespace
 
+/// **A link is an event, and the product hears it.** The seam carries connect/disconnect because a
+/// peripheral's behaviour is usually the link's — this product reads while a phone is listening and
+/// stops when it is not — and the model's only job is to pass the event on, unchanged, to the callback
+/// the product registered with the context it registered it with.
+struct LinkSeen {
+    unsigned up = 0;
+    unsigned down = 0;
+};
+
+void record_link(void* context, bool connected) {
+    auto* seen = static_cast<LinkSeen*>(context);
+    if (connected) {
+        ++seen->up;
+    } else {
+        ++seen->down;
+    }
+}
+
+void test_link_events() {
+    ble::test::FakeHost host;
+    ble::Peripheral peripheral(host);
+    const ble::Uuid service = ble::Uuid::from16(0x180F);
+    const ble::Uuid level = ble::Uuid::from16(0x2A19);
+    peripheral.add_characteristic(service, ble::Characteristic(level, ble::Property::Notify));
+
+    LinkSeen seen;
+    peripheral.on_link_change(&record_link, &seen);
+
+    // A peripheral that never started has no link to hear about, so it subscribes nothing.
+    expect(host.link_subscription.callback == nullptr, "nothing is subscribed before the stack starts");
+
+    expect(peripheral.start("Spire"), "the stack starts");
+    expect(host.link_subscription.callback != nullptr, "the stack is given a link callback");
+
+    host.link(true);
+    expect(seen.up == 1 && seen.down == 0, "a connection reaches the product's callback");
+    host.link(false);
+    expect(seen.up == 1 && seen.down == 1, "and so does a disconnection");
+}
+
 int main() {
     test_uuid();
     test_value();
@@ -245,6 +285,7 @@ int main() {
     test_start_and_publish();
     test_write_routing();
     test_refusals();
+    test_link_events();
 
     if (failures == 0) {
         std::printf("ble: all checks passed\n");

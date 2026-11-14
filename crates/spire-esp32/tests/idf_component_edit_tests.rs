@@ -58,6 +58,31 @@ const FACTS_HEADING: &str =
 /// heading carries the corpus, which is what makes it a section rather than a sentence.
 const PRECEDENT_HEADING: &str = "Somebody else's driver for a comparable device (`esp-idf-lib`)";
 
+/// The device documents a prompt shows, in the order the model reads them.
+///
+/// Read off the `####` source headings the retrieved-chunk formatter writes
+/// (`crates/spire-esp32/src/build/idf_projects.rs`), and only inside the facts section — a `.md` name
+/// mentioned anywhere else in the prompt (a project's own `SPIRE.md`, a path in a sentence) is not a
+/// retrieved document. Searching for a filename instead of a heading is what made the first version of
+/// this test depend on which file happened to rank second in a corpus that grows.
+///
+/// The body the fake LLM records is the **request**, so the prompt sits inside a JSON string and its
+/// newlines arrive escaped. Unescaping first is what lets this read headings as headings rather than as
+/// one long line.
+fn facts_documents(prompt: &str) -> Vec<String> {
+    let prompt = prompt.replace("\\n", "\n");
+    let Some(start) = prompt.find(FACTS_HEADING) else {
+        return Vec::new();
+    };
+    // The section ends where the next `###` section begins, so a later block cannot contribute.
+    let section = prompt[start..].split("\n### ").next().unwrap_or_default();
+    section
+        .lines()
+        .filter_map(|line| line.strip_prefix("#### "))
+        .map(|path| path.trim().trim_matches('"').to_string())
+        .collect()
+}
+
 /// Does this machine have the gate's own tools? `build_host_test` needs `cmake`, the test leg needs
 /// `ctest`, and without them `idf_component_edit` refuses before it ever asks the model — correct
 /// behaviour, and a useless fixture for this test.
@@ -293,9 +318,13 @@ impl Seam {
 /// bundled document: the first says the part's own bytes arrived, the second that the *whole*
 /// document did rather than a truncated half.
 ///
-/// `device-facts` is small enough that `top_k = 3` also returns `sht30.md` — the near miss this corpus
-/// carries on purpose — so what the prompt shows is two labelled chunks and the part's own has to
-/// come **first**: a model reads the first block as the answer to "what are this part's bytes".
+/// The facts section is a small stack of device documents — the part's own, then its nearest
+/// neighbours, which is the near-miss context this corpus carries on purpose — and the part's own has
+/// to come **first**: a model reads the first block as the answer to "what are this part's bytes".
+/// *Which* neighbours sit under it is retrieval's answer and moves whenever the corpus does (adding
+/// device documents has already reordered it once), so the neighbours are counted, not named — the
+/// property under test is "the answer first, context after", and naming a specific file tests the
+/// ranking of a corpus that changes underneath the test.
 #[tokio::test]
 async fn the_component_edit_prompt_carries_the_parts_own_protocol() {
     if !gate_is_runnable() {
@@ -358,17 +387,25 @@ async fn the_component_edit_prompt_carries_the_parts_own_protocol() {
         "the corpus an empty section would have come from must not appear as a heading either: \
          {prompt}"
     );
-    // Both documents are retrieved (see the doc comment); the part's own must rank first.
-    let own = prompt
-        .find("sht20.md")
-        .expect("the part's own document is in the prompt");
-    let neighbour = prompt
-        .find("sht30.md")
-        .expect("the near miss is retrieved too, and is the point of the corpus");
+    // The facts section is a stack of device documents, and the part's own has to be on top — see the
+    // doc comment: the neighbours are context, and which ones they are is retrieval's answer.
+    let documents = facts_documents(prompt);
+    assert_eq!(
+        documents.first().map(|path| path.ends_with("sht20.md")),
+        Some(true),
+        "the part's own document is not the first one the model reads, so the first block answers \
+         \"what are this part's bytes\" with another device's: {documents:?}"
+    );
     assert!(
-        own < neighbour,
-        "the near miss is presented *before* the part's own document, so the first thing the model \
-         reads is another device's commands: {prompt}"
+        documents.len() >= 2,
+        "the section carries the part's own document and nothing else, so the model has no named \
+         neighbour to tell its bytes apart from — the near-miss context this corpus exists for is \
+         missing: {documents:?}"
+    );
+    assert_ne!(
+        Some(&documents[1]),
+        documents.first(),
+        "the same document twice is not the near-miss context: {documents:?}"
     );
     assert!(
         result["reference"]

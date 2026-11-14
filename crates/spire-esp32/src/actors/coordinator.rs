@@ -758,6 +758,7 @@ impl CoordinatorActor {
             path: path.to_string(),
             platform: platform.clone(),
             target: target.clone(),
+            last_build_ok: std::sync::Mutex::new(None),
         };
 
         tracing::info!(
@@ -789,13 +790,24 @@ impl CoordinatorActor {
                 "output": format!("Fix & Verify: the build could not run ({err}); nothing was changed."),
             });
         }
+        // A build that ran and failed is the ordinary case this loop exists for, so it is recorded
+        // rather than refused — but it is recorded, because `errors()` cannot tell it from a clean
+        // compile when the failure named no file.
+        driver.note_build(&built);
 
         let mut report = crate::build::autofix::run_autofix(&driver, &bases, max_rounds).await;
         report.platform = platform;
+        // The loop's verdict on diagnostics, and the build's own exit, are two claims; a run is
+        // successful only when both hold. Zero errors with a failed build is not a clean tree — it
+        // is a build that never reached the code, which is exactly the case this line exists for.
+        let build_ok = driver.last_build_ok();
+        report.success = report.success && build_ok != Some(false);
+        report.build_ok = build_ok;
 
         // The loop's own verdict, in one line: the pane saw every round, and this is what they
-        // added up to.
-        let (closing, level) = if report.errors_after == 0 {
+        // added up to. Three outcomes, not two — a build that never completed is neither a clean
+        // tree nor a tree whose errors remain, and saying "0 error(s) remain" about it was the lie.
+        let (closing, level) = if report.success {
             (
                 format!(
                     "✓ Fix & Verify: compiles — {} file(s) fixed · {}",
@@ -803,6 +815,14 @@ impl CoordinatorActor {
                     elapsed_label(started)
                 ),
                 "finished",
+            )
+        } else if report.errors_after == 0 {
+            (
+                format!(
+                    "✗ Fix & Verify: the build did not complete — nothing to fix · {}",
+                    elapsed_label(started)
+                ),
+                "error",
             )
         } else {
             (
@@ -821,7 +841,7 @@ impl CoordinatorActor {
         // (and `.elf`) in `build/`; a host CMake executable has no extension and is not named.
         // Discover it rather than guess `build-<platform>/<target>`: the guess named a file no
         // CMake or IDF build writes.
-        if report.errors_after == 0 {
+        if report.success {
             report.artifact = crate::build::autofix::built_artifact(
                 &project_root,
                 report.platform.as_deref().unwrap_or_default(),
@@ -829,8 +849,9 @@ impl CoordinatorActor {
             .map(|path| path.to_string_lossy().to_string());
         }
         tracing::info!(
-            "[COORDINATOR] build/autofix done: success={} rounds={} fixed={} reverted={} errors {}→{}",
+            "[COORDINATOR] build/autofix done: success={} build_ok={:?} rounds={} fixed={} reverted={} errors {}→{}",
             report.success,
+            report.build_ok,
             report.rounds,
             report.files_fixed.len(),
             report.files_reverted.len(),
@@ -889,6 +910,14 @@ struct CoordinatorAutofix<'a> {
     path: String,
     platform: Option<String>,
     target: Option<String>,
+    /// The exit of the last `build_build` this loop ran, `None` before the first one.
+    ///
+    /// Kept because [`crate::build::autofix`]'s `errors()` answers "which diagnostics did the
+    /// compiler leave", and a build that never reached a source file leaves none: the loop's own
+    /// verdict (`errors_after == 0`) is true for "compiled clean" **and** for "never compiled".
+    /// The process's exit is the other half, recorded here because this is the only place that sees
+    /// the build manager's answer — `rebuild()` threw it away.
+    last_build_ok: std::sync::Mutex<Option<bool>>,
 }
 
 impl CoordinatorAutofix<'_> {
@@ -901,6 +930,25 @@ impl CoordinatorAutofix<'_> {
             args["target"] = serde_json::json!(target);
         }
         args
+    }
+
+    /// Record what the build manager answered, so the loop can tell a clean compile from a build
+    /// that never got far enough to produce a diagnostic. `None` — an answer carrying no `success` —
+    /// leaves the verdict to the diagnostics alone, which is the behaviour this replaces.
+    fn note_build(&self, answer: &serde_json::Value) {
+        let ok = answer.get("success").and_then(|v| v.as_bool());
+        *self
+            .last_build_ok
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = ok;
+    }
+
+    /// The exit of the last build this loop ran, `None` when no answer reported one.
+    fn last_build_ok(&self) -> Option<bool> {
+        *self
+            .last_build_ok
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -943,10 +991,14 @@ impl crate::build::autofix::AutofixDriver for CoordinatorAutofix<'_> {
             "Rebuilding after the fix…",
             None,
         );
-        let _ = self
+        let rebuilt = self
             .coord
             .call_tool_json("build_build", self.build_args())
             .await;
+        // The rebuild's own exit, not only the diagnostics it left: this answer decides whether the
+        // loop may call the tree compiled, and a rebuild that fails before it reads a file reports
+        // no error for `errors()` to find.
+        self.note_build(&rebuilt);
         let errors = self.coord.build_error_diagnostics_by_file().await;
         let total: usize = errors.values().map(|v| v.len()).sum();
         if total == 0 {
@@ -2920,6 +2972,14 @@ impl CoordinatorActor {
             // composition that reaches for no board support pins none — and its first build is the
             // framework and the library rather than the board's whole peripheral stack.
             "createProject/FinalizeManifest" => Self::finalize_manifest(&params),
+            // **A composition in, a compiled application out.** The three legs a composition needs to
+            // become something that builds — the design against the tree, the manifest settled from
+            // it, and the build with the repair loop — in the one order they belong in. It exists
+            // because the *order* was knowledge a caller had to have; see `handle_build_composition`
+            // for what it refuses and why a tree that does not match its design is not built.
+            "createProject/BuildComposition" => {
+                return self.handle_build_composition(&params).await;
+            }
             "createProject/GenerateCode" => {
                 return self.handle_create_project_generate_code(&params).await;
             }
@@ -7885,6 +7945,162 @@ impl CoordinatorActor {
         }
     }
 
+    /// **The gate a build of a composition passes before anything is compiled.**
+    ///
+    /// Exactly [`Self::verify_application_against`] plus the one decision that belongs to *building*:
+    /// a tree that carries gaps is not built. Splitting it out is what lets the refusal be tested
+    /// without a toolchain — the reason `verify_application_against` is static in the first place — and
+    /// keeps the handler to the order of the legs.
+    fn composition_build_gate(
+        params: &serde_json::Value,
+    ) -> Result<
+        (
+            std::path::PathBuf,
+            crate::build::application_spec::ApplicationSpec,
+            Vec<String>,
+        ),
+        serde_json::Value,
+    > {
+        let (root, spec, gaps) = match Self::verify_application_against(params) {
+            Ok(checked) => checked,
+            // A refusal that arrives as an error is still **the composition leg answering** — a tree with
+            // no `composition.spire`, or one whose design does not hold together — and a caller reading
+            // `phase` must not have to know which of the two shapes a refusal came back in. Both carry the
+            // phase; the reason is in `gaps` and in `error` so neither reader has to look twice.
+            Err(reason) => {
+                let message = reason.get("error").cloned().unwrap_or(reason);
+                return Err(serde_json::json!({
+                    "ok": false,
+                    "phase": "composition",
+                    "gaps": [message.clone()],
+                    "error": message,
+                }));
+            }
+        };
+        // A caller that has seen the gaps and still wants the compiler's opinion says so. The default
+        // refuses, because the compiler would answer "it builds" about a tree nobody designed.
+        let force = params
+            .get("force")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !gaps.is_empty() && !force {
+            return Err(serde_json::json!({
+                "ok": false,
+                "phase": "composition",
+                "gaps": gaps,
+                "error": format!(
+                    "the tree does not match its composition: {} gap(s), and each one names the file \
+                     and the line it is on. Nothing was built — fix them, then ask again; \
+                     `force: true` builds the tree as it stands.",
+                    gaps.len()
+                ),
+            }));
+        }
+        Ok((root, spec, gaps))
+    }
+
+    /// `createProject/BuildComposition` — **a composition in, a compiled application out.**
+    ///
+    /// The legs a composition needs to become something that builds already exist, one call each:
+    /// the design against the tree ([`Self::verify_application_against`]), the manifest settled from
+    /// what the composition actually reaches for ([`Self::finalize_manifest`]), and the build with the
+    /// coordinator's repair loop ([`CoordinatorActor::handle_build_autofix`], which keeps a rewrite only
+    /// when the error count strictly fell). What did not exist was the **order**, and the fact that
+    /// nothing could ask for it in one word — so a person holding a `composition.spire` had to know
+    /// which three doors to knock on, in which order, and read three answers to know whether their
+    /// application compiles. This door is those three, run in that order, answering with each leg.
+    ///
+    /// **The design is the tree's** `composition.spire`, and the caller's copy only for a tree that
+    /// states none — the rule every `createProject/*` pass follows, spelled out in
+    /// [`CoordinatorActor::application_for_pass`]. A build run against a design the tree does not carry
+    /// would be a build of something else.
+    ///
+    /// **A tree that does not match its design is refused, not built.** The gaps are structural (a
+    /// component of the design re-declared in `main/`, a bus the tree never opened, a handle it
+    /// invented) and a tree carrying them still *compiles* — so the compiler's silence would be the
+    /// wrong answer to give. The gaps come back with `phase: "composition"`, and `force: true` builds
+    /// anyway for a caller that wants the compiler's opinion of a tree it knows is imperfect.
+    ///
+    /// `settle: false` skips the manifest pass, and `repair: false` asks for a plain build
+    /// (`build_build`) instead of the repair loop. Neither is off by default: the point of one call is
+    /// that the ordinary answer is the whole pipeline. The answer carries `ok`, the phase that decided
+    /// it, the gaps, the manifest's dependencies and the build's own report.
+    async fn handle_build_composition(&self, params: &serde_json::Value) -> serde_json::Value {
+        let (root, spec, gaps) = match Self::composition_build_gate(params) {
+            Ok(checked) => checked,
+            Err(refusal) => return refusal,
+        };
+
+        let root_dir = root.to_string_lossy().to_string();
+        // The design is resolved once and handed to the manifest pass as well: a second read of the
+        // composition could be a second design if a person is editing while this runs.
+        let application = match serde_json::to_value(&spec) {
+            Ok(application) => application,
+            Err(e) => {
+                return serde_json::json!({ "error": format!("the design could not be serialized: {e}") })
+            }
+        };
+
+        let settle = params
+            .get("settle")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let manifest = if settle {
+            let reply = Self::finalize_manifest(&serde_json::json!({
+                "rootDir": root_dir,
+                "application": application,
+            }));
+            if let Some(error) = reply.get("error") {
+                return serde_json::json!({
+                    "ok": false,
+                    "phase": "manifest",
+                    "gaps": gaps,
+                    "error": error,
+                });
+            }
+            reply
+        } else {
+            serde_json::json!({ "ok": true, "dependencies": [], "skipped": true })
+        };
+
+        // The composition's own board decides the platform — the same rule the dashboard follows, and
+        // the reason a composition states its board at all: a tree built for another target is a tree
+        // whose errors are about the wrong chip.
+        let chip = spec.board.chip.trim().to_string();
+        let mut args = serde_json::json!({ "path": root_dir });
+        if !chip.is_empty() {
+            args["platform"] = serde_json::json!(chip);
+            args["target"] = serde_json::json!(chip);
+        }
+        if let Some(rounds) = params.get("maxRounds") {
+            args["maxRounds"] = rounds.clone();
+        }
+
+        let repair = params
+            .get("repair")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let build = if repair {
+            self.handle_build_autofix(&args).await
+        } else {
+            self.call_tool_json("build_build", args).await
+        };
+        // `build/autofix` answers `success`; the build manager's own answer is the same field when it
+        // reports one, so an answer with no `error` and no `success: false` is a build that passed.
+        let built = build
+            .get("success")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| build.get("error").is_none());
+        serde_json::json!({
+            "ok": built,
+            "phase": if built { "built" } else { "build" },
+            "gaps": gaps,
+            "platform": if chip.is_empty() { serde_json::Value::Null } else { serde_json::json!(chip) },
+            "manifest": manifest,
+            "build": build,
+        })
+    }
+
     /// `createProject/RepairFromBuild` — a **build's errors back to the model**, as fill steps.
     ///
     /// The build belongs to the caller: it owns the toolchain and it is the one that knows how this
@@ -9891,6 +10107,166 @@ mod fact_reference_tests {
         assert!(
             documents_from_sections(&sections, "sht20").is_empty(),
             "an empty chunk is not a document the spec stands on"
+        );
+    }
+
+    /// **A tree that does not match its design is not built.** The gaps name a file and a line, and a
+    /// build of that tree would answer "it compiles" — which is true and useless. So the gate refuses,
+    /// and says how to override it; with `force`, the same tree passes and the gaps are still reported.
+    #[test]
+    fn a_tree_that_does_not_match_its_design_is_not_built() {
+        let root = tempfile::tempdir().expect("a temp dir");
+        let main = root.path().join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        // A `published` component is a managed dependency, so `radio::BusHandle` is a type no bus could
+        // ever open — the exact shape of gap this refuses on.
+        std::fs::write(
+            main.join("main.cpp"),
+            "#include <actor.hpp>\n\
+             namespace {\n\
+             radio::BusHandle radio_handle{};\n\
+             }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path()
+                .join(crate::build::idf_projects::COMPOSITION_FILE),
+            r#"framework: actors
+board:
+  board: waveshare-esp32-p4-wifi6
+  chip: esp32p4
+  bsp: waveshare/esp32_p4_platform
+  hal: bsp
+resources:
+  - name: radio
+    roles:
+      - radio.bluetooth
+    via: published
+    bus: sdio
+units:
+  - id: radio
+    kind: component
+    role: driver
+    source: published
+    registry: espressif/esp_hosted
+    provides: the radio
+    bus: sdio
+  - id: hub
+    kind: actor
+    message: HubInbox
+    state: the link
+    uses:
+      - radio
+    sends_to:
+      - view
+  - id: view
+    kind: actor
+    message: Report
+    state: the screen
+wiring:
+  - hub -> view
+"#,
+        )
+        .unwrap();
+
+        let refusal = CoordinatorActor::composition_build_gate(&serde_json::json!({
+            "rootDir": root.path().to_string_lossy(),
+        }))
+        .expect_err("a tree with a gap is not built");
+
+        assert_eq!(
+            refusal.get("phase").and_then(|v| v.as_str()),
+            Some("composition"),
+            "the phase says which leg refused: {refusal}"
+        );
+        assert_eq!(refusal.get("ok").and_then(|v| v.as_bool()), Some(false));
+        let gaps = refusal
+            .get("gaps")
+            .and_then(|v| v.as_array())
+            .expect("the gaps are in the answer");
+        assert_eq!(gaps.len(), 1, "the one invented handle: {gaps:?}");
+        assert!(
+            gaps[0]
+                .as_str()
+                .unwrap_or_default()
+                .contains("radio_handle"),
+            "and it is named: {gaps:?}"
+        );
+        let error = refusal
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        assert!(
+            error.contains("Nothing was built") && error.contains("force: true"),
+            "the refusal says what happened and how to go on: {error}"
+        );
+        assert!(
+            refusal.get("build").is_none() && refusal.get("manifest").is_none(),
+            "nothing ran: the manifest was not settled and nothing was compiled: {refusal}"
+        );
+
+        // The same tree, told to build anyway: the gate opens and still carries the gap.
+        let (_, spec, gaps) = CoordinatorActor::composition_build_gate(&serde_json::json!({
+            "rootDir": root.path().to_string_lossy(),
+            "force": true,
+        }))
+        .expect("force builds the tree as it stands");
+        assert_eq!(gaps.len(), 1, "the gap is reported, not swallowed");
+        assert_eq!(spec.board.chip, "esp32p4", "and the board is the design's");
+    }
+
+    /// **The request has to name a tree, and the tree a design.** Neither is a gap in the tree, so neither
+    /// arrives as a list of gaps: the reason is a sentence, the phase says which leg said it, and a caller
+    /// can tell "I was asked wrongly" from "the tree is wrong" before reading a word of it.
+    #[test]
+    fn a_build_of_a_composition_needs_a_tree_and_a_design() {
+        let no_root = CoordinatorActor::composition_build_gate(&serde_json::json!({}))
+            .expect_err("no tree to build");
+        assert_eq!(
+            no_root.get("phase").and_then(|v| v.as_str()),
+            Some("composition"),
+            "the leg that refused is still the composition's: {no_root}"
+        );
+        let message = no_root
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            message.contains("rootDir"),
+            "the refusal names what the request is missing: {message}"
+        );
+        assert_eq!(
+            no_root
+                .get("gaps")
+                .and_then(|v| v.as_array())
+                .map(|gaps| gaps.len()),
+            Some(1),
+            "and the sentence is in `gaps` too, so a reader of either field sees it: {no_root}"
+        );
+        assert!(
+            no_root.get("build").is_none(),
+            "nothing was compiled: {no_root}"
+        );
+
+        let root = tempfile::tempdir().expect("a temp dir");
+        let no_design = CoordinatorActor::composition_build_gate(&serde_json::json!({
+            "rootDir": root.path().to_string_lossy(),
+        }))
+        .expect_err("a tree with no composition");
+        assert_eq!(
+            no_design.get("phase").and_then(|v| v.as_str()),
+            Some("composition"),
+            "a tree nobody designed is not built against nothing: {no_design}"
+        );
+        let message = no_design
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            message.contains("composition"),
+            "and it says the tree states no design: {message}"
         );
     }
 }

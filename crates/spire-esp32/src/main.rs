@@ -15,6 +15,23 @@
 //! Usage:
 //!   cargo run --bin spire-esp32           # standalone (testing)
 //!   cargo run --bin spire-esp32 -- --mcp  # with MCP client connections
+//!
+//! # One-shot: a composition in, a compiled application out
+//!
+//! `spire-esp32 --build-composition <dir>` answers **one** request —
+//! `createProject/BuildComposition`, the door that verifies a tree against its `composition.spire`,
+//! settles the manifest from what the composition reaches for, and builds with the repair loop — then
+//! prints the answer as JSON and exits with `0`/`1`. It needs no extension and no client — the answer
+//! goes to the shell — so it is the same pipeline the UI runs, reachable from a terminal.
+//!
+//! ```text
+//! cargo run -p spire-esp32 -- --build-composition ../sen66-ble --force --no-repair
+//! cargo run -p spire-esp32 -- --build-composition ../sen66-ble --rounds 3
+//! ```
+//!
+//! `--force` builds a tree that does not match its design (the default refuses, and answers with the
+//! gaps), `--no-repair` asks for a plain build instead of the compile-and-fix loop, `--no-settle`
+//! leaves `main/idf_component.yml` alone, and `--rounds N` caps the repair loop.
 
 use chrono::Local;
 use std::path::{Path, PathBuf};
@@ -139,8 +156,114 @@ fn cleanup_logs(log_dir: &PathBuf) {
     }
 }
 
+/// **One request, then exit** — what `--build-composition` asks for.
+///
+/// The binary's ordinary life is a subprocess of the extension: bind, print the port, wait for a
+/// client, serve until Ctrl-C. This is the other life, and it exists because a `composition.spire` is
+/// a file a person can have without an editor at all — so the pipeline that turns one into a built
+/// application has to be reachable as a command, not only as a JSON-RPC method.
+#[derive(Debug, Clone, PartialEq)]
+struct OneShot {
+    method: String,
+    params: serde_json::Value,
+}
+
+/// Read the one-shot request out of the command line, if there is one.
+///
+/// Pure, so the flags are testable without starting the actor system: `Ok(None)` is the ordinary
+/// "be a server" path, and `Err` is a usage mistake worth a message rather than a silent server.
+fn one_shot_from_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<OneShot>, String> {
+    let mut args = args.into_iter();
+    let mut root: Option<String> = None;
+    let mut force = false;
+    let mut settle = true;
+    let mut repair = true;
+    let mut rounds: Option<u64> = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--build-composition" => {
+                let Some(value) = args.next() else {
+                    return Err(
+                        "--build-composition needs a directory: the tree holding the composition.spire"
+                            .to_string(),
+                    );
+                };
+                root = Some(value);
+            }
+            "--force" => force = true,
+            "--no-settle" => settle = false,
+            "--no-repair" => repair = false,
+            "--rounds" => {
+                let Some(value) = args.next() else {
+                    return Err(
+                        "--rounds needs a number: how many repair rounds at most".to_string()
+                    );
+                };
+                match value.trim().parse::<u64>() {
+                    Ok(n) => rounds = Some(n),
+                    Err(_) => return Err(format!("--rounds '{value}' is not a number")),
+                }
+            }
+            // Every other argument belongs to the server's own flags (`--mcp`, …): this parser reads
+            // only what it is here for and leaves the rest alone.
+            _ => {}
+        }
+    }
+
+    let Some(root) = root else {
+        return Ok(None);
+    };
+    // Absolute, because the build leg resolves the tree from the process's working directory and this
+    // command may be run from anywhere.
+    let root = std::fs::canonicalize(&root)
+        .map_err(|e| format!("--build-composition '{root}' is not a directory ({e})"))?
+        .to_string_lossy()
+        .to_string();
+    let mut params = serde_json::json!({ "rootDir": root });
+    if force {
+        params["force"] = serde_json::json!(true);
+    }
+    if !settle {
+        params["settle"] = serde_json::json!(false);
+    }
+    if !repair {
+        params["repair"] = serde_json::json!(false);
+    }
+    if let Some(rounds) = rounds {
+        params["maxRounds"] = serde_json::json!(rounds);
+    }
+    Ok(Some(OneShot {
+        method: "createProject/BuildComposition".to_string(),
+        params,
+    }))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // **Name the application, before anything reads a `~/.spire/<app>/…` path.** The host names
+    // itself exactly this way when it starts the library (`ffi.rs`:
+    // `set_app_name(env!("CARGO_PKG_NAME"))`), and every per-application convention — the platform
+    // catalogue a build resolves a chip against, the LLM config, knowledge — is scoped by that name.
+    // A standalone run that left it at the neutral default read `~/.spire/spire`, where this
+    // application's seeds are not: `Platform::load_registry()` came back empty, so no id resolved,
+    // so `opts_with_declared_platform` had nothing to route on and an ESP-IDF tree was built with
+    // the cmake module — `cmake --build build` on a tree that has never been configured, which
+    // fails in forty milliseconds and names no file. `idf.py build` is the invocation that both
+    // configures and compiles, and it is reachable only through the `esp-idf` platform module.
+    spire_core::config::set_app_name(env!("CARGO_PKG_NAME"));
+
+    // ── A one-shot request, if the command line asks for one ──
+    // Parsed before anything is spawned: a usage mistake should be one line on stderr, not a server
+    // that starts and then exits.
+    let one_shot = match one_shot_from_args(std::env::args().skip(1)) {
+        Ok(one_shot) => one_shot,
+        Err(usage) => {
+            eprintln!("{usage}");
+            std::process::exit(2);
+        }
+    };
+
     // ── Initialise tracing — log to a file (never stdout, which is JSON-RPC) ──
     let log_dir = log_dir();
 
@@ -322,7 +445,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|e| format!("TransportActor Bind response error: {}", e))?
             .map_err(|e| format!("TransportActor Bind failed: {}", e))?
     };
-    println!("SPIRE_PORT={}", port);
+    if one_shot.is_none() {
+        // The extension discovers the port from this line, so it is the server's protocol — and a
+        // one-shot run keeps stdout to the JSON answer alone.
+        println!("SPIRE_PORT={}", port);
+    }
     info!(
         "Spire Core transport bound to port {}. Extension can connect now.",
         port
@@ -333,7 +460,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. The extension's TCP connection doesn't hang in the backlog
     // 2. The transport writer is available for sending progress notifications
     //    during the SystemActor initialization
-    {
+    //
+    // A one-shot run has nobody to accept from: its request goes straight to the coordinator below,
+    // and `accept()` is a call that *waits* for a client — so doing it here would be a process waiting
+    // for a socket nobody is going to open, which is a hang with no output at all.
+    if one_shot.is_none() {
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         transport_tx
             .send(TransportMessage::Accept { reply_to: tx })
@@ -342,8 +473,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         rx.await
             .map_err(|e| format!("TransportActor Accept response error: {}", e))?
             .map_err(|e| format!("TransportActor Accept failed: {}", e))?;
+        info!("Spire Core accepted extension connection on port {}.", port);
     }
-    info!("Spire Core accepted extension connection on port {}.", port);
 
     // ── Build modules + BuildManager ──
     // Spawn the BuildManager + Cargo module so ALL build dispatch (including
@@ -717,6 +848,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         port
     );
 
+    // ── One request, then exit ──
+    // Everything above is why this sits here rather than at the top: the coordinator, the ToolRouter
+    // with the real tool registry and the BuildManager, and the LLM actor are all live, so the request
+    // runs the same legs the extension's would. What it does not do is wait for a client that is not
+    // coming — which is the whole of the difference.
+    if let Some(request) = one_shot {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let sent = coordinator_tx
+            .send(CoordinatorMessage::HandleRequest {
+                method: request.method.clone(),
+                params: request.params,
+                response_tx: reply_tx,
+            })
+            .await
+            .is_ok();
+        let answer = if sent {
+            reply_rx.await.unwrap_or_else(
+                |_| serde_json::json!({ "error": "the coordinator dropped the request" }),
+            )
+        } else {
+            serde_json::json!({ "error": "the coordinator was not available" })
+        };
+        // The answer, whole: the gaps, the dependencies and the build's report are all in it, and a
+        // caller that wants one field pipes it through `jq`.
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&answer).unwrap_or_else(|_| {
+                serde_json::json!({ "error": "unprintable answer" }).to_string()
+            })
+        );
+        let ok = answer.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        // Flush the WAL before the process goes away — a one-shot run writes to the graph too.
+        {
+            let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), anyhow::Error>>();
+            if memory_graph_tx
+                .send(spire_core::actors::MemoryGraphMessage::Sync { reply_to: tx })
+                .await
+                .is_ok()
+            {
+                let _ = rx.await;
+            }
+        }
+        let _ = coordinator_tx.send(CoordinatorMessage::Shutdown).await;
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+
     // ── Wait for shutdown signal ──
     tokio::signal::ctrl_c().await?;
     info!("Shutting down...");
@@ -726,6 +903,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // immediately, bypassing the 2-second debounce delay.
     {
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), anyhow::Error>>();
+
         if memory_graph_tx
             .send(spire_core::actors::MemoryGraphMessage::Sync { reply_to: tx })
             .await
@@ -740,4 +918,97 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("Spire Core shut down gracefully");
     Ok(())
+}
+
+#[cfg(test)]
+mod one_shot_tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// **No flag, no request.** The server's own life is untouched: `--mcp` and every other argument
+    /// that is not this one is left for whatever reads it next.
+    #[test]
+    fn the_server_path_is_the_default() {
+        assert_eq!(one_shot_from_args(args(&[])), Ok(None));
+        assert_eq!(one_shot_from_args(args(&["--mcp"])), Ok(None));
+    }
+
+    /// The flag names the tree and the rest of the flags are the door's own — the same names the RPC
+    /// takes, spelled as command-line words.
+    #[test]
+    fn the_flags_become_the_requests_params() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        // Canonicalized, as the parser does: `/var` is a symlink to `/private/var` on macOS.
+        let root = std::fs::canonicalize(dir.path())
+            .expect("the temp dir exists")
+            .to_string_lossy()
+            .to_string();
+        let request = one_shot_from_args(args(&[
+            "--build-composition",
+            &root,
+            "--force",
+            "--no-repair",
+            "--no-settle",
+            "--rounds",
+            "3",
+        ]))
+        .expect("the flags parse")
+        .expect("a request");
+        assert_eq!(request.method, "createProject/BuildComposition");
+        assert_eq!(request.params["rootDir"], serde_json::json!(root));
+        assert_eq!(request.params["force"], serde_json::json!(true));
+        assert_eq!(request.params["repair"], serde_json::json!(false));
+        assert_eq!(request.params["settle"], serde_json::json!(false));
+        assert_eq!(request.params["maxRounds"], serde_json::json!(3));
+
+        // The defaults are the pipeline: force absent, settle and repair on, the loop's own cap.
+        let plain = one_shot_from_args(args(&["--build-composition", &root]))
+            .expect("the flag parses")
+            .expect("a request");
+        assert_eq!(plain.params, serde_json::json!({ "rootDir": root }));
+    }
+
+    /// A usage mistake is a message, not a server. And a path that is not there is caught before the
+    /// actor system starts, because every leg would fail confusingly later.
+    #[test]
+    fn a_usage_mistake_is_one_line() {
+        let missing_value = one_shot_from_args(args(&["--build-composition"]))
+            .expect_err("a directory is required");
+        assert!(
+            missing_value.contains("needs a directory"),
+            "{missing_value}"
+        );
+
+        let not_a_number =
+            one_shot_from_args(args(&["--rounds", "many"])).expect_err("a number is required");
+        assert!(not_a_number.contains("not a number"), "{not_a_number}");
+
+        let not_a_tree = one_shot_from_args(args(&["--build-composition", "/no/such/tree/here"]))
+            .expect_err("the tree does not exist");
+        assert!(
+            not_a_tree.contains("/no/such/tree/here"),
+            "the mistake names what it could not find: {not_a_tree}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod app_scope_tests {
+    use super::*;
+
+    /// **The standalone binary scopes itself exactly as the host does**, because every
+    /// `~/.spire/<app>/…` path — the platform catalogue a build resolves a chip against, the LLM
+    /// config, knowledge — is read through `config::app_name()`. A crate rename that missed `main`'s
+    /// call would not fail a build; it would re-open the bug this guards: the process silently reads
+    /// `~/.spire/spire`, finds no boards and no chips there, resolves no platform, and builds an
+    /// ESP-IDF tree with `cmake --build build` instead of `idf.py build`.
+    #[test]
+    fn the_binary_scopes_itself_as_the_host_does() {
+        assert_eq!(env!("CARGO_PKG_NAME"), "spire-esp32");
+        spire_core::config::set_app_name(env!("CARGO_PKG_NAME"));
+        assert_eq!(spire_core::config::app_name(), "spire-esp32");
+    }
 }

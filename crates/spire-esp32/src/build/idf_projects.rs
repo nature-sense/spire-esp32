@@ -4997,10 +4997,21 @@ pub fn spawn_argument_gaps(root: &Path, application: &ApplicationSpec) -> Vec<St
             .filter(|argument| !argument.is_empty())
             .map(str::to_string)
             .collect();
-        if passed == expected {
+        // The design states the arguments it can: the peers (or the registry, on a cycle) and the bus
+        // handles `main/board.hpp` opens. A unit that `uses` a **library** component is handed that
+        // library's own objects as well — the `ble::Host` `sen66-ble`'s application opens before the
+        // scheduler, because the host must outlive it — and no design states those: `uses` names the
+        // library, the library's header declares the seam, `main/` builds it, and the *fill* writes the
+        // line. So an argument past the design's is the fill's to add, and the test of it is the one
+        // this sentence makes: the header beside the unit declares a constructor that takes it. The
+        // design's own arguments stay **first and in order** — a fill that drops, reorders or retypes
+        // one is still a gap, whatever the header it wrote beside it says.
+        let ident = component_ident(&unit.id);
+        if passed.starts_with(&expected)
+            && constructor_arities(root, &ident, &type_name(&ident)).contains(&passed.len())
+        {
             continue;
         }
-        let ident = component_ident(&unit.id);
         gaps.push(format!(
             "{file}:{line} passes ({passed}) to `{ns}::{type_name}`, but its constructor takes \
              ({expected}) — the arguments are the header's parameters in the same order, and a fill that \
@@ -5049,6 +5060,69 @@ fn matching_close_paren(text: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// The parameter counts of the constructors a unit's header declares for its class.
+///
+/// `components/<ident>/include/<ident>.hpp` holds the class `main/` spawns, and the constructor beside
+/// it is the one a fill writes and a call site has to match — so this is what the sentence in
+/// [`spawn_argument_gaps`] reads when it says "its constructor takes (…)". Arity is what it answers,
+/// deliberately: the header's *types* are the compiler's to check, and the part a static check can hold
+/// without a toolchain is that the call passes the design's arguments first, in order, and that every
+/// argument past them exists as a parameter — not an argument the fill invented.
+///
+/// Empty when the header is absent (a `published` unit has none, and a tree mid-fill may not yet) or
+/// declares no constructor in the shape this reads, which leaves the check exactly as strict as it was.
+fn constructor_arities(root: &Path, ident: &str, type_name: &str) -> Vec<usize> {
+    let header = root
+        .join(COMPONENTS_DIR)
+        .join(ident)
+        .join("include")
+        .join(format!("{ident}.hpp"));
+    let Ok(text) = std::fs::read_to_string(header) else {
+        return Vec::new();
+    };
+    // From the class's own declaration, so a free function that happens to share the name elsewhere in
+    // the header is not read as this constructor.
+    let Some(from_class) = text.find(&format!("class {type_name}")) else {
+        return Vec::new();
+    };
+    let mut arities: Vec<usize> = Vec::new();
+    let mut rest = &text[from_class..];
+    while let Some(at) = rest.find(&format!("{type_name}(")) {
+        let opened = &rest[at + type_name.len() + 1..];
+        let Some(closed) = matching_close_paren(opened) else {
+            break;
+        };
+        arities.push(top_level_arguments(&opened[..closed]).len());
+        rest = &opened[closed + 1..];
+    }
+    arities
+}
+
+/// A parameter list split at the commas that **separate** its parameters — not the ones inside a
+/// template argument (`std::pair<int, int>`) or a nested call, which is where `str::split(',')` would
+/// count two parameters where the header has one.
+fn top_level_arguments(list: &str) -> Vec<String> {
+    let mut arguments: Vec<String> = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (at, character) in list.char_indices() {
+        match character {
+            '(' | '<' | '[' | '{' => depth += 1,
+            ')' | '>' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                arguments.push(list[start..at].trim().to_string());
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    let last = list[start..].trim();
+    if !last.is_empty() {
+        arguments.push(last.to_string());
+    }
+    arguments
 }
 
 /// A `…::BusHandle` declaration found in `main/`, with the file and line it is on — what both the
@@ -5462,7 +5536,8 @@ pub fn framework_prompt_block(framework: Option<ApplicationFramework>) -> String
              - Spawn everything and wire it **before** `scheduler.start()` — the peers you were handed \
              by constructor injection, and the peers a constructor cannot reach by name in `init()`.\n\
              - **Do not write a bare FreeRTOS loop.** No `while (true)` task and no `xTaskCreate` for the composition: the `spire::Scheduler` owns the tasks, and a `main/` that is one polling loop is the reviewed design ignored, not implemented.\n\
-             - **A timed or sleeping actor is still a reaction, and this framework gives it no timer.** An actor does not own its loop (`spire::Scheduler` does) and `actors` exposes no periodic-wake or delay method, so a unit whose design says it wakes on a `timer` fires when a **message** arrives — the tick is delivered, not polled for. Do **not** include `<FreeRTOS.h>`, call `vTaskDelay`/`xTaskGetTickCount`, or reach for `esp_timer` inside an actor; leave the tick a `TODO` that names what delivers it. (If a wrapped *component* ever truly needs FreeRTOS, the include is `<freertos/FreeRTOS.h>`, never `<FreeRTOS.h>` — the `actors` component already includes it that way, so the path exists; `vTaskGetRunTimeCounter` is off unless the build enables runtime stats.)\n"
+             - **A timed or sleeping actor is still a reaction, and this framework gives it no timer.** An actor does not own its loop (`spire::Scheduler` does) and `actors` exposes no periodic-wake or delay method, so a unit whose design says it wakes on a `timer` fires when a **message** arrives — the tick is delivered, not polled for. Do **not** include `<FreeRTOS.h>`, call `vTaskDelay`/`xTaskGetTickCount`, or reach for `esp_timer` inside an actor; and where the design names no ticker, the tick stays a `TODO` that names what delivers it. (If a wrapped *component* ever truly needs FreeRTOS, the include is `<freertos/FreeRTOS.h>`, never `<FreeRTOS.h>` — the `actors` component already includes it that way, so the path exists; `vTaskGetRunTimeCounter` is off unless the build enables runtime stats.)\n\
+             - **When the design says the tick is a periodic `spire::Task`, `main/` writes it — with the header's signature, not a guess.** `toolkit`'s `Task::start` is `bool start(const char* name, std::uint32_t stack_bytes, UBaseType_t priority, BaseType_t core, void (*body)(void*), void* arg)` — a **free function** and a `void*` of context, never a lambda and never `xTaskCreate` — and it returns false when FreeRTOS refused the stack. Start it **after** `scheduler.start()` returns: `ticker.start(\"ticker\", 2048, 4, tskNO_AFFINITY, tick_once_per_second, &ticker_context)`, with `void tick_once_per_second(void* arg)` looping `while (task->should_run())`, sending one message, then `vTaskDelay(pdMS_TO_TICKS(1000))`. The ticker is `main/`'s task, not an actor's, so `<freertos/FreeRTOS.h>` and `<freertos/task.h>` belong in `main.cpp` (never `<FreeRTOS.h>`) and nowhere in an actor.\n"
             .to_string(),
         Some(ApplicationFramework::Ramen) => "FRAMEWORK: `ramen` — already chosen and reviewed. Do \
              not choose again and do not mix.\n\
@@ -5795,6 +5870,45 @@ pub fn composition_block(application: &ApplicationSpec) -> String {
         ));
     }
 
+    // The published dependency's **own entry point**, where the library knows one.
+    //
+    // The fill cannot read the component: its headers arrive with the managed dependency at **build**
+    // time (`managed_components/espressif__esp_hosted/`), so at fill time there is nothing on disk to
+    // put in the header section above. And the design's prose states the call without its header or
+    // its argument — `esp_hosted_bt_host_stack_setup()` — which a live fill turned into
+    // `#include <esp_hosted_bt.h>` and a no-argument call, and the first (a fatal include) hid the
+    // second. So what the library knows is written here, in the one form that compiles, and only
+    // where the design actually has that radio.
+    let bluetooth = application
+        .network
+        .as_ref()
+        .and_then(|network| network.transport.as_deref())
+        .map(|transport| transport == "ble")
+        .unwrap_or(false);
+    for unit in &application.units {
+        if unit.kind != UnitKind::Component || unit.source != Some(UnitSource::Published) {
+            continue;
+        }
+        let Some(registry) = unit.registry.as_deref() else {
+            continue;
+        };
+        let radio = application
+            .resources
+            .iter()
+            .find(|resource| resource.name == unit.id)
+            .map(|resource| resource.roles.iter().any(|role| role.starts_with("radio.")))
+            .unwrap_or(false);
+        if !(bluetooth || radio) {
+            continue;
+        }
+        if let Some(note) = published_bring_up(registry) {
+            text.push_str(&format!(
+                "\n{}",
+                note.replace("{id}", &unit.id.replace('-', "_"))
+            ));
+        }
+    }
+
     // The devices this composition may reach — the application's own claim, and the half of a design a
     // model most readily invents: asked for a PM2.5 meter it writes a sensor of its own rather than
     // reaching the declared one. So the *set* is stated (a device not named is a device the application
@@ -5848,20 +5962,56 @@ pub fn composition_block(application: &ApplicationSpec) -> String {
     // and the runs that did not passed `sps30` a zero-initialised handle and let the design's `0x69`
     // reach no line at all. The address is not a value a stub withholds — it is known now, from the
     // spec — so the scaffold writes it once, in one place, and `main/main.cpp` reads it from there.
-    let addresses: Vec<String> = application
+    //
+    // The **opener** is the other half, and naming only the address is what left it out. `sen66-ble`'s
+    // first fill found `board::open_sen66()` in the header it was told not to edit, did not recognise it
+    // as the way in, and replaced the scaffold's `const sen66::BusHandle sen66_handle =
+    // board::open_sen66();` with `sen66::BusHandle sen66_handle{};` beside a fresh `TODO` — the address
+    // was passed on, the bus was nobody's, and the sensor was a null device. A handle is not a constant:
+    // it is what an open returns. So the opener is named here, beside the address it is the other half
+    // of, and the placeholder is named as the failure it is rather than as an option.
+    let addressed: Vec<&Resource> = application
         .resources
         .iter()
         .filter(|resource| !resource.address.trim().is_empty())
+        .collect();
+    let addresses: Vec<String> = addressed
+        .iter()
         .map(|resource| format!("`board::k{}Address`", type_name(&ident_of(&resource.name))))
         .collect();
+    // An opener exists where the scaffold can write one: `main/board.hpp` opens a bus it can see the
+    // pins of, and the board's catalogue entry is what states them. A device that states no bus is
+    // reached by no opener — hence the conditional below rather than an unconditional call. The
+    // namespace of the returned handle is deliberately not spelled: the header states it (and a name C
+    // already owns gets a different one), so the block names the call and lets `board.hpp` say the type.
+    let openers: Vec<String> = addressed
+        .iter()
+        .filter(|resource| !resource.bus.trim().is_empty())
+        .map(|resource| format!("`board::open_{}()`", ident_of(&resource.name)))
+        .collect();
     if !addresses.is_empty() {
+        let opener_clause = if openers.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", and — where that board's catalogue entry states the bus's pins — the call that opens \
+                 it and adds the part at that address: {}",
+                openers.join(", ")
+            )
+        };
         text.push_str(&format!(
             "\n**The board facts are already written**: `main/board.hpp` holds each device's address — \
-             {} — with the bus it sits on. That header is the scaffold's: structural, so do not edit it, \
-             and `main/main.cpp` includes it and passes the constants on. An address declared a second \
-             time in `main.cpp` is a second place it can be wrong: one device, one address, written \
-             once. And a device that reaches no line in `main/` is a device this application does not \
-             have.\n",
+             {}{opener_clause}. That header is the scaffold's: structural, so do not edit it, and \
+             `main/main.cpp` includes it and passes the constants on. **Each unit's handle comes from its \
+             opener** — for `sen66`, `const sen66::BusHandle sen66_handle = board::open_sen66();` — and a \
+             value-initialised handle is not a different way to say the same thing: \
+             `sen66::BusHandle sen66_handle{{}};` is a **null device**, so the tree compiles, the units \
+             start, and every read from that part returns nothing while no compiler says a word. A \
+             device whose opener `main/board.hpp` does not declare is one this board's wiring does not \
+             answer: keep the placeholder the scaffold wrote, keep its `TODO`, and say which bus is \
+             missing. An address declared a second time in `main.cpp` is a second place it can be \
+             wrong: one device, one address, written once. And a device that reaches no line in `main/` \
+             is a device this application does not have.\n",
             addresses.join(", ")
         ));
     }
@@ -6025,6 +6175,51 @@ pub fn composition_block(application: &ApplicationSpec) -> String {
     }
 
     text
+}
+
+/// The **entry point a published dependency documents**, keyed by its registry name.
+///
+/// A published component is in neither the library nor the header section above, because its headers
+/// are not on disk at fill time: the component manager installs them at **build** time
+/// (`managed_components/espressif__esp_hosted/`). What the library does know is how the board's own
+/// radio is brought up — `SPIRE.md` says it is an ESP32-C6 behind `esp_hosted` — while the design's
+/// prose states the call without the header or the argument (`esp_hosted_bt_host_stack_setup()`). A
+/// live fill took that literally: `#include <esp_hosted_bt.h>` and a no-argument call, and the missing
+/// include (fatal) hid the signature error behind it. So the call is written here in the one form that
+/// compiles, where the design is, rather than left to inference.
+///
+/// `{id}` is the unit's id, so the note reads as being about *this* composition's radio. A registry
+/// with no entry gains nothing, and the published paragraph above still sends it to its upstream API —
+/// which is all that is known, and all that may be said.
+fn published_bring_up(registry: &str) -> Option<&'static str> {
+    // The design states `namespace/name`; a version constraint is stripped rather than letting
+    // `espressif/esp_hosted>=1.4` miss the entry that names the same component.
+    let name = registry.trim();
+    let name = name
+        .split(|c: char| matches!(c, '@' | '^' | '~' | '=' | '<' | '>'))
+        .next()
+        .unwrap_or(name)
+        .trim();
+    match name {
+        "espressif/esp_hosted" => Some(
+            "**Bringing up `{id}` — exactly this.** `esp_hosted` ships its headers with the \
+             managed component, so they are not among the headers above: the one to include is \
+             `<esp_hosted_bt_host_stack.h>`, and the stack is brought up before `hub::init()` (which is \
+             what starts the nimBLE host) —\n\
+             ```cpp\n\
+             #include <esp_hosted_bt_host_stack.h>\n\
+             esp_hosted_bt_host_stack_cfg_t bt_cfg = ESP_HOSTED_BT_HOST_STACK_CONFIG_DEFAULT();\n\
+             if (esp_hosted_bt_host_stack_setup(&bt_cfg) != ESP_OK) {\n\
+                 // log the refusal and return from app_main\n\
+             }\n\
+             ```\n\
+             That call is the C6, the SDIO link and the HCI bind. It takes its config by pointer, and \
+             there is no `esp_hosted_bt.h` and no no-argument form of it: a name or a call invented for \
+             this radio is a build that does not start. Write no other `esp_hosted_*` call from \
+             `main/`.\n",
+        ),
+        _ => None,
+    }
 }
 
 /// A unit's **source file**, which may legitimately stay nearly empty.
@@ -10249,6 +10444,111 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
         );
     }
 
+    /// A unit handed a **library's own object** is not a fill's mistake — and refusing `sen66-ble` on
+    /// one was this check's.
+    ///
+    /// `hub` takes `ble::Host&` beside the registry: the host is a `ble::NimbleHost` the application
+    /// opens in `main/` before the scheduler, and it has to outlive it, so the actor cannot build one.
+    /// No composition states that argument — `uses: ble` names the library, `ble.hpp` declares the
+    /// seam, and `main/` is where the object is made — so the scaffold writes the registry alone and
+    /// the **fill** adds the argument. The check compared the call with the design's own list and
+    /// refused the tree on a design that was right.
+    ///
+    /// What it holds instead: the design's arguments stay first and in order (the rewrite above is
+    /// still a gap), and an argument past them is accepted only when the header declares a constructor
+    /// that takes it — which is what the sentence has been claiming all along.
+    #[test]
+    fn a_unit_handed_a_library_object_the_design_cannot_state_is_not_a_gap() {
+        use crate::build::application_spec::parse_composition;
+
+        let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let library = crate_dir.join("../../../spire-esp32/idf");
+        let text =
+            std::fs::read_to_string(crate_dir.join("../../../sen66-reader/composition.spire"))
+                .expect("the SEN66 reader's composition is readable");
+        let spec = parse_composition(&text).expect("the SEN66 reader's composition parses");
+        let out = application_scaffold(
+            "sen66-reader",
+            &[],
+            library.to_str().expect("the library path is UTF-8"),
+            Some(&spec),
+        )
+        .expect("the application scaffolds");
+        let tmp = tempfile::tempdir().expect("a temp dir");
+        write_files(&tmp.path().join("."), &out).expect("the tree is written");
+        let main = tmp.path().join(&out.source_file);
+        let header = tmp.path().join("components/hub/include/hub.hpp");
+        let written = std::fs::read_to_string(&main).expect("main.cpp is written");
+
+        // As scaffolded, `hub` is handed the registry and nothing else, and the header says the same.
+        assert!(
+            spawn_argument_gaps(tmp.path(), &spec).is_empty(),
+            "{:?}",
+            spawn_argument_gaps(tmp.path(), &spec)
+        );
+
+        // The fill's line — the one `sen66-ble` has — spliced in by the call's own closing paren, so the
+        // fixture is the real shape rather than a rewrite of the whole file.
+        let prefix = "scheduler.spawn<messages::HubInbox, hub::Hub>(";
+        let opened = written.find(prefix).expect("the hub is spawned") + prefix.len();
+        let mut depth = 1usize;
+        let mut closed = None;
+        for (at, character) in written[opened..].char_indices() {
+            match character {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        closed = Some(opened + at);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let closed = closed.expect("the hub's call closes");
+        let handed = format!("{}, host{}", &written[..closed], &written[closed..]);
+        std::fs::write(&main, &handed).expect("main.cpp is rewritten");
+
+        // The header still takes the registry alone, so `host` is an argument nobody declared.
+        let gaps = spawn_argument_gaps(tmp.path(), &spec);
+        assert_eq!(gaps.len(), 1, "one line was rewritten: {gaps:?}");
+        assert!(gaps[0].contains("`host`"), "{gaps:?}");
+        assert!(
+            gaps[0].contains("takes (`*scheduler.registry()`)"),
+            "{gaps:?}"
+        );
+
+        // The header the fill wrote beside it — `Hub(const spire::Registry&, ble::Host&)` — and the two
+        // now agree, so the tree is the design's with one argument the design could not speak.
+        let text = std::fs::read_to_string(&header).expect("hub.hpp is written");
+        let declared = text.replace(
+            "explicit Hub(const spire::Registry& registry)",
+            "explicit Hub(const spire::Registry& registry, ble::Host& host)",
+        );
+        assert_ne!(
+            declared, text,
+            "the scaffolded constructor is the one edited:\n{text}"
+        );
+        std::fs::write(&header, declared).expect("hub.hpp is rewritten");
+        assert!(
+            spawn_argument_gaps(tmp.path(), &spec).is_empty(),
+            "{:?}",
+            spawn_argument_gaps(tmp.path(), &spec)
+        );
+
+        // And the design's own arguments are still held: drop the registry from the same call and the
+        // header — which declares both — must not excuse it.
+        let dropped = format!("{}{}", &written[..opened], &written[closed..]);
+        std::fs::write(&main, dropped).expect("main.cpp is rewritten");
+        let gaps = spawn_argument_gaps(tmp.path(), &spec);
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert!(
+            gaps[0].contains("takes (`*scheduler.registry()`"),
+            "a dropped argument is a gap whatever the header says: {gaps:?}"
+        );
+    }
+
     /// The **other half of the argument list**: a design with no cycle, where the constructor's parameters
     /// are peer refs rather than the registry, and a ref the design names is what the call site passes.
     ///
@@ -13400,7 +13700,167 @@ gmake[2]: *** [CMakeFiles/sps30_test.dir/all] Error 2
         );
     }
 
-    /// **A cycle says *how* to wire it, not only *that* there is one.** The DAG case is the whole rest of
+    /// **The published radio's own entry point is written where the design has that radio.**
+    ///
+    /// The fill cannot read `esp_hosted`'s headers — the component manager installs them at **build**
+    /// time — so a design that states only `esp_hosted_bt_host_stack_setup()` leaves the header and
+    /// the argument to inference. A live fill inferred `#include <esp_hosted_bt.h>` and a no-argument
+    /// call, and the missing include (fatal) hid the signature error behind it. Both are written down
+    /// now, in the form that compiles, and only for a composition that actually has the radio.
+    #[test]
+    fn the_composition_block_writes_the_published_radios_entry_point() {
+        use crate::build::application_spec::{examples, parse_spec, NetworkFacet, UnitSource};
+
+        // The design under test is the live one: a published `espressif/esp_hosted` radio over SDIO,
+        // on a composition whose transport is BLE.
+        let mut app = parse_spec(examples::PM25_METER).expect("the worked example parses");
+        let mut radio = app
+            .units
+            .iter()
+            .find(|unit| unit.id == "sps30")
+            .expect("the worked example has a driver")
+            .clone();
+        radio.id = "radio".to_string();
+        radio.source = Some(UnitSource::Published);
+        radio.registry = Some("espressif/esp_hosted".to_string());
+        radio.bus = Some("sdio".to_string());
+        app.units.push(radio);
+        app.network = Some(NetworkFacet {
+            transport: Some("ble".to_string()),
+            ..Default::default()
+        });
+
+        let text = composition_block(&app);
+        for wanted in [
+            "#include <esp_hosted_bt_host_stack.h>",
+            "ESP_HOSTED_BT_HOST_STACK_CONFIG_DEFAULT()",
+            "esp_hosted_bt_host_stack_setup(&bt_cfg)",
+            "Bringing up `radio` — exactly this",
+            "no `esp_hosted_bt.h` and no no-argument form",
+        ] {
+            assert!(
+                text.contains(wanted),
+                "the entry point is written out ({wanted:?}):\n{text}"
+            );
+        }
+
+        // A composition with the same published unit but no BLE transport and no `radio.*` role is
+        // not told about the radio's entry point: the note belongs to the design, not to the registry
+        // name alone.
+        let mut wired = parse_spec(examples::PM25_METER).expect("the worked example parses");
+        let mut other = wired
+            .units
+            .iter()
+            .find(|unit| unit.id == "sps30")
+            .expect("the worked example has a driver")
+            .clone();
+        other.id = "radio".to_string();
+        other.source = Some(UnitSource::Published);
+        other.registry = Some("espressif/esp_hosted".to_string());
+        wired.units.push(other);
+        let without = composition_block(&wired);
+        assert!(
+            !without.contains("esp_hosted_bt_host_stack.h"),
+            "no BLE and no radio role means no entry point:\n{without}"
+        );
+
+        // The table is the library's, keyed by the registry name — an unknown one says nothing, a
+        // padded name still matches, and so does one carrying a version constraint.
+        assert!(published_bring_up("acme/other").is_none());
+        assert!(published_bring_up(" espressif/esp_hosted ").is_some());
+        assert!(published_bring_up("espressif/esp_hosted>=1.4").is_some());
+    }
+
+    /// **The tick `main/` writes is stated with the header's own signature.**
+    ///
+    /// The failure this prevents is `sen66-ble`'s first build: the composition says the tick is a
+    /// periodic `spire::Task`, and the fill wrote `ticker.start(lambda, ...)` — a body type `toolkit`'s
+    /// `Task` does not take and an argument list it does not have. The contract is stated in the
+    /// prompt, so neither the body type nor the argument order is left to inference.
+    #[test]
+    fn the_actors_framework_block_states_the_ticker_contract() {
+        let block = framework_prompt_block(Some(ApplicationFramework::Actors));
+        for wanted in [
+            "bool start(const char* name, std::uint32_t stack_bytes, UBaseType_t priority, BaseType_t core, void (*body)(void*), void* arg)",
+            "ticker.start(",
+            "2048, 4, tskNO_AFFINITY, tick_once_per_second, &ticker_context",
+            "while (task->should_run())",
+            "<freertos/task.h>",
+        ] {
+            assert!(block.contains(wanted), "{wanted:?} is stated:\n{block}");
+        }
+
+        // The rule is a **bullet of its own**: `10` is the newline it must follow, so an escape that
+        // went through doubled (a literal backslash-n the model would read as text) fails here.
+        let bullet = format!(
+            "{}- **When the design says the tick is a periodic",
+            char::from(10_u8)
+        );
+        assert!(
+            block.contains(&bullet),
+            "the ticker rule is a bullet of its own:\n{block}"
+        );
+    }
+
+    /// **The board's opener is named beside the address it is the other half of.** An address is not a
+    /// handle: a block that states `board::kSps30Address` and stops there hands the fill the half it can
+    /// pass on and withholds the half that makes the part answer. `sen66-ble`'s first fill is the
+    /// evidence — it found `board::open_sen66()` in the structural header, read "passes the constants
+    /// on" as the whole instruction, and wrote `sen66::BusHandle sen66_handle{};`: a null device, which
+    /// compiles, starts, and reads nothing.
+    #[test]
+    fn the_composition_block_names_the_board_opener_beside_the_address() {
+        use crate::build::application_spec::{examples, parse_spec};
+
+        let app = parse_spec(examples::PM25_METER).expect("the worked example parses");
+        let text = composition_block(&app);
+
+        // Both halves, for the same device: the constant the header holds and the call that opens it.
+        assert!(text.contains("`board::kSps30Address`"), "{text}");
+        assert!(text.contains("`board::kSht20Address`"), "{text}");
+        assert!(
+            text.contains("the call that opens it and adds the part at that address:"),
+            "the opener is named as the way in:\\n{text}"
+        );
+        assert!(text.contains("`board::open_sps30()`"), "{text}");
+        assert!(text.contains("`board::open_sht20()`"), "{text}");
+
+        // And the placeholder is named as the failure it is, not as a spelling of the same thing.
+        assert!(
+            text.contains("**Each unit's handle comes from its opener**"),
+            "the call is stated as the way in, not only named:\\n{text}"
+        );
+        assert!(text.contains("is a **null device**"), "{text}");
+
+        // A design with no addressed device is told neither: no address, so no opener to open.
+        let none: ApplicationSpec =
+            serde_yaml::from_str("framework: actors\nboard:\n  chip: esp32p4\nunits: []\n")
+                .expect("a composition with no units parses");
+        let without = composition_block(&none);
+        assert!(
+            !without.contains("board::open_sps30()") && !without.contains("board::open_sht20()"),
+            "a design with no device is given no opener:\\n{without}"
+        );
+
+        // A device with an address but no bus has no opener either — `board.hpp` opens a bus it can see
+        // the pins of, and this one states none, so the scaffold writes the placeholder and the block
+        // must not send the fill looking for a function that is not there.
+        let mut busless = parse_spec(examples::PM25_METER).expect("the worked example parses");
+        for resource in &mut busless.resources {
+            resource.bus.clear();
+        }
+        let without_bus = composition_block(&busless);
+        assert!(
+            without_bus.contains("`board::kSps30Address`"),
+            "{without_bus}"
+        );
+        assert!(
+            !without_bus.contains("board::open_sps30()")
+                && !without_bus.contains("board::open_sht20()"),
+            "an addressed device on no stated bus gets no opener:\\n{without_bus}"
+        );
+    }
+
     /// this module; this is the one branch only a cyclic `actors` design reaches, and it is the one thing
     /// an actor cannot wire by construction — so the block has to name the cycle and hand the model the
     /// registry that resolves it in `init()`.

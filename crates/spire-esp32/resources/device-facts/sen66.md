@@ -17,8 +17,48 @@ BSD-3, upstream `main`), symbols cited. An **implementation, not the datasheet**
 - `0x0300` read measured values, as integers → **9 words**;
 - `0xD033` serial number → 16 words (32 bytes); `0xD014` product name, `0xD002` product type,
   `0xD100` version, `0xD206` device status (clear with `0xD210`), `0xD304` reset (1200 ms);
-- `0x5607` fan cleaning (500 ms); `0x0316` number concentrations; `0x0405` raw values;
+- `0x5607` fan cleaning → the fan at maximum for **10 s**, then it stops itself; **20 ms** reply gap,
+  and wait **at least 10 s** before measuring again (`SEN66_START_FAN_CLEANING_CMD_ID`);
+- `0x6765` activate SHT heater → **200 mW for 1 s**; **20 ms** reply gap, and wait **at least 20 s**
+  before measuring again (`SEN66_ACTIVATE_SHT_HEATER_CMD_ID`);
+- `0x6790` SHT heater measurements → **2 words** (`SEN66_GET_SHT_HEATER_MEASUREMENTS_CMD_ID`);
+- `0x6181` VOC algorithm state — **read** → 4 words (8 bytes); **write** → 8 bytes as its argument.
+  One command word for both directions (`SEN66_GET/SET_VOC_ALGORITHM_STATE_CMD_ID`);
+- `0x60B2` set temperature offset parameters → 4 argument words (offset, slope, time constant, slot);
+  `0x60D0`/`0x60E1` VOC/NOx tuning parameters; `0x0316` number concentrations; `0x0405` raw values;
 - CO₂ only: `0x6711` automatic self-calibration, `0x6720` ambient pressure, `0x6736` altitude.
+
+## Decontamination, and keeping the indexes warm
+
+Three commands exist for the part's long-term accuracy, and all three are **idle-only** — the part
+takes them while it is not measuring, so a cycle is *stop → act → start*:
+
+- **the SHT heater** (`0x6765`) is the decontamination proper: 200 mW for one second, which drives off
+  what a long spell at high humidity condenses on the humidity sensor and reverses the creep that
+  leaves in it. Its consequence has to fade — **20 s** before the ambient temperature is the room's
+  again — and the pair it took on the way down is readable at `0x6790` while it is idle;
+- **fan cleaning** (`0x5607`) is the other half: ten seconds at full speed, then the part stops the fan
+  and **10 s** must pass before measuring again. It is not the heater and does not replace it;
+- **the VOC algorithm state** (`0x6181`) is not a reading but the algorithm's own eight bytes. Read it
+  while measuring (each interval, so a sudden power loss loses nothing) or while idle, store it, and
+  write it back at the next boot: the state is applied when the next measurement starts, so a warm
+  start skips the week the algorithm spends learning a room. **`0x7FFF` is not a state byte** — it is
+  the "unknown" marker of a *measurement*, and the state frame carries no such marker;
+- the **NOx index has no preservable state** — there is no NOx equivalent of `0x6181`, so only the VOC
+  index survives a power cycle.
+
+`0x6790` answers two words — the SHT's humidity (÷100) and temperature (÷200), the same scales as the
+ambient pair. Until the heating has finished, both read `0x7FFF`: a frame that is *good* and a value
+that is *missing*, which is a failed read rather than 163 °C.
+
+## Argument words
+
+A command word is bare, but every **argument** word carries its own CRC-8 — two data bytes and their
+checksum, MSB first, appended in order (`sensirion_i2c_add_uint16_t_to_buffer`,
+`sensirion_i2c_add_bytes_to_buffer`). So writing the VOC state is `61 81` followed by four
+three-byte groups: **14 bytes on the wire, 12 of information**. A reply is read the same way round:
+`sensirion_i2c_read_data_inplace` asks for the *data* length and strips each word's checksum as it
+compacts the buffer, which is why the driver above counts wire bytes and this note counts data ones.
 
 ## How a command is framed
 

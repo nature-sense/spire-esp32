@@ -101,6 +101,20 @@ public:
         subscriptions.push_back({characteristic, context, callback});
     }
 
+    void on_link(void* context, LinkCallback callback) override {
+        link_subscription = {context, callback};
+    }
+
+    /// Play a peer connecting (`connected`) or dropping the link.
+    ///
+    /// Nothing in the model can make a stack do this — a connection is the *world's* event, not the
+    /// model's — so this is the only way a case can see that a link reaches the product's callback.
+    void link(bool connected) {
+        if (link_subscription.callback != nullptr) {
+            link_subscription.callback(link_subscription.context, connected);
+        }
+    }
+
     void stop() override { ++stop_calls; }
 
     /// Play a peer writing `characteristic`: every callback subscribed to it fires, in order.
@@ -133,6 +147,11 @@ public:
     std::vector<CharacteristicCall> characteristics;
     std::vector<ValueCall> value_calls;
     std::vector<Subscription> subscriptions;
+    struct LinkSubscription {
+        void* context = nullptr;
+        LinkCallback callback = nullptr;
+    };
+    LinkSubscription link_subscription;
     int stop_calls = 0;
 
 private:

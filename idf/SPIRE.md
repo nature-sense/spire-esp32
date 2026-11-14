@@ -99,10 +99,13 @@
   instant `send` returns asserts a race.
 
 - **`toolkit`** — `spire::Task`: one loop, on a task of its own, with a stated stack, priority and
-  core. It is the **only** thing the two frameworks share: neither requires the other, and a component
-  requires neither. It also carries `SPIRE_LOGx` (`include/logging.hpp`) — the one logging seam, which
-  is `ESP_LOGx` on a chip and the same line on a host, so a unit's logs compile in its host test too.
-  See [Logging](#logging).
+  core. `start(const char* name, std::uint32_t stack_bytes, UBaseType_t priority, BaseType_t core,
+  void (*body)(void*), void* arg)` takes a **free function** and its `void*` — never a lambda — returns
+  false when FreeRTOS refused, and the loop it starts is `while (task.should_run())`, with `stop()`
+  waiting for it. It is the **only** thing the two frameworks share: neither requires the other, and a
+  component requires neither. It also carries `SPIRE_LOGx` (`include/logging.hpp`) — the one logging
+  seam, which is `ESP_LOGx` on a chip and the same line on a host, so a unit's logs compile in its host
+  test too. See [Logging](#logging).
 
 **Components** — the payload. Add lines here as they arrive:
 
@@ -113,7 +116,13 @@
   take it — and one `read` returns all nine values, because the device sends them together and half a
   sample is not a sample. Its seam keeps the waits the part's own driver states (50 ms after start,
   1400 ms after the fan stops, 20 ms between a command and its reply), so a fake can check that they
-  happened rather than trusting that they did.
+  happened rather than trusting that they did. It also carries the part's **long-term accuracy**:
+  `activate_sht_heater()` with `read_heater_measurement()` (the decontamination cycle, idle only, then
+  20 s before the temperature is the room's again), `start_fan_cleaning()` (ten seconds at full speed,
+  then 10 s), and `read_voc_state()` / `write_voc_state()` — the eight opaque bytes that let a boot
+  skip the week the VOC algorithm spends learning a room. Those waits are the **caller's**, deliberately:
+  they are waits in a product's cycle, not gaps in an exchange, so the driver does not spend them and a
+  unit that owns the cycle does.
 - **`bm8563`** — an I²C **real-time clock** driver (a battery-backed wall clock: the PCF8563-compatible
   part). It reads the calendar and — unlike the sensors — also **writes** it, so its seam carries the
   write form and its fake can refuse one. `now()` reads **false** when the part's voltage-low flag is
