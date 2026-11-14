@@ -1055,6 +1055,21 @@ struct ActionPanelView: View {
                     Text("\(lastActionVerb) complete").font(.appSmall.weight(.semibold))
                 }
                 Spacer()
+                // Every line is its own `Text`, so a drag selects within one line and never across
+                // the block. This copies what the log says, joined the way it reads.
+                Button {
+                    let combined = logHistory + (buildViewModel?.liveEvents ?? [])
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(
+                        combined.map(\.line).joined(separator: "\n"),
+                        forType: .string
+                    )
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .foregroundStyle(theme.textTertiary)
+                }
+                .buttonStyle(QuietButtonStyle())
+                .help("Copy build log")
                 Button {
                     logHistory = []
                     buildViewModel?.liveEvents = []
@@ -1197,6 +1212,9 @@ struct ActionPanelView: View {
     /// be refused by the manager. On those the card offers `build_build` instead,
     /// which *is* the toolchain's own invocation (`idf.py build`).
     ///
+    /// This is about **the manager's** fixer, not about repair in general: it is why
+    /// `build_fix` is not offered. What makes a tree compile is [`selectionSupportsVerify`].
+    ///
     /// ESP-IDF is asked by **structure**, not by the build-system label: its analysis
     /// belongs to the cmake module (an IDF project *is* a CMake project), so
     /// `buildSystem` reads `"CMake"` and a label check would never see it.
@@ -1207,6 +1225,22 @@ struct ActionPanelView: View {
         }
         let bs = (selectedSubproject?.buildSystem ?? "").lowercased()
         return !bs.contains("meson")
+    }
+
+    /// True when the selection is an ESP-IDF **application** — the one target a
+    /// composition produces, and the one that has no `build_fix` of its own
+    /// (`build/idf.rs` declares `supports_fix: false`).
+    ///
+    /// That absence is not the absence of repair. `build/autofix` is the
+    /// **coordinator's** loop, not the manager's: it runs the ordinary build first
+    /// (`idf.py build`), asks the model for a whole-file rewrite of each file the
+    /// compiler named, rebuilds, and keeps a rewrite only when the error count
+    /// strictly fell — rolling back the rest. It was never gated on `supports_fix`,
+    /// only unoffered here, which left the app card reporting a compile error it
+    /// could have fixed. An `idf_library` is not offered it: a component has no
+    /// image, so there is nothing to build on its own to fail.
+    private var selectionSupportsVerify: Bool {
+        selectedSubproject?.structure == "idf_application"
     }
 
     /// True when the selected subproject produces firmware that can be put on a
@@ -1360,14 +1394,20 @@ struct ActionPanelView: View {
     @State private var lastBuild: BuildStatus?
 
     /// The app's principal action: the build+fix pipeline where the toolchain has
-    /// one (`build_autofix` for Meson; `build_fix` where an autofixer exists),
-    /// falling back to a plain build otherwise. This *is* "build" — the steps it
-    /// runs internally are not offered as separate buttons beside it.
+    /// one (`build_autofix` for Meson and for an ESP-IDF application — the loop is
+    /// the coordinator's, so it exists for both; `build_fix` where the *technology
+    /// module* has an autofixer), falling back to a plain build otherwise. This
+    /// *is* "build" — the steps it runs internally are not offered as separate
+    /// buttons beside it.
     @ViewBuilder
     private var primaryActionButton: some View {
-        if selectionIsMeson {
+        if selectionIsMeson || selectionSupportsVerify {
+            // The same pipeline in both cases, because it is the coordinator's loop and not a
+            // toolchain's fixer: compile with the platform's own build, fix only what the compiler
+            // reported, rebuild, and keep a rewrite only when it strictly helped.
             squareActionButton("Fix & Verify", systemImage: "wand.and.stars",
-                               tool: "build_autofix", prominent: true)
+                               tool: "build_autofix", prominent: true,
+                               help: "Build, fix what the compiler reported, and build again — a rewrite is kept only if the build improves")
         } else if selectionHasAutoFixer {
             squareActionButton("Fix Warnings", systemImage: "wrench.and.screwdriver",
                                tool: "build_fix", prominent: true)
