@@ -214,6 +214,31 @@ with the handle the opened bus returned (a storage medium mounted at its mount p
 makes the unit hear the device. A tree that keeps the placeholder builds, spawns, and drives nothing:
 every read from that part returns nothing, and no compiler says a word about it.
 
+**A peripheral takes a host, the way a driver takes a bus — and the radio stays the application's.**
+`ble::Peripheral` is handed its own `ble::Host` and knows no device name, no service and no
+characteristic; those are the *application's*, written in its composition (`network.ble`: one service
+with a `uuid` and a `name`, and characteristics carrying a `uuid`, a `direction` and the `messages` they
+carry). The host is the binding, and `main/` constructs the one for its board (a `ble::NimbleHost`)
+**before** the scheduler, so it outlives every actor holding a reference to it, and passes it into
+`spawn`; bringing the radio up — the companion chip, the hosted HCI transport,
+`CONFIG_BT_NIMBLE_ENABLED` — is `main/`'s, where the board facts are. An actor that owns the link
+takes that `Host&` as a **constructor argument** and holds the peripheral in a
+`std::optional<ble::Peripheral>` set with `emplace(host)` — the driver-wrapping shape, one seam over.
+`init()` builds the **whole GATT table** from the composition and nothing else: a
+`ble::Characteristic{uuid, property}` per characteristic, `Property::Notify` for `direction: notify`
+and `Property::Write` for `direction: write`, its `set_on_write` called **before**
+`add_characteristic` (which keeps a copy), then `add_characteristic(service_uuid, …)` for each,
+`on_link_change(...)`, and one `start(device_name)` — `add_characteristic` only *records*, and
+`start()` is where the stack comes up and the first service is advertised. `shutdown()` calls
+`stop()`. A write and a link event arrive on the host's own task, so a callback only **posts**
+(`self().send(...)`); the command is built in `on_message`. The link *is* a command — connected is
+the composition's start, disconnected its stop — a `notify` message is `publish(uuid, value)` when it
+arrives, and a write characteristic's message is posted as the command it names. **A UUID is written
+in RFC 4122 string order and `ble::Uuid::from128` wants it as it goes on the air, little-endian**:
+reverse the string's bytes, last pair first, or the UUID registered is not the one `publish` and the
+write route look up. A value is opaque bytes (`ble::Value`); the typed half is `ble_flatbuffers.hpp`,
+and a message with no on-air form yet is a buildable `TODO`, not a guessed layout.
+
 **An application holds the composition**: the board facts (pins, bus, addresses), the wiring, and the
 **actors**. **An actor is a component of its own** — `components/<actor>/`: a message type, the state
 behind it, a mailbox and a task — and the **message types** are a component beside it, because a sender

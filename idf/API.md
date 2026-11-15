@@ -927,3 +927,73 @@ public:
 - This is the one component here with **no host test**: LVGL is vendored for the chip and compiled by this
   project's build, so there is no host build to link a case against — its `idf.py build` *is* the test. What
   a host case would substitute is the sink, which is why the seam is one function wide.
+
+### `ble::Peripheral` — a GATT peripheral
+
+A GATT peripheral: one service with characteristics, a peer's write routed to the characteristic that
+owns its UUID, and values published as notifications. It reaches a stack only through `ble::Host`, so
+the model is host-tested against a fake and the real binding (`ble::NimbleHost`) is compiled only for a
+chip. It is **not** an actor; what drives it is the application's. `#include <ble.hpp>` (the seam alone
+is `#include <ble_host.hpp>`).
+
+```cpp
+namespace ble {
+
+enum Property : std::uint32_t {          // spelled as the GATT core does
+    Read = 0x0002, WriteNoResponse = 0x0004, Write = 0x0008, Notify = 0x0010,
+};
+
+class Characteristic {
+public:
+    Characteristic(Uuid uuid, std::uint32_t properties);
+
+    using OnWrite = void (*)(void* context, const std::uint8_t* data, std::size_t size);
+    void set_on_write(OnWrite fn, void* context);
+};
+
+class Peripheral {
+public:
+    explicit Peripheral(Host& host);
+
+    bool add_characteristic(const Uuid& service, const Characteristic& characteristic);
+    bool start(const char* device_name);
+    bool publish(const Uuid& characteristic, const Value& value, bool notify = true);
+    void on_link_change(Host::LinkCallback callback, void* context);
+    void stop();
+};
+
+class Uuid {
+public:
+    static Uuid from16(std::uint16_t value);            // little-endian, as it goes on the air
+    static Uuid from128(const std::uint8_t* bytes);      // 16 bytes, on-air order
+    std::size_t width() const;                           // 2 or 16
+    const std::uint8_t* bytes() const;
+};
+
+class Value { /* the serialized bytes of one message */ };
+
+}  // namespace ble
+```
+
+- `Property` — the GATT properties this model carries: `Read`, `WriteNoResponse`, `Write`, `Notify`.
+  A characteristic is notified when it is added with `Notify`; a peer's write is routed only to one
+  added with `Write` (or `WriteNoResponse`) that also has an `on_write` set.
+- `Characteristic(uuid, properties)` — the definition, not the registration. **`set_on_write` must be
+  called before `add_characteristic`**: the peripheral keeps a copy, so a callback set afterwards is
+  never routed. Null means the stack acknowledges the write and the model drops it.
+- `add_characteristic(service, characteristic)` — declare a characteristic on `service`, before
+  `start()`. It **records**; nothing is registered until `start()`, because nimBLE requires the whole
+  GATT table up front. Returns `false` when the host refused. UUIDs must be unique across the
+  peripheral: `publish` and the write route resolve by UUID alone.
+- `start(device_name)` — bring the stack up under that name and advertise the first service added.
+  Returns `false` when the stack refused, when nothing was added, or when already started.
+- `publish(characteristic, value, notify)` — set the characteristic's value and notify subscribers
+  when `notify` is set. Returns `false` when the characteristic is unknown or the host refused.
+- `on_link_change(callback, context)` — be told when a peer connects or disconnects; `context` is the
+  actor, and `connected` is the whole event. **The callback runs on the host's own task**, so it must
+  not block — an actor's callback only posts to its own mailbox. One callback per peripheral; the last
+  registered is called.
+- `stop()` — stop the stack and release it.
+- `Uuid::from128` takes the 16 bytes **as they go on the air, little-endian** — the RFC 4122 string's
+  bytes reversed. A UUID built in string order never matches the one the stack hands back.
+- `Value` is opaque bytes; the FlatBuffers typing lives in `ble_flatbuffers.hpp`.
