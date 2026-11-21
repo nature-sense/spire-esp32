@@ -27,9 +27,9 @@ enum HelpContent {
         ## What the cards answer
 
         - **Identity** — the name and ID, and the chip on the board.
-        - **Realizes** — the things the board can do: a display, a camera, audio.
+        - **Implements** — the things the board can do: a display, a camera, audio.
         - **Pins** — which physical pin does what.
-        - **Carries** — any extra chips the board has besides its main one.
+        - **Companion** — any extra chips the board has besides its main one.
         - **Build** — how code for it is compiled: processor, toolchain, sysroot.
         - **BSP** — the board-support package that brings up its hardware.
         - **Device** — how to reach the board, and where a built program is installed.
@@ -49,7 +49,7 @@ enum HelpContent {
 
         - **Identity** — the name and ID, and the chip family it belongs to.
         - **Provides** — the things this chip can do: Wi-Fi, Bluetooth.
-        - **Pins** and **Carries** — wiring and companion chips, if any are declared on it.
+        - **Pins** and **Companion** — wiring and companion chips, if any are declared on it.
         - **Build** — how code for it is compiled.
         - **Library hints** — notes about its software and drivers.
 
@@ -73,8 +73,8 @@ enum HelpContent {
 
     // MARK: - Per-card help
 
-    static let realizes = HelpTopic(title: "Realizes", markdown: """
-        # Realizes
+    static let realizes = HelpTopic(title: "Implements", markdown: """
+        # Implements
 
         The things this board can do, each with the details written under it.
 
@@ -112,8 +112,20 @@ enum HelpContent {
         - Pins belong to the *board*, not the chip: the same chip on two boards can be wired completely differently.
         """)
 
-    static let carries = HelpTopic(title: "Carries", markdown: """
-        # Carries
+    static let boardPicture = HelpTopic(title: "Board picture", markdown: """
+        # Board picture
+
+        A photograph or drawing of **this board**, when the catalogue ships one. The board YAML
+        names it with `image:` — a filename beside the YAML, or an `http(s)` URL. A filename is
+        resolved by the core against the catalogue directory, so the picture travels with the board
+        definition rather than being baked into the app.
+
+        When no picture is present the card is not shown at all; the board's `pins:` card below still
+        describes its wiring.
+        """)
+
+    static let carries = HelpTopic(title: "Companion", markdown: """
+        # Companion
 
         Extra chips a board has besides its main processor — for example the ESP32-C6 radio chip on the Stamp-P4.
 
@@ -131,10 +143,10 @@ enum HelpContent {
 
         A board or chip's capabilities are what it can do and how it is wired up. This entry declares none of them.
 
-        - **Realizes** — what a board can do.
+        - **Implements** — what a board can do.
         - **Provides** — what a chip can do.
         - **Pins** — the wiring.
-        - **Carries** — extra chips on a board.
+        - **Companion** — extra chips on a board.
 
         Either the entry has not been added to the project yet (restarting the app adds it) or it genuinely has nothing to declare. An empty list is a fact, not a missing field.
         """)

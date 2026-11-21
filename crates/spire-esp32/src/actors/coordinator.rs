@@ -3527,6 +3527,10 @@ impl CoordinatorActor {
                     "[COORDINATOR] → INTENT_ROUTER: sending RouteQuery (query=\"{}\")",
                     &prompt.chars().take(100).collect::<String>()
                 );
+                // The intent the router matched while asking for chat, when there was one. The
+                // fall-through below is the only place a chat-shaped intent can carry discipline,
+                // so it has to survive the routing match.
+                let mut chat_intent: Option<String> = None;
                 let (intent_tx, intent_rx) = tokio::sync::oneshot::channel();
                 if self
                     .intent_router_tx
@@ -3702,10 +3706,12 @@ impl CoordinatorActor {
                                 }
                             }
                         }
-                        RouteResult::Chat => {
+                        RouteResult::Chat { intent_name } => {
                             tracing::info!(
-                                "[COORDINATOR] ← INTENT: Chat — proceeding to LLM fall-through"
+                                "[COORDINATOR] ← INTENT: Chat (intent={:?}) — proceeding to LLM fall-through",
+                                intent_name
                             );
+                            chat_intent = intent_name;
                         }
                     }
                 }
@@ -3756,7 +3762,14 @@ impl CoordinatorActor {
                     }
                 };
 
-                let system_msg = "You are a helpful AI assistant. When you need to use a tool, respond using the native function-calling mechanism (tool_calls) provided by the API — do not describe tool calls in plain text.".to_string();
+                let mut system_msg = "You are a helpful AI assistant. When you need to use a tool, respond using the native function-calling mechanism (tool_calls) provided by the API — do not describe tool calls in plain text.".to_string();
+                // A chat-shaped intent asks for chat *and* a discipline: `board/capture` is the
+                // reason the router reports which intent matched. The guidance is the workflow —
+                // research, write, validate, reload — and the honesty rules that stop invented pins.
+                if chat_intent.as_deref() == Some("board/capture") {
+                    system_msg.push_str("\n\n");
+                    system_msg.push_str(crate::actors::platform_tools::BOARD_CAPTURE_GUIDANCE);
+                }
 
                 let mut messages: Vec<spire_core::subsystems::chat::chat::ChatMessageData> =
                     Vec::new();
@@ -3892,25 +3905,30 @@ impl CoordinatorActor {
                                         Err("ProjectQuery actor not available".to_string())
                                     }
                                 } else {
+                                    // Everything else is a **registry** tool (`search/web`,
+                                    // `registry/*`, `build_*`, `platform/*`, …). The router is the
+                                    // one dispatcher that knows both the registry and the MCP
+                                    // servers — it falls back to MCP for names it does not own —
+                                    // so sending straight to `mcp_client_tx` would make every
+                                    // advertised registry tool uncallable from chat.
                                     let (tool_tx, tool_rx) = tokio::sync::oneshot::channel();
                                     if self
-                                        .mcp_client_tx
-                                        .send(McpClientMessage::CallTool {
-                                            server_name: String::new(),
-                                            tool_name: function_name.to_string(),
-                                            arguments: function_args.as_object().cloned(),
+                                        .tools_tx
+                                        .send(ToolsMessage::CallTool {
+                                            tool: function_name.to_string(),
+                                            args: function_args.clone(),
                                             reply_to: tool_tx,
                                         })
                                         .await
                                         .is_ok()
                                     {
                                         match tool_rx.await {
-                                            Ok(Ok(result)) => Ok(serde_json::to_value(result).unwrap_or(serde_json::json!({"error": "serialization error"}))),
+                                            Ok(Ok(result)) => Ok(result),
                                             Ok(Err(e)) => Err(e.to_string()),
-                                            Err(_) => Err("MCP client response error".to_string()),
+                                            Err(_) => Err("Tools actor response error".to_string()),
                                         }
                                     } else {
-                                        Err("MCP client not available".to_string())
+                                        Err("Tools actor not available".to_string())
                                     }
                                 };
                                 let tool_duration_ms = tool_start.elapsed().as_millis() as u64;
@@ -4263,6 +4281,23 @@ impl CoordinatorActor {
                 match crate::capabilities::resolved_profile(&graph, board_id).await {
                     Ok(profile) => profile,
                     Err(e) => serde_json::json!({"error": e.to_string()}),
+                }
+            }
+
+            // ── Re-seed the platform catalogue ──
+            // After a capture writes YAML the graph still holds the previous catalogue until
+            // `BootstrapPlatforms` runs again. Re-seed the **same** graph the startup phase seeded —
+            // the app's shared knowledge store, the CLI's project graph — which is what makes an
+            // in-app capture visible without a restart.
+            "platforms/reload" => {
+                let graph = self
+                    .registry
+                    .as_ref()
+                    .and_then(|r| r.get::<MemoryGraphMessage>("knowledge_graph"))
+                    .unwrap_or_else(|| self.memory_graph_tx.clone());
+                match crate::actors::platform_codec::seed_platforms(&graph).await {
+                    Ok(count) => serde_json::json!({ "ok": true, "count": count }),
+                    Err(e) => serde_json::json!({ "ok": false, "error": e }),
                 }
             }
 
@@ -8008,7 +8043,11 @@ impl CoordinatorActor {
     /// when the error count strictly fell). What did not exist was the **order**, and the fact that
     /// nothing could ask for it in one word — so a person holding a `composition.spire` had to know
     /// which three doors to knock on, in which order, and read three answers to know whether their
-    /// application compiles. This door is those three, run in that order, answering with each leg.
+    /// application compiles. This door is those three, run in that order, answering with each leg —
+    /// plus a fourth, **every unit's host test compiles and passes**
+    /// ([`crate::build::idf_projects::verify_host_tests`]), because `idf.py build` never compiles
+    /// `components/<unit>/test/` and the first headless recreate answered `ok: true` over a test that
+    /// did not compile.
     ///
     /// **The design is the tree's** `composition.spire`, and the caller's copy only for a tree that
     /// states none — the rule every `createProject/*` pass follows, spelled out in
@@ -8091,13 +8130,49 @@ impl CoordinatorActor {
             .get("success")
             .and_then(|v| v.as_bool())
             .unwrap_or_else(|| build.get("error").is_none());
+
+        // **The fourth leg: every unit's host test compiles and passes.**
+        //
+        // It is here because the third leg cannot answer it and the answer mattered: `idf.py build`
+        // never compiles `components/<unit>/test/`, so a headless recreate of `sen66-ble` came back
+        // `ok: true, phase: "built"` with a `hub_test.cpp` that constructs the abstract `ble::Host`.
+        // A firmware that links and a test that does not is a unit whose protocol was never checked —
+        // and the door is the only place that claims a tree is done.
+        //
+        // Run after the build rather than before: the build is minutes and this is seconds, and a
+        // tree that does not build has nothing for a test to run against.
+        let host_tests = crate::build::idf_projects::verify_host_tests(&root).await;
+        let host_gaps = crate::build::idf_projects::host_test_gaps(&host_tests);
+        let tests_ok = host_gaps.is_empty();
+        let phase = if !built {
+            "build"
+        } else if !tests_ok {
+            "host-tests"
+        } else {
+            "built"
+        };
+        let host_tests: Vec<serde_json::Value> = host_tests
+            .iter()
+            .map(|verdict| {
+                serde_json::json!({
+                    "component": verdict.component,
+                    "compiled": verdict.compiled,
+                    "passed": verdict.passed,
+                    "diagnosis": verdict.diagnosis,
+                })
+            })
+            .collect();
         serde_json::json!({
-            "ok": built,
-            "phase": if built { "built" } else { "build" },
-            "gaps": gaps,
+            "ok": built && tests_ok,
+            "phase": phase,
+            // The composition's gaps and the tests' gaps are the same field because they refuse the
+            // same claim — "this tree is the design" — and a caller that reads one should not have to
+            // know whether the refusal came from the design or from a unit.
+            "gaps": gaps.into_iter().chain(host_gaps).collect::<Vec<String>>(),
             "platform": if chip.is_empty() { serde_json::Value::Null } else { serde_json::json!(chip) },
             "manifest": manifest,
             "build": build,
+            "hostTests": host_tests,
         })
     }
 
@@ -9053,6 +9128,7 @@ mod platform_listing_tests {
             family: Some("x".into()),
             chip: None,
             bsp: None,
+            image: None,
             library_hints: Some("the board's own notes".into()),
         }
     }

@@ -505,6 +505,7 @@ mod tests {
             chip: None,
             bsp: Some("m5stack_core_s3".into()),
             library_hints: None,
+            image: None,
         }
     }
 

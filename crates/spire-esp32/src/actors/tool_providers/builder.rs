@@ -10,7 +10,7 @@
 //! moves with them). MCP tools stay dynamic (queried per `ListTools`), so they
 //! are not registered here.
 
-use crate::actors::vscode_tool_definitions;
+use crate::actors::{platform_tools, vscode_tool_definitions};
 // Aliased: `registry` in this file is the `ToolRegistry` being built, not the ESP component one.
 use crate::build::registry as registry_tools;
 use crate::subsystems::build::build_manager::BuildManagerMessage;
@@ -27,6 +27,7 @@ use spire_core::actors::ToolInfo;
 use spire_core::modules::{
     FilesystemMessage, GitMessage, ProcessMessage, SearchMessage, TerminalMessage,
 };
+use spire_core::subsystems::graph::memory_graph::MemoryGraphMessage;
 use spire_core::transport::socket::TransportMessage;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
@@ -193,6 +194,15 @@ pub async fn build_default_registry(
         web_search_handler(name)
     })?;
 
+    // Board authoring — validation plus a store-scoped write. Graph-free, so they belong here;
+    // `platforms/reload` needs the graph the startup phase seeded and is registered separately
+    // by [`register_platform_reload`].
+    register_static(
+        &registry,
+        platform_tools::static_tool_definitions(),
+        platform_tools::static_handler,
+    )?;
+
     // The **ESP Component Registry** — what exists upstream, for a design that must not invent a driver
     // that somebody has already published (and published, tested and licensed).
     register_static(&registry, registry_tools::tool_definitions(), |name| {
@@ -205,6 +215,23 @@ pub async fn build_default_registry(
     register_rag_tools(&registry, rag_tx, rag_defs)?;
 
     Ok(registry)
+}
+
+/// Register `platforms/reload` — the tool that re-seeds the catalogue graph after a capture has
+/// written new YAML.
+///
+/// Kept out of [`build_default_registry`] because it must be bound to the **same** graph the
+/// startup phase seeded: the app's shared knowledge store (`ffi.rs`), the CLI's project graph
+/// (`main.rs`). A composer with no graph simply does not register it, rather than registering a
+/// tool that can only fail.
+pub fn register_platform_reload(
+    registry: &ToolRegistry,
+    memory_graph_tx: mpsc::Sender<MemoryGraphMessage>,
+) -> Result<(), String> {
+    registry.register(
+        platform_tools::reload_tool_definition(),
+        platform_tools::reload_handler(memory_graph_tx),
+    )
 }
 
 /// Register a static tool-definition list, building each handler with `make`.

@@ -53,7 +53,8 @@ converge on its own.
   `search/wikipedia`, `search/wikipedia_extract`. `reqwest` is already a dependency.
 - **Agent loop** — LLM actor + `actors/coordinator.rs`, intent router
   (`subsystems/planning/intent_router`), plan orchestrator, tool router. Intents seed
-  from `config/intents.json`.
+  from `config/intents.json` and from the ones compiled into the binary
+  (`platform_tools::board_capture_intent`).
 - **Tool registry** — `actors/tool_providers/builder.rs::build_default_registry` registers
   VS Code extension tools, project meta-actors, filesystem/git/process/search/terminal
   backends, build/idf tools, web search, the ESP component registry, and RAG.
@@ -153,3 +154,67 @@ knowing when writing one:
 4. If the board shares a capability with another board through a different companion,
    check the resolved `via` is the right chip (see the `via_chip` carried-companion fix in
    `src/capabilities.rs`).
+
+---
+
+## Implementation (MVP, landed)
+
+The three primitives the workflow needed are tools on the agent's own registry
+(`crates/spire-esp32/src/actors/platform_tools.rs`):
+
+| Tool | What it does |
+|---|---|
+| `platform/validate` | `{yaml}` or `{path}` (mutually exclusive), optional `kind`. Parses the YAML, checks the typed `Platform` shape, runs the vocabulary (`unknown_names`, `unknown_device_roles`), and returns `{ok, refusals, schema_error, parse_error, preview}`. `preview` is `seeder_input` — exactly what the graph will store. |
+| `platform/write` | `{kind, content, id?, overwrite?}`. Validates first and refuses anything `platform/validate` would refuse. Writes `<id>.yaml` to `boards/` or `chips/` (respecting `$SPIRE_BOARD_DIR`/`$SPIRE_CHIP_DIR`), refuses separators/`..`, and will not replace an existing file without `overwrite: true`. |
+| `platforms/reload` | Re-runs the startup seed (`platform_codec::seed_platforms`) against the **same** graph the startup phase seeded, then optionally resolves `{board}` and returns its profile. Idempotent: `BootstrapPlatforms` deletes and rewrites the platform/capability/pin/device nodes. |
+
+`platform/validate` and `platform/write` are registered by `build_default_registry`;
+`platforms/reload` is registered by `register_platform_reload` because it must be bound to the right
+graph — the app's **knowledge** store (`ffi.rs`) or the CLI's project graph (`main.rs`). The
+coordinator also answers `platforms/reload` as a plain RPC.
+
+The seed itself moved out of `PlatformBootstrapPhase` into `platform_codec::seed_platforms`, so a
+restart and an in-app reload cannot disagree about the catalogue.
+
+### The `board/capture` intent
+
+The intent is **built in**, not a deployment artifact: `platform_tools::board_capture_intent()`
+holds it and `startup_phases::seed_intents` writes it into the graph, so it exists with no
+`config/intents.json` on disk.
+
+That is deliberate. Board configuration is *foundation*, not project data — opening a different
+project must not remove the way to add a board — so the intent is seeded wherever the router reads:
+
+| Host | Where it lands | How |
+|---|---|---|
+| App (FFI) | shared knowledge store | `ffi.rs` seeds it next to the platform catalogue; the `IntentRouterActor` is bound to that store |
+| CLI | project graph | `IntentsBootstrapPhase` seeds it *after* the config bootstrap (which clears the `intent` subtype) |
+
+`config/intents.json` still exists for a project's *additional*, project-specific intents. If it
+defines `board/capture` too, the built-in entry wins, because it is seeded last.
+
+```json
+{
+  "name": "board/capture",
+  "description": "Capture a board and its silicon into the platform catalogue",
+  "patterns": ["capture a board", "capture board", "add a board", "add board", "new board", "board capture"],
+  "handler": "",
+  "action": "capture_board",
+  "priority": 6
+}
+```
+
+The empty `handler` is deliberate: `IntentRouterActor` routes it to `Chat`, and `RouteResult::Chat`
+now carries the matched `intent_name`. The coordinator's chat fall-through appends
+`platform_tools::BOARD_CAPTURE_GUIDANCE` to the system prompt when that name is `board/capture`.
+
+The guidance is the discipline the external workflow had: the research order (docs → wiki/BSP →
+schematic → component registry), chip-before-board, chip facts on the chip and measured facts on the
+board, absence-is-omission, `# CONFIRM from <source>` for anything not confirmed by two sources, and
+the loop `validate → write chip → validate → write board → platforms/reload {board} → read profile`.
+
+### Still out of scope
+
+- Runtime-loaded vocabulary (an unknown name still needs a schema edit + rebuild).
+- A purpose-built PDF tool (`pdftotext` through the process tools is the MVP path).
+- The wizard hybrid that removes invented pins by taking the deterministic fields from the user.

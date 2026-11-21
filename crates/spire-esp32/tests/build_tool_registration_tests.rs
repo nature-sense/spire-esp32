@@ -117,6 +117,37 @@ async fn ui_build_actions_are_routable_through_tools_call() {
         );
     }
 
+    // Board authoring: the graph-free half of what a `board/capture` intent calls. A tool that is
+    // advertised but not registered is a tool the capture loop cannot use.
+    for name in ["platform/validate", "platform/write"] {
+        assert!(
+            registered.iter().any(|n| n == name),
+            "'{name}' is missing from the ToolRegistry: {registered:?}"
+        );
+        assert!(
+            registry.call(name, serde_json::json!({})).is_some(),
+            "'{name}' is listed but the registry resolves no handler for it"
+        );
+    }
+
+    // `platforms/reload` is deliberately **not** in the default registry: it must be bound to the
+    // same graph the startup phase seeded. The composer adds it with `register_platform_reload`.
+    assert!(
+        registry
+            .call("platforms/reload", serde_json::json!({}))
+            .is_none(),
+        "platforms/reload should not be registered without a graph"
+    );
+    let (graph_tx, _graph_rx) = tokio::sync::mpsc::channel(1);
+    spire_esp32::actors::register_platform_reload(&registry, graph_tx)
+        .expect("register platforms/reload");
+    assert!(
+        registry
+            .call("platforms/reload", serde_json::json!({}))
+            .is_some(),
+        "platforms/reload was registered but the registry resolves no handler for it"
+    );
+
     // Negative control: the registry is NOT a catch-all, so the assertions
     // above are meaningful (an unknown name resolves to no handler — which is
     // exactly how the missing build_clean/build_lint names failed before).

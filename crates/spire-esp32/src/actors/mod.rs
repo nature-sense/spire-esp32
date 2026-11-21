@@ -11,6 +11,7 @@ pub mod coordinator;
 pub use coordinator::{CoordinatorActor, CoordinatorMessage, FfiSharedState};
 
 pub mod platform_codec;
+pub mod platform_tools;
 
 /// The bundled RAG corpora — one list, read by the installer and by the tests.
 pub mod rag_bundle;
@@ -21,7 +22,7 @@ pub mod system;
 pub use system::{SystemActor, SystemMessage};
 
 pub mod tool_providers;
-pub use tool_providers::build_default_registry;
+pub use tool_providers::{build_default_registry, register_platform_reload};
 
 pub mod vscode_tools;
 pub use vscode_tools::vscode_tool_definitions;

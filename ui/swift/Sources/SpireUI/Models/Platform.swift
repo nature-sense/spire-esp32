@@ -46,6 +46,12 @@ struct Platform: Identifiable, Codable, Hashable {
     /// display, touch and power. Absent means Spire generates its own backend, so a board pointing
     /// at a vendor BSP stays distinguishable from one that has none.
     let bsp: String?
+    /// A picture of **this board** (`image:` in the board YAML), already resolved by the core to an
+    /// absolute path beside the catalogue — or an `http(s)` URL the YAML named.
+    ///
+    /// Board-scoped: what a board looks like is not a fact about its silicon. Absent means the
+    /// catalogue has no picture, so no picture card is shown.
+    let image: String?
     /// The board this platform can reach, when it declares `device:`. Absent for
     /// the host and for platforms with no board — which is what tells the UI
     /// whether "Run tests on board" / "Deploy binary" can apply.
@@ -59,7 +65,7 @@ struct Platform: Identifiable, Codable, Hashable {
 
     enum CodingKeys: String, CodingKey {
         case id, name, os, architecture, toolchain, sysroot, family, embedded, device, kind, chip
-        case bsp
+        case bsp, image
         case libraryHints = "library_hints"
         case capabilityBlocks = "capability_blocks"
     }

@@ -593,6 +593,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await
     .expect("build tool registry");
+    // `platforms/reload` re-seeds the graph this CLI's startup phase seeded.
+    spire_esp32::actors::register_platform_reload(&tool_registry, memory_graph_tx.clone())
+        .expect("register platform reload");
     let (tool_router_tx, _tool_router_handle) =
         system.spawn(ToolRouterActor::new(tool_registry, mcp_client_tx.clone()));
 

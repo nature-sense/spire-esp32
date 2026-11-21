@@ -1,6 +1,44 @@
 import SwiftUI
 import AppKit
 
+/// A table cell's value: one string, or a stacked list of strings (a toolchain arg list, the
+/// sysroot's include dirs). The two shapes a config fact takes, so a row does not have to know
+/// which one it holds.
+private enum FactValue {
+    case text(String)
+    case items([String])
+}
+
+/// One ruled row of a fact table.
+private struct FactRow: Identifiable {
+    let key: String
+    let value: FactValue
+    var id: String { key }
+}
+
+/// A named group of fact rows — a capability, a companion, a pin function, or one of the Build
+/// card's sub-sections. `name` is the band above the rows; an empty `rows` array draws the table's
+/// `—` placeholder.
+private struct FactGroup: Identifiable {
+    let name: String
+    let rows: [FactRow]
+    var id: String { name }
+
+    /// A capability's properties as rows, sorted by key so a table's order is the data's, not a
+    /// dictionary's.
+    init(name: String, properties: [String: JSONValue]) {
+        self.name = name
+        self.rows = properties
+            .sorted { $0.key < $1.key }
+            .map { FactRow(key: $0.key, value: .text($0.value.display)) }
+    }
+
+    init(name: String, rows: [FactRow]) {
+        self.name = name
+        self.rows = rows
+    }
+}
+
 /// The **configuration** screen: every board — or every chip — the graph holds, and every fact
 /// declared about it: identity, wiring, capabilities, companions, build facts, device, hints.
 ///
@@ -135,6 +173,16 @@ struct ConfigurationViewerView: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 header(p)
+                // The board's own picture, when the catalogue ships one. Absent (or a file that
+                // could not be opened) draws no card at all — the facts grid below still describes
+                // the board.
+                if let image = p.image, BoardPicture.isAvailable(image) {
+                    card("Board picture", "photo", fillsHeight: false, help: HelpContent.boardPicture) {
+                        BoardPicture(source: image)
+                            .frame(maxWidth: .infinity)
+                            .clipShape(RoundedRectangle(cornerRadius: ControlMetrics.cornerRadius))
+                    }
+                }
                 LazyVGrid(
                     columns: [GridItem(.adaptive(minimum: 300, maximum: 380),
                                        spacing: ControlMetrics.cardSpacing)],
@@ -142,30 +190,35 @@ struct ConfigurationViewerView: View {
                     spacing: ControlMetrics.cardSpacing
                 ) {
                     card("Identity", "cpu", help: HelpContent.identity) {
-                        row("Id", p.id)
-                        row("OS", p.os)
-                        if let family = p.family { row("Family", family) }
-                        if let chip = p.chip { row("Chip", chip) }
+                        flatTable(identityRows(p))
                     }
                     if let blocks, !blocks.isEmpty {
                         if !blocks.provides.isEmpty {
                             card("Provides", "arrow.up.right.circle", help: HelpContent.provides) {
-                                ForEach(blocks.provides) { valueRow($0.capability, $0.properties) }
+                                bandedTable(blocks.provides.map {
+                                    FactGroup(name: $0.capability, properties: $0.properties)
+                                })
                             }
                         }
                         if !blocks.realizes.isEmpty {
-                            card("Realizes", "checkmark.circle", help: HelpContent.realizes) {
-                                ForEach(blocks.realizes) { valueRow($0.capability, $0.properties) }
+                            card("Implements", "checkmark.circle", help: HelpContent.realizes) {
+                                bandedTable(blocks.realizes.map {
+                                    FactGroup(name: $0.capability, properties: $0.properties)
+                                })
                             }
                         }
                         if !blocks.pins.isEmpty {
                             card("Pins", "cable.connector", help: HelpContent.pins) {
-                                ForEach(blocks.pins) { valueRow($0.function, $0.properties) }
+                                bandedTable(blocks.pins.map {
+                                    FactGroup(name: $0.function, properties: $0.properties)
+                                })
                             }
                         }
                         if !blocks.carries.isEmpty {
-                            card("Carries", "link", help: HelpContent.carries) {
-                                ForEach(blocks.carries) { valueRow($0.chip, $0.properties) }
+                            card("Companion", "link", help: HelpContent.carries) {
+                                bandedTable(blocks.carries.map {
+                                    FactGroup(name: $0.chip, properties: $0.properties)
+                                })
                             }
                         }
                     } else {
@@ -181,12 +234,13 @@ struct ConfigurationViewerView: View {
                     // not a crate with a version and features, so it is one row rather than a card
                     // of crate facts.
                     if let bsp = p.bsp {
-                        card("BSP", "square.stack.3d.up", help: HelpContent.bsp) { row("Component", bsp) }
+                        card("BSP", "square.stack.3d.up", help: HelpContent.bsp) {
+                            flatTable([FactRow(key: "Component", value: .text(bsp))])
+                        }
                     }
                     if let device = p.device {
                         card("Device", "antenna.radiowaves.left.and.right", help: HelpContent.device) {
-                            if let mcp = device.mcp { row("MCP URL", mcp.url) }
-                            if let deploy = device.deploy { row("Deploy to", deploy.dest) }
+                            flatTable(deviceRows(device))
                         }
                     }
                 }
@@ -218,41 +272,15 @@ struct ConfigurationViewerView: View {
     }
 
     /// The build facts as one card: which chip's facts these are (a board states none itself), then
-    /// the arch, the C toolchain and the sysroot.
+    /// the arch, the C toolchain and the sysroot — each a band in the same table the capability
+    /// cards use.
     @ViewBuilder private func buildCard(_ facts: Platform, chipId: String?) -> some View {
         card("Build", "hammer", help: HelpContent.build) {
-            if let chipId {
-                sub("Chip") {
-                    row("Chip", chipId)
-                    row("Name", facts.name)
-                }
-            }
-            sub("Architecture") {
-                row("CPU family", facts.architecture.cpuFamily)
-                row("CPU", facts.architecture.cpu)
-                row("Endian", facts.architecture.endian)
-                row("Triple", facts.architecture.targetTriple)
-                if let m = facts.architecture.march { row("March", m) }
-            }
-            sub("Toolchain") {
-                row("C", facts.toolchain.c); row("C++", facts.toolchain.cpp)
-                row("ar", facts.toolchain.ar); row("strip", facts.toolchain.strip)
-                if let ld = facts.toolchain.ld { row("Linker", ld) }
-                if let pg = facts.toolchain.pkgconfig { row("pkgconfig", pg) }
-                list("C args", facts.toolchain.cArgsExtra)
-                list("C++ args", facts.toolchain.cppArgsExtra)
-                list("Linker args", facts.toolchain.linkerArgsExtra)
-            }
-            sub("Sysroot") {
-                row("Root", facts.sysroot.root)
-                list("Lib dirs", facts.sysroot.libDirs)
-                list("Include dirs", facts.sysroot.includeDirs)
-                list("pkg-config libdir", facts.sysroot.pkgConfigLibdir)
-            }
+            bandedTable(buildGroups(facts, chipId: chipId))
         }
     }
 
-    // MARK: - Row helpers
+    // MARK: - Cards
 
     /// A card: the app's one surface (`cardStyle`) — rounded, hairline border, a titled header with
     /// an icon — so the detail pane reads as a grid of segments rather than one long column of rows.
@@ -284,54 +312,217 @@ struct ConfigurationViewerView: View {
         .cardStyle(theme: theme)
     }
 
-    /// A sub-heading inside a card, for the build facts' own three parts.
-    private func sub(_ title: String, @ViewBuilder _ content: () -> some View) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title.uppercased())
-                .font(.appMicro.weight(.bold))
+    // MARK: - Fact tables
+
+    /// The key column never drops below this, so a short label (`via`, `C`) keeps its distance from
+    /// the column rule instead of hugging it.
+    private static let tableKeyFloor: CGFloat = 92
+
+    /// The key-column width that fits `keys` plus the cell's horizontal padding (8 leading, 6
+    /// trailing), floored at `tableKeyFloor`.
+    ///
+    /// Each table has **one** key width, so every key cell in it is the same size. The width is
+    /// fitted per table rather than fixed once for the screen: a capability's keys (`interface`,
+    /// `resolution`) and the Build card's (`pkg-config libdir`) are not the same length. Capability
+    /// keys top out below the floor, so every capability card lands on 92pt and they line up across
+    /// the grid; only Build widens, keeping its longest key on one line.
+    private func keyWidth(for keys: [String]) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: AppTextScale.small)
+        let widest = keys.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
+        return max(Self.tableKeyFloor, ceil(widest) + 8 + 6)
+    }
+
+    /// One row across the key and value columns: the key in the fixed column, `value` filling the
+    /// rest. Both rules are drawn on the row, which already spans the full width and full height —
+    /// a rule on a cell would fall short of the row when a value wraps to a second line.
+    @ViewBuilder private func tableRow<Content: View>(
+        _ key: String, keyWidth: CGFloat, @ViewBuilder value: () -> Content
+    ) -> some View {
+        HStack(alignment: .top, spacing: 0) {
+            Text(key)
+                .font(.appSmall)
                 .foregroundStyle(theme.textSecondary)
-            content()
+                .padding(.leading, 8)
+                .padding(.trailing, 6)
+                .padding(.vertical, 5)
+                .frame(width: keyWidth, alignment: .leading)
+            value()
+                // A wrapped value must be allowed its full height: without this the cell can be
+                // given a shorter height than its text needs and the last wrapped line truncates
+                // with an ellipsis instead of drawing.
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.leading, 10)
+                .padding(.trailing, 8)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
-        // A blank line above each heading so the small-caps (`ARCHITECTURE`, `TOOLCHAIN`, …) don't
-        // sit flush against the group above them, which read as compressed.
-        .padding(.top, 8)
+        .overlay(alignment: .leading) {
+            Rectangle().fill(theme.border).frame(width: 1).offset(x: keyWidth)
+        }
+        .overlay(alignment: .bottom) { tableRule }
     }
 
-    private func row(_ key: String, _ value: String) -> some View {
-        HStack(alignment: .top) {
-            Text(key).font(.appBody).foregroundStyle(theme.textSecondary)
-                .frame(width: 118, alignment: .leading)
-            Text(value).font(.appBody.monospaced()).textSelection(.enabled)
-            Spacer(minLength: 0)
-        }
+    /// A single-line value cell. Monospaced and selectable: a fact is copied into a config, not read
+    /// aloud.
+    private func tableText(_ value: String) -> some View {
+        Text(value)
+            .font(.appSmall.monospaced())
+            .textSelection(.enabled)
     }
 
-    private func list(_ key: String, _ items: [String]) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(key).font(.appBody).foregroundStyle(theme.textSecondary)
-            ForEach(items, id: \.self) { Text($0).font(.appBody.monospaced()).textSelection(.enabled) }
-        }
-    }
-
-    /// A named thing and its values: the name in monospace, then one row per property. A list or
-    /// object value is summarised by `JSONValue.display`, so the row stays a row.
-    private func valueRow(_ name: String, _ props: [String: JSONValue]) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(name).font(.appBody.monospaced()).textSelection(.enabled)
-            if props.isEmpty {
-                Text("—").font(.appSmall).foregroundStyle(theme.textTertiary)
-            } else {
-                ForEach(props.sorted(by: { $0.key < $1.key }), id: \.key) { key, value in
-                    HStack(alignment: .top, spacing: 8) {
-                        Text(key).font(.appSmall).foregroundStyle(theme.textSecondary)
-                            .frame(width: 112, alignment: .leading)
-                        Text(value.display).font(.appSmall.monospaced()).textSelection(.enabled)
-                        Spacer(minLength: 0)
-                    }
+    /// A multi-line value cell — a toolchain arg list, the sysroot's dirs — one selectable line per
+    /// item. An empty list shows the table's `—` rather than a blank cell.
+    @ViewBuilder private func tableItems(_ items: [String]) -> some View {
+        if items.isEmpty {
+            Text("—")
+                .font(.appSmall)
+                .foregroundStyle(theme.textTertiary)
+        } else {
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(items, id: \.self) { item in
+                    Text(item).font(.appSmall.monospaced()).textSelection(.enabled)
                 }
             }
         }
-        .padding(.vertical, 2)
+    }
+
+    /// A banded header: the group's name, full width, on the button tint. It spans both columns, so
+    /// it reads as the table's section header rather than a third cell.
+    private func tableBand(_ name: String) -> some View {
+        Text(name)
+            .font(.appBody.monospaced())
+            .foregroundStyle(theme.textPrimary)
+            .textSelection(.enabled)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(theme.buttonBackground)
+            .overlay(alignment: .bottom) { tableRule }
+    }
+
+    /// A full-width placeholder for a group that names a thing but states no values under it.
+    private func tableEmptyRow() -> some View {
+        Text("—")
+            .font(.appSmall)
+            .foregroundStyle(theme.textTertiary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(alignment: .bottom) { tableRule }
+    }
+
+    /// A flat ruled table — rows with no section band, for a card whose card title is already the
+    /// header (Identity, BSP, Device).
+    @ViewBuilder private func flatTable(_ rows: [FactRow]) -> some View {
+        let width = keyWidth(for: rows.map(\.key))
+        VStack(alignment: .leading, spacing: 0) {
+            if rows.isEmpty {
+                tableEmptyRow()
+            } else {
+                ForEach(rows) { factRow($0, keyWidth: width) }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// A banded ruled table — one tinted band per named group, its rows ruled below. Every
+    /// capability card (Provides, Implements, Pins, Companion) and the Build card read this way.
+    @ViewBuilder private func bandedTable(_ groups: [FactGroup]) -> some View {
+        let width = keyWidth(for: groups.flatMap(\.rows).map(\.key))
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(groups) { group in
+                tableBand(group.name)
+                if group.rows.isEmpty {
+                    tableEmptyRow()
+                } else {
+                    ForEach(group.rows) { factRow($0, keyWidth: width) }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private func factRow(_ row: FactRow, keyWidth: CGFloat) -> some View {
+        switch row.value {
+        case .text(let value):
+            tableRow(row.key, keyWidth: keyWidth) { tableText(value) }
+        case .items(let items):
+            tableRow(row.key, keyWidth: keyWidth) { tableItems(items) }
+        }
+    }
+
+    /// A horizontal cell rule, in the visible border colour rather than the near-invisible divider
+    /// the panes use for section breaks.
+    private var tableRule: some View {
+        Rectangle().fill(theme.border).frame(height: 1)
+    }
+
+    // MARK: - Fact rows per card
+
+    private func identityRows(_ p: Platform) -> [FactRow] {
+        var rows = [FactRow(key: "Id", value: .text(p.id)),
+                    FactRow(key: "OS", value: .text(p.os))]
+        if let family = p.family { rows.append(FactRow(key: "Family", value: .text(family))) }
+        if let chip = p.chip { rows.append(FactRow(key: "Chip", value: .text(chip))) }
+        return rows
+    }
+
+    private func deviceRows(_ device: PlatformDevice) -> [FactRow] {
+        var rows: [FactRow] = []
+        if let mcp = device.mcp { rows.append(FactRow(key: "MCP URL", value: .text(mcp.url))) }
+        if let deploy = device.deploy {
+            rows.append(FactRow(key: "Deploy to", value: .text(deploy.dest)))
+        }
+        return rows
+    }
+
+    /// The Build card's groups. A chip states its own facts, so the "Chip" band appears only when
+    /// the card is drawn for a board that names one.
+    private func buildGroups(_ facts: Platform, chipId: String?) -> [FactGroup] {
+        var groups: [FactGroup] = []
+        if let chipId {
+            groups.append(FactGroup(name: "Chip", rows: [
+                FactRow(key: "Chip", value: .text(chipId)),
+                FactRow(key: "Name", value: .text(facts.name)),
+            ]))
+        }
+
+        var arch = [
+            FactRow(key: "CPU family", value: .text(facts.architecture.cpuFamily)),
+            FactRow(key: "CPU", value: .text(facts.architecture.cpu)),
+            FactRow(key: "Endian", value: .text(facts.architecture.endian)),
+            FactRow(key: "Triple", value: .text(facts.architecture.targetTriple)),
+        ]
+        if let march = facts.architecture.march {
+            arch.append(FactRow(key: "March", value: .text(march)))
+        }
+        groups.append(FactGroup(name: "Architecture", rows: arch))
+
+        var toolchain = [
+            FactRow(key: "C", value: .text(facts.toolchain.c)),
+            FactRow(key: "C++", value: .text(facts.toolchain.cpp)),
+            FactRow(key: "ar", value: .text(facts.toolchain.ar)),
+            FactRow(key: "strip", value: .text(facts.toolchain.strip)),
+        ]
+        if let ld = facts.toolchain.ld {
+            toolchain.append(FactRow(key: "Linker", value: .text(ld)))
+        }
+        if let pkgconfig = facts.toolchain.pkgconfig {
+            toolchain.append(FactRow(key: "pkgconfig", value: .text(pkgconfig)))
+        }
+        toolchain.append(FactRow(key: "C args", value: .items(facts.toolchain.cArgsExtra)))
+        toolchain.append(FactRow(key: "C++ args", value: .items(facts.toolchain.cppArgsExtra)))
+        toolchain.append(FactRow(key: "Linker args", value: .items(facts.toolchain.linkerArgsExtra)))
+        groups.append(FactGroup(name: "Toolchain", rows: toolchain))
+
+        groups.append(FactGroup(name: "Sysroot", rows: [
+            FactRow(key: "Root", value: .text(facts.sysroot.root)),
+            FactRow(key: "Lib dirs", value: .items(facts.sysroot.libDirs)),
+            FactRow(key: "Include dirs", value: .items(facts.sysroot.includeDirs)),
+            FactRow(key: "pkg-config libdir", value: .items(facts.sysroot.pkgConfigLibdir)),
+        ]))
+
+        return groups
     }
 }
 

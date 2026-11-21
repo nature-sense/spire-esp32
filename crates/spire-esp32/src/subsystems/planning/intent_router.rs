@@ -39,7 +39,11 @@ use spire_core::subsystems::graph::memory_graph::MemoryGraphMessage;
 #[derive(Debug, Clone)]
 pub enum RouteResult {
     /// Route to the LLM for free-form chat / general assistance.
-    Chat,
+    ///
+    /// `intent_name` is the intent that matched and asked for chat (an empty `handler`), so the
+    /// chat path can apply intent-specific discipline — `board/capture` is the reason this carries a
+    /// name at all. `None` means no intent matched, so this is genuinely free-form conversation.
+    Chat { intent_name: Option<String> },
     /// Route to the build orchestrator for build-related intents.
     Build {
         intent_name: String,
@@ -103,7 +107,7 @@ impl IntentRouterActor {
             Some(intents) => intents,
             None => {
                 info!("[INTENT_ROUTER] no intents found in graph, defaulting to Chat");
-                return RouteResult::Chat;
+                return RouteResult::Chat { intent_name: None };
             }
         };
 
@@ -268,7 +272,9 @@ impl IntentRouterActor {
                     }
                     None => {
                         // Shouldn't happen since we matched it, but fallback
-                        RouteResult::Chat
+                        RouteResult::Chat {
+                            intent_name: Some(intent_name),
+                        }
                     }
                 }
             }
@@ -341,12 +347,14 @@ impl IntentRouterActor {
                                     similarity,
                                 )
                             }
-                            None => RouteResult::Chat,
+                            None => RouteResult::Chat {
+                                intent_name: Some(intent_name),
+                            },
                         }
                     }
                     None => {
                         info!("IntentRouterActor: no intent matched (keyword or semantic), defaulting to Chat for query: {}", query);
-                        RouteResult::Chat
+                        RouteResult::Chat { intent_name: None }
                     }
                 }
             }
@@ -493,8 +501,11 @@ impl IntentRouterActor {
                 }
             }
             _ => {
-                // Default to Chat for unrecognized handlers
-                RouteResult::Chat
+                // Default to Chat for unrecognized handlers — carrying the intent name, because an
+                // empty handler is how a chat-shaped intent (`board/capture`) asks for discipline.
+                RouteResult::Chat {
+                    intent_name: Some(intent_name.to_string()),
+                }
             }
         }
     }
@@ -554,5 +565,44 @@ impl Actor for IntentRouterActor {
                 let _ = reply_to.send(result);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn router() -> (IntentRouterActor, mpsc::Receiver<MemoryGraphMessage>) {
+        let (tx, rx) = mpsc::channel(1);
+        (IntentRouterActor::new(tx), rx)
+    }
+
+    /// An intent whose `handler` is empty is **chat-shaped**, and the name it carries is how the
+    /// prompt gains intent-specific discipline — `board/capture` is why `Chat` carries a name.
+    #[test]
+    fn an_empty_handler_returns_chat_carrying_the_intent_name() {
+        let (router, _rx) = router();
+        let routed =
+            router.route_to_handler("board/capture", "capture a board", "", "capture_board", 0.6);
+        match routed {
+            RouteResult::Chat { intent_name } => {
+                assert_eq!(intent_name.as_deref(), Some("board/capture"));
+            }
+            other => panic!("expected Chat, got {other:?}"),
+        }
+    }
+
+    /// The known handlers are unaffected by the name-carrying `Chat`.
+    #[test]
+    fn build_and_plan_still_route_to_their_orchestrators() {
+        let (router, _rx) = router();
+        assert!(matches!(
+            router.route_to_handler("build", "build", "BuildOrchestrator", "build", 0.9),
+            RouteResult::Build { .. }
+        ));
+        assert!(matches!(
+            router.route_to_handler("plan", "plan", "PlanOrchestrator", "plan", 0.9),
+            RouteResult::Plan { .. }
+        ));
     }
 }

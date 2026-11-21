@@ -10,6 +10,8 @@ use crate::platform::{
     Platform, PlatformArchitecture, PlatformDeploy, PlatformDevice, PlatformDeviceMcp,
     PlatformSysroot, PlatformToolchain,
 };
+use spire_core::subsystems::graph::memory_graph::MemoryGraphMessage;
+use tokio::sync::{mpsc, oneshot};
 
 /// Serialize a platform definition into the registry JSON shape the knowledge
 /// crate stores as a `Platform` node.
@@ -105,6 +107,11 @@ pub fn platform_to_registry_json(p: &Platform) -> serde_json::Value {
     if let Some(bsp) = &p.bsp {
         props.insert("bsp".into(), serde_json::json!(bsp));
     }
+    // The board's picture — a filename resolved against the board YAML's directory, or an URL.
+    // Board-scoped, like the BSP: it is this board's face, not the chip's.
+    if let Some(image) = &p.image {
+        props.insert("image".into(), serde_json::json!(image));
+    }
 
     serde_json::json!({
         "id": p.id,
@@ -129,6 +136,48 @@ pub fn platform_seed_payload(p: &Platform) -> serde_json::Value {
         node["capability_blocks"] = crate::capability_vocabulary::seeder_input(&blocks);
     }
     node
+}
+
+/// Re-seed the platform catalogue into `graph` from the YAML stores, and refresh the in-process
+/// registry from what the graph now holds. Returns the number of platform nodes read back.
+///
+/// The **same** graph the startup phase seeded must be passed: the app seeds its shared knowledge
+/// store, the CLI its project graph. `BootstrapPlatforms` deletes the platform, capability, pin and
+/// device nodes it wrote last time before rewriting them, so this is idempotent — the property that
+/// makes it safe to call after every capture instead of restarting.
+pub async fn seed_platforms(graph: &mpsc::Sender<MemoryGraphMessage>) -> Result<usize, String> {
+    let platforms = crate::platform::Platform::load_registry()
+        .map_err(|e| format!("cannot read the platform stores: {e}"))?;
+    let payload: Vec<serde_json::Value> = platforms.iter().map(platform_seed_payload).collect();
+
+    let (tx, rx) = oneshot::channel();
+    graph
+        .send(MemoryGraphMessage::BootstrapPlatforms {
+            platforms: payload,
+            reply_to: tx,
+        })
+        .await
+        .map_err(|_| "memory graph unavailable".to_string())?;
+    match rx.await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(format!("platform bootstrap failed: {e}")),
+        Err(e) => return Err(format!("platform bootstrap response error: {e}")),
+    }
+
+    let (tx, rx) = oneshot::channel();
+    graph
+        .send(MemoryGraphMessage::GetPlatforms { reply_to: tx })
+        .await
+        .map_err(|_| "memory graph unavailable".to_string())?;
+    let nodes = match rx.await {
+        Ok(Ok(nodes)) => nodes,
+        Ok(Err(e)) => return Err(format!("platform read-back failed: {e}")),
+        Err(e) => return Err(format!("platform read-back response error: {e}")),
+    };
+    let cached: Vec<Platform> = nodes.iter().filter_map(platform_json_to_spire).collect();
+    let count = cached.len();
+    crate::platform::set_registry(cached);
+    Ok(count)
 }
 
 /// Rebuild a `crate::platform::Platform` from the generic registry JSON node the
@@ -353,6 +402,7 @@ pub fn platform_json_to_spire(node: &serde_json::Value) -> Option<Platform> {
         // The board's BSP name — absent when the board names none, which is the "we generate our own
         // backend" case rather than an empty name.
         bsp: get_opt("bsp"),
+        image: get_opt("image"),
         library_hints: get_opt("library_hints"),
     })
 }
@@ -381,6 +431,7 @@ mod tests {
             family: Some("esp32".into()),
             chip: None,
             bsp: None,
+            image: None,
             library_hints: Some(
                 "Xtensa ESP32-C6 via ESP-IDF; the BSP brings up the display.".into(),
             ),
@@ -405,6 +456,7 @@ mod tests {
             family: None,
             chip: None,
             bsp: None,
+            image: None,
             library_hints: None,
         }
     }
@@ -481,6 +533,27 @@ mod tests {
         assert!(
             back.library_hints.is_none(),
             "no hints is not an empty hint"
+        );
+    }
+
+    /// The board's picture is board-scoped like its BSP: what a board looks like is not a fact about
+    /// its silicon, and the detail pane reads it off the platform rather than re-parsing the YAML.
+    #[test]
+    fn a_board_picture_round_trips_through_the_registry_shape() {
+        let mut board = rpi5();
+        board.image = Some("/home/me/.spire/spire-esp32/boards/rpi5.png".into());
+
+        let json = platform_to_registry_json(&board);
+        let props = json.get("properties").expect("properties");
+        assert_eq!(
+            props.get("image").expect("image"),
+            "/home/me/.spire/spire-esp32/boards/rpi5.png"
+        );
+
+        let back = platform_json_to_spire(&json).expect("round trip");
+        assert_eq!(
+            back.image.as_deref(),
+            Some("/home/me/.spire/spire-esp32/boards/rpi5.png")
         );
     }
 }

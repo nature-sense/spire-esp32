@@ -126,6 +126,15 @@ pub struct Platform {
     /// generate it" distinguishable from "someone else's".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bsp: Option<String>,
+    /// A picture of **this board** — its filename beside the board YAML
+    /// (`image: waveshare-esp32-p4-nano.png`) or an `http(s)` URL.
+    ///
+    /// Board-scoped like the BSP: one chip serves several boards, and each one looks different. A
+    /// bare filename is resolved against the YAML's own directory when the catalogue is loaded, so
+    /// the value that reaches the graph is one absolute path the UI can open. A missing file simply
+    /// draws nothing — the generated pinout is always there as the fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     /// Free-text notes about this platform's SDKs, drivers and constraints, used to **focus**
     /// a generated implementation.
     ///
@@ -358,8 +367,19 @@ impl Platform {
         let path = path.as_ref();
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read platform YAML: {}", path.display()))?;
-        let platform: Platform = serde_yaml::from_str(&raw)
+        let mut platform: Platform = serde_yaml::from_str(&raw)
             .with_context(|| format!("failed to parse platform YAML: {}", path.display()))?;
+        // A picture named as a bare filename is relative to the YAML that named it. Resolve it here,
+        // once, so every reader (the graph, `platforms/config`, Swift) gets one absolute path and no
+        // consumer has to know where the catalogue lives. An http(s) URL is left alone.
+        if let Some(image) = platform.image.as_deref() {
+            let remote = image.starts_with("http://") || image.starts_with("https://");
+            if !remote && !Path::new(image).is_absolute() {
+                if let Some(dir) = path.parent() {
+                    platform.image = Some(dir.join(image).to_string_lossy().into_owned());
+                }
+            }
+        }
         Ok(platform)
     }
 
@@ -1235,6 +1255,7 @@ architecture:
             family: None,
             chip: None,
             bsp: None,
+            image: None,
             device: None,
             library_hints: None,
         };
@@ -1266,6 +1287,7 @@ architecture:
             family: None,
             chip: None,
             bsp: None,
+            image: None,
             device: None,
             library_hints: None,
         };
@@ -1297,6 +1319,7 @@ architecture:
             family: None,
             chip: None,
             bsp: None,
+            image: None,
             device: None,
             library_hints: None,
         };
@@ -1320,6 +1343,7 @@ architecture:
             family: None,
             chip: None,
             bsp: None,
+            image: None,
             device: None,
             library_hints: None,
         };
@@ -1359,6 +1383,36 @@ sysroot:
         let platforms = Platform::load_directory(tmp.path()).unwrap();
         assert_eq!(platforms.len(), 1);
         assert_eq!(platforms[0].id, "rpi5");
+    }
+
+    /// A picture named as a bare filename is resolved against the YAML that named it — one absolute
+    /// path reaches the graph, so no client has to know where the catalogue lives. An `http(s)` URL
+    /// is already absolute and is left alone.
+    #[test]
+    fn a_board_picture_resolves_beside_its_yaml_and_urls_are_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_yaml(
+            tmp.path(),
+            "board.yaml",
+            "id: board\nname: Board\nos: esp-idf\nimage: board.png\n",
+        );
+        write_yaml(
+            tmp.path(),
+            "remote.yaml",
+            "id: remote\nname: Remote\nos: linux\nimage: https://example.com/board.png\n",
+        );
+
+        let loaded = Platform::load_directory(tmp.path()).unwrap();
+        let board = loaded.iter().find(|p| p.id == "board").expect("board");
+        let expected = tmp.path().join("board.png").to_string_lossy().into_owned();
+        assert_eq!(board.image.as_deref(), Some(expected.as_str()));
+
+        let remote = loaded.iter().find(|p| p.id == "remote").expect("remote");
+        assert_eq!(
+            remote.image.as_deref(),
+            Some("https://example.com/board.png"),
+            "a URL is not a path to join"
+        );
     }
 
     /// A platform's `device:` block is what turns a target into something Spire
@@ -1473,6 +1527,7 @@ sysroot:
             family: None,
             chip: None,
             bsp: None,
+            image: None,
             device: None,
             library_hints: None,
         };

@@ -28,7 +28,6 @@ use crate::actors::{
     ProgressStatus, ProgressUpdate, ProjectAnalyzerMessage, ProjectQueryMessage,
     ProjectSyncMessage, SystemMessage,
 };
-use crate::platform::Platform as SpirePlatform;
 use spire_actor::{spawn_child_eager, ChildActor, ChildContext};
 use spire_core::actors::ActorSystem;
 use spire_core::models::embedding::Embedder;
@@ -629,68 +628,19 @@ impl StartupPhase for PlatformBootstrapPhase {
         .await;
         info!("SystemActor: bootstrapping platform definitions into graph");
 
-        // The **union**: boards, the Linux SBCs, and chips. A chip is a target a build
-        // resolves against even though no picker offers it, so seeding only the board store
-        // would drop the silicon out of the graph — and the graph is what resolution uses.
-        let platforms = SpirePlatform::load_registry().unwrap_or_default();
-        // `platform_seed_payload` attaches each entry's capability blocks **flattened** — the shape
-        // `spire-core`'s seeder consumes (`capabilities` as names, `realizes`/`carries` as edges).
-        // Attaching them raw (what `capability_blocks(p)` returns) seeds platform nodes and *no*
-        // capability nodes or edges: the seeder iterates `capabilities` as an array of names and
-        // finds an object, and looks for `realizes`/`carries` where the raw tree has
-        // `realized`/`companions`. It compiles and looks right, and writes nothing that reads back.
-        let platform_json: Vec<serde_json::Value> = platforms
-            .iter()
-            .map(crate::actors::platform_codec::platform_seed_payload)
-            .collect();
-
-        let (tx, rx) = oneshot::channel();
-        if ctx
-            .memory_graph_tx
-            .send(MemoryGraphMessage::BootstrapPlatforms {
-                platforms: platform_json,
-                reply_to: tx,
-            })
-            .await
-            .is_err()
-        {
-            return PhaseResult::Failed("Failed to send BootstrapPlatforms".to_string());
-        }
-
-        match rx.await {
-            Ok(Ok(())) => {
-                info!("SystemActor: platform definitions bootstrapped into graph");
-                // Read them back and cache them: the graph is the registry for the
-                // rest of the process — `Platform::from_registry` resolves from this
-                // view, never the YAML seed — and reading it back is what proves the
-                // nodes the writer stored are legible to the reader.
-                let (gtx, grx) = oneshot::channel();
-                if ctx
-                    .memory_graph_tx
-                    .send(MemoryGraphMessage::GetPlatforms { reply_to: gtx })
-                    .await
-                    .is_ok()
-                {
-                    if let Ok(Ok(nodes)) = grx.await {
-                        let cached: Vec<SpirePlatform> = nodes
-                            .iter()
-                            .filter_map(crate::actors::platform_codec::platform_json_to_spire)
-                            .collect();
-                        let count = cached.len();
-                        crate::platform::set_registry(cached);
-                        info!("SystemActor: platform registry cached from graph ({count})");
-                    }
-                }
-                PhaseResult::Complete
-            }
-            Ok(Err(e)) => {
-                warn!("SystemActor: platform bootstrap failed: {}", e);
-                // Non-fatal — a missing/empty seed dir just yields an empty
-                // platform list (and clears any stale nodes).
+        // One implementation for both the startup seed and `platforms/reload`: the **union** of
+        // boards, the Linux SBCs and chips, the flattened capability blocks the seeder consumes,
+        // and the read-back that makes the graph the registry for the rest of the process. Sharing
+        // it is what keeps an in-app capture and a restart from disagreeing about the catalogue.
+        match crate::actors::platform_codec::seed_platforms(&ctx.memory_graph_tx).await {
+            Ok(count) => {
+                info!("SystemActor: platform definitions bootstrapped into graph ({count})");
                 PhaseResult::Complete
             }
             Err(e) => {
-                warn!("SystemActor: platform bootstrap response error: {}", e);
+                warn!("SystemActor: platform bootstrap failed: {e}");
+                // Non-fatal — a missing/empty seed dir just yields an empty
+                // platform list (and clears any stale nodes).
                 PhaseResult::Complete
             }
         }
@@ -1739,6 +1689,25 @@ impl StartupPhase for IntentsBootstrapPhase {
                         info!("IntentsBootstrapPhase: no config/intents.json found, skipping static bootstrap");
                     }
 
+                    // Foundation intents are compiled in, not read from the project: opening a
+                    // different project must not remove the way to add a board. This runs *after*
+                    // the config bootstrap because `bootstrap_intents_from_config` clears the
+                    // `intent` subtype before rewriting it — an intent seeded earlier would be
+                    // erased, so the built-in ones always get the last word.
+                    let builtin = [crate::actors::platform_tools::board_capture_intent()];
+                    match seed_intents(&memory_graph_tx, &builtin).await {
+                        Ok(count) => info!(
+                            "IntentsBootstrapPhase: stored {} foundation intent node(s)",
+                            count
+                        ),
+                        Err(e) => {
+                            warn!(
+                                "IntentsBootstrapPhase: foundation intent seed failed: {}",
+                                e
+                            )
+                        }
+                    }
+
                     // Step 2: Bootstrap strategy steps from config/strategy-steps.json
                     let strategy_config_path =
                         project_root.join("config").join("strategy-steps.json");
@@ -1811,6 +1780,120 @@ impl StartupPhase for IntentsBootstrapPhase {
         // PhaseEvent to the containing PhaseGroup — nothing to poll here.
         PhaseResult::InProgress
     }
+}
+
+/// Build the envelope `AttrNode` for one intent definition.
+///
+/// This is the single place an intent node's *shape* lives: [`bootstrap_intents_from_config`] and
+/// [`seed_intents`] both go through it, so the properties the router scores (`patterns`,
+/// `priority`, and an empty `handler` that means "answer with chat") cannot drift between a
+/// project's config file and the intents compiled into the binary.
+fn intent_node(intent: &serde_json::Value) -> AttrNode {
+    let name = intent
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let description = intent
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let priority = intent.get("priority").and_then(|v| v.as_i64()).unwrap_or(0);
+    let patterns = intent
+        .get("patterns")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let state_reqs = intent
+        .get("state_requirements")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let handler = intent.get("handler").and_then(|v| v.as_str()).unwrap_or("");
+    let action = intent.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let requires_approval = intent
+        .get("requires_approval")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let required_capability = intent
+        .get("required_capability")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    let props: HashMap<String, serde_json::Value> = [
+        ("priority".to_string(), serde_json::json!(priority)),
+        ("patterns".to_string(), serde_json::json!(patterns)),
+        (
+            "state_requirements".to_string(),
+            serde_json::json!(state_reqs),
+        ),
+        ("handler".to_string(), serde_json::json!(handler)),
+        ("action".to_string(), serde_json::json!(action)),
+        (
+            "requires_approval".to_string(),
+            serde_json::json!(requires_approval),
+        ),
+        (
+            "required_capability".to_string(),
+            serde_json::json!(required_capability),
+        ),
+    ]
+    .into();
+
+    sp_attr_unknown(
+        "Standard",
+        Some("intent".to_string()),
+        name.to_string(),
+        Some(description.to_string()),
+        props,
+    )
+}
+
+/// Store intent definitions as `intent` nodes — the shape
+/// [`IntentRouterActor`](crate::subsystems::planning::intent_router::IntentRouterActor) reads.
+///
+/// [`bootstrap_intents_from_config`] uses this for the file it finds; intents compiled into the
+/// binary (for example
+/// [`board_capture_intent`](crate::actors::platform_tools::board_capture_intent)) use it directly, so
+/// a project-independent intent lands in the graph even when there is no `config/intents.json`.
+///
+/// Upserts by name (`MergeNode`), so re-seeding on every startup neither accumulates copies nor
+/// fails if the node already exists. It only stores — it deletes nothing — so call it *after*
+/// [`bootstrap_intents_from_config`], which clears the `intent` subtype before rewriting it.
+pub async fn seed_intents(
+    memory_graph_tx: &mpsc::Sender<MemoryGraphMessage>,
+    intents: &[serde_json::Value],
+) -> anyhow::Result<usize> {
+    if intents.is_empty() {
+        return Ok(0);
+    }
+
+    let (init_tx, init_rx) = oneshot::channel();
+    memory_graph_tx
+        .send(MemoryGraphMessage::OpenTransactionStream { reply_to: init_tx })
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to send OpenTransactionStream: {}", e))?;
+    let stream_tx = init_rx
+        .await
+        .map_err(|e| anyhow::anyhow!("OpenTransactionStream response error: {}", e))?;
+
+    let mut count = 0usize;
+    for intent in intents {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        stream_tx
+            .send(TransactionRequest {
+                operation: StreamOp::MergeNode(intent_node(intent)),
+                reply_to: reply_tx,
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("Stream send failed: {}", e))?;
+        reply_rx
+            .await
+            .map_err(|e| anyhow::anyhow!("Stream reply error: {}", e))?
+            .map_err(|e| anyhow::anyhow!("Stream op failed: {}", e))?;
+        count += 1;
+    }
+
+    Ok(count)
 }
 
 /// Bootstrap intents, error types, fix strategies, tools, and states from
@@ -1908,69 +1991,14 @@ pub async fn bootstrap_intents_from_config(
     let mut tool_ids: HashMap<String, String> = HashMap::new();
     let mut state_ids: HashMap<String, String> = HashMap::new();
 
-    // Store intent nodes
+    // Store intent nodes — the same `intent_node` shape the binary's built-in intents use.
     for intent in &intents {
-        let name = intent
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
-        let description = intent
-            .get("description")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let priority = intent.get("priority").and_then(|v| v.as_i64()).unwrap_or(0);
-        let patterns = intent
-            .get("patterns")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let state_reqs = intent
-            .get("state_requirements")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let handler = intent.get("handler").and_then(|v| v.as_str()).unwrap_or("");
-        let action = intent.get("action").and_then(|v| v.as_str()).unwrap_or("");
-        let requires_approval = intent
-            .get("requires_approval")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let required_capability = intent
-            .get("required_capability")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-
-        let props: HashMap<String, serde_json::Value> = [
-            ("priority".to_string(), serde_json::json!(priority)),
-            ("patterns".to_string(), serde_json::json!(patterns)),
-            (
-                "state_requirements".to_string(),
-                serde_json::json!(state_reqs),
-            ),
-            ("handler".to_string(), serde_json::json!(handler)),
-            ("action".to_string(), serde_json::json!(action)),
-            (
-                "requires_approval".to_string(),
-                serde_json::json!(requires_approval),
-            ),
-            (
-                "required_capability".to_string(),
-                serde_json::json!(required_capability),
-            ),
-        ]
-        .into();
-
-        let result = send_op(StreamOp::MergeNode(sp_attr_unknown(
-            "Standard",
-            Some("intent".to_string()),
-            name.to_string(),
-            Some(description.to_string()),
-            props,
-        )))
-        .await?;
+        let node = intent_node(intent);
+        let name = node.name.clone();
+        let result = send_op(StreamOp::MergeNode(node)).await?;
 
         if let StreamOpResult::NodeStored(node) = result {
-            intent_ids.insert(name.to_string(), node.id().to_string());
+            intent_ids.insert(name, node.id().to_string());
         }
         count += 1;
     }

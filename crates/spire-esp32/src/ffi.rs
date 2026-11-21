@@ -365,16 +365,34 @@ fn init_actor_system() {
             }
         }
 
+        // ── Seed the foundation intents ──
+        // Intents are foundation, not project data: `board/capture` must survive opening a different
+        // project, so it is compiled into the binary (`platform_tools::board_capture_intent`) and
+        // written to the same shared store as the platform catalogue.
+        {
+            let builtin = [crate::actors::platform_tools::board_capture_intent()];
+            match crate::actors::startup_phases::seed_intents(&knowledge_graph_tx, &builtin).await {
+                Ok(count) => tracing::info!(
+                    "KnowledgeStore: foundation intents seeded ({count} intent node(s))"
+                ),
+                Err(e) => tracing::warn!("KnowledgeStore: foundation intent seed failed: {e}"),
+            }
+        }
+
         let _ = registry.register::<MemoryGraphMessage>("knowledge_graph", knowledge_graph_tx.clone());
         // The library's own store, opened lazily by the coordinator's component reads.
         let _ = registry.register::<MemoryGraphMessage>("library_graph", library_graph_tx.clone());
         // RagActor data plane → KnowledgeStore; project store kept for provenance.
         let (rag_tx, _) = system.spawn(RagActor::from_registry(
-            knowledge_graph_tx,
+            // Cloned because `platforms/reload` is bound to the same knowledge store below.
+            knowledge_graph_tx.clone(),
             memory_graph_tx.clone(),
             registry.clone(),
         ));
-        let (intent_router_tx, _) = system.spawn(IntentRouterActor::new(memory_graph_tx.clone()));
+        // Bound to the shared knowledge store, not the project graph: the intents it routes on are
+        // the foundation ones seeded there above. Had it stayed on the project graph it would read a
+        // store the app never writes intents to (`SystemMessage::Initialize` is sent by the CLI only).
+        let (intent_router_tx, _) = system.spawn(IntentRouterActor::new(knowledge_graph_tx.clone()));
         // ── LLM actor (used by ProjectCreation for plan/source generation) ──
         let mut llm_configs = LlmRoleConfigs::default();
         let (llm_tx, _) = system.spawn(LlmActor::new(llm_configs.clone()));
@@ -626,6 +644,10 @@ fn init_actor_system() {
         )
         .await
         .expect("build tool registry");
+        // `platforms/reload` must re-seed the **knowledge** store: that is where this composer
+        // seeds the catalogue (the project graph is not up until a project is opened).
+        crate::actors::register_platform_reload(&tool_registry, knowledge_graph_tx.clone())
+            .expect("register platform reload");
         let (tool_router_tx, _) = system.spawn(ToolRouterActor::new(tool_registry, mcp_client_tx.clone()));
         let (tools_tx, _) = system.spawn(ToolsActor::new(tool_router_tx.clone()));
 

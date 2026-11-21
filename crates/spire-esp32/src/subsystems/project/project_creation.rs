@@ -129,28 +129,49 @@ pub struct PlanScaffoldResult {
 
 /// How many characters of the library's `SPIRE.md` reach the fill prompt.
 ///
-/// The two sections that grow with the library — the `SPIRE.md` hints and the component headers —
-/// are what make the fill prompt *useful*, and also what make it as large as ~39,000 characters on
-/// `spire-esp32/idf`. A model server's window is **prompt + answer**: the local Rapid-MLX box caps
-/// `max_model_len` at 10,239 (read from `/v1/models` on 2026-11-07), and a ~11,000-token prompt
-/// leaves ~1,000 for the plan, which then truncates at `finish_reason=length` no matter how large
-/// `max_tokens` is. The hints are prose and their head is the architecture (what the library is, how
-/// to use it, which framework to choose), so they are the honest section to bound; the headers are
-/// API and are left whole.
-const LIBRARY_HINTS_BUDGET: usize = 7_000;
+/// The two sections that grow with the library — these hints and the component headers — are what
+/// make the fill prompt *useful*, and also what make it large. A model server's window is prompt
+/// **plus** answer, which is why either was bounded at all: the local Rapid-MLX box caps
+/// `max_model_len` at 10,239 (read from `/v1/models` on 2026-11-07) and cannot host a fill this size.
+/// The endpoint the fills actually use has a 64k window, where a complete architecture is worth more
+/// than a truncated one.
+///
+/// **Measured, because the old bound cut the sentence that mattered.** `idf/SPIRE.md` is 26,037
+/// characters, and its BLE seam — "A peripheral takes a host, the way a driver takes a bus", with
+/// `std::optional<ble::Peripheral>`, `emplace(host)`, `Property::Notify/Write` — begins at character
+/// 15,360. At the old 7,000 a fill was handed the head of the architecture (what the library is, how
+/// to use it, which framework to choose) and never the sentence about the class it had to
+/// instantiate, so a headless recreate of `sen66-ble` declared `ble::NimbleHost host_` **inside the
+/// actor**: that type is real only under `CONFIG_BT_NIMBLE_ENABLED`, so the firmware built and the
+/// unit's own host test did not compile. A peripheral is handed the application's host; it does not
+/// own one.
+const LIBRARY_HINTS_BUDGET: usize = 30_000;
 
 /// A backstop on the header dump: the typical design names ~4 components (~18,000 characters at
 /// [`crate::build::idf_projects::component_apis`]'s per-header cap) and is untouched by this. Only a
 /// design that names many components is trimmed, and then the truncation is announced in the prompt.
-const COMPONENT_APIS_BUDGET: usize = 20_000;
+///
+/// The number is **not** a prompt-size preference wearing a budget's name — it has to clear the
+/// framework's own headers before the design's begin, or the trim silently eats the seam a unit
+/// exists to call. `actors` + `toolkit` are 36,272 characters on `spire-esp32/idf`, and they are
+/// emitted first; at the old 20,000 the cut landed *inside* `ble.hpp`, which is how a headless
+/// recreate of `sen66-ble` was handed the design's five UUIDs and none of the API that registers
+/// them — and answered `add_service`, `ble::Notify` and `set_on_connect`, three calls the header does
+/// not declare. The facts were in the prompt and the contract was not, which reads exactly like a
+/// model ignoring the contract. 60,000 clears the framework (36k) and this library's largest design
+/// component (`ble`, 15k) together, and still leaves a ~3,000-token margin under the 64k window of
+/// the endpoint the fills actually use.
+const COMPONENT_APIS_BUDGET: usize = 60_000;
 
 /// A backstop on the **worked examples** section of the fill prompt — the one part that grows with a
 /// corpus rather than with the design.
 ///
 /// The corpus and the retrieval that will fill it are the deferred half of the R-C-T-F-R-E
-/// restructure (see `docs/esp-idf-generation-strategy.md`). The budget is here now so the section
-/// cannot grow unbounded when they land; until then its body is empty and the heading is dropped,
-/// because a heading with nothing under it states a fact of its own that is not true.
+/// restructure (see `docs/esp-idf-generation-strategy.md`). How the corpus is produced from hand
+/// work is its own plan — `docs/corpus-creation-plan.md` — because the corpus is *captured*, not
+/// generated: every correction a person makes to a fill is one entry. The budget is here now so
+/// the section cannot grow unbounded when they land; until then its body is empty and the heading
+/// is dropped, because a heading with nothing under it states a fact of its own that is not true.
 const EXAMPLES_BUDGET: usize = 6_000;
 
 /// Bound a prompt section to `budget` **characters**, keeping its head and saying plainly that the
@@ -184,6 +205,11 @@ fn cap_section(mut section: String, budget: usize, what: &str) -> String {
 /// prose is read as prose, and a wall of prose is where a fill forgets what it was asked for. Each
 /// body is the text that already carried that job, so the reorganisation is one heading per job and
 /// not a rewrite of what the jobs say.
+///
+/// How a body is **worded** is a separate discipline, and it has its own guide:
+/// `docs/fill-prose-style-guide.md` — facts given as literals the model copies (the UUID bytes, not
+/// the UUID string), rules that name the failure they stop, and seams stated as ownership. Read it
+/// before adding a sentence to any section here.
 struct FillSection {
     heading: &'static str,
     body: String,
@@ -992,7 +1018,38 @@ impl ProjectCreationActor {
              `SPIRE_LOGI(kTag, \"...\")` for a state change (started, sample taken, session sealed) \
              and `SPIRE_LOGE(kTag, \"...\")` for a refusal. Do **not** call `ESP_LOGx` directly — it \
              does not exist in the unit's host test, and the seam is what makes one line compile in \
-             both builds. Do **not** log a poll: log the event that changed something.\n"
+             both builds. Do **not** log a poll: log the event that changed something.\
+             - **A unit's host test is part of that unit, and it runs on this machine with no board.**\
+             Two failures follow from forgetting it, and both happened to `sen66-ble`'s first headless\
+             recreate: `init()` must **not** depend on hardware - a probe or a register read there\
+             refuses to start under the fake bus, so the unit compiles, links, and never comes up\
+             (`sensor`'s `init()` probed the SEN66 and its own test could not start it); and a test that\
+             constructs the class has to be **updated in the same plan** as any change to its\
+             constructor - a header that takes a `ble::Host&` beside a test that still constructs it from\
+             the registry alone is a test that no longer compiles (`hub`'s fill changed the constructor\
+             and left its test behind). Build the class with the fakes where it needs one: the library's\
+             test doubles are already on that target's include path, and adding a host of your own is what\
+             made `ble::NimbleHost` a member of an actor whose own test has no IDF config.\
+             The fake a test builds where the class wants a host is `ble::test::FakeHost`, declared in\
+             `<ble_host.hpp>` - that directory comes first on the test target's include path, so the same\
+             include the firmware uses resolves to the fake here. `ble::Host` is abstract: a test that\
+             constructs one does not compile, and neither does one that constructs the class without the\
+             host its constructor now takes.\
+             In code, that is these lines and no other shape - a `ble::Host` written as an\
+             argument (`ble::Host{}`) is the one thing that cannot work:\n\
+             ```cpp\n\
+             #include <ble_host.hpp>   // resolves to ble/test/ble_host.hpp on this target\n\
+             ble::test::FakeHost host;                                  // the concrete fake\n\
+             auto hub = scheduler.spawn<messages::HubInbox, hub::Hub>(\n\
+                 \"hub\", 4096, 5, tskNO_AFFINITY, host);  // the constructor's own arguments\n\
+             ```\n\
+             `spawn` forwards its trailing arguments to the constructor unchanged, so the test passes\
+             exactly the parameters that constructor declares - a `ble::Host&` the test owns, and the\
+             peers it names. The test is the second caller of that constructor and the first one to fail.n\
+             **Keep the scaffold's `main()` and its `expect(...)`.** The target links no test framework -\
+             no `gtest`, no Catch - so a test rewritten around `#include <gtest/gtest.h>` does not compile:\
+             the harness *is* a `main()` that counts failures and returns non-zero, with the fake FreeRTOS\
+             underneath it. Add cases to that, rather than replacing it.\n"
                 .to_string()
         };
         // **The fill prompt, under the R-C-T-F-R-E headings.** The sentences below are the ones that
@@ -3454,12 +3511,11 @@ mod tests {
     /// already fits, or every small library would carry a truncation note that says nothing.
     #[test]
     fn cap_section_leaves_a_section_that_fits_alone() {
+        // The budget is the test's own, not the production one: these cases are about `cap_section`'s
+        // behaviour, and a test that pins a tunable has to be edited every time the tunable is.
+        const BUDGET: usize = 200;
         let text = "LIBRARY HINTS\n\nCall `sensors::begin()` once.\n".to_string();
-        let capped = cap_section(
-            text.clone(),
-            LIBRARY_HINTS_BUDGET,
-            "library hints (SPIRE.md)",
-        );
+        let capped = cap_section(text.clone(), BUDGET, "library hints (SPIRE.md)");
         assert_eq!(capped, text);
         assert!(!capped.contains("truncated"));
     }
@@ -3468,18 +3524,19 @@ mod tests {
     /// cut is how a model is handed a prompt with no API and no warning, and then invents one.
     #[test]
     fn cap_section_keeps_the_head_and_says_what_it_dropped() {
+        const BUDGET: usize = 200;
         let head = "THE ARCHITECTURE. ";
         let mut text = String::from(head);
-        text.push_str(&"filler ".repeat(2_000));
-        assert!(text.chars().count() > LIBRARY_HINTS_BUDGET);
+        text.push_str(&"filler ".repeat(200));
+        assert!(text.chars().count() > BUDGET);
 
-        let capped = cap_section(text, LIBRARY_HINTS_BUDGET, "library hints (SPIRE.md)");
+        let capped = cap_section(text, BUDGET, "library hints (SPIRE.md)");
         assert!(
             capped.starts_with(head),
             "the head is what carries the architecture"
         );
         assert!(
-            capped.contains("truncated at 7000 characters"),
+            capped.contains("truncated at 200 characters"),
             "the cut is stated in the prompt: {capped}"
         );
         assert!(
@@ -3487,7 +3544,7 @@ mod tests {
             "what was dropped is named: {capped}"
         );
         assert!(
-            capped.chars().count() < LIBRARY_HINTS_BUDGET + 400,
+            capped.chars().count() < BUDGET + 400,
             "the result is the budget plus a short note, not the original"
         );
     }
@@ -3496,12 +3553,13 @@ mod tests {
     /// would panic on a multi-byte character that straddles it.
     #[test]
     fn cap_section_cuts_on_a_character_boundary() {
+        const BUDGET: usize = 100;
         // Every char here is two bytes, and there are more than the budget, so a naive byte cut at an
         // odd index would panic; a char-boundary cut does not.
-        let text = "é".repeat(8_000);
-        let capped = cap_section(text, LIBRARY_HINTS_BUDGET, "library hints (SPIRE.md)");
+        let text = "é".repeat(400);
+        let capped = cap_section(text, BUDGET, "library hints (SPIRE.md)");
         assert!(capped.starts_with('é'));
-        assert!(capped.contains("truncated at 7000 characters"));
+        assert!(capped.contains("truncated at 100 characters"));
     }
 
     /// The fill prompt is **read by its sections**: the R-C-T-F-R-E headings, in order, each over the

@@ -34,8 +34,8 @@
 //! caught it.) Only `project()` and the log tag carry the project's own name.
 
 use crate::build::application_spec::{
-    ApplicationFramework, ApplicationSpec, ComponentRole, Resource, ResourceVia, Unit, UnitKind,
-    UnitSource,
+    ApplicationFramework, ApplicationSpec, BleDirection, ComponentRole, Resource, ResourceVia,
+    Unit, UnitKind, UnitSource,
 };
 use crate::build::board_compat::{BoardReport, ResourceWiring};
 use crate::build::generic_helpers::run_cmd;
@@ -5643,8 +5643,11 @@ fn bounded_header(header: &str, per_header: usize) -> String {
 ///
 /// Bounded per header, because a prompt is not a filing cabinet: the *shape* is what the composition
 /// needs, and a header long enough to overflow is a component whose interface is the problem.
+///
+/// Above the largest seam in the library (4,545 characters, `ble.hpp`), so the cap only bites on a
+/// header that is genuinely too long — never on the one class a unit exists to call.
 pub fn component_apis(root: &Path, application: &ApplicationSpec) -> String {
-    const PER_HEADER: usize = 1800;
+    const PER_HEADER: usize = 8_000;
     let mut components: Vec<String> = framework_components(application.framework)
         .iter()
         .map(|name| name.to_string())
@@ -5743,6 +5746,53 @@ fn wrapped_components_section(ident: &str, uses_apis: &str) -> String {
 ///
 /// It is rendered rather than dumped as JSON on purpose: a model following a design wants the lines a
 /// person would read, and the `id`/`kind`/`role` vocabulary of the file is not what it has to write.
+/// A 128-bit UUID's 16 bytes **in on-air order** — the RFC 4122 string reversed, which is what
+/// `ble::Uuid::from128` takes. `None` for anything that is not a 128-bit UUID in string form (a
+/// 16-bit SIG id, e.g. `0x181A`, goes through `from16` and is not reversed).
+///
+/// The conversion is arithmetic on a string, and a model asked to do it drops a byte. A headless
+/// recreate of `sen66-ble` wrote `5e670000-0000-4000-8000-000000000001` as
+/// `{0x01, 0x00, …, 0x67, 0x5E}` — the `0x80` and `0x40` that carry the version and variant gone —
+/// and the peripheral compiled, advertised, and could never be matched by a phone filtering on the
+/// UUID its app declares. So the bytes are derived *here*, where it is a loop, and the fill is told
+/// to copy them.
+fn on_air_uuid_bytes(uuid: &str) -> Option<[u8; 16]> {
+    let hex: Vec<u8> = uuid
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_digit(16).unwrap_or(0) as u8)
+        .collect();
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut bytes = [0u8; 16];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = (hex[index * 2] << 4) | hex[index * 2 + 1];
+    }
+    bytes.reverse();
+    Some(bytes)
+}
+
+/// How the fill writes one UUID down, from the design's string: the bytes `from128` takes, or the
+/// 16-bit call. Prose rather than a template, because the sentence is the part that stops the model
+/// re-deriving it.
+fn uuid_clause(uuid: &str) -> String {
+    match on_air_uuid_bytes(uuid) {
+        Some(bytes) => {
+            let bytes = bytes
+                .iter()
+                .map(|byte| format!("0x{byte:02X}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                " — `ble::Uuid::from128(...)` over these 16 bytes **in on-air order** \
+                 (`{bytes}`); the string's own order is a *different* UUID that no phone matches"
+            )
+        }
+        None => format!(" — a 16-bit id: `ble::Uuid::from16({uuid})`, not a 128-bit conversion"),
+    }
+}
+
 pub fn composition_block(application: &ApplicationSpec) -> String {
     let mut text = String::from(
         "THE DESIGN — reviewed and approved. Write this composition; do not invent another, and do \
@@ -6144,6 +6194,87 @@ pub fn composition_block(application: &ApplicationSpec) -> String {
 
     if !application.wiring.is_empty() {
         text.push_str(&format!("\nWiring: {}\n", application.wiring.join("; ")));
+    }
+
+    // The **wire contract** — the design's `network:`, and the one half of a composition no header
+    // states. The radio and the mechanism are the library's (`ble`'s `Peripheral`, whose
+    // `add_characteristic`/`publish`/`start` the interfaces above already give the fill); the
+    // service's name, its UUID and its characteristics are the *product's* facts, written down only
+    // here. A fill that never sees them writes a plausible peripheral with no GATT at all — the
+    // failure this block exists to stop: a headless recreate of `sen66-ble` answered
+    // `peripheral_->notify(last_)` and registered no service, no characteristic and no UUID, and
+    // nothing downstream disagreed, because the design had said all four and the prompt had not.
+    if let Some(network) = &application.network {
+        let transport = network.transport.as_deref().unwrap_or("ble");
+        if let Some(ble) = &network.ble {
+            let service = ble.service.clone().unwrap_or_default();
+            let mut block = format!(
+                "\n**The wire contract** (`network:` in the design — transport `{transport}`): what a \
+                 phone sees and addresses. None of it is the library's: `ble` provides the mechanism, \
+                 while the service and its UUIDs are this product's facts, so they are used **exactly \
+                 as written here** and never re-derived or renamed.\n"
+            );
+            if !service.uuid.is_empty() {
+                let name = if service.name.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (named `{}`)", service.name)
+                };
+                block.push_str(&format!(
+                    "- the peripheral advertises **one service**, `{}`{name}{}, from power-on: every \
+                     characteristic below is on it, and its UUIDs must be unique across the peripheral \
+                     because `publish` and the write route resolve a characteristic by UUID alone;\n",
+                    service.uuid,
+                    uuid_clause(&service.uuid)
+                ));
+            }
+            for characteristic in &ble.characteristics {
+                let direction = match characteristic.direction {
+                    Some(BleDirection::Notify) => "notify (device → phone)",
+                    Some(BleDirection::Indicate) => "indicate (device → phone)",
+                    Some(BleDirection::Write) => "write (phone → device)",
+                    Some(BleDirection::Read) => "read (phone reads it)",
+                    None => "no stated direction",
+                };
+                let messages = if characteristic.messages.is_empty() {
+                    "no message".to_string()
+                } else {
+                    characteristic
+                        .messages
+                        .iter()
+                        .map(|message| format!("`{message}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                block.push_str(&format!(
+                    "- `{}` — uuid `{}`, {direction}, carrying {messages}{};\n",
+                    characteristic.name,
+                    characteristic.uuid,
+                    uuid_clause(&characteristic.uuid)
+                ));
+            }
+            block.push_str(
+                "- **register every characteristic above on the service before `start()`**, each with \
+                 its own uuid and the property its direction states: a write characteristic's \
+                 `set_on_write` goes on the definition **before** `add_characteristic`, because the \
+                 peripheral keeps a copy and one set afterwards is never routed; a notify \
+                 characteristic is written through `publish(uuid, value)`. A unit that builds a \
+                 peripheral and never adds this table has not implemented the design, however well it \
+                 compiles;\n\
+                 - **one handler per write characteristic.** The library's write callback is handed the bytes\
+                 and *not* the characteristic, so two write slots sharing one handler have to guess which\
+                 message arrived - by length, or by a discriminant the design never stated. Bind each write\
+                 characteristic its own `set_on_write`: a design that puts `start_decontamination` on one slot\
+                 and `set_interval` on another has said that they are two messages, and one handler makes them\
+                 one guess;\
+                 - the messages a characteristic carries are exactly what its handler encodes or \
+                 notifies: a `write` decodes the messages listed for it and nothing else, and a \
+                 `notify` sends the ones listed for it;\n\
+                 - `start()` is given the service's **name** as the device name — that is what a phone \
+                 sees while scanning;\n",
+            );
+            text.push_str(&block);
+        }
     }
 
     // A cycle is legal for actors and illegal for ramen (the design request says so, and `validate`
@@ -8891,6 +9022,145 @@ pub async fn run_host_test_binary(root: &Path, name: &str) -> Result<HostTestRun
         success: ctest.success,
         output: ctest.output,
     })
+}
+
+/// Every component in a tree that has a **host test** — `components/<ident>/test/CMakeLists.txt`.
+///
+/// The test is the whole check a unit's protocol gets with no board under it, and until this existed
+/// nothing in the pipeline ran one: the fill wrote `components/hub/test/hub_test.cpp`, the build door
+/// compiled `idf.py build` (which does not compile a host test), and the answer was `ok: true` about a
+/// tree whose test did not compile at all — a headless recreate of `sen66-ble` came back green with
+/// `hub_test.cpp` constructing the abstract `ble::Host`. A verdict that skips a check is not a
+/// verdict, so the door runs these now.
+///
+/// Sorted, so a report reads the same on two machines.
+pub fn components_with_host_tests(root: &Path) -> Vec<String> {
+    let components = root.join("components");
+    let Ok(entries) = std::fs::read_dir(&components) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().join("test").join("CMakeLists.txt").is_file())
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+        .collect();
+    names.sort();
+    names
+}
+
+/// One component's host test, as the build door reports it.
+///
+/// `compiled` and `passed` are separate because they are separate failures: a test that does not
+/// compile says the unit and its test disagree, and a test that compiles and fails says the unit does
+/// not do what its test claims. A single boolean would let a caller read either as the other.
+pub struct HostTestVerdict {
+    pub component: String,
+    pub compiled: bool,
+    pub passed: bool,
+    /// The compiler's or `ctest`'s own words, first line first — empty when the test passed.
+    pub diagnosis: String,
+}
+
+/// The **gaps** a set of host-test verdicts leaves: `ok` is "no gaps", and each gap names the unit,
+/// which of the two failures it was, and the line that said so.
+///
+/// Pure, so the door's verdict is a function of the verdicts and testable without a `cmake`.
+pub fn host_test_gaps(verdicts: &[HostTestVerdict]) -> Vec<String> {
+    verdicts
+        .iter()
+        .filter(|verdict| !(verdict.compiled && verdict.passed))
+        .map(|verdict| {
+            let what = if !verdict.compiled {
+                "its host test does not compile"
+            } else {
+                "its host test compiles and fails"
+            };
+            if verdict.diagnosis.is_empty() {
+                format!("`{}`: {what}", verdict.component)
+            } else {
+                format!("`{}`: {what} — {}", verdict.component, verdict.diagnosis)
+            }
+        })
+        .collect()
+}
+
+/// Compile and run **every** unit's host test, in the order [`components_with_host_tests`] names them.
+///
+/// A component with no test directory is not in the list at all: that is the scaffold's statement that
+/// this unit has no host test, not a passing one.
+///
+/// A tool that will not run (`cmake` not on `PATH`) is a verdict of its own — `compiled: false` with
+/// that reason — rather than an empty list, for the reason [`build_host_test`] states: no check would
+/// otherwise look exactly like a clean one.
+pub async fn verify_host_tests(root: &Path) -> Vec<HostTestVerdict> {
+    let mut verdicts = Vec::new();
+    for component in components_with_host_tests(root) {
+        let build = match build_host_test(root, &component).await {
+            Ok(build) => build,
+            Err(e) => {
+                verdicts.push(HostTestVerdict {
+                    component,
+                    compiled: false,
+                    passed: false,
+                    diagnosis: e,
+                });
+                continue;
+            }
+        };
+        if !build.success {
+            verdicts.push(HostTestVerdict {
+                component,
+                compiled: false,
+                passed: false,
+                diagnosis: first_failure_line(&build.output),
+            });
+            continue;
+        }
+        let run = match run_host_test_binary(root, &component).await {
+            Ok(run) => run,
+            Err(e) => {
+                verdicts.push(HostTestVerdict {
+                    component,
+                    compiled: true,
+                    passed: false,
+                    diagnosis: e,
+                });
+                continue;
+            }
+        };
+        verdicts.push(HostTestVerdict {
+            component,
+            compiled: true,
+            passed: run.success,
+            diagnosis: if run.success {
+                String::new()
+            } else {
+                first_failure_line(&run.output)
+            },
+        });
+    }
+    verdicts
+}
+
+/// The first line of a compiler's or `ctest`'s output that says something went wrong.
+///
+/// `ctest` prints its cases first and the `FAIL` lines after them, so "the first line" would be noise;
+/// an `error:` or `FAIL` line is the sentence a person acts on. Falls back to the last non-empty line,
+/// which is where a tool that died puts its reason.
+pub(crate) fn first_failure_line(output: &str) -> String {
+    let interesting = output.lines().map(str::trim).find(|line| {
+        line.contains(": error: ") || line.starts_with("FAIL") || line.contains("FAILED")
+    });
+    match interesting {
+        Some(line) => line.to_string(),
+        None => output
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .next_back()
+            .unwrap_or_default()
+            .to_string(),
+    }
 }
 
 /// A component's `test/` directory, or the refusal naming what is missing.
@@ -16000,5 +16270,166 @@ wiring:
         assert_eq!(library_dir_of(app), None);
 
         assert_eq!(library_dir_of(&app.join("no-such-application")), None);
+    }
+
+    /// `ble::Uuid::from128` takes a 128-bit UUID **reversed**, and the two bytes that carry its
+    /// version and variant are the ones a hand conversion loses.
+    ///
+    /// This is the check the live recreate did not have: `sen66-ble`'s `hub` came back with
+    /// `{0x01, 0x00, …, 0x67, 0x5E}` for `5e670000-0000-4000-8000-000000000001` — `0x80` and `0x40`
+    /// gone — which compiles, advertises, and matches no phone. Deriving the bytes here is what makes
+    /// the prompt's array copyable instead of computable.
+    #[test]
+    fn a_uuid_is_written_in_on_air_order() {
+        let bytes =
+            on_air_uuid_bytes("5e670000-0000-4000-8000-000000000001").expect("a 128-bit uuid");
+        assert_eq!(bytes[0], 0x01, "the last string byte comes first");
+        assert_eq!(bytes[7], 0x80, "the variant byte is not skipped");
+        assert_eq!(bytes[8], 0x00);
+        assert_eq!(bytes[9], 0x40, "the version byte is not skipped");
+        assert_eq!(
+            &bytes[14..],
+            &[0x67, 0x5E],
+            "the first string bytes come last"
+        );
+
+        // The characteristic that names the sample slot, to pin the family rather than one member.
+        let sample =
+            on_air_uuid_bytes("5e670000-0000-4000-8000-000000000010").expect("a 128-bit uuid");
+        assert_eq!(sample[0], 0x10);
+        assert_eq!(&sample[14..], &[0x67, 0x5E]);
+
+        // A 16-bit SIG id is not a 128-bit UUID and is never reversed.
+        assert_eq!(on_air_uuid_bytes("0x181A"), None);
+        assert_eq!(on_air_uuid_bytes("181A"), None);
+    }
+
+    /// Which units the build door has a host test to run — and, just as important, which it has not.
+    ///
+    /// The list is what the door iterates, so a unit missing from it is a unit whose test nothing
+    /// compiles. That is why `test/CMakeLists.txt` is the test and not `test/<name>_test.cpp`: without
+    /// the CMakeLists there is no `ctest` target to build, so the `.cpp` alone is a file, not a check.
+    #[test]
+    fn the_units_with_a_host_test_are_the_ones_with_a_test_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let components = dir.path().join("components");
+
+        // A unit with a test target, one with only the source file, one with no `test/` at all.
+        std::fs::create_dir_all(components.join("hub/test")).unwrap();
+        std::fs::write(
+            components.join("hub/test/CMakeLists.txt"),
+            "project(hub_test)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            components.join("hub/test/hub_test.cpp"),
+            "int main() { return 0; }\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(components.join("sensor/test")).unwrap();
+        std::fs::write(
+            components.join("sensor/test/sensor_test.cpp"),
+            "int main() {}\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(components.join("messages/src")).unwrap();
+
+        assert_eq!(
+            components_with_host_tests(dir.path()),
+            vec!["hub".to_string()],
+            "only a `test/CMakeLists.txt` gives a component a host test to run"
+        );
+
+        // A tree with no `components/` is not an error: it is an application with nothing to test yet.
+        let bare = tempfile::tempdir().unwrap();
+        assert!(components_with_host_tests(bare.path()).is_empty());
+    }
+
+    /// A tree is `ok` only when every unit's test both compiles and passes, and a failing one says
+    /// which of the two it was.
+    ///
+    /// The two failures are kept apart because they are different news: a test that does not compile
+    /// is the unit and its test disagreeing about the constructor, and a test that compiles and fails
+    /// is the unit not doing what its test claims. A door that reported either as "the tests" would
+    /// send a reader to the wrong file — and the first headless recreate of `sen66-ble` is exactly
+    /// that case, a `hub_test.cpp` that constructed the abstract `ble::Host`.
+    #[test]
+    fn a_unit_whose_test_does_not_compile_is_a_gap_the_door_reports() {
+        let all_good = vec![HostTestVerdict {
+            component: "messages".to_string(),
+            compiled: true,
+            passed: true,
+            diagnosis: String::new(),
+        }];
+        assert!(
+            host_test_gaps(&all_good).is_empty(),
+            "nothing failed, nothing to say"
+        );
+
+        let verdicts = vec![
+            HostTestVerdict {
+                component: "hub".to_string(),
+                compiled: false,
+                passed: false,
+                diagnosis: "hub_test.cpp:40:64: error: allocating an object of abstract class type `ble::Host`"
+                    .to_string(),
+            },
+            HostTestVerdict {
+                component: "sensor".to_string(),
+                compiled: true,
+                passed: false,
+                diagnosis: "FAIL sample is published".to_string(),
+            },
+        ];
+        let gaps = host_test_gaps(&verdicts);
+        assert_eq!(gaps.len(), 2);
+        assert!(
+            gaps[0].contains("`hub`") && gaps[0].contains("does not compile"),
+            "the gap names the unit and which failure it was: {}",
+            gaps[0]
+        );
+        assert!(
+            gaps[0].contains("abstract class"),
+            "the compiler's own words are kept, not summarised: {}",
+            gaps[0]
+        );
+        assert!(
+            gaps[1].contains("compiles and fails"),
+            "a failing case is not reported as a broken compile: {}",
+            gaps[1]
+        );
+    }
+
+    /// The one line a person acts on, out of a tool's noisy output.
+    ///
+    /// `ctest` prints every case before it says which failed, and `cmake --build` buries its error
+    /// among the configure chatter — so "the first line" is the wrong rule, and the fallback exists
+    /// for a tool that died without ever printing an `error:`.
+    #[test]
+    fn the_diagnosis_is_the_line_that_says_what_went_wrong() {
+        let compile = "\
+-- The CXX compiler identification is GNU 14.2.0
+[1/3] Building CXX object CMakeFiles/hub_test.dir/hub_test.cpp.obj
+/Users/x/components/hub/test/hub_test.cpp:40:64: error: allocating an object of abstract class type 'ble::Host'
+3 errors generated.
+";
+        assert!(first_failure_line(compile).contains(": error: "));
+        assert!(first_failure_line(compile).contains("hub_test.cpp:40:64"));
+
+        let ctest = "\
+Test project /Users/x/components/hub/test/build
+    Start 1: hub_test
+1/1 Test #1: hub_test ..........................***Failed    0.01 sec
+
+FAIL the service is advertised
+";
+        assert_eq!(first_failure_line(ctest), "FAIL the service is advertised");
+
+        // No `error:` and no `FAIL`: the last thing said is the reason a tool stopped.
+        assert_eq!(
+            first_failure_line("cmake: command not found\n"),
+            "cmake: command not found"
+        );
+        assert_eq!(first_failure_line(""), "");
     }
 }
