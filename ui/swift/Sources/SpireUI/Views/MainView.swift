@@ -594,8 +594,6 @@ struct ActionPanelView: View {
     @State private var modifyPrompt: String = ""
     /// The project-type list, for a folder that has no project in it yet.
     @State private var showingStructurePicker: Bool = false
-    /// Text for the chat prompt input box.
-    @State private var chatInput: String = ""
 
     /// The log's own content height, measured so a short log is a short box: it grows with its
     /// lines up to `buildLogMaxHeight`, then scrolls, rather than reserving the full cap from the
@@ -892,8 +890,10 @@ struct ActionPanelView: View {
             }
             Divider()
 
-            // ── Chat input box ──
-            chatInputBox
+            // ── Assistant chat ──
+            // One implementation with the floating panel (⌘⇧C): a transcript, the authoring
+            // shortcuts ("Add board…", "Add component…"), and the composer.
+            ChatPanelView(compact: true)
 
             Divider()
 
@@ -938,46 +938,6 @@ struct ActionPanelView: View {
             buildViewModel?.liveEvents = []
             bridge.buildEvents = []
         }
-    }
-
-    // MARK: - Chat input box
-
-    /// Prompt input row: TextField + Send, wired to the bridge chat.
-    ///
-    /// The same well the panes' search fields sit in, so "type here" looks the same whether the text
-    /// filters a list or asks a question — the composer is not a second kind of input.
-    private var chatInputBox: some View {
-        HStack(spacing: ControlMetrics.spacing) {
-            TextField("Send a prompt to the assistant…", text: $chatInput)
-                .textFieldStyle(.plain)
-                .onSubmit { sendChat() }
-            Button {
-                sendChat()
-            } label: {
-                Image(systemName: "arrow.up.circle.fill")
-                    .font(.appTitle2)
-                    .foregroundStyle(canSendChat ? theme.accent : theme.textTertiary)
-            }
-            .buttonStyle(QuietButtonStyle())
-            .disabled(!canSendChat)
-            .help("Send")
-        }
-        .fieldWell()
-        .padding(.horizontal, ControlMetrics.cardPadding)
-        .padding(.vertical, ControlMetrics.spacing)
-    }
-
-    /// Whether the send arrow should be the accent: only when pressing it can actually send —
-    /// something typed, and nothing already in flight.
-    private var canSendChat: Bool {
-        !chatInput.trimmingCharacters(in: .whitespaces).isEmpty && !bridge.isProcessing
-    }
-
-    private func sendChat() {
-        let text = chatInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        chatInput = ""
-        Task { await bridge.sendChatMessage(text) }
     }
 
     // MARK: - Collapsible task list

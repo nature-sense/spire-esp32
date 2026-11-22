@@ -2694,3 +2694,121 @@ func controlMetricsAreOneRhythm() {
     #expect(ControlMetrics.spacing == ProjectListMetrics.groupSpacing)
 }
 
+// MARK: - The assistant chat reaches the intent router
+
+/// **The composer must reach the intent router, not merely store a message.**
+///
+/// `chat/append` stores a message and stops; `llm/complete` is the method the `IntentRouterActor`
+/// sits behind, and it is what makes `board/capture` — its guidance and its platform tools — exist
+/// for the model. The encoder is pinned here so a future edit cannot quietly point the composer back
+/// at the no-op that made "capture a board" do nothing.
+@Test("A chat request is the intent-routed completion, not a stored message")
+func chatRequestIsIntentRouted() throws {
+    let data = try MessageSerializer.encode(complete: "capture a board")
+    let object = try JSONSerialization.jsonObject(with: data)
+    let json = try #require(object as? [String: Any])
+    #expect(json["method"] as? String == "llm/complete")
+    let params = try #require(json["params"] as? [String: Any])
+    #expect(params["prompt"] as? String == "capture a board")
+}
+
+/// The dialog stays the source of conversation history: each turn is appended, and the user turn must
+/// carry `role: "user"` — the coordinator defaults an append to `assistant` otherwise, which would
+/// hide the question from the next completion.
+@Test("Recording a chat turn carries its role")
+func chatAppendCarriesRole() throws {
+    let data = try MessageSerializer.encode(chat: "hello", role: "user")
+    let object = try JSONSerialization.jsonObject(with: data)
+    let json = try #require(object as? [String: Any])
+    #expect(json["method"] as? String == "chat/append")
+    let params = try #require(json["params"] as? [String: Any])
+    #expect(params["content"] as? String == "hello")
+    let options = try #require(params["options"] as? [String: Any])
+    #expect(options["role"] as? String == "user")
+}
+
+// MARK: - "Add board…" opens the capture dialog
+
+/// A `UIBackend` that answers `llm/complete` with a canned envelope and remembers what it was asked.
+///
+/// The subject here is the *conversation* a capture starts — which prompt reached the intent router,
+/// and whether the assistant's question came back into the array the dialog renders — not the core's
+/// answer, so one envelope is enough.
+private final class CaptureBackend: UIBackend, @unchecked Sendable {
+    /// What `llm/complete` answers with: the first turn of a real capture, asking for the target.
+    var completionReply = #"{"content":"Which board should I capture — the part number or the module?"}"#
+    private(set) var calls: [(method: String, params: [String: Any])] = []
+
+    func send(_ data: Data) async throws -> Data {
+        let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let method = object?["method"] as? String
+        let params = object?["params"] as? [String: Any] ?? [:]
+        if let method { calls.append((method, params)) }
+        if method == "llm/complete" { return Data(completionReply.utf8) }
+        return Data(#"{"success":true}"#.utf8)
+    }
+
+    /// Every prompt the bridge sent to the intent router, in order.
+    var prompts: [String] {
+        calls.filter { $0.method == "llm/complete" }.compactMap { $0.params["prompt"] as? String }
+    }
+
+    func waitForEvent(timeoutMs: UInt32) -> String? { nil }
+    func drainBuildEvents() -> String? { nil }
+    func waitForBuildEvent(timeoutMs: UInt32) -> String? { nil }
+}
+
+/// **"Add board…" opens the dialog, and the capture's first question lands in it.**
+///
+/// The bug this pins: the button sent the prompt into the inline chat, so the assistant's "which
+/// board?" appeared in a 180pt transcript whose composer was never focused — a question with nowhere
+/// to be answered. Opening the sheet and sending the prompt are one action now, and the reply must
+/// reach `messages`, the array the sheet's transcript reads.
+@Test("Add board opens the capture dialog and asks which board")
+@MainActor
+func boardCaptureOpensTheDialogAndAsksForTheTarget() async throws {
+    let backend = CaptureBackend()
+    let bridge = SpireBridge(backend: backend)
+
+    await bridge.startBoardCapture()
+
+    #expect(bridge.showCaptureDialog)
+    #expect(backend.prompts == ["capture a board"])
+    #expect(bridge.messages.map(\.role) == [.user, .assistant])
+    #expect(bridge.messages.first?.content == "capture a board")
+    #expect(bridge.messages.last?.content.contains("Which board") == true)
+    #expect(!bridge.isProcessing)
+}
+
+/// **Re-opening "Add board…" during a capture shows the conversation rather than starting a second.**
+///
+/// The sheet is also the capture's progress view, so the entry points are never disabled while one
+/// runs; they just must not send the prompt again.
+@Test("Re-opening Add board during a capture does not send a second prompt")
+@MainActor
+func boardCaptureReopensARunningConversationWithoutStartingASecond() async throws {
+    let backend = CaptureBackend()
+    let bridge = SpireBridge(backend: backend)
+    bridge.isProcessing = true
+
+    await bridge.startBoardCapture()
+
+    #expect(bridge.showCaptureDialog)
+    #expect(backend.prompts.isEmpty)
+    #expect(bridge.messages.isEmpty)
+}
+
+/// `llm/complete` answers a bare envelope, not a `ChatMessage`: `{"content": ...}` on success and
+/// `{"error": ...}` when the model or its tool loop fails. Both must decode to something the
+/// transcript can show — a decode failure would hide the error the core actually reported.
+@Test("A completion envelope decodes as a message")
+func completionEnvelopeDecodes() throws {
+    let ok = try MessageSerializer.decodeChat(Data(#"{"content":"Ready."}"#.utf8))
+    #expect(ok.role == .assistant)
+    #expect(ok.content == "Ready.")
+
+    let failed = try MessageSerializer.decodeChat(Data(#"{"error":"no model configured"}"#.utf8))
+    #expect(failed.role == .system)
+    #expect(failed.content.contains("no model configured"))
+}
+

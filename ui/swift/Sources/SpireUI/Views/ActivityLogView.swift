@@ -196,6 +196,7 @@ struct ActivityLogView: View {
         case "llm": return "sparkles"
         case "test": return "checkmark.seal"
         case "build": return "hammer.fill"
+        case "board/capture": return "square.and.arrow.down"
         default: return "circle.fill"
         }
     }
@@ -211,6 +212,7 @@ struct ActivityLogView: View {
         case "llm": return theme.accent
         case "test": return .teal
         case "build": return theme.textSecondary
+        case "board/capture": return theme.accent
         default: return theme.textTertiary
         }
     }

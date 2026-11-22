@@ -74,7 +74,10 @@ struct ActivityLogTests {
         ])
         #expect(model.isActive)
 
-        try? await Task.sleep(for: .milliseconds(150))
+        // Comfortably longer than the 20 ms window, and long enough that parallel suites contending
+        // for the main actor cannot make the idle task look late — the point is *that* silence clears
+        // it, not how fast the scheduler is.
+        try? await Task.sleep(for: .milliseconds(500))
         #expect(!model.isActive, "no verdict is coming; the end of the lines is the end of the build")
     }
 

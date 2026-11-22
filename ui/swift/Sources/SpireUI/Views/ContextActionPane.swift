@@ -192,7 +192,17 @@ struct ContextActionPane: View {
             HStack(spacing: 8) {
                 Label("Components", systemImage: "shippingbox")
                     .font(.appBody.weight(.semibold))
+                HelpButton(topic: HelpContent.componentsOverview,
+                           tooltip: "How components are created")
                 Spacer(minLength: 0)
+                Button {
+                    Task { await bridge.startComponentCreate() }
+                } label: {
+                    Label("Create with chat…", systemImage: "bubble.left.and.bubble.right")
+                }
+                .buttonStyle(SecondaryButtonStyle(theme: theme))
+                .help("Create a component from a conversation: the assistant asks what it is, "
+                      + "researches the part, and writes the skeleton and its spec")
                 Button {
                     addFailure = nil
                     addOutcome = nil
@@ -201,11 +211,13 @@ struct ContextActionPane: View {
                     Label("Add", systemImage: "plus")
                 }
                 .buttonStyle(SecondaryButtonStyle(theme: theme))
-                .help("Add a driver or a library component")
+                .help("Add a driver or a library component from a form")
             }
             Text("A driver is one device on one bus, and its protocol is written from what you know "
                  + "about the device. A library component is pure code, written from what you say "
-                 + "it should do. Either way its host test is the gate.")
+                 + "it should do. Either way its host test is the gate. Create with chat asks what "
+                 + "it should be and researches the part before writing; Add is the same thing as "
+                 + "a form, for when you already know.")
                 .font(.appSmall)
                 .foregroundStyle(theme.textTertiary)
             if let addFailure {

@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 /// A table cell's value: one string, or a stacked list of strings (a toolchain arg list, the
 /// sysroot's include dirs). The two shapes a config fact takes, so a row does not have to know
@@ -78,7 +79,10 @@ struct ConfigurationViewerView: View {
                 detailPane
             }
         }
-        .task { await reload() }
+        // Re-read on first appear **and** whenever a chat turn reports it wrote a board or chip
+        // (`platformsTick`). Keying the task on the tick is what makes a capture's new entry show
+        // up without a manual reload — and its appearing is the proof the capture succeeded.
+        .task(id: bridge.platformsTick) { await reload() }
     }
 
     private func reload() async {
@@ -92,10 +96,70 @@ struct ConfigurationViewerView: View {
         loading = false
     }
 
+    /// The entry point for capturing a new board or chip, on the screen that lists it.
+    ///
+    /// It opens the capture sheet — the same conversation the chat header's button opens — rather
+    /// than asking here, because the capture's question needs a field with focus and room to be
+    /// answered in. The latest reply is still echoed below while the sheet is closed, so the
+    /// outcome stays visible on the list it was about.
+    private var addEntry: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                Task { await startCapture() }
+            } label: {
+                Label(addLabel, systemImage: "plus.rectangle.on.rectangle")
+                    .font(.appSmall.weight(.semibold))
+            }
+            .buttonStyle(QuietButtonStyle())
+            .help(addHelp)
+
+            if let reply = lastCaptureReply {
+                Text(reply.content)
+                    .font(.appMicro)
+                    .foregroundStyle(theme.textSecondary)
+                    .lineLimit(4)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 8)
+        .padding(.top, 8)
+    }
+
+    /// **Add board…** on the Boards screen, **Add chip…** on the Chips screen.
+    private var addLabel: String {
+        kind == .board ? "Add board…" : "Add chip…"
+    }
+
+    /// The entry's tooltip, naming what the capture writes.
+    private var addHelp: String {
+        kind == .board
+            ? "Capture a new board into the catalogue"
+            : "Capture a new chip into the catalogue"
+    }
+
+    /// Open the sheet for this screen's kind and send its capture prompt. The two prompts route to
+    /// different intents (`board/capture` vs `chip/capture`), which is what makes the sheet's
+    /// discipline — and what it is allowed to write — differ.
+    private func startCapture() async {
+        if kind == .board {
+            await bridge.startBoardCapture()
+        } else {
+            await bridge.startChipCapture()
+        }
+    }
+
+    /// The most recent assistant/system turn — the reply to a capture started from this screen.
+    private var lastCaptureReply: ChatMessage? {
+        bridge.messages.last { $0.role != .user }
+    }
+
     // MARK: - Master
 
     private var sidebar: some View {
         VStack(spacing: 0) {
+            addEntry
             SearchField("Filter", text: $search)
                 .padding(8)
             Divider().overlay(theme.divider)
@@ -173,14 +237,12 @@ struct ConfigurationViewerView: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 header(p)
-                // The board's own picture, when the catalogue ships one. Absent (or a file that
-                // could not be opened) draws no card at all — the facts grid below still describes
-                // the board.
-                if let image = p.image, BoardPicture.isAvailable(image) {
+                // A board's picture, or a way to add one. The card is always present on a board so
+                // a pictureless board has somewhere to put its picture; a chip has none to add —
+                // a chip is silicon, not a thing you photograph.
+                if p.resolvedKind == .board {
                     card("Board picture", "photo", fillsHeight: false, help: HelpContent.boardPicture) {
-                        BoardPicture(source: image)
-                            .frame(maxWidth: .infinity)
-                            .clipShape(RoundedRectangle(cornerRadius: ControlMetrics.cornerRadius))
+                        boardPicturePane(p)
                     }
                 }
                 LazyVGrid(
@@ -269,6 +331,97 @@ struct ConfigurationViewerView: View {
                 Image(systemName: "arrow.clockwise").foregroundStyle(theme.accent)
             }.buttonStyle(QuietButtonStyle()).help("Reload from the graph")
         }
+    }
+
+    /// The board's picture, and the control that puts a different one there.
+    ///
+    /// A picture the catalogue names is drawn, with **Replace Picture…** beneath it — the picture is
+    /// the board's face, and a face you cannot change is a dead end once the wrong photo is picked.
+    /// A board with none — or one whose file is gone — shows the placeholder and **Add Picture…**.
+    /// Both controls open the same file browser and hand the choice to the core; only the label
+    /// changes, because adding and replacing are the same act on a board that differs by one file.
+    ///
+    /// The control is what makes a pictureless board a place to put a picture rather than a blank
+    /// the reader has to guess is intentional.
+    @ViewBuilder private func boardPicturePane(_ p: Platform) -> some View {
+        VStack(spacing: ControlMetrics.spacing) {
+            if let image = p.image, BoardPicture.isAvailable(image) {
+                BoardPicture(source: image)
+                    .frame(maxWidth: .infinity)
+                    .clipShape(RoundedRectangle(cornerRadius: ControlMetrics.cornerRadius))
+                Button("Replace Picture…") { choosePicture(for: p) }
+                    .buttonStyle(QuietButtonStyle())
+                    .help("Choose a different image to use as this board's picture")
+            } else {
+                Image(systemName: "photo.badge.plus")
+                    .font(.appTitle2)
+                    .foregroundStyle(theme.textTertiary)
+                Text("No picture yet")
+                    .font(.appSmall)
+                    .foregroundStyle(theme.textSecondary)
+                Button("Add Picture…") { choosePicture(for: p) }
+                    .buttonStyle(QuietButtonStyle())
+                    .help("Choose an image file to use as this board's picture")
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 12)
+    }
+
+    /// Choose an image for `p` and give it to the board as **`<board-id>.png`**.
+    ///
+    /// The panel is filtered to images so the core's own refusal is a backstop rather than the first
+    /// thing a person hits. It is modal because the screen behind it holds no half-typed state — the
+    /// choice *is* the whole operation.
+    ///
+    /// The picked file is not attached under its own name: `BoardPictureFile` re-encodes it as PNG
+    /// and names it for the board, so two boards cannot end up sharing one `photo.png`, and a JPEG
+    /// is never filed as `.png`. The person's original is left exactly where it is; only the copy
+    /// the core makes lands in the catalogue.
+    private func choosePicture(for p: Platform) {
+        NSApp.activate(ignoringOtherApps: true)
+
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Add"
+        panel.message = "Choose a picture for \(p.name)"
+        panel.allowedContentTypes = [.image]
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task {
+            guard let prepared = BoardPictureFile.prepare(url, for: p.id) else {
+                reportPictureProblem(
+                    "Couldn’t add that picture",
+                    "“\(url.lastPathComponent)” isn’t an image Spire can read, so \(p.name) still has no picture."
+                )
+                return
+            }
+            // The temporary directory is ours and goes either way, so a failed attach leaves
+            // nothing behind — and the picked file itself was never touched.
+            defer { try? FileManager.default.removeItem(at: prepared.deletingLastPathComponent()) }
+            if await bridge.setBoardPicture(board: p.id, imagePath: prepared.path) {
+                // The core already re-seeded; re-read so the resolved path — and the picture — is
+                // on screen in this same visit, not after a restart.
+                await reload()
+            } else {
+                reportPictureProblem(
+                    "Couldn’t save the picture",
+                    "Spire couldn’t file the picture with \(p.name)’s board, so nothing was changed."
+                )
+            }
+        }
+    }
+
+    /// Say what went wrong instead of quietly doing nothing — a silent no-op reads as a broken button.
+    private func reportPictureProblem(_ message: String, _ detail: String) {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.informativeText = detail
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
     }
 
     /// The build facts as one card: which chip's facts these are (a board states none itself), then

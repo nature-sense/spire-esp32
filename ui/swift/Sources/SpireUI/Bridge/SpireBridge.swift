@@ -69,6 +69,11 @@ final class SpireBridge {
     /// refusal still rewrites the gate), and after a remove. The navigator keys its per-row dots on this
     /// so they describe the state after the run rather than before it.
     var componentStatusTick: Int = 0
+    /// Bumped when a chat turn reports it wrote a board or chip (`platforms_changed` in the
+    /// `llm/complete` reply). The Foundation Boards/Chips screens key their reload on it, so a
+    /// capture's new entry appears the moment it lands — the appearance *is* the success signal,
+    /// rather than a list that stays stale until the next screen visit.
+    var platformsTick: Int = 0
     var currentMode: SpireMode = .project
     /// Which world the window is showing. Not a project mode: Foundation is browsable with no
     /// project open at all, and the choice survives opening or closing one.
@@ -77,6 +82,19 @@ final class SpireBridge {
     /// Project and back returns to the section the user left, the way a tab remembers.
     var foundationSection: FoundationSection = .boards
     var showChat: Bool = false
+    /// Whether the **Add board** / **Add chip** capture sheet is up.
+    ///
+    /// A capture is a conversation, and the inline chat in the Actions pane is too small to hold
+    /// one: the assistant's "which board?" landed in a 180pt transcript whose composer was never
+    /// focused, so the answer had nowhere to be typed. The sheet is the capture's own home — large,
+    /// and with the composer holding focus from the moment it opens.
+    var showCaptureDialog: Bool = false
+    /// The sheet's title: **Add board** or **Add chip**.
+    ///
+    /// One sheet serves both captures, so it reads the kind from here rather than being two
+    /// near-identical views. Set by `startBoardCapture()`/`startChipCapture()` before the sheet
+    /// opens, so the title always matches the prompt that started the conversation.
+    var captureDialogTitle: String = "Add board"
     /// The directory of the currently opened project.
     var projectRoot: String?
 
@@ -575,6 +593,55 @@ final class SpireBridge {
     }
 
 
+    /// Start a board capture in the **Add board** sheet.
+    ///
+    /// Both entry points — the chat header's "Add board…" and the Boards screen's — open the sheet
+    /// and send the capture prompt together, because a capture is a conversation rather than a
+    /// single prompt: the assistant comes back with "which board?", and the answer is a turn of its
+    /// own. `isProcessing` is the guard: re-opening the sheet during a running capture must show the
+    /// conversation so far, not start a second one.
+    func startBoardCapture() async {
+        captureDialogTitle = "Add board"
+        showCaptureDialog = true
+        guard !isProcessing else { return }
+        await sendChatMessage("capture a board")
+    }
+
+    /// Start a chip capture in the **Add chip** sheet.
+    ///
+    /// The counterpart of `startBoardCapture()`, on the Chips screen: same sheet, same conversation,
+    /// a prompt the router matches to `chip/capture`. That intent writes **only** a chip — no board,
+    /// no pins — so this is the way to add silicon the catalogue does not have yet.
+    func startChipCapture() async {
+        captureDialogTitle = "Add chip"
+        showCaptureDialog = true
+        guard !isProcessing else { return }
+        await sendChatMessage("capture a chip")
+    }
+
+    /// Start a component create in the **Add component** sheet.
+    ///
+    /// The third authoring flow, and the one that writes into the **component library** rather than
+    /// the platform catalogue: same sheet and conversation as a capture, a prompt the router
+    /// matches to `component/create`. That intent narrows the tools to `idf_add_component` and its
+    /// research, so a component turn cannot write a board. No `root` is sent — the core pins the
+    /// write to the vendored library, which is the only home this app authors components in.
+    func startComponentCreate() async {
+        captureDialogTitle = "Add component"
+        showCaptureDialog = true
+        guard !isProcessing else { return }
+        await sendChatMessage("create a component")
+    }
+
+    /// Send a prompt to the assistant through the **intent-routed** chat path.
+    ///
+    /// The composer used to call `chat/append`, which only stores the message in the dialog — the
+    /// assistant never answered and no intent was matched, so a "capture a board" prompt did
+    /// nothing. `llm/complete` is the method the `IntentRouterActor` sits behind: it matches the
+    /// prompt against the seeded intents and, for `board/capture`, appends the capture guidance and
+    /// exposes `platform/validate` / `platform/write` / `platforms/reload` as tools. The user turn
+    /// is recorded first so the dialog stays the source of conversation history; the assistant reply
+    /// is recorded after.
     func sendChatMessage(_ text: String) async {
         guard !text.trimmingCharacters(in: .whitespaces).isEmpty else { return }
 
@@ -595,10 +662,41 @@ final class SpireBridge {
         }
 
         do {
-            let command = try MessageSerializer.encode(chat: effectiveText)
+            // Record the user turn so the completion sees the prior conversation. A failure here is
+            // not fatal: `llm/complete` adds the prompt itself when the dialog does not hold it.
+            if let appendUser = try? MessageSerializer.encode(chat: effectiveText, role: "user") {
+                _ = try? await backend.send(appendUser)
+            }
+
+            // The intent-routed completion. This is where `board/capture` becomes an action: the
+            // guidance reaches the model and the platform tools are callable.
+            let command = try MessageSerializer.encode(complete: effectiveText)
             let reply = try await backend.send(command)
+
+            // A turn that wrote a board or chip moved the catalogue: bump the tick so any open
+            // Boards/Chips screen re-reads it. Done *before* decoding, so a rendering hiccup below
+            // cannot hide a board the capture already wrote. The new entry appearing is the
+            // capture's success signal — this is what makes it visibly complete.
+            if MessageSerializer.platformsChanged(reply) {
+                platformsTick &+= 1
+            }
+            // A turn that created a component moved the **library**, not the platform catalogue:
+            // bump the component tick so the navigator and the Component Library screen re-read
+            // its status. The new row appearing is the create's success signal.
+            if MessageSerializer.componentsChanged(reply) {
+                componentStatusTick &+= 1
+            }
+
             let response = try MessageSerializer.decodeChat(reply)
             messages.append(response)
+
+            // Record the assistant turn so the next prompt carries this exchange as history.
+            if let appendAssistant = try? MessageSerializer.encode(
+                chat: response.content,
+                role: "assistant"
+            ) {
+                _ = try? await backend.send(appendAssistant)
+            }
         } catch {
             let errorMsg = ChatMessage(
                 id: UUID().uuidString,
@@ -1143,7 +1241,28 @@ final class SpireBridge {
         }
     }
 
-    /// Fetch every board and chip **as the graph holds it** — the typed entry plus its capability
+    /// Attach a picture to a board: hand the chosen file to the core, which copies it beside the
+    /// board YAML and records its filename as `image:`. Returns whether it landed.
+    ///
+    /// The core re-seeds the graph in the same call, so the very next `platforms/config` read
+    /// carries the resolved image path — that is what lets the screen draw the picture the moment
+    /// the choice is made, without a restart.
+    @discardableResult
+    func setBoardPicture(board: String, imagePath: String) async -> Bool {
+        do {
+            let body: [String: Any] = [
+                "method": "platform/set_image",
+                "params": ["board": board, "image_path": imagePath],
+            ]
+            let data = try JSONSerialization.data(withJSONObject: body)
+            let reply = try await backend.send(data)
+            let object = try JSONSerialization.jsonObject(with: reply) as? [String: Any]
+            return object?["ok"] as? Bool ?? false
+        } catch {
+            return false
+        }
+    }
+
     /// blocks (`realizes` / `provides` / `carries` / `pins`), read from the graph's edges.
     ///
     /// Distinct from `fetchPlatforms` (`platforms/list`), which sends only the build facts. This is

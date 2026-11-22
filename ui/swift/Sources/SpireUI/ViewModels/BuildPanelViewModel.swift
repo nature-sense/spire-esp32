@@ -32,7 +32,9 @@ final class BuildPanelViewModel {
     /// drain loop on the first subscriber and shares every line with the rest.
     func startEventConsumer() {
         guard eventToken == nil else { return }
-        Task { [service] in
+        // `self` held for the attach so the token is recorded; stated explicitly to agree with the
+        // weak capture in the handler below, as `CaptureProgressModel` and `ActivityLogViewModel` do.
+        Task { [service, self] in
             let token = await service.startEventConsumer { lines in
                 // BuildService.deliver already runs its handler on the MainActor,
                 // but the closure is @Sendable, so hop explicitly to satisfy

@@ -14,14 +14,32 @@ enum MessageSerializer {
     }
 
     /// Encode a chat message into a JSON request body.
-    static func encode(chat text: String) throws -> Data {
+    ///
+    /// `chat/append` only **stores** a message in the dialog — it never answers. It is used to keep
+    /// the dialog the source of conversation history around the intent-routed completion.
+    static func encode(chat text: String, role: String = "user") throws -> Data {
         let body: [String: Any] = [
             "method": "chat/append",
             "params": [
                 "chatId": "default",
                 "content": text,
-                "options": ["role": "user"]
+                "options": ["role": role]
             ]
+        ]
+        return try JSONSerialization.data(withJSONObject: body)
+    }
+
+    /// Encode an LLM completion request — the **intent-routed** chat path.
+    ///
+    /// `llm/complete` is the only method that consults the `IntentRouterActor`: it matches the prompt
+    /// against the seeded intents and, when the match is `board/capture`, appends the capture
+    /// guidance to the system prompt and exposes `platform/validate`, `platform/write` and
+    /// `platforms/reload` to the model. Sending `chat/append` instead would store the prompt and stop
+    /// there, so the composer must use this to make a capture prompt actually do something.
+    static func encode(complete prompt: String) throws -> Data {
+        let body: [String: Any] = [
+            "method": "llm/complete",
+            "params": ["prompt": prompt]
         ]
         return try JSONSerialization.data(withJSONObject: body)
     }
@@ -41,17 +59,53 @@ enum MessageSerializer {
         if let decoded = try? decoder.decode(ChatMessage.self, from: data) {
             return decoded
         }
-        // Fallback: extract content from { "content": "..." } JSON
-        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let content = json["content"] as? String {
-            return ChatMessage(
-                id: UUID().uuidString,
-                role: .assistant,
-                content: content,
-                timestamp: Date()
-            )
+        // Fallback: the completion envelope. `llm/complete` answers `{"content": "..."}` on success
+        // and `{"error": "..."}` when the LLM actor (or its tool loop) fails — surface both, rather
+        // than reporting a decode failure for a message the core actually sent.
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let content = json["content"] as? String {
+                return ChatMessage(
+                    id: UUID().uuidString,
+                    role: .assistant,
+                    content: content,
+                    timestamp: Date()
+                )
+            }
+            if let error = json["error"] as? String {
+                return ChatMessage(
+                    id: UUID().uuidString,
+                    role: .system,
+                    content: "⚠️ \(error)",
+                    timestamp: Date()
+                )
+            }
         }
         throw MessageError.decodingFailed("Could not decode chat response")
+    }
+
+    /// Whether a `llm/complete` reply says the turn wrote a board or chip.
+    ///
+    /// Read from the raw envelope because `decodeChat` returns the message alone: the flag lives
+    /// beside `content` (`{"content": …, "platforms_changed": true}`) and a core that predates it —
+    /// or an `{"error": …}` reply — simply reads `false`, so nothing has to special-case it.
+    static func platformsChanged(_ data: Data) -> Bool {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        return json["platforms_changed"] as? Bool ?? false
+    }
+
+    /// Whether a `llm/complete` reply says the turn created a component.
+    ///
+    /// The sibling of `platformsChanged`, read from the same envelope
+    /// (`{"content": …, "components_changed": true}`). A component is a library artifact, so the
+    /// app re-reads component status rather than the platform catalogue; a core that predates the
+    /// flag — or an `{"error": …}` reply — reads `false`.
+    static func componentsChanged(_ data: Data) -> Bool {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        return json["components_changed"] as? Bool ?? false
     }
 }
 

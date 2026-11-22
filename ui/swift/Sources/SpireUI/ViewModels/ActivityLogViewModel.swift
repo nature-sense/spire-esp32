@@ -67,7 +67,10 @@ final class ActivityLogViewModel {
         guard token == nil else { return }
         self.service = service
         cancelling = false
-        Task {
+        // `self` held for the attach, as in `CaptureProgressModel`: the token must be recorded (or
+        // the handler removed) even if the view goes away mid-attach. Stated explicitly so it
+        // agrees with the weak capture in the handler below.
+        Task { [self] in
             let token = await service.startEventConsumer { [weak self] incoming in
                 // `BuildService.deliver` already hops to the MainActor; the closure is @Sendable,
                 // so the hop is restated here to satisfy the isolation checker.

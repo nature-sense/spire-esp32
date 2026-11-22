@@ -109,6 +109,21 @@ struct ContentView: View {
         }
         .environment(bridge)
         .background(theme.background)
+        // ── Floating assistant panel (View ▸ Toggle Chat, ⌘⇧C) ──
+        // The inline composer sits at the bottom of the Actions pane, so this is the always-reachable
+        // home of the chat: the same `ChatPanelView`, floated over the window and non-modal, so a
+        // capture's tool activity stays watchable while the conversation runs.
+        .overlay(alignment: .trailing) {
+            if bridge.showChat {
+                ChatPanelView(onClose: { bridge.showChat = false })
+                    .frame(width: 420)
+                    .frame(maxHeight: .infinity)
+                    .padding(.vertical, 12)
+                    .padding(.trailing, 12)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.15), value: bridge.showChat)
         .onAppear {
             Task { await bridge.fetchLlmConfig() }
         }
@@ -165,6 +180,20 @@ struct ContentView: View {
             set: { bridge.showSettings = $0 }
         )) {
             LLMSettingsView()
+                .environment(bridge)
+        }
+        // The **Add board** / **Add chip** capture conversation, as a sheet of its own.
+        //
+        // It is presented here, at the root, rather than by an entry point: "Add board…" exists in
+        // the chat header and on the Boards screen, "Add chip…" on the Chips screen, and every one
+        // of them opens this same sheet. A sheet rather than the floating chat panel because a
+        // capture needs room to be answered in — the panel is 420pt wide, and the inline chat caps
+        // its transcript at 180pt with an unfocused composer.
+        .sheet(isPresented: Binding(
+            get: { bridge.showCaptureDialog },
+            set: { bridge.showCaptureDialog = $0 }
+        )) {
+            CaptureDialog(title: bridge.captureDialogTitle)
                 .environment(bridge)
         }
         // Open-project AppSpec design session (scaffold-first: the design

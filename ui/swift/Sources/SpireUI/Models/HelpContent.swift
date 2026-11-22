@@ -38,6 +38,8 @@ enum HelpContent {
         An entry that declares nothing at all shows a single **Capabilities** card saying so.
 
         The cards show the latest known facts; Reload re-reads them.
+
+        **Add board…** captures a new board into the catalogue: the assistant asks which board, then researches it and writes the entry.
         """)
 
     static let chipsOverview = HelpTopic(title: "Chips", markdown: """
@@ -56,6 +58,27 @@ enum HelpContent {
         An entry that declares nothing at all shows a single **Capabilities** card saying so.
 
         A board's Build card is filled in from its chip, which is why that card names the chip at the top.
+
+        **Add chip…** captures a new chip into the catalogue: the assistant asks which chip, then researches the silicon and writes it — the chip entry only, with no board facts.
+        """)
+
+    static let componentsOverview = HelpTopic(title: "Components", markdown: """
+        # Components
+
+        A component is one part of the **component library** — a driver for one device, or a piece of pure code. The Component Library screen is read-only: it lists the library's components and shows how settled each contract is.
+
+        ## The two kinds
+
+        - **Driver** — one device on one bus. Its skeleton has a bus seam, a fake bus and a host-test harness; the protocol is written from the device's datasheet.
+        - **Library** — pure code: an algorithm, a filter, a codec. It has a plain unit test, and no device, no bus and no board.
+
+        The kind is stated when the component is created and decides the whole skeleton. It is not changed later.
+
+        ## Creating one
+
+        **Create with chat…** — on a library project's surface, and in the assistant's header — creates a component from a conversation: the assistant asks what it should be, decides the kind, researches the part (its own facts first, then the datasheet), then writes the skeleton and stores its spec. **Add** opens the same thing as a form, for when the kind, name and bus are already known.
+
+        A new component is a **skeleton**, not a finished driver. Its code is filled in by an edit, and the component's host test is the gate: a change is kept only if the test still passes, and rolled back byte-for-byte otherwise.
         """)
 
     static let identity = HelpTopic(title: "Identity", markdown: """
@@ -120,8 +143,14 @@ enum HelpContent {
         resolved by the core against the catalogue directory, so the picture travels with the board
         definition rather than being baked into the app.
 
-        When no picture is present the card is not shown at all; the board's `pins:` card below still
-        describes its wiring.
+        A board with no picture yet shows an **Add Picture…** control instead of an image: choose an
+        image file from anywhere on disk, and the core files it beside the board YAML under the
+        board's own name — `<board-id>.png`, converted from whatever was picked — so the picture
+        appears at once, on the same screen. Naming it for the board is what keeps two boards from
+        sharing one file, and the `.png` is what the stored file actually is. A board that already
+        has a picture offers **Replace Picture…**, which makes the same choice and puts the new
+        picture where the old one was. Only boards have pictures — a chip is silicon, not a thing
+        you photograph. The board's `pins:` card below still describes its wiring either way.
         """)
 
     static let carries = HelpTopic(title: "Companion", markdown: """

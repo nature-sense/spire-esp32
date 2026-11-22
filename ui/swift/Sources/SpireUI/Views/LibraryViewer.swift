@@ -49,7 +49,11 @@ struct LibraryViewer: View {
             paneContent
         }
         .background(theme.background)
-        .task { await reload() }
+        // Re-read on first appear **and** whenever a chat turn creates a component
+        // (`componentStatusTick`). The library is read-only here, but the assistant can still grow
+        // it from the **Add component…** sheet, and the new row appearing is that create's success
+        // signal — without re-reading, the screen would keep describing the library it read first.
+        .task(id: bridge.componentStatusTick) { await reload() }
         // The list's read and the detail's read answer different questions, so they are separate
         // asks: the list says how settled each component is, and this one says what it is.
         .task(id: selectedName) { await loadSpec() }
