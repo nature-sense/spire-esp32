@@ -2102,6 +2102,258 @@ async fn adding_a_component_the_library_already_has_is_refused_through_the_tool(
     );
 }
 
+// ─────────────────────────────────────────────────────────────────────────────────────
+// The component flow with a **REAL model**: does the door it opens on, and the guidance behind it,
+// actually put a component in the library?
+//
+// Everything else in this section holds the model's text constant, so the plumbing is on trial.
+// This one inverts that: the router, the intent, the guidance, the narrowed surface and the add are
+// the ones the app ships, and the model is the only variable. It is gated twice — `#[ignore]` so a
+// plain `cargo test` never spends money, and a runtime check so even `--ignored` skips cleanly with
+// no key configured. One more gate, because a create **writes** a component and the vendored
+// library is not a test fixture:
+//
+//   SPIRE_LIBRARY_ROOT=<an empty scratch directory>   where the component is written
+//   SPIRE_APP_NAME=spire-esp32                        so the loader finds the app's own config
+//
+//     SPIRE_APP_NAME=spire-esp32 SPIRE_LIBRARY_ROOT=/tmp/lib-live \
+//       cargo test -p spire-esp32 --test system_flow_tests -- --ignored --nocapture
+//
+// The root is furnished here and must hold no components, for two reasons: a run against a real
+// library would write a stub into it, and a second run against the same scratch root would be
+// refused (`components/<name> is already in this library`) rather than prove anything. Leaving the
+// root in place afterwards is the point of a person choosing it — the artifact is there to look at.
+// ─────────────────────────────────────────────────────────────────────────────────────
+#[ignore = "live model: spends real API calls and writes a scratch library — run explicitly with `--ignored`"]
+#[tokio::test]
+async fn a_real_model_adds_a_component_to_the_scratch_library() {
+    // ── The gates ──
+    let configs = spire_core::config::resolve_llm_configs();
+    if configs.base.api_key.is_empty() {
+        eprintln!(
+            "skipped: no deepseek.api_key in {}\n             A test binary is not named `spire-esp32`, so `SPIRE_APP_NAME=spire-esp32` is what\n             points this at the app's own config dir.",
+            spire_core::config::llm_profiles_path().display()
+        );
+        return;
+    }
+    let Ok(root) = std::env::var(spire_esp32::library::LIBRARY_ROOT_ENV) else {
+        eprintln!(
+            "skipped: set {} to an empty scratch directory — the component is written there, never \
+             into the vendored library",
+            spire_esp32::library::LIBRARY_ROOT_ENV
+        );
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    if let Err(why) = furnish_scratch_library(&root) {
+        eprintln!("skipped: {why}");
+        return;
+    }
+    eprintln!(
+        "live model: {} at {}; writing into {}",
+        configs.coding.model,
+        configs.coding.api_url,
+        root.display()
+    );
+
+    let before = components_in(&root);
+    let sys = system_with_llm(configs, true).await;
+
+    // ── The turn ──
+    // The sentence names a kind and a name, so the guidance has everything it needs to add without
+    // asking. "Just add it" keeps the run to the skeleton: filling it is `idf_component_edit`, which
+    // gates on a host build, and whether the *add* happens is what this test asks.
+    let first = "add a library called rolling_average that keeps the average of the last eight \
+                 samples — just add it for now, don't write the code yet";
+    // Said once, then repeated: a real model may still ask a question first ("a library, or a
+    // driver?"), and the flow staying open through that answer is behaviour proven deterministically
+    // next door. This turn supplies the answer rather than failing on a legitimate question.
+    let follow_up = "rolling_average, a library: it keeps the average of the last eight float \
+                     samples. Please add it now.";
+
+    let mut turns: Vec<serde_json::Value> = Vec::new();
+    let mut added: Option<String> = None;
+    for turn in 0..3 {
+        let prompt = if turn == 0 { first } else { follow_up };
+        // A guard, not an expectation: a reasoning model that researches before writing is slow,
+        // and a hung call should read as the network or the API, never as a defect in the flow.
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(300),
+            sys.call("llm/complete", serde_json::json!({ "prompt": prompt })),
+        )
+        .await
+        .expect("the live model call timed out — network/API, not the flow");
+        assert!(
+            reply.get("error").is_none(),
+            "the component flow answered with an error: {reply}"
+        );
+        turns.push(serde_json::json!({ "prompt": prompt, "reply": reply }));
+
+        let appeared = new_components(&root, &before);
+        assert!(
+            appeared.len() <= 1,
+            "one turn added {} components: {appeared:?} — the flow adds the one it was asked for",
+            appeared.len()
+        );
+        if let Some(name) = appeared.into_iter().next() {
+            added = Some(name);
+            break;
+        }
+    }
+
+    let ident = added.unwrap_or_else(|| {
+        panic!(
+            "the live model did not add a component in three turns:\n{}",
+            serde_json::to_string_pretty(&turns).unwrap_or_default()
+        )
+    });
+    eprintln!("added components/{ident}");
+
+    // ── The artifact, not the prose ──
+    // A different part is a different component, so a name that has nothing to do with the sentence
+    // is a failure; a suffix on the name asked for is not (a model may qualify it), so this is
+    // `starts_with` rather than equality.
+    assert!(
+        ident.starts_with("rolling"),
+        "the turn was about `rolling_average` and the model added `{ident}` — a component nothing \
+         asked for"
+    );
+    let dir = root.join("components").join(&ident);
+    let cmake = std::fs::read_to_string(dir.join("CMakeLists.txt"))
+        .unwrap_or_else(|e| panic!("components/{ident}/CMakeLists.txt: {e}"));
+    assert!(
+        cmake.contains("set(SPIRE_COMPONENT_KIND library)"),
+        "the model was asked for a library, so the skeleton has to state that kind: {cmake}"
+    );
+    for file in [
+        format!("include/{ident}.hpp"),
+        format!("src/{ident}.cpp"),
+        format!("test/{ident}_test.cpp"),
+        // The spec projection is written beside the skeleton from the same call, and it is what
+        // every later edit starts from — a component without one is an add that half landed.
+        "SPIRE.component.yaml".to_string(),
+    ] {
+        assert!(
+            dir.join(&file).is_file(),
+            "components/{ident} is missing {file} — the add returned before the artifact was whole"
+        );
+    }
+}
+
+/// The components under `root`, sorted — the before/after reading the live test diffs.
+fn components_in(root: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(root.join("components"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+/// What appeared under `components/` since `before`.
+fn new_components(root: &std::path::Path, before: &[String]) -> Vec<String> {
+    components_in(root)
+        .into_iter()
+        .filter(|name| !before.contains(name))
+        .collect()
+}
+
+/// Make `root` an empty library a live run may write one component into — or say why it will not.
+///
+/// The add refuses anything whose `CMakeLists.txt` does not carry `LIBRARY_MARKER`, so a scratch
+/// root is furnished with one. Anything that already looks lived-in is refused instead of tidied:
+/// this never deletes, and never writes into a directory that might be somebody's library.
+fn furnish_scratch_library(root: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(root)
+        .map_err(|e| format!("{} is not a directory this can create: {e}", root.display()))?;
+
+    let existing = components_in(root);
+    if !existing.is_empty() {
+        return Err(format!(
+            "{} already holds {} component(s): {}. A live run writes a stub into the library it is \
+             pointed at, and a second run against the same root would be refused as `already in this \
+             library`. Point {} at an empty directory, or empty that one, and run again.",
+            root.display(),
+            existing.len(),
+            existing.join(", "),
+            spire_esp32::library::LIBRARY_ROOT_ENV
+        ));
+    }
+
+    let marker = root.join("CMakeLists.txt");
+    match std::fs::read_to_string(&marker) {
+        Ok(text) if text.contains(spire_esp32::build::idf_projects::LIBRARY_MARKER) => Ok(()),
+        Ok(_) => Err(format!(
+            "{} has a CMakeLists.txt without `{}` — a component belongs to a component library, and \
+             this is refused rather than written into something else",
+            root.display(),
+            spire_esp32::build::idf_projects::LIBRARY_MARKER
+        )),
+        Err(_) => {
+            // No marker, and nothing to protect: furnish the shelf the add expects.
+            std::fs::write(
+                &marker,
+                format!(
+                    "{}\nproject(live_scratch)\n",
+                    spire_esp32::build::idf_projects::LIBRARY_MARKER
+                ),
+            )
+            .map_err(|e| format!("{} could not be written: {e}", marker.display()))
+        }
+    }
+}
+
+/// The live test's gate, checked without a model.
+///
+/// A scratch root is furnished with the marker the add requires; a root that already holds
+/// components is refused and left exactly as it was; a root whose `CMakeLists.txt` declares
+/// something other than a library is refused too. The last two are the ones that matter — a live
+/// run must never write a stub into a library somebody built.
+#[test]
+fn the_live_scratch_library_is_furnished_or_refused() {
+    let tmp = tempfile::tempdir().expect("a temp dir");
+    let root = tmp.path().join("lib-live");
+
+    furnish_scratch_library(&root).expect("an absent root is furnished");
+    let cmake = std::fs::read_to_string(root.join("CMakeLists.txt")).expect("the furnished marker");
+    assert!(
+        cmake.contains(spire_esp32::build::idf_projects::LIBRARY_MARKER),
+        "the add's first check is the marker, so the scratch library has to carry it: {cmake}"
+    );
+    // Furnished and empty: a second call passes rather than treating its own work as lived-in.
+    furnish_scratch_library(&root).expect("a furnished, empty library passes again");
+    assert!(components_in(&root).is_empty());
+
+    // A component in it is somebody's library, not a scratch root.
+    std::fs::create_dir_all(root.join("components/sht20")).unwrap();
+    let refusal = furnish_scratch_library(&root).expect_err("a lived-in library is refused");
+    assert!(refusal.contains("sht20"), "{refusal}");
+    assert!(
+        root.join("components/sht20").is_dir(),
+        "the refusal deletes nothing"
+    );
+    assert_eq!(
+        new_components(&root, &[]),
+        vec!["sht20".to_string()],
+        "the diff the live test reads sees the component that appeared"
+    );
+
+    // And a project that is not a library is refused rather than written into: an application's
+    // parts belong to the application, which is what the add itself says.
+    let application = tmp.path().join("an-application");
+    std::fs::create_dir_all(&application).unwrap();
+    std::fs::write(
+        application.join("CMakeLists.txt"),
+        "set(SPIRE_PROJECT_STRUCTURE idf_application)\n",
+    )
+    .unwrap();
+    let refusal = furnish_scratch_library(&application).expect_err("an application is refused");
+    assert!(refusal.contains("without"), "{refusal}");
+}
+
 ///
 /// A model that tool-calls on every round never produces text; returning that empty round is
 /// exactly what "Add board does nothing" saw. The turn must end with an answer that says what to
