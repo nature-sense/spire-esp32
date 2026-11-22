@@ -627,17 +627,22 @@ fn test_idf_component_history_is_answerable_over_both_names() {
     );
 
     // 3. A request that names no component: a refusal, and one that says which argument was missing.
+    //
+    //    An omitted `root` is **not** the refusal: a chat turn is never told a machine path, so a
+    //    history read defaults to the vendored component library — the same default the edit has,
+    //    because that is where a library component's record lives. What cannot be defaulted is which
+    //    component, so that is the argument the refusal has to name.
     let refused = core.request_with_id(
         3,
         "idf-component/history",
-        serde_json::json!({ "name": "sps30" }),
+        serde_json::json!({ "root": root }),
     );
     assert_eq!(refused["result"]["success"], false);
     assert!(
         refused["result"]["error"]
             .as_str()
             .unwrap_or("")
-            .contains("root"),
+            .contains("name"),
         "the refusal names the argument that was missing: {refused}"
     );
 }
