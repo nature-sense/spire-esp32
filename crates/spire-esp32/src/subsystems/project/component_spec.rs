@@ -35,7 +35,7 @@
 //! still ratifies the spec in front of it, the way an application's record does.
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::decision::{self, Decision, DesignFreshness};
@@ -206,7 +206,7 @@ fn edge(predicate: &str, from: &str, to: &str) -> ComponentEdge {
 /// `part` is the **authoritative** key into the `device-facts` corpus — the part number the datasheet
 /// is named for, which is not always the word the directory uses (`sht20` may drive a `SHT20`, but a
 /// `bme280` driver is looked up as `bme280` even if the directory were called `environment`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComponentDevice {
     /// The part number, as `device-facts` keys it.
     pub part: String,
@@ -222,7 +222,7 @@ pub struct ComponentDevice {
 /// A *reference*, not the text: the fact itself lives in the knowledge store, and copying it here
 /// would make the spec a stale transcript. `corpus` + `source` is what a reader (or a later fill)
 /// uses to go and get it again.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FactRef {
     /// The corpus the fact came from (`device-facts`, `esp-idf-lib`).
     pub corpus: String,
@@ -232,7 +232,7 @@ pub struct FactRef {
 }
 
 /// **A component's contract** — what it is, and what a fill is asked to make it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComponentSpec {
     /// The component as the library names it (`sps30`), normalised to its identifier.
     pub name: String,
@@ -669,6 +669,18 @@ pub fn render_yaml(spec: &ComponentSpec) -> String {
     serde_yaml::to_string(spec).unwrap_or_default()
 }
 
+/// Parse a rendered `SPIRE.component.yaml` back into the spec it projects.
+///
+/// The inverse of [`render_yaml`], and the reason the copy is worth writing: a component created
+/// with **no store open** (the Foundation **Add component…** flow has no project to write a graph
+/// into) still carries its fill prose, device and roles in the file beside it. Reading the copy is
+/// a fallback for a missing graph record — never a second opinion beside a stored one, which is
+/// what [`super::component_persist::load_component_spec`] answers first.
+pub fn parse_yaml(text: &str) -> Result<ComponentSpec, String> {
+    serde_yaml::from_str::<ComponentSpec>(text)
+        .map_err(|e| format!("SPIRE.component.yaml does not parse: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,6 +712,25 @@ mod tests {
 
     fn count(g: &ComponentGraph, subtype: &str) -> usize {
         g.nodes.iter().filter(|n| n.node_type == subtype).count()
+    }
+
+    /// The rendered copy is a projection, so the projection must be readable back: that is what
+    /// makes `SPIRE.component.yaml` the contract a component created with no store still carries.
+    #[test]
+    fn a_rendered_spec_parses_back() {
+        let spec = sps30();
+        let text = render_yaml(&spec);
+        assert_eq!(
+            parse_yaml(&text),
+            Ok(spec),
+            "the copy is the spec it projects: {text}"
+        );
+    }
+
+    #[test]
+    fn a_copy_that_does_not_parse_is_an_error() {
+        let err = parse_yaml("name: [unterminated").expect_err("refused");
+        assert!(err.contains("does not parse"), "{err}");
     }
 
     #[test]

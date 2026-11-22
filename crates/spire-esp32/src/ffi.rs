@@ -366,11 +366,16 @@ fn init_actor_system() {
         }
 
         // ── Seed the foundation intents ──
-        // Intents are foundation, not project data: `board/capture` must survive opening a different
-        // project, so it is compiled into the binary (`platform_tools::board_capture_intent`) and
-        // written to the same shared store as the platform catalogue.
+        // Intents are foundation, not project data: `board/capture`, `chip/capture` and
+        // `component/create` must survive opening a different project, so they are compiled into
+        // the binary (`platform_tools::*_intent`) and written to the same shared store as the
+        // platform catalogue.
         {
-            let builtin = [crate::actors::platform_tools::board_capture_intent()];
+            let builtin = [
+                crate::actors::platform_tools::board_capture_intent(),
+                crate::actors::platform_tools::chip_capture_intent(),
+                crate::actors::platform_tools::component_create_intent(),
+            ];
             match crate::actors::startup_phases::seed_intents(&knowledge_graph_tx, &builtin).await {
                 Ok(count) => tracing::info!(
                     "KnowledgeStore: foundation intents seeded ({count} intent node(s))"

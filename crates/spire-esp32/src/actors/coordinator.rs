@@ -84,6 +84,28 @@ pub struct FfiSharedState {
     pub watcher_out_tx: mpsc::Sender<FileChangeNotification>,
 }
 
+/// The round budget a `board/capture` turn gets.
+///
+/// A capture is research → validate → write → validate → write → reload → fix-and-repeat. That
+/// routinely needs more rounds than an ordinary chat turn, so a capture gets a larger budget; the
+/// chat cap otherwise capped a correct capture out before the board was written. 32 still starved
+/// the heaviest path — a board whose chip is new needs research (vendor page, wiki, registry,
+/// schematic) plus a chip write *and* a board write plus the validate/fix loops — which surfaced as
+/// "I ran out of steps" on a XIAO-class capture. 64 leaves room for the research and one or two
+/// correction passes without letting a stuck loop run unbounded.
+///
+/// Public so the system-flow test can script exactly this many tool rounds: the test proves the
+/// loop stops at its budget, and a private constant would let the two drift apart.
+pub const CAPTURE_TOOL_ROUNDS: usize = 64;
+
+/// The budget for a `component/create` turn.
+///
+/// Shorter than [`CAPTURE_TOOL_ROUNDS`] on purpose: a component needs research (its own
+/// `device-facts` document, then the datasheet) and **one** write — the skeleton — plus, when the
+/// user asked for the code as well, a fill that the host test gates. 32 leaves room for a datasheet
+/// extraction and a correction pass without letting a stuck loop run unbounded.
+pub const COMPONENT_CREATE_TOOL_ROUNDS: usize = 32;
+
 /// The Coordinator actor routes requests to the appropriate sub-actors.
 pub struct CoordinatorActor {
     /// Sender for the chat actor.
@@ -117,6 +139,29 @@ pub struct CoordinatorActor {
     /// Where the UI's live activity lines go (model calls, compiles, tests), attached via
     /// `SetActivitySink`. `None` in the standalone binary — the trace still records them.
     activity_tx: Option<mpsc::Sender<BuildEventLogMessage>>,
+    /// True while a `board/capture` conversation is open.
+    ///
+    /// The discipline spans turns: "Add board…" sends exactly "capture a board", the model asks
+    /// which board, and the answer ("M5Stack Core S3") matches no intent pattern. A per-turn
+    /// intent test would therefore drop the guidance and the narrowed tool surface exactly when
+    /// the capture begins. Cleared when `platforms/reload` proves the entry landed, when another
+    /// named intent claims a turn, or when the user cancels.
+    capture_in_progress: std::sync::atomic::AtomicBool,
+    /// True while a `chip/capture` conversation is open.
+    ///
+    /// The sibling of `capture_in_progress`: that flag is the generic "a capture is open" gate,
+    /// while this one says *which* capture, so the coordinator appends the right guidance
+    /// (`CHIP_CAPTURE_GUIDANCE` vs `BOARD_CAPTURE_GUIDANCE`) and ends on the right file — a chip
+    /// write for a chip capture, a board write for a board capture.
+    chip_capture_in_progress: std::sync::atomic::AtomicBool,
+    /// True while a `component/create` conversation is open.
+    ///
+    /// The sibling of `capture_in_progress` for the **component** authoring flow: "Add component…"
+    /// sends "create a component", the model asks what to build, and the answer names no intent
+    /// pattern. Remembering the flow is what keeps `COMPONENT_CREATE_GUIDANCE` and
+    /// `COMPONENT_CREATE_TOOLS` in front of the model for the turns that follow. Cleared when the
+    /// add lands, when another named intent claims a turn, or when the user cancels.
+    component_create_in_progress: std::sync::atomic::AtomicBool,
 }
 
 impl CoordinatorActor {
@@ -150,6 +195,9 @@ impl CoordinatorActor {
             registry: None,
             ffi_state: None,
             activity_tx: None,
+            capture_in_progress: std::sync::atomic::AtomicBool::new(false),
+            chip_capture_in_progress: std::sync::atomic::AtomicBool::new(false),
+            component_create_in_progress: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1407,12 +1455,17 @@ impl CoordinatorActor {
     /// against the real IDF driver) and runs only when the caller names a chip. When it does not run, the
     /// report says so rather than implying the code was checked against one.
     async fn handle_idf_component_edit(&self, args: &serde_json::Value) -> serde_json::Value {
+        // The component library is the default home. The **Add component…** chat flow never sends a
+        // `root` — the model is not told a machine path — so an omitted root means the vendored
+        // library. The Components sheet and a unit edit both pass their project's root explicitly,
+        // so this default only fills in for a caller that names no home.
         let root = args
             .get("root")
             .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| crate::library::library_root().display().to_string());
         let name = args
             .get("name")
             .and_then(|v| v.as_str())
@@ -1425,11 +1478,10 @@ impl CoordinatorActor {
             .unwrap_or("")
             .trim()
             .to_string();
-        if root.is_empty() || name.is_empty() {
+        if name.is_empty() {
             return serde_json::json!({
                 "success": false,
-                "error": "idf_component_edit needs 'root' (the component library, or the application \
-                          whose unit is being edited) and 'name' (the component or unit)",
+                "error": "idf_component_edit needs 'name' (the component or unit)",
             });
         }
         let root = std::path::PathBuf::from(root);
@@ -1878,22 +1930,26 @@ impl CoordinatorActor {
     /// already embeds the last few records; this method is the on-demand read behind a history pane, so
     /// a caller can ask for more than the inline window shows, or read the record with no edit in flight.
     async fn handle_idf_component_history(&self, args: &serde_json::Value) -> serde_json::Value {
+        // Same default as `idf_component_edit`: a chat turn is never told a machine path, and the
+        // vendored component library is where a component's history lives. The Components sheet
+        // passes its project's root explicitly, so this only fills in for a caller that names none.
         let root = args
             .get("root")
             .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| crate::library::library_root().display().to_string());
         let component = args
             .get("name")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim()
             .to_string();
-        if root.is_empty() || component.is_empty() {
+        if component.is_empty() {
             return serde_json::json!({
                 "success": false,
-                "error": "idf_component_history needs 'root' (the component library) and 'name' (the component)",
+                "error": "idf_component_history needs 'name' (the component)",
             });
         }
         // Bounded like the write side: a stray `limit` cannot pull the whole store, and the reader
@@ -3739,6 +3795,74 @@ impl CoordinatorActor {
                     }
                 };
 
+                // An **authoring** flow spans turns. "Add board…" sends "capture a board", the model
+                // asks which board, and the answer names no intent pattern — so the discipline is
+                // remembered rather than re-detected. It ends when the flow completes, when another
+                // named intent claims a turn, or on a cancel. `capture_in_progress` is the generic
+                // "a capture is open" gate (it narrows the tools and draws the step lines);
+                // `chip_capture_in_progress` says *which* capture; `component_create_in_progress`
+                // is the sibling for the component flow, which writes a library component rather
+                // than a platform entry.
+                let leaving_capture = ["cancel", "never mind", "nevermind", "forget it"]
+                    .iter()
+                    .any(|word| prompt.to_lowercase().contains(word));
+                if leaving_capture {
+                    self.capture_in_progress
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    self.chip_capture_in_progress
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    self.component_create_in_progress
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                } else if chat_intent.as_deref() == Some("board/capture") {
+                    self.capture_in_progress
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.chip_capture_in_progress
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    self.component_create_in_progress
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                } else if chat_intent.as_deref() == Some("chip/capture") {
+                    self.capture_in_progress
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.chip_capture_in_progress
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.component_create_in_progress
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                } else if chat_intent.as_deref() == Some("component/create") {
+                    self.capture_in_progress
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    self.chip_capture_in_progress
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    self.component_create_in_progress
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                } else if chat_intent.is_some() {
+                    // A different named intent is the user leaving the authoring flow.
+                    self.capture_in_progress
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    self.chip_capture_in_progress
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    self.component_create_in_progress
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+                let capture_turn = chat_intent.as_deref() == Some("board/capture")
+                    || chat_intent.as_deref() == Some("chip/capture")
+                    || self
+                        .capture_in_progress
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                // Which capture this turn belongs to. A fresh `chip/capture` match is a chip
+                // capture; otherwise the remembered kind decides, so a continuation turn keeps
+                // the guidance it started with.
+                let chip_capture = chat_intent.as_deref() == Some("chip/capture")
+                    || self
+                        .chip_capture_in_progress
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                // The component flow is its own gate rather than a third `capture` kind: it narrows
+                // to different tools (`idf_add_component`, not `platform/write`) and completes on a
+                // different artifact (a component's files, not a board or chip YAML).
+                let component_turn = chat_intent.as_deref() == Some("component/create")
+                    || self
+                        .component_create_in_progress
+                        .load(std::sync::atomic::Ordering::Relaxed);
+
                 let tools = {
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     if self
@@ -3762,13 +3886,51 @@ impl CoordinatorActor {
                     }
                 };
 
+                // The router chose the intent; the tool surface is the other half of that
+                // decision. A capture gets the workflow's tools only — handing it the whole
+                // agent belt turned "capture a board" into eight rounds of browsing the local
+                // repository, and the capture loop was never reached.
+                let tools = if component_turn {
+                    let narrowed = Self::component_create_tool_surface(tools);
+                    tracing::info!(
+                        "[COORDINATOR] component/create: narrowed tools to {}: {:?}",
+                        narrowed.len(),
+                        narrowed.iter().map(|ti| &ti.name).collect::<Vec<_>>()
+                    );
+                    narrowed
+                } else if capture_turn {
+                    let narrowed = Self::capture_tool_surface(tools);
+                    tracing::info!(
+                        "[COORDINATOR] {}: narrowed tools to {}: {:?}",
+                        if chip_capture {
+                            "chip/capture"
+                        } else {
+                            "board/capture"
+                        },
+                        narrowed.len(),
+                        narrowed.iter().map(|ti| &ti.name).collect::<Vec<_>>()
+                    );
+                    narrowed
+                } else {
+                    tools
+                };
+
                 let mut system_msg = "You are a helpful AI assistant. When you need to use a tool, respond using the native function-calling mechanism (tool_calls) provided by the API — do not describe tool calls in plain text.".to_string();
-                // A chat-shaped intent asks for chat *and* a discipline: `board/capture` is the
-                // reason the router reports which intent matched. The guidance is the workflow —
-                // research, write, validate, reload — and the honesty rules that stop invented pins.
-                if chat_intent.as_deref() == Some("board/capture") {
+                // A chat-shaped intent asks for chat *and* a discipline: `board/capture`,
+                // `chip/capture` and `component/create` are the reason the router reports which
+                // intent matched. The guidance is the workflow — research, decide, write, report —
+                // and the honesty rules that stop invented facts. Captures author the platform
+                // catalogue; a component create authors a library component.
+                if component_turn {
                     system_msg.push_str("\n\n");
-                    system_msg.push_str(crate::actors::platform_tools::BOARD_CAPTURE_GUIDANCE);
+                    system_msg.push_str(crate::actors::platform_tools::COMPONENT_CREATE_GUIDANCE);
+                } else if capture_turn {
+                    system_msg.push_str("\n\n");
+                    system_msg.push_str(if chip_capture {
+                        crate::actors::platform_tools::CHIP_CAPTURE_GUIDANCE
+                    } else {
+                        crate::actors::platform_tools::BOARD_CAPTURE_GUIDANCE
+                    });
                 }
 
                 let mut messages: Vec<spire_core::subsystems::chat::chat::ChatMessageData> =
@@ -3816,301 +3978,222 @@ impl CoordinatorActor {
                     );
                 }
 
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                if self
-                    .llm_tx
-                    .send(LlmMessage::CompleteWithTools {
-                        messages: messages.clone(),
-                        tools: tools.clone(),
-                        reply_to: tx,
-                    })
-                    .await
-                    .is_err()
-                {
-                    return serde_json::json!({"error": "LLM actor not available"});
+                // ── Agentic tool loop ──
+                // Each round hands the model the previous round's tool results and
+                // *keeps the tools available*, so a multi-step workflow (board
+                // capture is validate → write → validate → write → reload) can
+                // finish inside one RPC. The model ends the loop by answering with
+                // no tool call. Previously a single follow-up went out via
+                // `CompleteWithMessages` (no tools), so any second-step tool call
+                // came back as plain-text DSML markup that nothing executed.
+                const MAX_TOOL_ROUNDS: usize = 8;
+                let max_tool_rounds = if component_turn {
+                    COMPONENT_CREATE_TOOL_ROUNDS
+                } else if capture_turn {
+                    CAPTURE_TOOL_ROUNDS
+                } else {
+                    MAX_TOOL_ROUNDS
+                };
+                let mut final_content = String::new();
+                // Whether the model ended the loop by answering (no tool call) rather than by
+                // exhausting the budget, and whether it actually wrote a board this turn. Those
+                // two together mark a capture complete — not a `platforms/reload`.
+                let mut answered = false;
+                let mut wrote_board_this_turn = false;
+                // The chip-capture counterpart: a chip capture completes on a written chip, so the
+                // two ending conditions stay separate.
+                let mut wrote_chip_this_turn = false;
+                // Wider than the capture-ending flag: any `platform/write` that landed a board **or**
+                // a chip moved the catalogue, so the app re-reads it. Kept separate so a chip write
+                // cannot end a board capture.
+                let mut wrote_platform_this_turn = false;
+                // A component create completes on `idf_add_component` returning its skeleton — the
+                // spec and the five files land in the same call, so a non-empty `files` is the
+                // whole artifact.
+                let mut wrote_component_this_turn = false;
+
+                for round in 0..max_tool_rounds {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    if self
+                        .llm_tx
+                        .send(LlmMessage::CompleteWithTools {
+                            messages: messages.clone(),
+                            tools: tools.clone(),
+                            reply_to: tx,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return serde_json::json!({"error": "LLM actor not available"});
+                    }
+
+                    let llm_response = match rx.await {
+                        Ok(Ok(content)) => content,
+                        Ok(Err(e)) => return serde_json::json!({"error": e.to_string()}),
+                        Err(_) => return serde_json::json!({"error": "LLM actor response error"}),
+                    };
+
+                    tracing::info!(
+                        "[COORDINATOR] ← LLM response round {} (len={} chars)",
+                        round + 1,
+                        llm_response.len()
+                    );
+
+                    // Native `tool_calls`, DSML/XML synthesised into JSON, or a
+                    // plain-text answer — one classifier for all three shapes.
+                    let (tool_calls, text) = Self::tool_calls_or_text(&llm_response);
+                    if tool_calls.is_empty() {
+                        final_content = text;
+                        answered = true;
+                        break;
+                    }
+
+                    tracing::info!(
+                        "[COORDINATOR] tool round {}: executing {} tool call(s)",
+                        round + 1,
+                        tool_calls.len()
+                    );
+                    // The person watching the sheet should see the authoring flow move: one activity
+                    // line per round, named for the tools the round is about to call. It goes out
+                    // before the call, so the wait itself reads as work rather than as a stall — and
+                    // only during an authoring flow, because an ordinary chat's tool rounds are not
+                    // a progress bar. The line rides the same build-event log the right pane
+                    // already streams.
+                    if component_turn {
+                        let names: Vec<&str> = tool_calls
+                            .iter()
+                            .filter_map(|tc| tc["function"]["name"].as_str())
+                            .collect();
+                        self.activity(
+                            "component/create",
+                            "create",
+                            "info",
+                            format!("Step {}: {}", round + 1, names.join(", ")),
+                            None,
+                        );
+                    } else if capture_turn {
+                        let names: Vec<&str> = tool_calls
+                            .iter()
+                            .filter_map(|tc| tc["function"]["name"].as_str())
+                            .collect();
+                        self.activity(
+                            if chip_capture {
+                                "chip/capture"
+                            } else {
+                                "board/capture"
+                            },
+                            "capture",
+                            "info",
+                            format!("Step {}: {}", round + 1, names.join(", ")),
+                            None,
+                        );
+                    }
+                    let tool_results = self.execute_tool_calls(&tool_calls).await;
+                    // A successful `platform/write` of `kind: board` is the concrete sign the
+                    // catalogue entry landed; the write result carries the validation diagnostic,
+                    // whose `kind` names what was written (`board` vs `chip`).
+                    wrote_board_this_turn |= tool_results.iter().any(|r| {
+                        r.get("tool_name").and_then(|v| v.as_str()) == Some("platform/write")
+                            && r.pointer("/result/written").and_then(|v| v.as_bool()) == Some(true)
+                            && r.pointer("/result/validation/kind")
+                                .and_then(|v| v.as_str())
+                                == Some("board")
+                    });
+                    // A written chip is what ends a chip capture; the read-back is the same shape,
+                    // only the validation's `kind` differs.
+                    wrote_chip_this_turn |= tool_results.iter().any(|r| {
+                        r.get("tool_name").and_then(|v| v.as_str()) == Some("platform/write")
+                            && r.pointer("/result/written").and_then(|v| v.as_bool()) == Some(true)
+                            && r.pointer("/result/validation/kind")
+                                .and_then(|v| v.as_str())
+                                == Some("chip")
+                    });
+                    // The component counterpart: `idf_add_component` returns the skeleton's
+                    // `files` on success and an `error` on refusal, so a non-empty list is the
+                    // artifact. (`idf_component_edit` is not required for completion — a create is
+                    // finished when the component exists, even if its code is still to be filled.)
+                    wrote_component_this_turn |= tool_results.iter().any(|r| {
+                        r.get("tool_name").and_then(|v| v.as_str()) == Some("idf_add_component")
+                            && r.pointer("/result/files")
+                                .and_then(|v| v.as_array())
+                                .map(|files| !files.is_empty())
+                                .unwrap_or(false)
+                    });
+                    // Any landed platform write — board or chip — moves the catalogue.
+                    wrote_platform_this_turn |= tool_results.iter().any(|r| {
+                        r.get("tool_name").and_then(|v| v.as_str()) == Some("platform/write")
+                            && r.pointer("/result/written").and_then(|v| v.as_bool()) == Some(true)
+                            && matches!(
+                                r.pointer("/result/validation/kind")
+                                    .and_then(|v| v.as_str()),
+                                Some("board") | Some("chip")
+                            )
+                    });
+                    let tool_results_text = serde_json::to_string_pretty(&tool_results)
+                        .unwrap_or_else(|_| "[]".to_string());
+                    messages.push(spire_core::subsystems::chat::chat::ChatMessageData {
+                        id: format!("tool-results-{}", round + 1),
+                        role: "user".to_string(),
+                        content: format!("Tool execution results:\n{}", tool_results_text),
+                        timestamp: chrono::Utc::now().to_rfc3339(),
+                        widget: None,
+                    });
+                    // If the cap is reached on a tool-calling round, the model never
+                    // answered. Its text is empty, and returning that is the empty turn
+                    // users read as "Add board does nothing" — answer with the next step
+                    // instead.
+                    final_content = text;
                 }
 
-                let llm_response = match rx.await {
-                    Ok(Ok(content)) => content,
-                    Ok(Err(e)) => return serde_json::json!({"error": e.to_string()}),
-                    Err(_) => return serde_json::json!({"error": "LLM actor response error"}),
-                };
-
-                tracing::info!(
-                    "[COORDINATOR] ← LLM first response received (len={} chars)",
-                    llm_response.len()
-                );
-                let final_content = if let Ok(json_msg) =
-                    serde_json::from_str::<serde_json::Value>(&llm_response)
-                {
-                    let has_tc = json_msg
-                        .get("tool_calls")
-                        .and_then(|t| t.as_array())
-                        .map(|a| !a.is_empty())
-                        .unwrap_or(false);
-                    tracing::info!(
-                        "[COORDINATOR] LLM response parsed as JSON, has_tool_calls={}",
-                        has_tc
-                    );
-                    if let Some(tool_calls) = json_msg["tool_calls"].as_array() {
-                        if !tool_calls.is_empty() {
-                            let mut tool_results: Vec<serde_json::Value> = Vec::new();
-                            for tc in tool_calls {
-                                let function_name =
-                                    tc["function"]["name"].as_str().unwrap_or("unknown");
-                                let function_args: serde_json::Value = tc["function"]["arguments"]
-                                    .as_str()
-                                    .and_then(|s| serde_json::from_str(s).ok())
-                                    .unwrap_or(serde_json::Value::Null);
-                                let tool_call_id = tc["id"].as_str().unwrap_or("call_unknown");
-                                tracing::info!(
-                                    "Coordinator: executing tool call: {} with args: {:?}",
-                                    function_name,
-                                    function_args
-                                );
-                                self.send_tool_event("start", &serde_json::json!({
-                                    "tool_name": function_name, "args": function_args, "tool_call_id": tool_call_id, "timestamp": chrono::Utc::now().to_rfc3339(),
-                                })).await;
-                                let is_vsc_tool = function_name.starts_with("workspace/")
-                                    || function_name.starts_with("document/")
-                                    || function_name.starts_with("diagnostics/")
-                                    || function_name.starts_with("git/")
-                                    || function_name.starts_with("symbols/");
-                                let is_project_tool = function_name.starts_with("project/");
-                                let tool_start = std::time::Instant::now();
-                                let tool_result: Result<serde_json::Value, String> = if is_vsc_tool
-                                {
-                                    self.call_extension_tool(function_name, &function_args)
-                                        .await
-                                } else if is_project_tool {
-                                    let (tx, rx) = tokio::sync::oneshot::channel();
-                                    if self
-                                        .project_query_tx
-                                        .send(ProjectQueryMessage::CallTool {
-                                            tool: function_name.to_string(),
-                                            args: function_args.clone(),
-                                            reply_to: tx,
-                                        })
-                                        .await
-                                        .is_ok()
-                                    {
-                                        match rx.await {
-                                            Ok(result) => Ok(result),
-                                            Err(e) => Err(format!(
-                                                "ProjectQuery actor response error: {}",
-                                                e
-                                            )),
-                                        }
-                                    } else {
-                                        Err("ProjectQuery actor not available".to_string())
-                                    }
-                                } else {
-                                    // Everything else is a **registry** tool (`search/web`,
-                                    // `registry/*`, `build_*`, `platform/*`, …). The router is the
-                                    // one dispatcher that knows both the registry and the MCP
-                                    // servers — it falls back to MCP for names it does not own —
-                                    // so sending straight to `mcp_client_tx` would make every
-                                    // advertised registry tool uncallable from chat.
-                                    let (tool_tx, tool_rx) = tokio::sync::oneshot::channel();
-                                    if self
-                                        .tools_tx
-                                        .send(ToolsMessage::CallTool {
-                                            tool: function_name.to_string(),
-                                            args: function_args.clone(),
-                                            reply_to: tool_tx,
-                                        })
-                                        .await
-                                        .is_ok()
-                                    {
-                                        match tool_rx.await {
-                                            Ok(Ok(result)) => Ok(result),
-                                            Ok(Err(e)) => Err(e.to_string()),
-                                            Err(_) => Err("Tools actor response error".to_string()),
-                                        }
-                                    } else {
-                                        Err("Tools actor not available".to_string())
-                                    }
-                                };
-                                let tool_duration_ms = tool_start.elapsed().as_millis() as u64;
-                                match &tool_result {
-                                    Ok(result) => {
-                                        self.send_tool_event("result", &serde_json::json!({
-                                            "tool_name": function_name, "result": result, "duration_ms": tool_duration_ms, "tool_call_id": tool_call_id,
-                                        })).await;
-                                        tool_results.push(serde_json::json!({"tool_call_id": tool_call_id, "tool_name": function_name, "result": result}));
-                                    }
-                                    Err(e) => {
-                                        self.send_tool_event("error", &serde_json::json!({
-                                            "tool_name": function_name, "error": e, "duration_ms": tool_duration_ms, "tool_call_id": tool_call_id,
-                                        })).await;
-                                        tool_results.push(serde_json::json!({"tool_call_id": tool_call_id, "tool_name": function_name, "error": e.to_string()}));
-                                    }
-                                }
-                            }
-                            let tool_results_text = serde_json::to_string_pretty(&tool_results)
-                                .unwrap_or_else(|_| "[]".to_string());
-                            messages.push(spire_core::subsystems::chat::chat::ChatMessageData {
-                                id: "tool-results".to_string(),
-                                role: "user".to_string(),
-                                content: format!("Tool execution results:\n{}", tool_results_text),
-                                timestamp: chrono::Utc::now().to_rfc3339(),
-                                widget: None,
-                            });
-                            let (tx2, rx2) = tokio::sync::oneshot::channel();
-                            if self
-                                .llm_tx
-                                .send(LlmMessage::CompleteWithMessages {
-                                    messages,
-                                    reply_to: tx2,
-                                })
-                                .await
-                                .is_err()
-                            {
-                                return serde_json::json!({"error": "LLM actor not available", "tool_results": tool_results});
-                            }
-                            match rx2.await {
-                                Ok(Ok(content)) => content,
-                                Ok(Err(e)) => {
-                                    return serde_json::json!({"error": e.to_string(), "tool_results": tool_results})
-                                }
-                                Err(_) => {
-                                    return serde_json::json!({"error": "LLM actor response error", "tool_results": tool_results})
-                                }
-                            }
-                        } else {
-                            llm_response
-                        }
-                    } else {
-                        json_msg["content"]
-                            .as_str()
-                            .unwrap_or(&llm_response)
-                            .to_string()
-                    }
+                // The flow ends only when this turn completed it — the model wrote the artifact its
+                // flow is about and then answered. A chip capture completes on a chip write; a
+                // board capture on a board write (a chip written first does not end it); a
+                // component create on `idf_add_component` returning its files. Leaving early is
+                // what dropped a live capture back to ordinary chat.
+                let capture_completed = if chip_capture {
+                    wrote_chip_this_turn
                 } else {
-                    tracing::info!(
-                        "[COORDINATOR] LLM response is NOT valid JSON, checking for XML tool calls"
-                    );
-                    if let Some(xml_tool_calls) = Self::parse_xml_tool_calls(&llm_response) {
-                        tracing::info!(
-                            "[COORDINATOR] XML PARSE: detected {} XML-format tool call(s)",
-                            xml_tool_calls.len()
-                        );
-                        let mut tool_results: Vec<serde_json::Value> = Vec::new();
-                        for tc in &xml_tool_calls {
-                            let function_name =
-                                tc["function"]["name"].as_str().unwrap_or("unknown");
-                            let function_args: serde_json::Value = tc["function"]["arguments"]
-                                .as_str()
-                                .and_then(|s| serde_json::from_str(s).ok())
-                                .unwrap_or(serde_json::Value::Null);
-                            let tool_call_id = tc["id"].as_str().unwrap_or("call_xml_unknown");
-                            self.send_tool_event("start", &serde_json::json!({
-                                "tool_name": function_name, "args": function_args, "tool_call_id": tool_call_id, "timestamp": chrono::Utc::now().to_rfc3339(),
-                            })).await;
-                            let is_vsc_tool = function_name.starts_with("workspace/")
-                                || function_name.starts_with("document/")
-                                || function_name.starts_with("diagnostics/")
-                                || function_name.starts_with("git/")
-                                || function_name.starts_with("symbols/");
-                            let is_project_tool = function_name.starts_with("project/");
-                            let tool_start = std::time::Instant::now();
-                            let tool_result: Result<serde_json::Value, String> = if is_vsc_tool {
-                                self.call_extension_tool(function_name, &function_args)
-                                    .await
-                            } else if is_project_tool {
-                                let (tx, rx) = tokio::sync::oneshot::channel();
-                                if self
-                                    .project_query_tx
-                                    .send(ProjectQueryMessage::CallTool {
-                                        tool: function_name.to_string(),
-                                        args: function_args.clone(),
-                                        reply_to: tx,
-                                    })
-                                    .await
-                                    .is_ok()
-                                {
-                                    match rx.await {
-                                        Ok(result) => Ok(result),
-                                        Err(e) => {
-                                            Err(format!("ProjectQuery actor response error: {}", e))
-                                        }
-                                    }
-                                } else {
-                                    Err("ProjectQuery actor not available".to_string())
-                                }
-                            } else {
-                                let (tool_tx, tool_rx) = tokio::sync::oneshot::channel();
-                                if self
-                                    .mcp_client_tx
-                                    .send(McpClientMessage::CallTool {
-                                        server_name: String::new(),
-                                        tool_name: function_name.to_string(),
-                                        arguments: function_args.as_object().cloned(),
-                                        reply_to: tool_tx,
-                                    })
-                                    .await
-                                    .is_ok()
-                                {
-                                    match tool_rx.await {
-                                        Ok(Ok(result)) => Ok(serde_json::to_value(result)
-                                            .unwrap_or(
-                                                serde_json::json!({"error": "serialization error"}),
-                                            )),
-                                        Ok(Err(e)) => Err(e.to_string()),
-                                        Err(_) => Err("MCP client response error".to_string()),
-                                    }
-                                } else {
-                                    Err("MCP client not available".to_string())
-                                }
-                            };
-                            let tool_duration_ms = tool_start.elapsed().as_millis() as u64;
-                            match &tool_result {
-                                Ok(result) => {
-                                    self.send_tool_event("result", &serde_json::json!({ "tool_name": function_name, "result": result, "duration_ms": tool_duration_ms, "tool_call_id": tool_call_id, })).await;
-                                    tool_results.push(serde_json::json!({"tool_call_id": tool_call_id, "tool_name": function_name, "result": result}));
-                                }
-                                Err(e) => {
-                                    self.send_tool_event("error", &serde_json::json!({ "tool_name": function_name, "error": e, "duration_ms": tool_duration_ms, "tool_call_id": tool_call_id, })).await;
-                                    tool_results.push(serde_json::json!({"tool_call_id": tool_call_id, "tool_name": function_name, "error": e.to_string()}));
-                                }
-                            }
-                        }
-                        let tool_results_text = serde_json::to_string_pretty(&tool_results)
-                            .unwrap_or_else(|_| "[]".to_string());
-                        messages.push(spire_core::subsystems::chat::chat::ChatMessageData {
-                            id: "tool-results".to_string(),
-                            role: "user".to_string(),
-                            content: format!("Tool execution results:\n{}", tool_results_text),
-                            timestamp: chrono::Utc::now().to_rfc3339(),
-                            widget: None,
-                        });
-                        let (tx2, rx2) = tokio::sync::oneshot::channel();
-                        if self
-                            .llm_tx
-                            .send(LlmMessage::CompleteWithMessages {
-                                messages,
-                                reply_to: tx2,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            return serde_json::json!({"error": "LLM actor not available", "tool_results": tool_results});
-                        }
-                        match rx2.await {
-                            Ok(Ok(content)) => content,
-                            Ok(Err(e)) => {
-                                return serde_json::json!({"error": e.to_string(), "tool_results": tool_results})
-                            }
-                            Err(_) => {
-                                return serde_json::json!({"error": "LLM actor response error", "tool_results": tool_results})
-                            }
-                        }
-                    } else {
-                        llm_response
-                    }
+                    wrote_board_this_turn
                 };
+                if capture_turn && answered && capture_completed {
+                    self.capture_in_progress
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    self.chip_capture_in_progress
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+                if component_turn && answered && wrote_component_this_turn {
+                    self.component_create_in_progress
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+                if !answered {
+                    tracing::warn!(
+                        "[COORDINATOR] tool loop exhausted {} rounds (capture_turn={}, chip_capture={}, component_turn={}, wrote_board={}, wrote_chip={}, wrote_component={}); answering with the next step",
+                        max_tool_rounds,
+                        capture_turn,
+                        chip_capture,
+                        component_turn,
+                        wrote_board_this_turn,
+                        wrote_chip_this_turn,
+                        wrote_component_this_turn
+                    );
+                }
 
-                serde_json::json!({"content": final_content})
+                if final_content.trim().is_empty() {
+                    final_content =
+                        Self::unfinished_turn_message(capture_turn, chip_capture, component_turn);
+                }
+
+                serde_json::json!({
+                    "content": final_content,
+                    // Whether this turn moved the catalogue. The app bumps its boards/chips tick
+                    // when true, so a capture's new entry appears without a manual reload — and its
+                    // appearing is the visible proof the capture succeeded.
+                    "platforms_changed": wrote_platform_this_turn,
+                    // Whether this turn created a component. Kept separate from `platforms_changed`:
+                    // a component is a library artifact, so the app re-reads component status rather
+                    // than the platform catalogue.
+                    "components_changed": wrote_component_this_turn,
+                })
             }
             "llm/stream" => {
                 let prompt = params.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
@@ -4297,6 +4380,23 @@ impl CoordinatorActor {
                     .unwrap_or_else(|| self.memory_graph_tx.clone());
                 match crate::actors::platform_codec::seed_platforms(&graph).await {
                     Ok(count) => serde_json::json!({ "ok": true, "count": count }),
+                    Err(e) => serde_json::json!({ "ok": false, "error": e }),
+                }
+            }
+
+            // ── Attach a picture to a board ──
+            // The configuration screen's **Add Picture…**: copy the chosen image beside the board
+            // YAML, record its bare filename as `image:`, and re-seed so the resolved absolute path
+            // reaches `platforms/config` — which is what lets the screen draw the picture the moment
+            // the choice is made, without a restart. No model in the loop: the file is the request.
+            "platform/set_image" => {
+                let graph = self
+                    .registry
+                    .as_ref()
+                    .and_then(|r| r.get::<MemoryGraphMessage>("knowledge_graph"))
+                    .unwrap_or_else(|| self.memory_graph_tx.clone());
+                match crate::actors::platform_tools::set_board_image(&graph, &params).await {
+                    Ok(value) => value,
                     Err(e) => serde_json::json!({ "ok": false, "error": e }),
                 }
             }
@@ -5228,14 +5328,244 @@ impl CoordinatorActor {
         }
     }
 
+    /// Narrow the advertised tool set to the capture workflow — board or chip.
+    ///
+    /// [`CAPTURE_TOOLS`](crate::actors::platform_tools::CAPTURE_TOOLS) is the list the guidance
+    /// names; this is the filter that makes it the *only* surface a capture sees. Without it the
+    /// model had `filesystem_list`, `workspace/getFolders`, `rag/list-domains` and
+    /// `terminal_execute` on offer and spent the loop exploring this repository instead of
+    /// researching a board.
+    fn capture_tool_surface(
+        tools: Vec<spire_core::actors::messages::ToolInfo>,
+    ) -> Vec<spire_core::actors::messages::ToolInfo> {
+        tools
+            .into_iter()
+            .filter(|ti| crate::actors::platform_tools::CAPTURE_TOOLS.contains(&ti.name.as_str()))
+            .collect()
+    }
+
+    /// Narrow the advertised tool set to the component-authoring workflow.
+    ///
+    /// [`COMPONENT_CREATE_TOOLS`](crate::actors::platform_tools::COMPONENT_CREATE_TOOLS) is the
+    /// list the guidance names; this filter makes it the only surface a `component/create` turn
+    /// sees. It is a separate surface from a capture on purpose: the component tools write a
+    /// library (and prove it with a host test), while `platform/write` writes the platform
+    /// catalogue — offering both would let one flow write the other's artifact.
+    fn component_create_tool_surface(
+        tools: Vec<spire_core::actors::messages::ToolInfo>,
+    ) -> Vec<spire_core::actors::messages::ToolInfo> {
+        tools
+            .into_iter()
+            .filter(|ti| {
+                crate::actors::platform_tools::COMPONENT_CREATE_TOOLS.contains(&ti.name.as_str())
+            })
+            .collect()
+    }
+
+    /// The reply for a turn the loop could not finish — typically the cap reached on a
+    /// tool-calling round, whose text is empty.
+    ///
+    /// A capture that ran out of steps must still tell the user what to do next; the capture
+    /// path's empty string is what the "Add board does nothing" report saw. A chip capture asks
+    /// for the chip it never had, a board capture for the board, and a component create for the
+    /// component (and its kind).
+    fn unfinished_turn_message(
+        capture_turn: bool,
+        chip_capture: bool,
+        component_turn: bool,
+    ) -> String {
+        if component_turn {
+            "I ran out of steps before the component was created. Tell me what it should be — a \
+             driver (the part and its bus) or a library (what the code computes) — and I'll \
+             continue."
+                .to_string()
+        } else if capture_turn && chip_capture {
+            "I ran out of steps before the chip was captured. Tell me which chip you want to \
+             capture and I'll continue."
+                .to_string()
+        } else if capture_turn {
+            "I ran out of steps before the board was captured. Tell me which board you want to \
+             capture — and, if you know it, the chip — and I'll continue."
+                .to_string()
+        } else {
+            "I couldn't finish that in one turn. Could you add a little more detail about what you \
+             need?"
+                .to_string()
+        }
+    }
+
+    /// Classify an LLM reply as either a set of tool calls to execute or the final
+    /// text to show the user.
+    ///
+    /// `CompleteWithTools` can hand back three shapes: a native message object with
+    /// a non-empty `tool_calls` array; the same JSON with `tool_calls` synthesised
+    /// from DSML/XML markup (spire-core already tried this); or a plain-text answer.
+    /// As a last resort we re-run the XML parser here for any DSML the client left
+    /// in the raw text, so a markup form never reaches the user verbatim.
+    fn tool_calls_or_text(response: &str) -> (Vec<serde_json::Value>, String) {
+        if let Ok(json_msg) = serde_json::from_str::<serde_json::Value>(response) {
+            if let Some(calls) = json_msg.get("tool_calls").and_then(|t| t.as_array()) {
+                if !calls.is_empty() {
+                    return (calls.clone(), String::new());
+                }
+            }
+            if let Some(content) = json_msg.get("content").and_then(|c| c.as_str()) {
+                return (Vec::new(), content.to_string());
+            }
+            return (Vec::new(), response.to_string());
+        }
+        if let Some(calls) = Self::parse_xml_tool_calls(response) {
+            return (calls, String::new());
+        }
+        (Vec::new(), response.to_string())
+    }
+
+    /// The tools that another actor **advertises** — the build manager lists them in
+    /// `tool_definitions()` — but the coordinator **answers**, because their planning leg needs the
+    /// LLM actor, which the build manager does not own.
+    ///
+    /// [`handle_message`](Self::handle_message) already intercepts these names in `tools/call`, which
+    /// is how the UI reaches them. The chat loop has to come through the same door: left to the
+    /// registry, a tool the model was just offered comes back "Unknown build tool".
+    fn is_coordinator_tool(name: &str) -> bool {
+        matches!(
+            name,
+            "build_autofix" | "modify_code" | "idf_component_edit" | "idf_component_history"
+        )
+    }
+
+    /// Execute every tool call in `tool_calls`, emitting start/result/error events,
+    /// and return one `{tool_call_id, tool_name, result|error}` record per call.
+    /// Routing mirrors the chat dispatcher: extension tools, project tools, then
+    /// the registry/MCP router for everything else.
+    async fn execute_tool_calls(&self, tool_calls: &[serde_json::Value]) -> Vec<serde_json::Value> {
+        let mut tool_results: Vec<serde_json::Value> = Vec::new();
+        for tc in tool_calls {
+            let function_name = tc["function"]["name"].as_str().unwrap_or("unknown");
+            let function_args: serde_json::Value = tc["function"]["arguments"]
+                .as_str()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(serde_json::Value::Null);
+            let tool_call_id = tc["id"].as_str().unwrap_or("call_unknown");
+            tracing::info!(
+                "Coordinator: executing tool call: {} with args: {:?}",
+                function_name,
+                function_args
+            );
+            self.send_tool_event("start", &serde_json::json!({
+                "tool_name": function_name, "args": function_args, "tool_call_id": tool_call_id, "timestamp": chrono::Utc::now().to_rfc3339(),
+            })).await;
+            let is_vsc_tool = function_name.starts_with("workspace/")
+                || function_name.starts_with("document/")
+                || function_name.starts_with("diagnostics/")
+                || function_name.starts_with("git/")
+                || function_name.starts_with("symbols/");
+            let is_project_tool = function_name.starts_with("project/");
+            let tool_start = std::time::Instant::now();
+            let tool_result: Result<serde_json::Value, String> =
+                if Self::is_coordinator_tool(function_name) {
+                    // A tool the coordinator answers itself (see `is_coordinator_tool`). The name is
+                    // dispatched exactly as `handle_message`'s `tools/call` intercept dispatches it, so
+                    // the UI's path and the chat loop's path cannot drift apart.
+                    let result = match function_name {
+                        "build_autofix" => self.handle_build_autofix(&function_args).await,
+                        "modify_code" => self.handle_modify_code(&function_args).await,
+                        "idf_component_edit" => {
+                            self.handle_idf_component_edit(&function_args).await
+                        }
+                        _ => self.handle_idf_component_history(&function_args).await,
+                    };
+                    Ok(result)
+                } else if is_vsc_tool {
+                    self.call_extension_tool(function_name, &function_args)
+                        .await
+                } else if is_project_tool {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    if self
+                        .project_query_tx
+                        .send(ProjectQueryMessage::CallTool {
+                            tool: function_name.to_string(),
+                            args: function_args.clone(),
+                            reply_to: tx,
+                        })
+                        .await
+                        .is_ok()
+                    {
+                        match rx.await {
+                            Ok(result) => Ok(result),
+                            Err(e) => Err(format!("ProjectQuery actor response error: {}", e)),
+                        }
+                    } else {
+                        Err("ProjectQuery actor not available".to_string())
+                    }
+                } else {
+                    // Everything else is a **registry** tool (`search/web`,
+                    // `registry/*`, `build_*`, `platform/*`, …). The router is the one
+                    // dispatcher that knows both the registry and the MCP servers — it
+                    // falls back to MCP for names it does not own — so sending straight
+                    // to `mcp_client_tx` would make every advertised registry tool
+                    // uncallable from chat.
+                    let (tool_tx, tool_rx) = tokio::sync::oneshot::channel();
+                    if self
+                        .tools_tx
+                        .send(ToolsMessage::CallTool {
+                            tool: function_name.to_string(),
+                            args: function_args.clone(),
+                            reply_to: tool_tx,
+                        })
+                        .await
+                        .is_ok()
+                    {
+                        match tool_rx.await {
+                            Ok(Ok(result)) => Ok(result),
+                            Ok(Err(e)) => Err(e.to_string()),
+                            Err(_) => Err("Tools actor response error".to_string()),
+                        }
+                    } else {
+                        Err("Tools actor not available".to_string())
+                    }
+                };
+            let tool_duration_ms = tool_start.elapsed().as_millis() as u64;
+            match &tool_result {
+                Ok(result) => {
+                    self.send_tool_event("result", &serde_json::json!({
+                        "tool_name": function_name, "result": result, "duration_ms": tool_duration_ms, "tool_call_id": tool_call_id,
+                    })).await;
+                    tool_results.push(serde_json::json!({"tool_call_id": tool_call_id, "tool_name": function_name, "result": result}));
+                }
+                Err(e) => {
+                    self.send_tool_event("error", &serde_json::json!({
+                        "tool_name": function_name, "error": e, "duration_ms": tool_duration_ms, "tool_call_id": tool_call_id,
+                    })).await;
+                    tool_results.push(serde_json::json!({"tool_call_id": tool_call_id, "tool_name": function_name, "error": e.to_string()}));
+                }
+            }
+            // `platforms/reload` does NOT end the capture here. Its handler returns `ok` even for
+            // a bare reload, and even when the named board did not resolve (it reports
+            // `profile_error` but stays `ok`), so an early or exploratory reload used to drop a
+            // live capture back to ordinary chat mid-flight. The capture ends in the tool loop,
+            // once the turn writes a board and then answers.
+        }
+        tool_results
+    }
+
     /// Parse XML/Claude-format tool calls from a response content string.
     fn parse_xml_tool_calls(content: &str) -> Option<Vec<serde_json::Value>> {
-        if !content.contains("function_calls") {
+        // Every real tool call carries an `invoke` tag; bail early on prose.
+        if !content.contains("invoke") {
             return None;
         }
 
+        // DeepSeek emits `<｜DSML｜invoke …>`; observed output also uses doubled
+        // full-width pipes and a space (`<｜｜DSML｜｜ invoke …>`), and some models
+        // drop the prefix entirely (`<invoke …>`). The optional prefix tolerates
+        // all three, plus ASCII pipes.
+        const PFX: &str = r"(?:[｜|]{1,2}DSML[｜|]{1,2}\s*)?";
+
         let invoke_re = Regex::new(
-            r#"(?s)<(?:｜DSML｜)?invoke\s+name\s*=\s*"([^"]+)">(.*?)</(?:｜DSML｜)?invoke>"#,
+            r#"(?s)<@P@invoke\s+name\s*=\s*"([^"]+)"\s*>(.*?)</@P@invoke>"#
+                .replace("@P@", PFX)
+                .as_str(),
         )
         .ok()?;
 
@@ -5244,7 +5574,7 @@ impl CoordinatorActor {
 
         // Constant pattern — compiled once, outside the per-invoke loop.
         let param_re = Regex::new(
-            r#"(?s)<(?:｜DSML｜)?parameter\s+name\s*=\s*"([^"]+)"(?:\s+string\s*=\s*"(true|false)")?\s*>(.*?)</(?:｜DSML｜)?parameter>"#
+            r#"(?s)<@P@parameter\s+name\s*=\s*"([^"]+)"(?:\s+string\s*=\s*"(true|false)")?\s*>(.*?)</@P@parameter>"#.replace("@P@", PFX).as_str()
         ).ok()?;
 
         for cap in invoke_re.captures_iter(content) {
@@ -10343,6 +10673,262 @@ wiring:
         assert!(
             message.contains("composition"),
             "and it says the tree states no design: {message}"
+        );
+    }
+}
+
+/// The agentic loop's one decision, in isolation: is this reply a tool round or the answer?
+///
+/// The two failure modes are asymmetric and both silent. A tool round classified as text
+/// returns half-finished markup as the assistant's reply; text classified as a tool round
+/// burns every round executing nothing and shows the user an empty turn.
+#[cfg(test)]
+mod llm_tool_loop_tests {
+    use super::CoordinatorActor;
+
+    #[test]
+    fn a_native_tool_call_is_a_tool_round_not_an_answer() {
+        let response = serde_json::json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "platform/validate",
+                    "arguments": "{\"yaml\":\"id: x\"}"
+                }
+            }]
+        })
+        .to_string();
+
+        let (calls, text) = CoordinatorActor::tool_calls_or_text(&response);
+        assert_eq!(calls.len(), 1, "the native array is what gets executed");
+        assert_eq!(calls[0]["function"]["name"], "platform/validate");
+        assert!(
+            text.is_empty(),
+            "a tool round has no answer to show the user: {text:?}"
+        );
+    }
+
+    #[test]
+    fn a_content_reply_is_the_answer_even_in_the_message_envelope() {
+        // What the model sends when it is done: the OpenAI message shape, content present.
+        let response = serde_json::json!({
+            "role": "assistant",
+            "content": "Captured the board."
+        })
+        .to_string();
+
+        let (calls, text) = CoordinatorActor::tool_calls_or_text(&response);
+        assert!(calls.is_empty(), "there is nothing to execute: {calls:?}");
+        assert_eq!(text, "Captured the board.");
+    }
+
+    #[test]
+    fn dsml_left_in_plain_text_is_still_a_tool_round() {
+        // The shape that used to reach the user verbatim: doubled full-width pipes, a
+        // space before `invoke`, and the `calls` wrapper.
+        let response = "<｜｜DSML｜｜ calls>\n  \
+             <｜｜DSML｜｜ invoke name=\"platform/write\">\n    \
+             <｜｜DSML｜｜ parameter name=\"kind\" string=\"true\">board</｜｜DSML｜｜ parameter>\n  \
+             </｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>";
+
+        let (calls, text) = CoordinatorActor::tool_calls_or_text(response);
+        assert_eq!(
+            calls.len(),
+            1,
+            "the fallback parser must see through the markup"
+        );
+        assert_eq!(calls[0]["function"]["name"], "platform/write");
+        assert!(text.is_empty());
+    }
+
+    #[test]
+    fn prose_that_mentions_invoke_is_left_as_text() {
+        let response = "I will invoke the tool once the YAML validates.";
+        let (calls, text) = CoordinatorActor::tool_calls_or_text(response);
+        assert!(calls.is_empty(), "no markup, no calls: {calls:?}");
+        assert_eq!(text, response);
+    }
+
+    fn tool(name: &str) -> spire_core::actors::messages::ToolInfo {
+        spire_core::actors::messages::ToolInfo {
+            name: name.to_string(),
+            description: String::new(),
+            input_schema: serde_json::json!({"type": "object"}),
+        }
+    }
+
+    /// The capture filter is the difference between a workflow and a wander: the tools that
+    /// invited `filesystem_list`/`workspace/getFolders` exploration must not be advertised,
+    /// and every tool the loop itself needs must survive.
+    #[test]
+    fn a_capture_is_offered_only_the_workflow_tools() {
+        let registry = vec![
+            tool("platform/validate"),
+            tool("platform/write"),
+            tool("platforms/reload"),
+            tool("search/web"),
+            tool("search/web_extract"),
+            tool("registry/search"),
+            tool("registry/component"),
+            tool("terminal_execute"),
+            tool("filesystem_list"),
+            tool("filesystem_read"),
+            tool("workspace/getFolders"),
+            tool("rag/list-domains"),
+            tool("build_build"),
+            tool("git_status"),
+        ];
+
+        let surface = CoordinatorActor::capture_tool_surface(registry);
+        let names: Vec<&str> = surface.iter().map(|t| t.name.as_str()).collect();
+
+        for kept in [
+            "platform/validate",
+            "platform/write",
+            "platforms/reload",
+            "search/web",
+            "search/web_extract",
+            "registry/search",
+            "registry/component",
+            "terminal_execute",
+        ] {
+            assert!(names.contains(&kept), "`{kept}` is the workflow: {names:?}");
+        }
+        for withheld in [
+            "filesystem_list",
+            "filesystem_read",
+            "workspace/getFolders",
+            "rag/list-domains",
+            "build_build",
+            "git_status",
+        ] {
+            assert!(
+                !names.contains(&withheld),
+                "`{withheld}` would invite the exploration that lost the capture: {names:?}"
+            );
+        }
+    }
+
+    /// A tool the build manager **lists** but the coordinator **answers** has to be dispatched by
+    /// the chat loop as well, not sent on to the registry: `idf_component_edit` is what a component
+    /// turn fills through, and the registry's build-manager handler does not know the name. The same
+    /// is true of the other three, which the chat surface advertises in ordinary turns.
+    #[test]
+    fn the_chat_loop_answers_the_tools_the_coordinator_owns() {
+        for owned in [
+            "build_autofix",
+            "modify_code",
+            "idf_component_edit",
+            "idf_component_history",
+        ] {
+            assert!(
+                CoordinatorActor::is_coordinator_tool(owned),
+                "`{owned}` is answered by the coordinator, not the registry"
+            );
+        }
+        for registry_tool in ["idf_add_component", "search/web", "platform/write"] {
+            assert!(
+                !CoordinatorActor::is_coordinator_tool(registry_tool),
+                "`{registry_tool}` belongs to the registry"
+            );
+        }
+    }
+
+    /// The component filter is the capture filter's sibling: the add and the fill survive, the
+    /// platform writer and the repository-exploration tools do not. A component turn that could
+    /// call `platform/write` would write the wrong artifact.
+    #[test]
+    fn a_component_create_is_offered_only_the_component_tools() {
+        let registry = vec![
+            tool("idf_add_component"),
+            tool("idf_component_edit"),
+            tool("rag/search"),
+            tool("search/web"),
+            tool("registry/search"),
+            tool("terminal_execute"),
+            tool("platform/write"),
+            tool("platform/validate"),
+            tool("platforms/reload"),
+            tool("filesystem_list"),
+            tool("workspace/getFolders"),
+            tool("build_build"),
+        ];
+
+        let surface = CoordinatorActor::component_create_tool_surface(registry);
+        let names: Vec<&str> = surface.iter().map(|t| t.name.as_str()).collect();
+
+        for kept in [
+            "idf_add_component",
+            "idf_component_edit",
+            "rag/search",
+            "search/web",
+            "registry/search",
+            "terminal_execute",
+        ] {
+            assert!(names.contains(&kept), "`{kept}` is the workflow: {names:?}");
+        }
+        for withheld in [
+            "platform/write",
+            "platform/validate",
+            "platforms/reload",
+            "filesystem_list",
+            "workspace/getFolders",
+            "build_build",
+        ] {
+            assert!(
+                !names.contains(&withheld),
+                "`{withheld}` belongs to another flow: {names:?}"
+            );
+        }
+    }
+
+    /// The cap must never surface as an empty turn. A capture that ran out of steps asks for
+    /// the target it never had; any other chat asks for the detail it was missing.
+    #[test]
+    fn a_capped_turn_still_says_what_to_do_next() {
+        let board = CoordinatorActor::unfinished_turn_message(true, false, false);
+        assert!(!board.trim().is_empty(), "a capped capture is not silent");
+        assert!(
+            board.contains("which board"),
+            "it names the missing target: {board}"
+        );
+
+        let chip = CoordinatorActor::unfinished_turn_message(true, true, false);
+        assert!(
+            !chip.trim().is_empty(),
+            "a capped chip capture is not silent"
+        );
+        assert!(
+            chip.contains("which chip"),
+            "it names the missing chip: {chip}"
+        );
+        assert!(
+            !chip.contains("which board"),
+            "a chip capture must not ask for a board: {chip}"
+        );
+
+        let component = CoordinatorActor::unfinished_turn_message(false, false, true);
+        assert!(
+            !component.trim().is_empty(),
+            "a capped component create is not silent"
+        );
+        assert!(
+            component.contains("driver") && component.contains("library"),
+            "it names the kind the create needs: {component}"
+        );
+        assert!(
+            !component.contains("which board") && !component.contains("which chip"),
+            "a component create asks for neither a board nor a chip: {component}"
+        );
+
+        let chat = CoordinatorActor::unfinished_turn_message(false, false, false);
+        assert!(!chat.trim().is_empty(), "a capped chat is not silent");
+        assert!(
+            !chat.contains("which board"),
+            "a plain chat must not ask for a board: {chat}"
         );
     }
 }

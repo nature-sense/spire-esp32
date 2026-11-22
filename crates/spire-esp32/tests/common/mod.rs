@@ -97,6 +97,69 @@ fn serve(
     format!("http://{addr}/v1/chat/completions")
 }
 
+/// A fake endpoint that serves **whole message objects**, counting requests and keeping
+/// every request body.
+///
+/// `fake_llm` can only script a `content` string, which is the one thing a tool round is
+/// not: the agentic-loop test needs round one to carry `tool_calls` and round two to carry
+/// the answer, and needs to see that round two was still sent *with* `tools`. A spent
+/// script answers with text, so a loop that runs away ends as a wrong answer rather than a
+/// hang.
+pub fn fake_llm_scripted(
+    messages: Vec<serde_json::Value>,
+) -> (
+    String,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = std::sync::Arc::new(AtomicUsize::new(0));
+    let log = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let seen_log = log.clone();
+    std::thread::spawn(move || {
+        let mut queue: std::collections::VecDeque<serde_json::Value> = messages.into();
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            seen.fetch_add(1, Ordering::SeqCst);
+            if let Some(request) = read_request(&mut stream) {
+                seen_log.lock().unwrap().push(request);
+            }
+
+            let message = queue
+                .pop_front()
+                .unwrap_or_else(|| serde_json::json!({ "role": "assistant", "content": "NONE" }));
+            let finish_reason = if message
+                .get("tool_calls")
+                .and_then(|calls| calls.as_array())
+                .map(|calls| !calls.is_empty())
+                .unwrap_or(false)
+            {
+                "tool_calls"
+            } else {
+                "stop"
+            };
+            let body = serde_json::json!({
+                "choices": [{ "message": message, "finish_reason": finish_reason }]
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (format!("http://{addr}/v1/chat/completions"), requests, log)
+}
+
 /// Read one HTTP request off `stream`: the headers, then however much body the
 /// `Content-Length` promises.
 ///

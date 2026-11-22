@@ -11,18 +11,24 @@
 
 mod common;
 
-use common::{fake_llm, mock_sender};
+use common::{fake_llm, fake_llm_scripted, mock_sender};
 use spire_actor::registry::ServiceRegistry;
 use spire_actor::{Actor, ActorSystem};
 use spire_core::modules::{FilesystemMessage, FilesystemModule};
 use spire_core::subsystems::graph::memory_graph::{MemoryGraphActor, MemoryGraphMessage};
+use spire_esp32::actors::coordinator::CAPTURE_TOOL_ROUNDS;
+use spire_esp32::actors::platform_tools::{
+    board_capture_intent, chip_capture_intent, component_create_intent,
+};
+use spire_esp32::actors::startup_phases::seed_intents;
 use spire_esp32::actors::{
-    build_default_registry, BuildManagerActor, BuildManagerMessage, ChatActor, CoordinatorActor,
-    CoordinatorMessage, FfiSharedState, LlmActor, LlmConfig, LlmRoleConfigs, McpClientActor,
-    ProjectAnalyzerActor, ProjectAnalyzerMessage, ProjectQueryMessage, SystemActor,
-    ToolRouterActor, ToolsActor,
+    build_default_registry, register_platform_reload, BuildManagerActor, BuildManagerMessage,
+    ChatActor, CoordinatorActor, CoordinatorMessage, FfiSharedState, LlmActor, LlmConfig,
+    LlmRoleConfigs, McpClientActor, ProjectAnalyzerActor, ProjectAnalyzerMessage,
+    ProjectQueryMessage, SystemActor, ToolRouterActor, ToolsActor,
 };
 use spire_esp32::build::{BuildModuleMessage, CmakeBuildModule, IdfBuildModule};
+use spire_esp32::subsystems::planning::IntentRouterActor;
 use spire_esp32::subsystems::project::project_creation::{
     ProjectCreationActor, ProjectCreationMessage,
 };
@@ -35,6 +41,9 @@ struct System {
     /// The **knowledge graph** the coordinator reads platforms and capabilities from, exposed so a
     /// test can seed it through the real `BootstrapPlatforms` writer the app uses at startup.
     graph: mpsc::Sender<MemoryGraphMessage>,
+    /// Kept alive for the tests that initialise the graph on disk (the intent-router wiring):
+    /// dropping the `TempDir` mid-test would take the intent nodes with it.
+    _graph_dir: Option<tempfile::TempDir>,
 }
 
 impl System {
@@ -99,11 +108,33 @@ async fn register_build_module(
 
 /// The harness with the model replaced: same wiring, a scripted endpoint.
 async fn system(llm_url: &str) -> System {
-    system_with_llm(LlmRoleConfigs::all_from(LlmConfig {
-        api_url: llm_url.to_string(),
-        api_key: "test-key".to_string(),
-        ..LlmConfig::default()
-    }))
+    system_with_llm(
+        LlmRoleConfigs::all_from(LlmConfig {
+            api_url: llm_url.to_string(),
+            api_key: "test-key".to_string(),
+            ..LlmConfig::default()
+        }),
+        false,
+    )
+    .await
+}
+
+/// The same harness with the **real intent router** and the foundation authoring intents —
+/// the set `ffi.rs` starts at boot. Without them the coordinator never learns it is in a flow:
+/// no guidance, no narrowed tool surface, and a test that cannot see the difference.
+///
+/// All three are seeded rather than only the one a test is about, because that is what the app
+/// does: the patterns do not overlap, so a prompt still lands in exactly one flow, and a test that
+/// seeded one intent would not catch a collision the app would have.
+async fn system_with_capture_intent(llm_url: &str) -> System {
+    system_with_llm(
+        LlmRoleConfigs::all_from(LlmConfig {
+            api_url: llm_url.to_string(),
+            api_key: "test-key".to_string(),
+            ..LlmConfig::default()
+        }),
+        true,
+    )
     .await
 }
 
@@ -115,12 +146,46 @@ async fn system(llm_url: &str) -> System {
 /// `resolve_llm_configs()` is the same loader the app calls at startup
 /// (startup_phases.rs), so the test sees exactly what the app sees — one entry
 /// per role, each with its own endpoint, key and model.
-async fn system_with_llm(configs: LlmRoleConfigs) -> System {
+async fn system_with_llm(configs: LlmRoleConfigs, capture_intent: bool) -> System {
     let system = ActorSystem::new();
 
     // Real, because these two are what the Spine actually talks to: the graph the
     // diagnostics are read from, and the build manager that writes them.
     let (memory_graph_tx, _) = system.spawn(MemoryGraphActor::new());
+    // A capture test needs the router the app starts (`ffi.rs`) **and** the foundation intent in
+    // the graph the router reads. Seeded into a disk-backed graph, exactly as the app seeds it;
+    // the temp dir is owned by `System` so the nodes outlive this function.
+    let mut graph_dir = None;
+    let intent_router_tx = if capture_intent {
+        let dir = tempfile::tempdir().expect("temp graph dir for the intent router");
+        let (init_tx, init_rx) = tokio::sync::oneshot::channel();
+        memory_graph_tx
+            .send(MemoryGraphMessage::InitializeInMemory {
+                data_dir: dir.path().to_path_buf(),
+                reply_to: init_tx,
+            })
+            .await
+            .expect("initialise the intent graph");
+        init_rx
+            .await
+            .expect("initialise the intent graph: reply")
+            .expect("initialise the intent graph: ok");
+        seed_intents(
+            &memory_graph_tx,
+            &[
+                board_capture_intent(),
+                chip_capture_intent(),
+                component_create_intent(),
+            ],
+        )
+        .await
+        .expect("seed the foundation intents");
+        graph_dir = Some(dir);
+        let (tx, _) = system.spawn(IntentRouterActor::new(memory_graph_tx.clone()));
+        tx
+    } else {
+        mock_sender()
+    };
     let (bm_tx, _) = system.spawn(BuildManagerActor::new(memory_graph_tx.clone()));
 
     let (chat_tx, _) = system.spawn(ChatActor::new());
@@ -152,6 +217,11 @@ async fn system_with_llm(configs: LlmRoleConfigs) -> System {
     )
     .await
     .expect("build the tool registry");
+    // `platforms/reload` is registered against the graph, not inside `build_default_registry`
+    // (`ffi.rs:649` does the same). Without it the capture loop's last step is missing from the
+    // harness — and from what the model is offered.
+    register_platform_reload(&tool_registry, memory_graph_tx.clone())
+        .expect("register platforms/reload");
 
     let (tool_router_tx, _) = system.spawn(ToolRouterActor::new(tool_registry, mcp_tx.clone()));
     let (tools_tx, _) = system.spawn(ToolsActor::new(tool_router_tx.clone()));
@@ -164,7 +234,7 @@ async fn system_with_llm(configs: LlmRoleConfigs) -> System {
         system_tx,
         memory_graph_tx.clone(),
         project_query_tx.clone(),
-        mock_sender(),
+        intent_router_tx,
         tool_router_tx,
         mock_sender(),
         mock_sender(),
@@ -227,6 +297,7 @@ async fn system_with_llm(configs: LlmRoleConfigs) -> System {
     System {
         coord: coord_tx,
         graph: memory_graph_tx,
+        _graph_dir: graph_dir,
     }
 }
 
@@ -607,7 +678,7 @@ async fn a_real_model_fixes_a_real_defect() {
     let source = tmp.path().join("main.cpp");
 
     // The REAL config: real url, real key, real model. No scripted reply, no fake endpoint.
-    let sys = system_with_llm(configs).await;
+    let sys = system_with_llm(configs, false).await;
 
     // The baseline, in the order the system requires.
     sys.call("project/open", serde_json::json!({ "root": path }))
@@ -742,7 +813,7 @@ async fn a_real_model_designs_builds_and_fills_an_application() {
         spire_esp32::build::idf_projects::component_names(&library).len()
     );
 
-    let sys = system_with_llm(configs).await;
+    let sys = system_with_llm(configs, false).await;
 
     // ── 1. The design ──
     // The composition a person wrote, read through the door a `composition.spire` uses: the worked
@@ -1250,7 +1321,7 @@ async fn a_reviewed_composition_recreates_an_application_in_place() {
     );
 
     let text = std::fs::read_to_string(&composition_path).expect("the composition is readable");
-    let sys = system_with_llm(configs).await;
+    let sys = system_with_llm(configs, false).await;
 
     // ── 1. Read the composition through the door a person's own file uses ──
     let parsed = sys
@@ -1671,5 +1742,514 @@ async fn platform_config_carries_the_declared_devices() {
                 .as_array()
                 .is_some_and(|paths| paths.iter().any(|p| p == "media.display"))),
         "the catalogue offers the paths the vocabulary knows: {vocabulary}"
+    );
+}
+
+/// The agentic loop, on the real wiring: a tool round is *fed back* and followed by another
+/// model call, and the turn ends on the model's text — not on the tool round.
+///
+/// This is the regression the single-round version could not survive. Its follow-up went out
+/// with `tools` withheld, so a capture's second step came back as DSML text that nothing
+/// executed. The request count is what fails if the loop collapses back to one call; the
+/// reply is what fails if the tool round's own (empty) text is returned instead of the answer.
+#[tokio::test]
+async fn a_tool_round_is_followed_by_another_model_call_and_ends_on_its_text() {
+    use std::sync::atomic::Ordering;
+
+    let (url, requests, bodies) = fake_llm_scripted(vec![
+        serde_json::json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "platform/validate",
+                    "arguments": "{\"yaml\":\"id: esp32-s3-devkitc-1\\nname: ESP32-S3\\nos: esp-idf\"}"
+                }
+            }]
+        }),
+        serde_json::json!({ "role": "assistant", "content": "Captured the board." }),
+    ]);
+    let sys = system(&url).await;
+
+    let reply = sys
+        .call(
+            "llm/complete",
+            serde_json::json!({ "prompt": "capture this board" }),
+        )
+        .await;
+
+    let asked = requests.load(Ordering::SeqCst);
+    assert_eq!(
+        asked, 2,
+        "the tool round must be answered by a second model call, not returned as the turn: {asked}"
+    );
+    assert_eq!(
+        reply["content"].as_str(),
+        Some("Captured the board."),
+        "the turn ends on the model's text, not the tool round or its results: {reply}"
+    );
+    assert_eq!(
+        reply["platforms_changed"].as_bool(),
+        Some(false),
+        "a validate-only turn wrote nothing, so the catalogue did not move — and the app must not \
+         refresh a list that has not changed: {reply}"
+    );
+
+    // The follow-up — the request the single-round version got wrong — must still offer the
+    // tools, and must carry the result of the round before it. Withholding `tools` here is
+    // what made a capture's second step come back as unexecutable DSML.
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2, "one body per model call: {bodies:?}");
+    for (index, body) in bodies.iter().enumerate() {
+        assert!(
+            body.contains("\"tools\""),
+            "round {} withheld the tools: {body}",
+            index + 1
+        );
+    }
+    assert!(
+        bodies[1].contains("Tool execution results:"),
+        "round 2 must carry the tool result back to the model: {}",
+        bodies[1]
+    );
+}
+
+/// A capture is handed the workflow's tools and nothing else.
+///
+/// The reported failure was not a parser or a loop problem: the model had the whole agent
+/// toolbelt, spent its rounds in `workspace/getFolders` / `filesystem_list`, and never reached
+/// `platform/validate`. The request body is where that is checkable — the workflow tools must be
+/// advertised, and the repository browsers must not be.
+#[tokio::test]
+async fn a_capture_only_advertises_the_capture_workflow_tools() {
+    let (url, _requests, bodies) = fake_llm_scripted(vec![
+        serde_json::json!({ "role": "assistant", "content": "Which board do you want to capture?" }),
+    ]);
+    let sys = system_with_capture_intent(&url).await;
+
+    let reply = sys
+        .call(
+            "llm/complete",
+            serde_json::json!({ "prompt": "capture a board" }),
+        )
+        .await;
+    assert_eq!(
+        reply["content"].as_str(),
+        Some("Which board do you want to capture?"),
+        "an unnamed board is a question, not a turn of exploration: {reply}"
+    );
+
+    let bodies = bodies.lock().unwrap();
+    let body = &bodies[0];
+    // Tool names are sanitised for the API (`platform/validate` → `platform_validate`).
+    for kept in [
+        "platform_validate",
+        "platform_write",
+        "platforms_reload",
+        "search_web",
+    ] {
+        assert!(
+            body.contains(kept),
+            "the workflow tool `{kept}` must be advertised: {body}"
+        );
+    }
+    for withheld in [
+        "filesystem_list",
+        "workspace_getFolders",
+        "rag_list-domains",
+    ] {
+        assert!(
+            !body.contains(withheld),
+            "`{withheld}` is the exploration that lost the capture: {body}"
+        );
+    }
+}
+
+/// The capture outlives the turn that started it.
+///
+/// "Add board…" sends "capture a board"; the model asks which board; the answer — a board name —
+/// matches no intent pattern. Re-deriving the intent per turn would drop the guidance and the
+/// narrowed tool surface at exactly that point, which is the wander the filter exists to stop.
+#[tokio::test]
+async fn a_capture_stays_open_when_the_board_name_arrives() {
+    let (url, _requests, bodies) = fake_llm_scripted(vec![
+        serde_json::json!({ "role": "assistant", "content": "Which board do you want to capture?" }),
+        serde_json::json!({ "role": "assistant", "content": "Captured the M5Stack Core S3." }),
+    ]);
+    let sys = system_with_capture_intent(&url).await;
+
+    let first = sys
+        .call(
+            "llm/complete",
+            serde_json::json!({ "prompt": "capture a board" }),
+        )
+        .await;
+    assert_eq!(
+        first["content"].as_str(),
+        Some("Which board do you want to capture?"),
+        "{first}"
+    );
+
+    // The answer names no intent, so only the remembered capture mode keeps the discipline.
+    let second = sys
+        .call(
+            "llm/complete",
+            serde_json::json!({ "prompt": "M5Stack Core S3" }),
+        )
+        .await;
+    assert_eq!(
+        second["content"].as_str(),
+        Some("Captured the M5Stack Core S3."),
+        "{second}"
+    );
+
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2, "one body per model call: {bodies:?}");
+    for (index, body) in bodies.iter().enumerate() {
+        assert!(
+            body.contains("### Ask for the target first"),
+            "round {} lost the capture guidance — the answer matches no intent: {body}",
+            index + 1
+        );
+        assert!(
+            !body.contains("filesystem_list"),
+            "round {} fell back to the whole toolbelt: {body}",
+            index + 1
+        );
+    }
+}
+
+/// A component create is a flow of its own: its own intent, its own guidance, its own tools.
+///
+/// The failure this guards against is the platform writer in front of a component turn (or the
+/// component writer in front of a board turn). The two flows author different artifacts, so the
+/// advertised request body is where the separation is checkable.
+#[tokio::test]
+async fn a_component_create_only_advertises_the_component_tools() {
+    let (url, _requests, bodies) = fake_llm_scripted(vec![serde_json::json!({
+        "role": "assistant",
+        "content": "What should the component be — a driver or a library?"
+    })]);
+    let sys = system_with_capture_intent(&url).await;
+
+    let reply = sys
+        .call(
+            "llm/complete",
+            serde_json::json!({ "prompt": "create a component" }),
+        )
+        .await;
+    assert_eq!(
+        reply["content"].as_str(),
+        Some("What should the component be — a driver or a library?"),
+        "an unnamed component is a question, not a turn of exploration: {reply}"
+    );
+
+    let bodies = bodies.lock().unwrap();
+    let body = &bodies[0];
+    assert!(
+        body.contains("## Component creation"),
+        "the component guidance must reach the model: {body}"
+    );
+    // Tool names are sanitised for the API (`rag/search` → `rag_search`).
+    for kept in [
+        "idf_add_component",
+        "idf_component_edit",
+        "rag_search",
+        "search_web",
+    ] {
+        assert!(
+            body.contains(kept),
+            "the component tool `{kept}` must be advertised: {body}"
+        );
+    }
+    for withheld in [
+        "platform_write",
+        "platform_validate",
+        "filesystem_list",
+        "workspace_getFolders",
+    ] {
+        assert!(
+            !body.contains(withheld),
+            "`{withheld}` belongs to another flow: {body}"
+        );
+    }
+}
+
+/// The component flow outlives the turn that started it.
+///
+/// "Add component…" sends "create a component"; the model asks what it should be; the answer —
+/// a name and a kind — matches no intent pattern. Only the remembered flow keeps the component
+/// guidance and its narrowed surface in front of the model.
+#[tokio::test]
+async fn a_component_create_stays_open_when_the_kind_arrives() {
+    let (url, _requests, bodies) = fake_llm_scripted(vec![
+        serde_json::json!({
+            "role": "assistant",
+            "content": "What should the component be — a driver or a library?"
+        }),
+        serde_json::json!({
+            "role": "assistant",
+            "content": "Created rolling_average as a library component."
+        }),
+    ]);
+    let sys = system_with_capture_intent(&url).await;
+
+    let first = sys
+        .call(
+            "llm/complete",
+            serde_json::json!({ "prompt": "create a component" }),
+        )
+        .await;
+    assert_eq!(
+        first["content"].as_str(),
+        Some("What should the component be — a driver or a library?"),
+        "{first}"
+    );
+
+    // The answer names no intent, so only the remembered component flow keeps the discipline.
+    let second = sys
+        .call(
+            "llm/complete",
+            serde_json::json!({ "prompt": "a library called rolling_average" }),
+        )
+        .await;
+    assert_eq!(
+        second["content"].as_str(),
+        Some("Created rolling_average as a library component."),
+        "{second}"
+    );
+
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2, "one body per model call: {bodies:?}");
+    for (index, body) in bodies.iter().enumerate() {
+        assert!(
+            body.contains("## Component creation"),
+            "round {} lost the component guidance — the answer matches no intent: {body}",
+            index + 1
+        );
+        assert!(
+            body.contains("idf_add_component"),
+            "round {} lost the component tools: {body}",
+            index + 1
+        );
+        assert!(
+            !body.contains("platform_write"),
+            "round {} fell back to the platform writer: {body}",
+            index + 1
+        );
+    }
+}
+
+/// A component the library already has is refused **through the tool**, not only in the writer.
+///
+/// The model's call is where the mistake is made — "add an sht20 driver" on a library that ships
+/// one — so the refusal has to arrive in the shape every other tool error does, and the component
+/// that is already there has to come out of it untouched.
+#[tokio::test]
+async fn adding_a_component_the_library_already_has_is_refused_through_the_tool() {
+    let sys = system(&fake_llm(vec![])).await;
+    let library = tempfile::tempdir().expect("a temp dir");
+    std::fs::write(
+        library.path().join("CMakeLists.txt"),
+        "set(SPIRE_PROJECT_STRUCTURE idf_library)\nproject(sensors)\n",
+    )
+    .unwrap();
+
+    let first = sys
+        .tool(
+            "idf_add_component",
+            serde_json::json!({
+                "root": library.path().to_string_lossy(),
+                "name": "rolling_average",
+                "kind": "library",
+            }),
+        )
+        .await;
+    assert!(
+        first["files"]
+            .as_array()
+            .map(|files| !files.is_empty())
+            .unwrap_or(false),
+        "the first add is the artifact this test protects: {first}"
+    );
+    let header = library
+        .path()
+        .join("components/rolling_average/include/rolling_average.hpp");
+    let written = std::fs::read_to_string(&header).expect("the stub's header");
+
+    // The same name as a **driver**: a different skeleton, so a guard that refused only *after*
+    // writing would leave the component half of each.
+    let second = sys
+        .tool(
+            "idf_add_component",
+            serde_json::json!({
+                "root": library.path().to_string_lossy(),
+                "name": "rolling_average",
+                "kind": "driver",
+                "bus": "i2c",
+            }),
+        )
+        .await;
+    let error = second["error"].as_str().unwrap_or_default();
+    assert!(error.contains("already in this library"), "{second}");
+    assert!(error.contains("idf_component_edit"), "{second}");
+    assert_eq!(
+        std::fs::read_to_string(&header).expect("untouched"),
+        written,
+        "a refused add leaves the component it found exactly as it was"
+    );
+}
+
+///
+/// A model that tool-calls on every round never produces text; returning that empty round is
+/// exactly what "Add board does nothing" saw. The turn must end with an answer that says what to
+/// do next, and the loop must stay bounded — at the *capture* budget now, which is larger than a
+/// chat turn's because a real capture needs the room.
+#[tokio::test]
+async fn hitting_the_tool_round_cap_still_answers_the_user() {
+    use std::sync::atomic::Ordering;
+
+    let tool_round = serde_json::json!({
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [{
+            "id": "call_1",
+            "type": "function",
+            "function": {
+                "name": "platform/validate",
+                "arguments": "{\"yaml\":\"id: esp32-s3-devkitc-1\\nname: ESP32-S3\\nos: esp-idf\",\"kind\":\"board\"}"
+            }
+        }]
+    });
+    let (url, requests, _bodies) = fake_llm_scripted(vec![tool_round; CAPTURE_TOOL_ROUNDS]);
+    let sys = system_with_capture_intent(&url).await;
+
+    let reply = sys
+        .call(
+            "llm/complete",
+            serde_json::json!({ "prompt": "capture a board" }),
+        )
+        .await;
+
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        CAPTURE_TOOL_ROUNDS,
+        "the capture loop is bounded at its budget: {reply}"
+    );
+    let content = reply["content"].as_str().unwrap_or("");
+    assert!(
+        !content.trim().is_empty(),
+        "a capped turn must not be silent: {reply}"
+    );
+    assert!(
+        content.contains("which board"),
+        "the capped capture asks for the target it never had: {content}"
+    );
+}
+
+/// A capture legitimately needs more rounds than a chat turn — research, validate, write,
+/// validate, write, reload, fix-and-repeat — so the old eight-round cap ended a *correct*
+/// capture before the board was written. A capture turn now gets a larger budget and finishes
+/// on the model's answer even when that answer comes after more than eight tool rounds.
+#[tokio::test]
+async fn a_capture_that_needs_more_than_eight_rounds_still_completes() {
+    use std::sync::atomic::Ordering;
+
+    let tool_round = serde_json::json!({
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [{
+            "id": "call_1",
+            "type": "function",
+            "function": {
+                "name": "platform/validate",
+                "arguments": "{\"yaml\":\"id: esp32-s3-devkitc-1\\nname: ESP32-S3\\nos: esp-idf\",\"kind\":\"board\"}"
+            }
+        }]
+    });
+    // Ten tool rounds, then the answer: more than the eight-round chat cap, so an 8-round loop
+    // would have stopped short and returned the "ran out of steps" message instead.
+    let mut script = vec![tool_round; 10];
+    script.push(serde_json::json!({ "role": "assistant", "content": "Captured the board." }));
+    let (url, requests, _bodies) = fake_llm_scripted(script);
+    let sys = system_with_capture_intent(&url).await;
+
+    let reply = sys
+        .call(
+            "llm/complete",
+            serde_json::json!({ "prompt": "capture a board" }),
+        )
+        .await;
+
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        11,
+        "the capture turn must run past eight rounds: {reply}"
+    );
+    assert_eq!(
+        reply["content"].as_str(),
+        Some("Captured the board."),
+        "the capture finishes on the model's answer instead of capping at eight: {reply}"
+    );
+}
+
+/// `platforms/reload` returns `ok` even for a bare reload (no `board`, nothing resolved), so a
+/// successful reload is not proof that a capture landed. A capture that reloads mid-flight must
+/// stay open; otherwise the next turn drops the guidance and the narrowed tool surface, and a
+/// capped turn answers with the generic "couldn't finish that in one turn" instead of continuing.
+#[tokio::test]
+async fn a_bare_platforms_reload_does_not_end_the_capture() {
+    let (url, _requests, bodies) = fake_llm_scripted(vec![
+        // Turn 1: ask for the target — a capture turn, no tool call.
+        serde_json::json!({ "role": "assistant", "content": "Which board do you want to capture?" }),
+        // Turn 2: a bare reload — `ok`, but no board written — then an answer.
+        serde_json::json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": "call_reload",
+                "type": "function",
+                "function": { "name": "platforms/reload", "arguments": "{}" }
+            }]
+        }),
+        serde_json::json!({ "role": "assistant", "content": "Captured the M5Stack Core S3." }),
+        // Turn 3: an unrelated prompt that matches no intent.
+        serde_json::json!({ "role": "assistant", "content": "Ready for the next board." }),
+    ]);
+    let sys = system_with_capture_intent(&url).await;
+
+    sys.call(
+        "llm/complete",
+        serde_json::json!({ "prompt": "capture a board" }),
+    )
+    .await;
+    sys.call(
+        "llm/complete",
+        serde_json::json!({ "prompt": "M5Stack Core S3" }),
+    )
+    .await;
+    let third = sys
+        .call(
+            "llm/complete",
+            serde_json::json!({ "prompt": "what next?" }),
+        )
+        .await;
+    assert_eq!(
+        third["content"].as_str(),
+        Some("Ready for the next board."),
+        "{third}"
+    );
+
+    let bodies = bodies.lock().unwrap();
+    let third_body = bodies.last().expect("the third turn's request");
+    assert!(
+        third_body.contains("### Ask for the target first"),
+        "a bare platforms/reload dropped the capture; the next turn lost its guidance: {third_body}"
+    );
+    assert!(
+        !third_body.contains("filesystem_list"),
+        "the capture fell back to the whole toolbelt after a bare reload: {third_body}"
     );
 }

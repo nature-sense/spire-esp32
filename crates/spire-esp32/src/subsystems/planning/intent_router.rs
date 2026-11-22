@@ -130,7 +130,10 @@ impl IntentRouterActor {
                     for pattern in pattern_array {
                         if let Some(pattern_str) = pattern.as_str() {
                             let pattern_lower = pattern_str.to_lowercase();
-                            let matched = query_lower.contains(&pattern_lower);
+                            // An empty pattern matches every query (`"".contains` is trivially
+                            // true), so a pattern counts only when it is non-empty.
+                            let matched =
+                                !pattern_lower.is_empty() && query_lower.contains(&pattern_lower);
                             let priority =
                                 intent.get("priority").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                             debug!(
@@ -162,8 +165,11 @@ impl IntentRouterActor {
                 }
             }
 
-            // Also check if the intent name or description appears in the query
-            let name_desc_match = query_lower.contains(&name) || query_lower.contains(&description);
+            // Also check if the intent name or description appears in the query. Guard the empty
+            // case: `query_lower.contains("")` is always true, so an intent with no description
+            // would otherwise match every query.
+            let name_desc_match = (!name.is_empty() && query_lower.contains(&name))
+                || (!description.is_empty() && query_lower.contains(&description));
             let priority = intent.get("priority").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             debug!(
                 "[INTENT_ROUTER] SCAN intent='{}' (P={}): name/desc match → {}",

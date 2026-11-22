@@ -2366,10 +2366,18 @@ impl BuildManagerActor {
             // plain unit test. A `bus` is required only for a driver, and means nothing for a
             // library: a bus passed for a library would be a contract that lies.
             "idf_add_component" => {
-                let root = args
+                // The **Add component…** chat flow never sends a `root` — the model is not told a
+                // machine path — so an omitted root means the vendored component library. The
+                // Components sheet always passes its project's root explicitly, so this default
+                // only fills in for a caller that names no home.
+                let root_owned = args
                     .get("root")
                     .and_then(|v| v.as_str())
-                    .unwrap_or_default();
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| crate::library::library_root().display().to_string());
+                let root = root_owned.as_str();
                 let name = args
                     .get("name")
                     .and_then(|v| v.as_str())
@@ -2379,10 +2387,9 @@ impl BuildManagerActor {
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
                 let bus = args.get("bus").and_then(|v| v.as_str()).unwrap_or_default();
-                if root.is_empty() || name.is_empty() {
+                if name.is_empty() {
                     serde_json::json!({
-                        "error": "idf_add_component: 'root' (the component library directory) and \
-                                  'name' (the component) are required"
+                        "error": "idf_add_component: 'name' (the component) is required"
                     })
                 } else {
                     match crate::build::idf_projects::ComponentKind::from_str(kind_arg) {
@@ -2819,12 +2826,12 @@ impl BuildManagerActor {
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
-                        "root": { "type": "string", "description": "The component library directory, or — for a unit — the application directory that holds `components/<name>/` and states its design in `SPIRE.application.json` (or `composition.spire`)" },
+                        "root": { "type": "string", "description": "The component library directory, or — for a unit — the application directory that holds `components/<name>/` and states its design in `SPIRE.application.json` (or `composition.spire`). Omitted, the vendored component library." },
                         "name": { "type": "string", "description": "The component or unit to write or change" },
                         "instruction": { "type": "string", "description": "What the user knows: for a driver, the datasheet material the protocol is written from; for a library, what the code should do and with what inputs and outputs; for a unit (an actor or a stage), what it should do with the message it receives, or the value it pulls" },
                         "platform": { "type": "string", "description": "A chip to build for as a second gate (e.g. esp32s3); omitted means the host test is the whole check" }
                     },
-                    "required": ["root", "name"]
+                    "required": ["name"]
                 }),
             },
             spire_core::actors::ToolInfo {
@@ -2861,11 +2868,11 @@ impl BuildManagerActor {
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
-                        "root": { "type": "string", "description": "The component library root" },
+                        "root": { "type": "string", "description": "The component library root. Omitted, the vendored component library." },
                         "name": { "type": "string", "description": "The component whose history is read" },
                         "limit": { "type": "integer", "description": "How many records to return, newest first (default 50, max 200)" }
                     },
-                    "required": ["root", "name"]
+                    "required": ["name"]
                 }),
             },
             spire_core::actors::ToolInfo {
@@ -2925,14 +2932,19 @@ impl BuildManagerActor {
 
         vec![
             // ESP-IDF component library: the two operations that grow and shrink it.
-            t("idf_add_component", "Add a component to an ESP-IDF component library: its skeleton, as a typed stub whose code the model fills in. The kind is stated and decides the shape — a `driver` (a device on a bus) gets a bus seam, a fake bus and a host-test harness, and its protocol is written from the device's datasheet; a `library` (pure code: an algorithm, a filter, a codec) gets a plain unit test and no bus at all.",
+            t("idf_add_component", "Add a component to an ESP-IDF component library: its skeleton, as a typed stub whose code the model fills in, and its spec — the fill prose, the device a driver drives and the roles the component provides. The kind is stated and decides the shape — a `driver` (a device on a bus) gets a bus seam, a fake bus and a host-test harness, and its protocol is written from the device's datasheet; a `library` (pure code: an algorithm, a filter, a codec) gets a plain unit test and no bus at all. A component the library already has is refused rather than written over: its files are written, not merged, so an add would replace a working component with an empty stub — an existing one is filled with `idf_component_edit`.",
               serde_json::json!({
-                  "root": { "type": "string", "description": "The component library directory (the project whose CMakeLists.txt says `set(SPIRE_PROJECT_STRUCTURE idf_library)`)" },
+                  "root": { "type": "string", "description": "The component library directory (the project whose CMakeLists.txt says `set(SPIRE_PROJECT_STRUCTURE idf_library)`). Omitted, the vendored component library — the home the **Add component…** chat flow writes to." },
                   "name": { "type": "string", "description": "The component, e.g. sps30 or rolling_average — becomes the component directory, its namespace and its class; for a driver, the device it speaks to" },
                   "kind": { "type": "string", "enum": ["driver", "library"], "description": "What this component is, stated rather than guessed. `driver`: one device on one bus — a protocol, which needs a seam so a host test can stand in for the device. `library`: pure code with no device, no bus and no board. It decides the whole skeleton, and it is written into the component's CMakeLists.txt." },
-                  "bus": { "type": "string", "enum": ["i2c", "spi", "uart"], "description": "Required for `kind: driver` and meaningless for a `library`: which bus the device is on, a device fact the stub's REQUIRES follows from" }
+                  "bus": { "type": "string", "enum": ["i2c", "spi", "uart"], "description": "Required for `kind: driver` and meaningless for a `library`: which bus the device is on, a device fact the stub's REQUIRES follows from" },
+                  "part": { "type": "string", "description": "A driver's part number — the key its `device-facts` document is looked up by. Omitted, the component's own name is the key." },
+                  "address": { "type": "string", "description": "The bus address, when the part has one" },
+                  "roles": { "type": "array", "items": { "type": "string" }, "description": "The capability paths the component provides, from the shared vocabulary (e.g. `sensing.temperature`). A path the vocabulary does not know is refused." },
+                  "description": { "type": "string", "description": "The **fill prose**: what the component should become, and the facts it must be written from. Every later edit starts from it." },
+                  "invariants": { "type": "array", "items": { "type": "string" }, "description": "What the code must hold either way — the rules a later edit is judged against" }
               }),
-              &["root", "name", "kind"]),
+              &["name", "kind"]),
             t("idf_remove_component", "Remove a component from an ESP-IDF component library: its directory, and nothing else. Refuses when another component REQUIRES it, so a shared component is never deleted out from under its users.",
               serde_json::json!({
                   "root": { "type": "string", "description": "The component library directory" },

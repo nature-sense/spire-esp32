@@ -1690,11 +1690,16 @@ impl StartupPhase for IntentsBootstrapPhase {
                     }
 
                     // Foundation intents are compiled in, not read from the project: opening a
-                    // different project must not remove the way to add a board. This runs *after*
-                    // the config bootstrap because `bootstrap_intents_from_config` clears the
-                    // `intent` subtype before rewriting it — an intent seeded earlier would be
-                    // erased, so the built-in ones always get the last word.
-                    let builtin = [crate::actors::platform_tools::board_capture_intent()];
+                    // different project must not remove the way to add a board, a chip or a
+                    // component. This runs *after* the config bootstrap because
+                    // `bootstrap_intents_from_config` clears the `intent` subtype before rewriting
+                    // it — an intent seeded earlier would be erased, so the built-in ones always get
+                    // the last word.
+                    let builtin = [
+                        crate::actors::platform_tools::board_capture_intent(),
+                        crate::actors::platform_tools::chip_capture_intent(),
+                        crate::actors::platform_tools::component_create_intent(),
+                    ];
                     match seed_intents(&memory_graph_tx, &builtin).await {
                         Ok(count) => info!(
                             "IntentsBootstrapPhase: stored {} foundation intent node(s)",

@@ -439,16 +439,26 @@ pub async fn decide_component_spec(
     Ok(record)
 }
 
-/// The spec a component's **tree** implies, for a component that predates this graph.
+/// The spec a component's **tree** implies, for a component that predates this graph — or one
+/// created where no store was open.
 ///
-/// The least anyone can honestly say without asking: its name, and the kind its own `CMakeLists.txt`
-/// states. No prose, no device, no roles — an invented description would be a claim nobody made, and
-/// the fill prose is exactly the thing a person is supposed to supply. A name with no directory is
-/// refused with the path it looked in, and a component whose manifest states no kind is refused by
-/// name, because the kind decides the skeleton and is not recoverable.
+/// The manifest (`CMakeLists.txt`) says the name and the kind. A rendered `SPIRE.component.yaml`
+/// beside it says more, when one is there: the fill prose, the device and the roles the create
+/// stated. That copy is the reason a component created from **Foundation** is still usable — that
+/// flow has no project store to write a graph record into, so the file is what carries the contract
+/// until the first edit backfills it into the library's own store.
+///
+/// The copy is believed only when it agrees with the manifest: a `SPIRE.component.yaml` whose kind
+/// or name describes a different component is not this component's spec, and the implied answer
+/// falls back to name and kind rather than repeating a lie. No prose is ever invented — an absent
+/// copy is still an honest spec with nothing said.
+///
+/// A name with no directory is refused with the path it looked in, and a component whose manifest
+/// states no kind is refused by name, because the kind decides the skeleton and is not recoverable.
 pub fn implied_component_spec(root: &Path, name: &str) -> Result<ComponentSpec, String> {
     let ident = ident_of(name);
-    if !root.join("components").join(&ident).is_dir() {
+    let dir = root.join("components").join(&ident);
+    if !dir.is_dir() {
         return Err(format!(
             "{} has no component '{ident}': there is no components/{ident} directory.",
             root.display()
@@ -461,6 +471,18 @@ pub fn implied_component_spec(root: &Path, name: &str) -> Result<ComponentSpec, 
             crate::build::idf_projects::COMPONENT_KIND_KEY
         )
     })?;
+
+    if let Ok(text) = std::fs::read_to_string(dir.join(COMPONENT_SPEC_FILE)) {
+        if let Ok(mut spec) = component_spec::parse_yaml(&text) {
+            if spec.kind == kind && ident_of(&spec.name) == ident {
+                // The directory is the component's identity; a copy that names it differently in
+                // case or punctuation is the same component, so the tree's spelling wins.
+                spec.name = ident;
+                return Ok(spec);
+            }
+        }
+    }
+
     Ok(ComponentSpec::new(&ident, kind))
 }
 
@@ -836,6 +858,58 @@ mod tests {
         .expect("manifest");
         let err = implied_component_spec(tmp.path(), "handwritten").expect_err("refused");
         assert!(err.contains("states no kind"), "{err}");
+    }
+
+    #[test]
+    fn the_rendered_copy_is_the_implied_spec_when_the_graph_has_none() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("components").join("sps30");
+        std::fs::create_dir_all(&dir).expect("component dir");
+        std::fs::write(
+            dir.join("CMakeLists.txt"),
+            format!(
+                "idf_component_register()\n{}\n",
+                component_kind_line(ComponentKind::Driver)
+            ),
+        )
+        .expect("manifest");
+        write_component_spec_file(tmp.path(), "sps30", &sps30()).expect("rendered copy");
+
+        let implied = implied_component_spec(tmp.path(), "sps30").expect("implied");
+        assert_eq!(
+            implied,
+            sps30(),
+            "the file carries the prose, device and roles the create stated"
+        );
+    }
+
+    #[test]
+    fn a_copy_that_disagrees_with_the_manifest_is_not_believed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("components").join("sps30");
+        std::fs::create_dir_all(&dir).expect("component dir");
+        std::fs::write(
+            dir.join("CMakeLists.txt"),
+            format!(
+                "idf_component_register()\n{}\n",
+                component_kind_line(ComponentKind::Driver)
+            ),
+        )
+        .expect("manifest");
+        let mut library = sps30();
+        library.kind = ComponentKind::Library;
+        write_component_spec_file(tmp.path(), "sps30", &library).expect("rendered copy");
+
+        let implied = implied_component_spec(tmp.path(), "sps30").expect("implied");
+        assert_eq!(
+            implied.kind,
+            ComponentKind::Driver,
+            "the manifest decides the kind"
+        );
+        assert!(
+            implied.description.is_empty(),
+            "a copy describing another component is not believed: {implied:?}"
+        );
     }
 
     #[test]

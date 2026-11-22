@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use spire_core::actors::tool_providers::ToolHandler;
 use spire_core::actors::ToolInfo;
 use spire_core::subsystems::graph::memory_graph::MemoryGraphMessage;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -381,6 +381,147 @@ fn safe_filename(id: &str) -> Result<String, String> {
     Ok(format!("{stem}.yaml"))
 }
 
+// ============================================================================
+// set image
+// ============================================================================
+
+/// Attach a picture to a board: copy the chosen image beside the board YAML and record its bare
+/// filename as `image:`, so the loader resolves it against the catalogue directory.
+///
+/// The YAML edit is **line-based**, not a parse-and-reserialise: a capture's `# Source:` /
+/// `# CONFIRM` comments live in the file, and a YAML round-trip would drop them. Only the
+/// top-level `image:` line is touched — replaced when present, appended when not.
+///
+/// Re-seeds the graph afterwards, so `platforms/config` carries the resolved absolute path and the
+/// configuration screen can draw the picture without a restart.
+pub async fn set_board_image(
+    graph: &mpsc::Sender<MemoryGraphMessage>,
+    args: &Value,
+) -> Result<Value, String> {
+    let board = arg_str(args, "board").ok_or("platform/set_image: 'board' is required")?;
+    let image_path =
+        arg_str(args, "image_path").ok_or("platform/set_image: 'image_path' is required")?;
+
+    let dir = Platform::default_board_dir();
+    let yaml_path = dir.join(safe_filename(&board)?);
+    if !yaml_path.is_file() {
+        return Ok(json!({
+            "ok": false,
+            "error": format!(
+                "no board YAML at {} — capture the board before adding its picture",
+                yaml_path.display()
+            ),
+        }));
+    }
+    let src = PathBuf::from(&image_path);
+    if !src.is_file() {
+        return Ok(json!({
+            "ok": false,
+            "error": format!("no file at {image_path}"),
+        }));
+    }
+
+    let dest = attach_image(&yaml_path, &src)?;
+    let count = crate::actors::platform_codec::seed_platforms(graph).await?;
+    Ok(json!({
+        "ok": true,
+        "image": dest.display().to_string(),
+        "count": count,
+    }))
+}
+
+/// Copy `src` beside `yaml_path` and record its file name in the YAML's top-level `image:` field.
+///
+/// Split from [`set_board_image`] so the filesystem half — confinement, copy, the comment-preserving
+/// edit — is testable without a graph actor.
+fn attach_image(yaml_path: &Path, src: &Path) -> Result<PathBuf, String> {
+    let dir = yaml_path
+        .parent()
+        .ok_or("platform/set_image: the board YAML has no directory")?;
+    let name = src.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let filename = safe_image_filename(name)?;
+    let dest = dir.join(&filename);
+    // `safe_image_filename` admits no separator, so the join cannot escape `dir`; assert it anyway.
+    if dest.parent() != Some(dir) {
+        return Err(format!(
+            "platform/set_image: refusing to write outside {}",
+            dir.display()
+        ));
+    }
+    // Re-adding the file that already sits beside the YAML is a no-op copy, not an error — and a
+    // `copy` from a path onto itself would truncate the source.
+    if src != dest.as_path() {
+        std::fs::copy(src, &dest).map_err(|e| {
+            format!(
+                "platform/set_image: cannot copy {} to {}: {e}",
+                src.display(),
+                dest.display()
+            )
+        })?;
+    }
+    let text = std::fs::read_to_string(yaml_path).map_err(|e| {
+        format!(
+            "platform/set_image: cannot read {}: {e}",
+            yaml_path.display()
+        )
+    })?;
+    std::fs::write(yaml_path, set_image_line(&text, &filename).as_bytes()).map_err(|e| {
+        format!(
+            "platform/set_image: cannot write {}: {e}",
+            yaml_path.display()
+        )
+    })?;
+    Ok(dest)
+}
+
+/// An image file name confined to the board store, with an extension the UI can draw.
+fn safe_image_filename(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return Err(format!(
+            "platform/set_image: '{name}' must be a bare file name"
+        ));
+    }
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    let is_image = matches!(
+        ext.as_deref(),
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "tif" | "tiff" | "bmp")
+    );
+    if !is_image {
+        return Err(format!(
+            "platform/set_image: '{name}' is not an image (png, jpg, jpeg, gif, webp, heic, tif, bmp)"
+        ));
+    }
+    Ok(name.to_string())
+}
+
+/// `image: <filename>` in place of the top-level `image:` line, or appended when the YAML has none.
+///
+/// Only a line whose key is exactly `image` at column zero is treated as the field; an indented
+/// `image:` belongs to a nested block and is left alone. The trailing newline is normalised so the
+/// result is a well-formed text file whether or not the original ended with one.
+fn set_image_line(text: &str, filename: &str) -> String {
+    let line = format!("image: {filename}");
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut replaced = false;
+    for l in lines.iter_mut() {
+        if l.starts_with("image:") {
+            *l = line.clone();
+            replaced = true;
+            break;
+        }
+    }
+    if !replaced {
+        lines.push(line);
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
 fn arg_str(args: &Value, key: &str) -> Option<String> {
     args.get(key)
         .and_then(Value::as_str)
@@ -403,6 +544,13 @@ You are capturing a **board** (and, when needed, the silicon it runs on) into Sp
 The result is not documentation: an application design resolves against this board's `id`, so a
 wrong pin or an unknown capability becomes a wrong build.
 
+### Ask for the target first
+
+If the user has not named the board — the **Add board…** action sends only "capture a board" — ask
+which board they want captured (and, if they know it, the chip), then wait. Do not guess a board,
+and do not search the local project for board files: this repository is not a catalogue of
+candidates, and the vendor's documentation is the source. Research starts once a board is named.
+
 ### Research first, in this order
 
 1. The vendor's product/docs page — the pinout table and the part list.
@@ -415,6 +563,17 @@ wrong pin or an unknown capability becomes a wrong build.
 A fact stated by **one** source is a candidate, not a fact. A pin stated by two independent sources
 (datasheet + BSP, or schematic + BSP) is a fact. When a pin is only readable from a schematic you
 could not fully extract, write it and mark the line `# CONFIRM from <source>`.
+
+### Spend rounds on work, not on repetition
+
+A round may carry **several** tool calls — the runner executes every call in it before the next
+model turn — so batch them. One round can ask the vendor page, the wiki and the registry together;
+another can validate the chip and the board. A capture has a bounded number of rounds, and spending
+one per call is how a correct capture runs out of steps before it writes either file.
+
+Do not re-run a call that already gave its answer: a second identical `platform/validate` on a
+document that returned `ok` spends a round and changes nothing. Validate once, write, then move on to
+the reload.
 
 ### Write in this order
 
@@ -464,6 +623,225 @@ Do not report success until `platforms/reload` returns `ok` and the profile show
 and `via` chips you intended. If a value is unverified, say which one and why.
 "#;
 
+/// The guidance appended to the chat system prompt when the matched intent is `chip/capture`.
+///
+/// A chip capture is the narrower half of a board capture: it writes **only** `chips/<chip>.yaml`
+/// and never a board. The workflow is otherwise the same discipline — ask, research, validate,
+/// write, reload — because the failure mode is the same: an invented triple or capability is a
+/// build that lies about the silicon.
+pub const CHIP_CAPTURE_GUIDANCE: &str = r#"## Chip capture
+
+You are capturing a **chip** — the silicon a board is built around — into Spire's catalogue. The
+result is not documentation: every board names its chip, and an application's build resolves against
+this chip's architecture, so a wrong triple or an invented capability becomes a build that fails, or
+one that claims hardware the silicon does not have.
+
+### Ask for the target first
+
+If the user has not named the chip — the **Add chip…** action sends only "capture a chip" — ask
+which chip they want captured, then wait. Do not guess a chip, and do not search the local project for
+chip files: this repository is not a catalogue of candidates, and the vendor's documentation is the
+source. Research starts once a chip is named.
+
+### Research first, in this order
+
+1. The vendor's product page and datasheet — the part number, the cores, the radios, the memory.
+2. The vendor's technical reference manual (TRM) — the architecture and the peripheral set.
+3. The toolchain / SDK docs (for Espressif, the ESP-IDF target table) — the exact `target_triple`
+   and CPU name the build uses.
+4. The ESP Component Registry (`registry/search`, `registry/component`) — a driver or HAL that
+   already exists.
+
+A fact stated by **one** source is a candidate, not a fact. A triple or a CPU name stated by two
+independent sources (SDK docs + datasheet) is a fact.
+
+### Write one file — `chips/<chip>.yaml`
+
+The chip holds only what belongs to the **silicon**:
+
+- `id` (kebab-case), `name`, `os: esp-idf`, `family` (e.g. `esp32s3`).
+- `architecture:` — `cpu_family`, `cpu`, `endian`, and the `target_triple` the compiler is invoked
+  with.
+- `capabilities:` — what the silicon can do: `radio.wifi`, `radio.bluetooth`, `sensing.*`, and so
+  on. Never a board's display or a GPIO here.
+- `library_hints:` — prose the implementation prompt reads about the silicon.
+
+**Do not write a board.** This is a chip capture: no `pins`, no `devices`, no `companions`, no
+`realized` — those are board facts. If the user also wants a board captured, that is the **Add
+board…** flow, not this one.
+
+### Honesty rules — these are not optional
+
+- **Absence is omission.** If a source does not state a capability, do not write one.
+- Never widen an `enum` value to something the vocabulary does not list — a refusal from
+  `platform/validate` is the answer, not a reason to rename the capability.
+- A capability you cannot find in the vocabulary is a **typo** until proven otherwise. Use
+  `platform/validate` and fix the spelling; do not invent a new name.
+- Cite the source in a YAML comment (`# Source: ...`) when a fact is not obvious, and mark an
+  unverified one `# CONFIRM from <source>`.
+
+### The loop
+
+1. `platform/validate { yaml: <chip YAML>, kind: "chip" }` → fix `refusals`/`schema_error` until `ok`.
+2. `platform/write { kind: "chip", content: <chip YAML> }`.
+3. `platforms/reload` → the chip is in the catalogue once the write reported `written: true`.
+
+Do not report success until `platform/write` returned `written: true`. If a value is unverified, say
+which one and why.
+"#;
+
+/// The guidance appended to the chat system prompt when the matched intent is `component/create`.
+///
+/// A component is a **library** artifact, not a project: the add writes a skeleton and a
+/// `ComponentSpec`, and the fill writes the code the host test gates. The workflow mirrors a
+/// capture — ask, research, decide the kind, add, report — because the failure mode is the same: a
+/// component whose kind, device or roles are guessed is a contract that lies, and the kind is not
+/// recoverable after the skeleton is written.
+pub const COMPONENT_CREATE_GUIDANCE: &str = r#"## Component creation
+
+You are creating a **component** in Spire's vendored ESP-IDF component library. The result is not a
+note about a part: the component's `CMakeLists.txt` states its kind, its spec records the device it
+drives and the roles it provides, and every later edit starts from that spec — so a guessed kind,
+part or role is a contract that lies, and the kind cannot be changed once the skeleton is written.
+
+### Ask for the component first
+
+If the user has not said what to build — the **Add component…** action sends only "create a
+component" — ask for it, then wait. Do not guess, and do not browse the local repository for a
+candidate: the component is described by the user and its device by the datasheet, not by a file
+that happens to be nearby. Research starts once the component is named.
+
+### Decide the kind, and say why
+
+Two kinds exist, and the choice decides the whole skeleton:
+
+- **driver** — one device on **one bus** (`i2c`, `spi`, `uart`). It gets a bus seam, a fake bus and
+  a host-test harness. Name the part, the bus and (when the bus addresses it) the address.
+- **library** — pure code: an algorithm, a filter, a codec, a parser. It gets a plain unit test, and
+  **no device, no bus and no board**.
+
+If the user's words leave the kind unclear (a "sensor" is a driver; "averaging" is a library), ask
+one question and wait rather than guess. A bus passed for a library is a contract that lies.
+
+### Research before writing — a driver's facts come from its part
+
+1. The `device-facts` corpus first (`rag/search`, domain `device-facts`) — the part's own document
+   is the authoritative key. If the corpus has no document for this part, say so and use the
+   vendor's datasheet.
+2. The vendor's datasheet and product page (`search/web`, `search/web_extract`) — registers,
+   command framing, word order, checksums, the bus address.
+3. The ESP Component Registry (`registry/search`, `registry/component`) — whether a driver already
+   exists that should be used instead of written.
+
+A fact stated by **one** source is a candidate, not a fact. A register, an address or a framing rule
+stated by two independent sources is a fact. Never invent a register, an address or a command byte:
+an absent fact is honest, an invented one is a component that breaks the device it talks to.
+
+### Honesty rules — these are not optional
+
+- **Absence is omission.** If a source does not state a register, an address or a role, do not write
+  one.
+- A role is a capability path the shared vocabulary knows (`sensing.temperature`). Use the exact
+  path; a path you cannot find in the vocabulary is a **typo** until proven otherwise — never invent
+  a new one. `idf_add_component` refuses a role the vocabulary does not know.
+- A driver's device is a **part and a bus**; without both, leave `device` unstated rather than
+  naming half of one.
+- Do not widen a kind: a driver is not a library written with a bus, and a library is not a driver
+  without one.
+- Cite the source in the `description` prose (`from the SHT20 datasheet, §4.2`) when a fact is not
+  obvious.
+
+### A component that is already in the library is not added again
+
+The library already holds components — its framework, and the drivers and libraries it has grown — so
+the name the user gives may be one of them. `idf_add_component` refuses to write over one: the files
+are written, not merged, so an add would replace a working component with an empty stub. The refusal
+is the answer, not an obstacle. Say the component is already in the library, and offer to fill or
+extend it with `idf_component_edit`. Do not rename the same part to get around it — a copy under a
+second name is a component nothing else can find.
+
+### Write in this order
+
+1. Call `idf_add_component` with:
+   - `name` — the component's directory, namespace and class;
+   - `kind` — `driver` or `library`, as decided above;
+   - `bus` — required for a driver, meaningless for a library;
+   - `part`, `address` — a driver's device, when the part has an address;
+   - `roles` — only paths from the vocabulary;
+   - `description` — the **fill prose**: what the component should become, and the facts it must be
+     written from. Every later edit starts from this sentence.
+
+   Omit `root`: the tool writes to the component library.
+2. Read the result. `files` names the skeleton it wrote, and `fill` names what is still the model's
+   job. A skeleton is **not** the working component — do not call it finished.
+3. If the user asked for the code as well, call `idf_component_edit` with the same `name` and the
+   instruction that describes the protocol or the algorithm. The edit is kept only if the
+   component's host test compiles and passes; a refused edit is rolled back byte-for-byte.
+
+Do not report success until `idf_add_component` returned its `files`. If a value is unverified, say
+which one and why — and never claim a driver works because its skeleton exists.
+"#;
+
+/// The tools a capture turn is allowed to use: what [`BOARD_CAPTURE_GUIDANCE`] and
+/// [`CHIP_CAPTURE_GUIDANCE`] tell the model to call, plus the read-backs those calls need
+/// (`terminal_get_output`, `process_wait`).
+///
+/// A capture is a bounded workflow (research → write → validate → reload), so the model is handed
+/// research and authoring tools and nothing else. Advertising the whole agent toolbelt instead let
+/// a bare "capture a board" turn into eight rounds of `workspace/getFolders`, `filesystem_list`
+/// and `terminal_execute` against the local repository: there was always one more directory to
+/// look in, and the capture loop was never reached. With the repository withheld, an unnamed board
+/// has nothing to explore — the model asks which board, as the guidance requires.
+///
+/// Both captures share this surface: a chip capture writes the same YAML through the same
+/// `platform/*` tools, just one file instead of two.
+pub const CAPTURE_TOOLS: &[&str] = &[
+    // Author the document.
+    "platform/validate",
+    "platform/write",
+    "platforms/reload",
+    // Research the vendor's page, wiki and the registry.
+    "search/web",
+    "search/web_extract",
+    "search/wikipedia",
+    "search/wikipedia_extract",
+    "registry/search",
+    "registry/component",
+    // Extract a source the web tools cannot read (schematics via `pdftotext`).
+    "process_spawn",
+    "terminal_execute",
+    "terminal_get_output",
+    "process_wait",
+];
+
+/// The tools a `component/create` turn is allowed to use: the add, the fill, and the research the
+/// guidance tells the model to do first.
+///
+/// Deliberately not [`CAPTURE_TOOLS`]: a capture authors *platform* YAML through `platform/*`, while
+/// a component is a **library** artifact written through `idf_add_component` and proved through
+/// `idf_component_edit`'s host test. Sharing one list would put the platform writer in front of a
+/// component turn and the component writer in front of a board turn. The research half is the same
+/// on purpose — a driver's protocol and a board's pin table are both read off a datasheet.
+pub const COMPONENT_CREATE_TOOLS: &[&str] = &[
+    // Author the component: its skeleton and its spec.
+    "idf_add_component",
+    // Fill its code; kept only if the component's host test still passes.
+    "idf_component_edit",
+    // Research the device: its own facts first, then the vendor, then the registry.
+    "rag/search",
+    "search/web",
+    "search/web_extract",
+    "search/wikipedia",
+    "search/wikipedia_extract",
+    "registry/search",
+    "registry/component",
+    // Extract a datasheet the web tools cannot read (via `pdftotext`).
+    "process_spawn",
+    "terminal_execute",
+    "terminal_get_output",
+    "process_wait",
+];
+
 /// The `board/capture` intent, shipped **in the binary** rather than read from a project's
 /// `config/intents.json`.
 ///
@@ -493,6 +871,65 @@ pub fn board_capture_intent() -> Value {
     })
 }
 
+/// The `chip/capture` intent, shipped **in the binary** for the same reason as
+/// [`board_capture_intent`]: chip authoring is foundation, not project data.
+///
+/// `handler` is deliberately empty — an empty handler is what makes the router answer
+/// [`RouteResult::Chat`](crate::subsystems::planning::intent_router::RouteResult::Chat) while still
+/// naming the intent, which is how the coordinator knows to append [`CHIP_CAPTURE_GUIDANCE`] and
+/// narrow the tool surface. Give it a handler and the chip-capture discipline never fires.
+///
+/// The patterns mirror the board's so the two flows feel like one feature, but none of them
+/// overlap: "add a board" and "add a chip" are different words, and so are their captures.
+pub fn chip_capture_intent() -> Value {
+    json!({
+        "name": "chip/capture",
+        "description": "Capture a chip and its silicon facts into the platform catalogue",
+        "patterns": [
+            "capture a chip",
+            "capture chip",
+            "add a chip",
+            "add chip",
+            "new chip",
+            "chip capture",
+        ],
+        "handler": "",
+        "action": "capture_chip",
+        "priority": 6,
+    })
+}
+
+/// The `component/create` intent, shipped **in the binary** for the same reason as
+/// [`board_capture_intent`] and [`chip_capture_intent`]: authoring a component is foundation, not
+/// project data. Opening a different project must not remove the way to grow the library.
+///
+/// `handler` is deliberately empty — an empty handler is what makes the router answer
+/// [`RouteResult::Chat`](crate::subsystems::planning::intent_router::RouteResult::Chat) while still
+/// naming the intent, which is how the coordinator knows to append [`COMPONENT_CREATE_GUIDANCE`]
+/// and narrow the tool surface to [`COMPONENT_CREATE_TOOLS`]. Give it a handler and the component
+/// discipline never fires.
+///
+/// The patterns are the component's own words: "add a component" is not "add a board", and the two
+/// flows write different artifacts (`idf_add_component` vs `platform/write`).
+pub fn component_create_intent() -> Value {
+    json!({
+        "name": "component/create",
+        "description": "Create a component — a driver or a library — in the ESP-IDF component library",
+        "patterns": [
+            "create a component",
+            "create component",
+            "add a component",
+            "add component",
+            "new component",
+            "make a component",
+            "component create",
+        ],
+        "handler": "",
+        "action": "create_component",
+        "priority": 6,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,6 +949,91 @@ mod tests {
             assert!(
                 patterns.iter().any(|p| p == expected),
                 "missing pattern {expected:?} in {patterns:?}"
+            );
+        }
+    }
+
+    /// The chip intent is the board intent's twin: same shape (empty handler, priority 6), its own
+    /// name and action, and patterns a person would type for a chip rather than a board.
+    #[test]
+    fn the_chip_capture_intent_is_chat_shaped() {
+        let intent = chip_capture_intent();
+        assert_eq!(intent["name"], "chip/capture");
+        assert_eq!(intent["handler"], "");
+        assert_eq!(intent["action"], "capture_chip");
+        assert_eq!(intent["priority"], 6);
+
+        let patterns = intent["patterns"].as_array().expect("patterns array");
+        for expected in ["capture a chip", "add a chip", "new chip"] {
+            assert!(
+                patterns.iter().any(|p| p == expected),
+                "missing pattern {expected:?} in {patterns:?}"
+            );
+        }
+    }
+
+    /// The two capture intents must not share a pattern: one prompt cannot start both flows.
+    #[test]
+    fn the_board_and_chip_capture_patterns_do_not_overlap() {
+        let board = board_capture_intent();
+        let chip = chip_capture_intent();
+        let board_patterns = board["patterns"].as_array().unwrap();
+        let chip_patterns = chip["patterns"].as_array().unwrap();
+        for pattern in chip_patterns {
+            assert!(
+                !board_patterns.contains(pattern),
+                "{pattern:?} belongs to both capture flows"
+            );
+        }
+    }
+
+    /// The component intent has the same chat shape and its own action; the prompt the **Add
+    /// component…** button sends is one of its patterns, so the button lands in this flow.
+    #[test]
+    fn the_component_create_intent_is_chat_shaped() {
+        let intent = component_create_intent();
+        assert_eq!(intent["name"], "component/create");
+        assert_eq!(intent["handler"], "");
+        assert_eq!(intent["action"], "create_component");
+        assert_eq!(intent["priority"], 6);
+
+        let patterns = intent["patterns"].as_array().expect("patterns array");
+        for expected in ["create a component", "add a component", "new component"] {
+            assert!(
+                patterns.iter().any(|p| p == expected),
+                "missing pattern {expected:?} in {patterns:?}"
+            );
+        }
+    }
+
+    /// One prompt cannot start two authoring flows: the component patterns must not collide with a
+    /// board or a chip capture.
+    #[test]
+    fn the_component_create_patterns_do_not_overlap_a_capture() {
+        let component = component_create_intent();
+        let component_patterns = component["patterns"].as_array().unwrap();
+        for capture in [board_capture_intent(), chip_capture_intent()] {
+            let capture_patterns = capture["patterns"].as_array().unwrap();
+            for pattern in component_patterns {
+                assert!(
+                    !capture_patterns.contains(pattern),
+                    "{pattern:?} belongs to both authoring flows"
+                );
+            }
+        }
+    }
+
+    /// A component turn writes through the component tools, never through the platform writer: the
+    /// two tool surfaces are the other half of the intent decision.
+    #[test]
+    fn the_component_tools_are_the_component_surface() {
+        assert!(COMPONENT_CREATE_TOOLS.contains(&"idf_add_component"));
+        assert!(COMPONENT_CREATE_TOOLS.contains(&"idf_component_edit"));
+        assert!(COMPONENT_CREATE_TOOLS.contains(&"rag/search"));
+        for platform_tool in ["platform/write", "platform/validate", "platforms/reload"] {
+            assert!(
+                !COMPONENT_CREATE_TOOLS.contains(&platform_tool),
+                "{platform_tool} belongs to a capture, not a component create"
             );
         }
     }
@@ -695,5 +1217,160 @@ mod tests {
         if let Err(panic) = result {
             std::panic::resume_unwind(panic);
         }
+    }
+
+    /// A chip write lands in the **chip** store (never the board one), and the same clobber rules
+    /// apply. `SPIRE_CHIP_DIR` scopes it, as it scopes the loader.
+    #[test]
+    fn a_chip_write_lands_in_the_chip_store_not_the_board_store() {
+        let _lock = crate::PLATFORM_DIR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let chips = tmp.path().join("chips");
+        let boards = tmp.path().join("boards");
+        let previous_chip = std::env::var("SPIRE_CHIP_DIR").ok();
+        let previous_board = std::env::var("SPIRE_BOARD_DIR").ok();
+        std::env::set_var("SPIRE_CHIP_DIR", &chips);
+        std::env::set_var("SPIRE_BOARD_DIR", &boards);
+
+        let result = std::panic::catch_unwind(|| {
+            let first = write(&json!({
+                "kind": "chip",
+                "content": valid_chip(),
+            }))
+            .unwrap();
+            assert_eq!(first["ok"], json!(true), "{first}");
+            assert_eq!(first["written"], json!(true));
+            assert!(
+                chips.join("esp32test.yaml").exists(),
+                "the chip was not written to the chip store"
+            );
+            assert!(
+                !boards.join("esp32test.yaml").exists(),
+                "a chip must never land in the board store"
+            );
+
+            let again = write(&json!({
+                "kind": "chip",
+                "content": valid_chip(),
+            }))
+            .unwrap();
+            assert_eq!(
+                again["written"],
+                json!(false),
+                "clobber is refused: {again}"
+            );
+
+            let replaced = write(&json!({
+                "kind": "chip",
+                "content": valid_chip(),
+                "overwrite": true,
+            }))
+            .unwrap();
+            assert_eq!(replaced["ok"], json!(true), "{replaced}");
+        });
+
+        match previous_chip {
+            Some(value) => std::env::set_var("SPIRE_CHIP_DIR", value),
+            None => std::env::remove_var("SPIRE_CHIP_DIR"),
+        }
+        match previous_board {
+            Some(value) => std::env::set_var("SPIRE_BOARD_DIR", value),
+            None => std::env::remove_var("SPIRE_BOARD_DIR"),
+        }
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// Attaching a picture copies it beside the board YAML and records its bare name, replacing an
+    /// existing `image:` line while leaving every other line — including a `# Source:` comment —
+    /// intact.
+    #[test]
+    fn a_picture_is_copied_beside_the_board_and_named_in_the_yaml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let yaml = tmp.path().join("demo-board.yaml");
+        std::fs::write(
+            &yaml,
+            "id: demo-board\nname: Demo\nos: esp-idf\nchip: esp32test\nimage: old.png\n# Source: vendor\n",
+        )
+        .unwrap();
+        let source_dir = tmp.path().join("chosen");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let picture = source_dir.join("photo.png");
+        std::fs::write(&picture, b"\x89PNG").unwrap();
+
+        let dest = attach_image(&yaml, &picture).unwrap();
+        assert_eq!(dest, tmp.path().join("photo.png"));
+        assert!(dest.exists(), "the picture was copied beside the board");
+
+        let text = std::fs::read_to_string(&yaml).unwrap();
+        assert!(text.contains("image: photo.png"), "{text}");
+        assert!(
+            !text.contains("old.png"),
+            "the old name is replaced: {text}"
+        );
+        assert!(
+            text.contains("# Source: vendor"),
+            "comments survive: {text}"
+        );
+    }
+
+    /// A board that has no `image:` yet gets one appended — one line, not a second field.
+    #[test]
+    fn an_absent_image_line_is_appended_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let yaml = tmp.path().join("b.yaml");
+        std::fs::write(&yaml, "id: b\nname: B\nos: esp-idf\n").unwrap();
+        let source_dir = tmp.path().join("chosen");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let picture = source_dir.join("b.png");
+        std::fs::write(&picture, b"x").unwrap();
+
+        attach_image(&yaml, &picture).unwrap();
+        let text = std::fs::read_to_string(&yaml).unwrap();
+        assert!(text.trim_end().ends_with("image: b.png"), "{text}");
+        assert_eq!(text.matches("image:").count(), 1, "one image line: {text}");
+    }
+
+    /// The picture name is confined to the board store: no separators, and only image extensions.
+    #[test]
+    fn a_picture_name_is_a_bare_image_file() {
+        for good in ["board.png", "photo.JPG", "x.webp", "shot.HEIC"] {
+            assert!(
+                safe_image_filename(good).is_ok(),
+                "{good} should be accepted"
+            );
+        }
+        for bad in [
+            "../evil.png",
+            "a/b.png",
+            "a\\b.png",
+            "notes.txt",
+            "board",
+            "",
+        ] {
+            assert!(
+                safe_image_filename(bad).is_err(),
+                "{bad:?} should be refused"
+            );
+        }
+    }
+
+    /// A non-image never reaches the board store, and the YAML is left untouched when it is refused.
+    #[test]
+    fn attaching_a_non_image_leaves_the_yaml_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let yaml = tmp.path().join("b.yaml");
+        std::fs::write(&yaml, "id: b\nname: B\nos: esp-idf\n").unwrap();
+        let notes = tmp.path().join("notes.txt");
+        std::fs::write(&notes, b"hello").unwrap();
+
+        assert!(attach_image(&yaml, &notes).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&yaml).unwrap(),
+            "id: b\nname: B\nos: esp-idf\n"
+        );
     }
 }

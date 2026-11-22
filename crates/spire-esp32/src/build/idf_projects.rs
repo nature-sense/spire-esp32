@@ -6816,7 +6816,7 @@ pub fn apply_component_plan(
 /// addresses; a library names no device at all. A board support package is therefore not a kind of
 /// component here: nothing in a component library carries a board fact, and where a project needs a
 /// board it is an existing ESP-IDF or third-party component included at the *application* level.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ComponentKind {
     /// A **protocol driver**: one device, one bus. It gets a seam and a fake bus, because a protocol
@@ -7508,6 +7508,12 @@ fn library_files(ident: &str) -> Vec<ScaffoldFile> {
 /// The kind is **stated by the caller** and is then a fact of the component: it decides the skeleton
 /// here, and it is written into the component's own `CMakeLists.txt`, where [`component_kind`] reads
 /// it back. Nothing infers it.
+///
+/// Two refusals guard the write. The first keeps the two project types apart: a component belongs to
+/// a **library**, and dropping one into an application is a component the next product copies. The
+/// second keeps an **existing** component: these files are written rather than merged, so an add over
+/// a component that is already here would replace a working one — and its host tests — with an empty
+/// stub, and report the paths as an addition.
 pub fn add_component(
     root: &Path,
     name: &str,
@@ -7532,6 +7538,23 @@ pub fn add_component(
             "`{ident}` is one of this library's **framework** components — it is already here, \
              shipped with the library, and its code is not generated into the project. Adding it \
              again would replace it with an empty stub."
+        ));
+    }
+
+    // A component that is already here is not a stub to write over. Every file below goes down with
+    // `std::fs::write`, so a second add would replace whatever the first — or a person — put there,
+    // and hand back the paths as if they were new. "Add an sht20 driver" on a library that ships one
+    // is the case this exists for: a working driver and its host tests would become an empty
+    // skeleton, and nothing in the result would say so.
+    //
+    // A blank name is exempt because it has no component to collide with — `components/` joined with
+    // nothing is the directory that holds them all — and `component_files` refuses it by name.
+    if !ident.is_empty() && root.join("components").join(&ident).exists() {
+        return Err(format!(
+            "components/{ident} is already in this library — adding it again would replace what is \
+             there with an empty stub. A component that exists is filled in place, with \
+             `idf_component_edit`; `idf_remove_component` takes one away, which is a call for the \
+             person, not the model. Nothing was written."
         ));
     }
 
@@ -14662,6 +14685,86 @@ units: []
             .expect_err("refused");
         assert!(err.contains(LIBRARY_MARKER), "{err}");
         assert!(err.contains("application"), "{err}");
+    }
+
+    /// Adding a component that is **already here** is refused, and refused before anything is
+    /// written: the files are written rather than merged, so without the guard "add an sht20 driver"
+    /// on a library that ships one would replace a working driver — and its host tests — with an
+    /// empty stub, and report the paths as an addition.
+    ///
+    /// The second add states a **different kind** on purpose: a driver's skeleton has more files
+    /// than a library's, so a guard that refused only *after* writing would change the tree in a way
+    /// the snapshot catches and an `is_file` check would not.
+    #[test]
+    fn adding_a_component_that_is_already_here_is_refused_and_writes_nothing() {
+        /// Every file under `dir`, relative path to bytes — what "nothing was written" means.
+        fn snapshot(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+            let mut files = std::collections::BTreeMap::new();
+            let mut pending = vec![dir.to_path_buf()];
+            while let Some(next) = pending.pop() {
+                for entry in std::fs::read_dir(&next).expect("readable") {
+                    let path = entry.expect("an entry").path();
+                    if path.is_dir() {
+                        pending.push(path);
+                    } else {
+                        let relative = path
+                            .strip_prefix(dir)
+                            .expect("under the component")
+                            .display()
+                            .to_string();
+                        files.insert(relative, std::fs::read(&path).expect("readable"));
+                    }
+                }
+            }
+            files
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_scaffold(root, &library_scaffold("sensors", &[]).expect("scaffolds"));
+        let report =
+            add_component(root, "moving_average", ComponentKind::Library, "").expect("installs");
+        assert!(!report["files"].as_array().expect("files").is_empty());
+
+        let dir = root.join("components/moving_average");
+        let before = snapshot(&dir);
+        assert!(
+            before.keys().any(|path| path.ends_with(".hpp")),
+            "the skeleton is what is being protected: {before:?}"
+        );
+
+        let err = add_component(root, "moving_average", ComponentKind::Driver, "i2c")
+            .expect_err("refused");
+        assert!(err.contains("already in this library"), "{err}");
+        assert!(err.contains("idf_component_edit"), "{err}");
+
+        assert_eq!(
+            before,
+            snapshot(&dir),
+            "a refused add writes nothing — not the driver's extra files, not a truncated one"
+        );
+
+        // A component that was **hand-written** — no `SPIRE.component.yaml`, so no spec a check could
+        // key on — is the case a spec-based guard would miss and this one keeps: anything under the
+        // name is somebody's work.
+        std::fs::create_dir_all(root.join("components/vendored/src")).unwrap();
+        std::fs::write(
+            root.join("components/vendored/src/vendored.cpp"),
+            "// upstream's\n",
+        )
+        .unwrap();
+        let err = add_component(root, "vendored", ComponentKind::Library, "").expect_err("refused");
+        assert!(err.contains("already in this library"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("components/vendored/src/vendored.cpp"))
+                .expect("untouched"),
+            "// upstream's\n"
+        );
+
+        // A blank name has no component to collide with — `components/` joined with nothing is the
+        // directory that holds them all — so the refusal that comes back is the name's.
+        let err = add_component(root, "   ", ComponentKind::Library, "").expect_err("refused");
+        assert!(err.contains("start with a letter"), "{err}");
     }
 
     /// An application with a design carries its **managed dependencies** — the board's BSP, and any
