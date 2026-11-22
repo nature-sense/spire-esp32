@@ -707,9 +707,11 @@ part or role is a contract that lies, and the kind cannot be changed once the sk
 ### Ask for the component first
 
 If the user has not said what to build — the **Add component…** action sends only "create a
-component" — ask for it, then wait. Do not guess, and do not browse the local repository for a
-candidate: the component is described by the user and its device by the datasheet, not by a file
-that happens to be nearby. Research starts once the component is named.
+component", and "add a driver" names the kind but not the part — ask for it, then wait. A kind is
+one answer; the part (for a driver) or what the code computes (for a library) is the other. Do not
+guess, and do not browse the local repository for a candidate: the component is described by the
+user and its device by the datasheet, not by a file that happens to be nearby. Research starts once
+the component is named.
 
 ### Decide the kind, and say why
 
@@ -722,6 +724,17 @@ Two kinds exist, and the choice decides the whole skeleton:
 
 If the user's words leave the kind unclear (a "sensor" is a driver; "averaging" is a library), ask
 one question and wait rather than guess. A bus passed for a library is a contract that lies.
+
+### "Add a library" may name one the project should use
+
+The words that open this flow include "add a driver" and "add a library", because that is how people
+ask for a component. But a library can also be one the **project should use** — a dependency declared
+in its `main/idf_component.yml` — and that is a different job: this flow writes into the component
+library, which is no project's tree and has no application to depend on anything. If what the user
+describes is a dependency (a published component, a version, a `REQUIRES` line), say so plainly and
+stop, rather than authoring a stub for code that already exists elsewhere. `registry/search` and
+`registry/component` will tell you whether the component they mean is published — and if it is, the
+sentence to say is that the project can depend on it, not that a copy was written.
 
 ### Research before writing — a driver's facts come from its part
 
@@ -911,6 +924,19 @@ pub fn chip_capture_intent() -> Value {
 ///
 /// The patterns are the component's own words: "add a component" is not "add a board", and the two
 /// flows write different artifacts (`idf_add_component` vs `platform/write`).
+///
+/// More than one noun opens this flow: a person almost never asks for "a component" when they know
+/// what they want — they ask for **a driver** or **a library**, the two kinds this flow writes.
+/// Opening only on the word "component" meant "add a driver for the SHT20" fell through to
+/// free-form chat, where the model had the library tools but not the guidance that says a driver's
+/// registers come from the datasheet. So each kind's name is a pattern, with and without the article
+/// ("add driver" is what a hurried sentence looks like) and with the verbs a person uses to author.
+///
+/// What that buys is a risk: "add a library" can also name one the **project should use**, which is a
+/// `main/idf_component.yml` line rather than a component this library owns.
+/// [`COMPONENT_CREATE_GUIDANCE`] carries that split, because a pattern cannot: the router matches
+/// substrings, so the discriminating word would have to be "dependency", and a person who means
+/// authoring does not type it.
 pub fn component_create_intent() -> Value {
     json!({
         "name": "component/create",
@@ -923,6 +949,16 @@ pub fn component_create_intent() -> Value {
             "new component",
             "make a component",
             "component create",
+            "create a driver",
+            "add a driver",
+            "add driver",
+            "new driver",
+            "make a driver",
+            "create a library",
+            "add a library",
+            "add library",
+            "new library",
+            "make a library",
         ],
         "handler": "",
         "action": "create_component",
@@ -988,7 +1024,8 @@ mod tests {
     }
 
     /// The component intent has the same chat shape and its own action; the prompt the **Add
-    /// component…** button sends is one of its patterns, so the button lands in this flow.
+    /// component…** button sends is one of its patterns, so the button lands in this flow — and so
+    /// does the way a person asks for a component they already know the kind of.
     #[test]
     fn the_component_create_intent_is_chat_shaped() {
         let intent = component_create_intent();
@@ -998,11 +1035,46 @@ mod tests {
         assert_eq!(intent["priority"], 6);
 
         let patterns = intent["patterns"].as_array().expect("patterns array");
-        for expected in ["create a component", "add a component", "new component"] {
+        for expected in [
+            "create a component",
+            "add a component",
+            "new component",
+            "add a driver",
+            "add driver",
+            "new driver",
+            "add a library",
+            "add library",
+            "new library",
+        ] {
             assert!(
                 patterns.iter().any(|p| p == expected),
                 "missing pattern {expected:?} in {patterns:?}"
             );
+        }
+    }
+
+    /// Every trigger is matched against a lowercased query with `contains`, so an uppercase letter
+    /// in a pattern is a pattern that can never fire — a flow silently unreachable, with nothing in
+    /// the logs that reads as a mistake.
+    #[test]
+    fn every_authoring_trigger_can_actually_match() {
+        for intent in [
+            board_capture_intent(),
+            chip_capture_intent(),
+            component_create_intent(),
+        ] {
+            let name = intent["name"].to_string();
+            let patterns = intent["patterns"].as_array().expect("patterns array");
+            assert!(!patterns.is_empty(), "{name} has no patterns");
+            for pattern in patterns {
+                let pattern = pattern.as_str().expect("a pattern string");
+                assert!(!pattern.is_empty(), "{name} has an empty pattern");
+                assert_eq!(
+                    pattern.to_lowercase(),
+                    pattern,
+                    "{name}'s {pattern:?} has a capital: the query is lowercased before the match"
+                );
+            }
         }
     }
 
@@ -1019,6 +1091,39 @@ mod tests {
                     !capture_patterns.contains(pattern),
                     "{pattern:?} belongs to both authoring flows"
                 );
+            }
+        }
+    }
+
+    /// The router matches **substrings**, so equality is not the collision to guard: a pattern that
+    /// is contained in another flow's pattern means one sentence starts both flows, and which one
+    /// wins is the order the graph happened to return. "add a driver" must not live inside anything
+    /// a capture matches.
+    #[test]
+    fn no_authoring_pattern_is_contained_in_another_flow() {
+        let flows = [
+            ("board/capture", board_capture_intent()),
+            ("chip/capture", chip_capture_intent()),
+            ("component/create", component_create_intent()),
+        ];
+        for (name, intent) in &flows {
+            let own = intent["patterns"].as_array().unwrap();
+            for (other_name, other) in &flows {
+                if other_name == name {
+                    continue;
+                }
+                let theirs = other["patterns"].as_array().unwrap();
+                for pattern in own {
+                    let pattern = pattern.as_str().unwrap();
+                    for other_pattern in theirs {
+                        let other_pattern = other_pattern.as_str().unwrap();
+                        assert!(
+                            !other_pattern.contains(pattern),
+                            "{pattern:?} ({name}) is inside {other_pattern:?} ({other_name}): \
+                             that sentence would start both"
+                        );
+                    }
+                }
             }
         }
     }
