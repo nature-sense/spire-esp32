@@ -187,6 +187,96 @@ async fn a_revision_of_a_filled_component_stays_filled() {
 }
 
 #[tokio::test]
+async fn a_revision_replaces_the_facts_and_an_empty_list_clears_them() {
+    let library_dir = scratch_library();
+    let root = library_dir.path().to_string_lossy().to_string();
+    let graph = fresh_graph(library_dir.path()).await;
+    let (bm, bm_rx) = mpsc::channel(64);
+    let _bm = BuildManagerActor::new(graph.clone()).spawn(bm_rx);
+
+    let added = call(&bm, "idf_add_component", add_args(&root)).await;
+    assert!(added.get("error").is_none(), "the add succeeds: {added}");
+
+    // The stale provenance is replaced by the datasheet the protocol was actually written from.
+    let revised = call(
+        &bm,
+        "idf_component_spec",
+        serde_json::json!({
+            "root": root,
+            "name": "veml7700",
+            "facts": [{ "corpus": "device-facts", "source": "veml7700.md" }]
+        }),
+    )
+    .await;
+    assert!(
+        revised.get("error").is_none(),
+        "the revision succeeds: {revised}"
+    );
+
+    let library = edit_history::library_name(&root);
+    let spec = component_persist::load_component_spec(&graph, &library, "veml7700")
+        .await
+        .unwrap()
+        .expect("stored");
+    assert_eq!(spec.facts.len(), 1);
+    assert_eq!(spec.facts[0].corpus, "device-facts");
+    assert_eq!(spec.facts[0].source, "veml7700.md");
+    // The role and the device are untouched by a facts-only revision.
+    assert_eq!(spec.provides, vec!["sensing.light"]);
+    assert_eq!(spec.device.as_ref().unwrap().part, "veml7700");
+
+    // An empty list clears them — provenance is a statement, not an accumulating log.
+    let cleared = call(
+        &bm,
+        "idf_component_spec",
+        serde_json::json!({ "root": root, "name": "veml7700", "facts": [] }),
+    )
+    .await;
+    assert!(cleared.get("error").is_none(), "{cleared}");
+    let spec = component_persist::load_component_spec(&graph, &library, "veml7700")
+        .await
+        .unwrap()
+        .expect("stored");
+    assert!(spec.facts.is_empty(), "an empty list clears the facts");
+}
+
+#[tokio::test]
+async fn a_revision_that_records_another_parts_device_fact_is_refused_and_changes_nothing() {
+    let library_dir = scratch_library();
+    let root = library_dir.path().to_string_lossy().to_string();
+    let graph = fresh_graph(library_dir.path()).await;
+    let (bm, bm_rx) = mpsc::channel(64);
+    let _bm = BuildManagerActor::new(graph.clone()).spawn(bm_rx);
+
+    let added = call(&bm, "idf_add_component", add_args(&root)).await;
+    assert!(added.get("error").is_none(), "{added}");
+
+    // device-facts is keyed by part: a neighbour's document is another device's protocol.
+    let refused = call(
+        &bm,
+        "idf_component_spec",
+        serde_json::json!({
+            "root": root,
+            "name": "veml7700",
+            "facts": [{ "corpus": "device-facts", "source": "sht20.md" }]
+        }),
+    )
+    .await;
+    assert!(
+        refused.get("error").is_some(),
+        "another part's document is refused: {refused}"
+    );
+
+    // Nothing moved: the stored spec still has the facts the add left it with (none).
+    let library = edit_history::library_name(&root);
+    let spec = component_persist::load_component_spec(&graph, &library, "veml7700")
+        .await
+        .unwrap()
+        .expect("stored");
+    assert!(spec.facts.is_empty(), "a refused revision changes nothing");
+}
+
+#[tokio::test]
 async fn a_revision_that_names_an_unknown_role_is_refused_and_changes_nothing() {
     let library_dir = scratch_library();
     let root = library_dir.path().to_string_lossy().to_string();

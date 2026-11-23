@@ -1,0 +1,18 @@
+name: veml7700
+kind: driver
+description: 'Read the raw 16-bit ALS count from the VEML7700 ambient-light sensor over I2C. One bus_write_read: the 16-bit command word for the ALS high-resolution output (0x04 in the high byte, 0x00 in the low byte) is written, then two bytes are read back in the same exchange. The reply is little-endian on the wire — first byte LSB, second MSB — and the count is assembled as lsb | (msb << 8). A failed exchange returns false, never a count of 0, because zero is a legitimate ALS count. No lux conversion and no gain, integration-time, power-mode or interrupt configuration are performed; the part is read at its power-on defaults and a read never puts it into shutdown.'
+invariants:
+- 'the raw ALS read is one I2C write_read: command word 0x04 little-endian out, 2 bytes in'
+- 'the count is assembled little-endian from the reply: byte0 is the LSB and byte1 the MSB, value = byte0 | (byte1 << 8), as an unsigned 16-bit value'
+- a failed bus exchange returns an error, never a count of 0
+- no lux conversion and no gain/integration-time configuration are performed by this component
+- the driver must not put the part into shutdown (ALS_SD) as a side effect of a read
+device:
+  part: VEML7700
+  bus: i2c
+  address: '0x10'
+provides:
+- sensing.light
+facts:
+- corpus: device-facts
+  source: veml7700.md

@@ -469,6 +469,10 @@ const MEASURED: &[(&str, &str, &str)] = &[
     // adopt: the card's document is the one that names `esp_vfs_fat_sdmmc_mount`, the mount this
     // driver performs and the board's document never does.
     ("sd_card", "cores3.md", "esp_vfs_fat_sdmmc_mount"),
+    // The ambient-light part. Its nearest shape in the corpus is the SHT20 — a plain I²C register
+    // read that returns a 16-bit count — but the SHT20's reply is big-endian and the VEML7700's is
+    // little-endian, and `0x04` is the ALS command only the VEML7700 document carries.
+    ("veml7700", "sht20.md", "0x04"),
 ];
 
 /// **Every facts document is measured, and measured as itself.**

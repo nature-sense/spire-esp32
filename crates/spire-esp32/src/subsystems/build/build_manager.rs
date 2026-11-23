@@ -2597,6 +2597,35 @@ impl BuildManagerActor {
                                     .collect();
                                 changed = true;
                             }
+                            // The corpus documents the spec stands on — the provenance a reader
+                            // checks to tell a protocol written from the datasheet from one
+                            // written from nothing. Replaced when stated; an empty array clears
+                            // them. An entry missing its corpus or its document is kept as stated
+                            // and refused by `validate`, never silently dropped: a fact quietly
+                            // dropped is provenance quietly lost, which is the very drift this
+                            // field exists to record.
+                            if let Some(facts) = args.get("facts").and_then(|v| v.as_array()) {
+                                spec.facts = facts
+                                    .iter()
+                                    .map(|fact| {
+                                        crate::subsystems::project::component_spec::FactRef {
+                                            corpus: fact
+                                                .get("corpus")
+                                                .and_then(|v| v.as_str())
+                                                .map(str::trim)
+                                                .unwrap_or_default()
+                                                .to_string(),
+                                            source: fact
+                                                .get("source")
+                                                .and_then(|v| v.as_str())
+                                                .map(str::trim)
+                                                .unwrap_or_default()
+                                                .to_string(),
+                                        }
+                                    })
+                                    .collect();
+                                changed = true;
+                            }
                             // The device, for a driver. A stated empty `part` clears it; a part with
                             // a bus sets it (with the address when given). Absent keys leave it alone.
                             if args.get("part").is_some()
@@ -3132,13 +3161,14 @@ impl BuildManagerActor {
                   "invariants": { "type": "array", "items": { "type": "string" }, "description": "What the code must hold either way — the rules a later edit is judged against" }
               }),
               &["name", "kind"]),
-            t("idf_component_spec", "Revise an existing component's contract after it was added: the fill prose (`description`), the invariants, the roles it provides, and the device a driver drives. The kind and the name cannot change here — they decide the skeleton and the directory. Only the fields you pass are replaced; a field you omit is kept. The revision is validated exactly as an add is, and written back to the component's SPIRE.component.yaml. Use it when a fill has shown that what the add stated is wrong, instead of asking `idf_component_edit` to change a contract it only reads.",
+            t("idf_component_spec", "Revise an existing component's contract after it was added: the fill prose (`description`), the invariants, the roles it provides, the corpus documents it stands on (`facts`), and the device a driver drives. The kind and the name cannot change here — they decide the skeleton and the directory. Only the fields you pass are replaced; a field you omit is kept. The revision is validated exactly as an add is, and written back to the component's SPIRE.component.yaml. Use it when a fill has shown that what the add stated is wrong, instead of asking `idf_component_edit` to change a contract it only reads.",
               serde_json::json!({
                   "root": { "type": "string", "description": "The component library directory. Omitted, the vendored component library." },
                   "name": { "type": "string", "description": "The component to revise, by directory name." },
                   "description": { "type": "string", "description": "The new fill prose — what the component should become. Replaces the existing description." },
                   "invariants": { "type": "array", "items": { "type": "string" }, "description": "The new invariants. Replaces the existing list; an empty list clears them." },
                   "roles": { "type": "array", "items": { "type": "string" }, "description": "The new capability paths it provides, from the shared vocabulary. Replaces the existing list; an empty list clears them." },
+                  "facts": { "type": "array", "items": { "type": "object", "properties": { "corpus": { "type": "string" }, "source": { "type": "string" } }, "required": ["corpus", "source"] }, "description": "The corpus documents the spec stands on, as `{corpus, source}` pairs (e.g. `{corpus: device-facts, source: veml7700.md}`). Replaces the existing list; an empty list clears them. A `device-facts` fact has to name this part's own document, or the revision is refused." },
                   "part": { "type": "string", "description": "A driver's part number. Pass with `bus` to set the device; pass as an empty string to clear the device." },
                   "bus": { "type": "string", "enum": ["i2c", "spi", "uart"], "description": "The bus the device sits on, when setting the device." },
                   "address": { "type": "string", "description": "The bus address, when the part has one." }

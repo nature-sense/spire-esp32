@@ -164,6 +164,10 @@ pub const FACTS_DOCS: &[(&str, &str)] = &[
         include_str!("../../resources/device-facts/sen66.md"),
     ),
     (
+        "veml7700.md",
+        include_str!("../../resources/device-facts/veml7700.md"),
+    ),
+    (
         "ft6336.md",
         include_str!("../../resources/device-facts/ft6336.md"),
     ),
