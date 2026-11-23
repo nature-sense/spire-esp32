@@ -3,9 +3,11 @@
 How to move *"describe an application and let Spire write its design"* from *Cline talking a
 `composition.spire` into existence externally* into *spire-esp32 doing it itself*.
 
-This is the twin of `docs/in-app-board-authoring.md`. That note makes Spire able to **produce a
-board**; this one makes it able to **produce the design a board is built from**. The two halves meet
-at one place — the board's facts — which is why they are worth reading together.
+This is one of a set of three. `docs/in-app-board-authoring.md` makes Spire able to **produce a
+board**; this one makes it able to **produce the design a board is built from**; and
+`docs/in-app-component-authoring.md` makes it able to **produce a component** — the code an
+application's design names, with a test that runs on this machine. The board and the design meet at
+one place — the board's facts — which is why they are worth reading together.
 
 <!--
   Every claim about the tree as it stands resolves under `crates/spire-esp32/` (and, where a screen is

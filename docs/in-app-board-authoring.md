@@ -17,10 +17,12 @@ Today the board-capture workflow is external:
 Spire then *consumes* those definitions to generate applications. The goal here is for
 Spire to also *produce* them, emulating the same workflow end to end.
 
-Its twin is `docs/in-app-application-authoring.md`: the same question asked of the
-*application* half — how a described design becomes a `composition.spire` without Cline
-writing it — and the two meet at the board's facts, which a board capture produces and a
-design step should be handed.
+Its twins are `docs/in-app-application-authoring.md` and
+`docs/in-app-component-authoring.md`: the same question asked of the *application* half — how
+a described design becomes a `composition.spire` without Cline writing it — and of the
+*component* half — how "add a driver for the SHT20" becomes code with a test that runs on this
+machine. The board and the application meet at the board's facts, which a board capture
+produces and a design step should be handed; the component is what a design is assembled from.
 
 ## Feasibility verdict
 
