@@ -1359,6 +1359,13 @@ func componentStatusListDecodes() throws {
         }
       },
       {
+        "name": "rolling_average",
+        "kind": "library",
+        "fill": "stub",
+        "freshness": { "state": "current" },
+        "gate": null
+      },
+      {
         "name": "sampler",
         "kind": "library",
         "fill": "implied",
@@ -1384,7 +1391,7 @@ func componentStatusListDecodes() throws {
     """
 
     let statuses = try JSONDecoder().decode([ComponentStatus].self, from: Data(json.utf8))
-    #expect(statuses.map(\.name) == ["sps30", "sampler", "scratch", "actors"],
+    #expect(statuses.map(\.name) == ["sps30", "rolling_average", "sampler", "scratch", "actors"],
             "the core's order is kept")
 
     let filled = statuses[0]
@@ -1398,7 +1405,17 @@ func componentStatusListDecodes() throws {
     #expect(filled.gateSummary.contains("kept"), "\(filled.gateSummary)")
     #expect(filled.gateSummary.contains("the chip build"), "a chip build is named: \(filled.gateSummary)")
 
-    let implied = statuses[1]
+    // **A component the add described and no fill has written.** The core says `stub`: the prose is
+    // there, the code is the template, and a row that read it as filled would report work nobody did.
+    let stub = statuses[1]
+    #expect(stub.fill == .stub)
+    #expect(stub.gate == nil, "nothing has been written, which is not a refused run")
+    #expect(stub.specSymbol == "circle.bottomhalf.filled", "described, and not yet written")
+    #expect(!stub.isHeldByTheTree, "a stub is the library's own work, waiting to be written")
+    #expect(stub.specSummary.contains("is a stub"), "\(stub.specSummary)")
+    #expect(stub.specSummary.contains("skeleton"), "\(stub.specSummary)")
+
+    let implied = statuses[2]
     #expect(implied.fill == .implied)
     #expect(implied.kind == "library", "the manifest's kind rides along with the fill")
     #expect(implied.gate == nil, "no run at all is `null`, not a refusal")
@@ -1406,7 +1423,7 @@ func componentStatusListDecodes() throws {
     #expect(implied.gateSymbol == "minus.circle")
     #expect(implied.gateSummary.contains("never been written"), "\(implied.gateSummary)")
 
-    let unstated = statuses[2]
+    let unstated = statuses[3]
     #expect(unstated.fill == .noKind, "a stated absence is an answer, not an error")
     #expect(unstated.kind == nil)
     #expect(unstated.specSymbol == "questionmark.circle")
@@ -1422,7 +1439,7 @@ func componentStatusListDecodes() throws {
             "the no-kind paragraph is the same sentence, not a second wording of it")
     #expect(unstated.heldSummary?.contains("states no kind") == true, "\(unstated.heldSummary ?? "")")
 
-    let shipped = statuses[3]
+    let shipped = statuses[4]
     #expect(shipped.framework == "actors", "the shipped marker rides along with the fill")
     #expect(shipped.isHeldByTheTree)
     #expect(shipped.heldSummary?.contains("actors framework") == true, "\(shipped.heldSummary ?? "")")
@@ -1433,7 +1450,7 @@ func componentStatusListDecodes() throws {
     #expect(shipped.specRowSummary == shipped.heldSummary)
     #expect(filled.specRowSummary == filled.specSummary,
             "an owned row's dot is the contract's own sentence")
-    #expect(statuses.filter { !$0.isHeldByTheTree }.map(\.name) == ["sps30", "sampler"],
+    #expect(statuses.filter { !$0.isHeldByTheTree }.map(\.name) == ["sps30", "rolling_average", "sampler"],
             "the library's own work, in the core's order")
     #expect(statuses.filter(\.isHeldByTheTree).map(\.name) == ["scratch", "actors"],
             "held: unstated, then shipped")
@@ -1461,12 +1478,18 @@ func componentStatusReadsStaleAndUnknown() throws {
         "kind": "driver",
         "fill": "filled",
         "gate": { "success": true }
+      },
+      {
+        "name": "half",
+        "kind": "library",
+        "fill": "stub",
+        "freshness": { "state": "stale", "recorded": "abc123", "current": "def456" }
       }
     ]
     """
 
     let statuses = try JSONDecoder().decode([ComponentStatus].self, from: Data(json.utf8))
-    #expect(statuses.count == 3, "one entry the build does not understand does not cost the list")
+    #expect(statuses.count == 4, "one entry the build does not understand does not cost the list")
 
     let stale = statuses[0]
     #expect(stale.freshness == .stale(recorded: "abc123", current: "def456"))
@@ -1490,6 +1513,14 @@ func componentStatusReadsStaleAndUnknown() throws {
     // is the conservative answer rather than pushing a component into the held group on a guess.
     #expect(stale.framework == nil)
     #expect(!stale.isHeldByTheTree)
+
+    // A stub whose spec has moved since it was stated is still a stub: the prose describes a component
+    // no fill has written, and staleness does not make it written.
+    let half = statuses[3]
+    #expect(half.fill == .stub)
+    #expect(half.specSymbol == "circle.bottomhalf.filled")
+    #expect(half.specSummary.contains("no fill has been kept"), "\(half.specSummary)")
+    #expect(!half.isHeldByTheTree)
 }
 
 /// **The reading the Foundation pane's overview is drawn from**, as `project/componentSpec` answers

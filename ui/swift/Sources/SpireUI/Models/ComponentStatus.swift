@@ -5,9 +5,10 @@ import Foundation
 ///
 /// The read is one for the whole list because the alternative is one call per row: the same question
 /// asked N times, answered at N instants. The rule each answer follows is the core's, not this
-/// file's — `filled` is a spec that says more than the component's own `CMakeLists.txt`, `implied` is
-/// one nobody has described yet, and `noKind` is a component whose manifest states no kind at all,
-/// which are the same three cases `project/componentSpec` tells apart.
+/// file's — `stub` is a spec that says more than the component's own `CMakeLists.txt` whose fill has
+/// not passed the gate (exactly what an `idf_add_component` leaves behind), `filled` is that spec
+/// with a kept fill, `implied` is one nobody has described yet, and `noKind` is a component whose
+/// manifest states no kind at all.
 ///
 /// Beside them rides `framework`: the tool names the components it **ships** (its own list, the one
 /// that refuses to edit them), so a row reads that answer rather than keeping a second list that could
@@ -16,6 +17,9 @@ import Foundation
 struct ComponentStatus: Decodable, Equatable, Identifiable {
     /// How much of the contract exists, as the core decided it.
     enum Fill: String, Decodable {
+        /// A described component whose code is still the skeleton: the add writes exactly such a spec,
+        /// so this is what a component reads as between being added and being filled.
+        case stub
         case filled
         case implied
         /// `no_kind` on the wire: a component whose manifest states no kind, so there is nothing to
@@ -139,7 +143,8 @@ extension ComponentStatus {
     ///
     /// A `stale` spec is *filled* and not current: both are true, and saying only one of them would be
     /// a half-answer. `absent` for a filled spec is the odd one — a stored spec with no record — and it
-    /// is said plainly rather than folded into "current".
+    /// is said plainly rather than folded into "current". A `stub` is the same four states one noun
+    /// short: the prose is decided, and the code is still the skeleton.
     var specSummary: String {
         switch fill {
         case .noKind:
@@ -148,6 +153,20 @@ extension ComponentStatus {
         case .implied:
             return "\(name) is implied from its own CMakeLists.txt: no spec has been decided for it, "
                  + "and its first edit is what decides one."
+        case .stub:
+            // Described and not written: the same shape as `filled`, with the other half missing —
+            // the prose is there, the code is the template, and neither state may imply the other.
+            switch freshness {
+            case .current:
+                return "\(name) is a stub: a spec was decided for it, and its code is still the "
+                     + "skeleton no fill has written."
+            case .stale:
+                return "\(name) is a stub, and the spec has changed since it was decided: it is "
+                     + "described, and no fill has been kept."
+            case .absent:
+                return "\(name) has a stored spec and no record deciding it, and its code is still "
+                     + "the skeleton."
+            }
         case .filled:
             switch freshness {
             case .current:

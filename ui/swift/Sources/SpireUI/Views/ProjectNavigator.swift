@@ -509,8 +509,9 @@ extension SubprojectInfo {
 
 extension ComponentStatus {
     /// The contract dot's glyph: a filled circle once a decided spec is there, half of one when the
-    /// record no longer ratifies it, hollow when nothing has been decided, and a question mark when the
-    /// manifest states nothing to imply from.
+    /// record no longer ratifies it, the lower half when the spec is decided and the code is still the
+    /// skeleton, hollow when nothing has been decided, and a question mark when the manifest states
+    /// nothing to imply from.
     var specSymbol: String {
         switch fill {
         case .filled:
@@ -521,6 +522,9 @@ extension ComponentStatus {
             case .stale: return "circle.lefthalf.filled"
             case .absent: return "circle.dotted"
             }
+        // Described and not written: the other half of the same circle, so a stub cannot be mistaken
+        // for a filled component at a glance.
+        case .stub: return "circle.bottomhalf.filled"
         case .implied: return "circle"
         case .noKind: return "questionmark.circle"
         }

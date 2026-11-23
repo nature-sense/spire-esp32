@@ -5,11 +5,13 @@
 //!
 //! A component row has two facts worth a mark, and they come from different places:
 //!
-//! - **how much of the contract exists.** A spec somebody wrote and a decision that ratifies it is
-//!   [`Fill::Filled`]; a directory nothing has been said about yet is [`Fill::Implied`] — the least
-//!   its own `CMakeLists.txt` states, which is what `project/componentSpec` implies for it; and a
-//!   component whose manifest states no kind at all is [`Fill::NoKind`], because there is nothing to
-//!   imply and no door can read it back.
+//! - **how much of the contract exists.** A spec somebody wrote and a fill that passed the gate is
+//!   [`Fill::Filled`]; a spec the graph holds that no fill has been kept for — the spec an
+//!   `idf_add_component` writes is exactly that — is [`Fill::Stub`], described and not yet written; a
+//!   directory nothing has been said about yet is [`Fill::Implied`] — the least its own
+//!   `CMakeLists.txt` states, which is what `project/componentSpec` implies for it; and a component
+//!   whose manifest states no kind at all is [`Fill::NoKind`], because there is nothing to imply and
+//!   no door can read it back.
 //! - **what the last write's gate decided**, from the `EditRecord` `idf_component_edit` keeps. A
 //!   component that compiled yesterday and was refused today reads as refused, which is the fact a
 //!   reader wants; the code may be exactly as it was and the request still did not land.
@@ -35,7 +37,7 @@ use spire_core::subsystems::graph::memory_graph::MemoryGraphMessage;
 use tokio::sync::mpsc;
 
 use super::component_persist;
-use super::component_spec::{self, ComponentSpec};
+use super::component_spec::{self, ComponentSource, ComponentSpec};
 use super::decision::{freshness_json, DesignFreshness};
 use crate::build::edit_history;
 use crate::build::idf_projects::{component_kind, is_framework_component, ComponentKind};
@@ -45,9 +47,16 @@ use crate::build::idf_projects::{component_kind, is_framework_component, Compone
 #[serde(rename_all = "snake_case")]
 pub enum Fill {
     /// A **stored** spec that says more than the component's own `CMakeLists.txt` — prose, a device,
-    /// a role, an invariant or a fact — so somebody has described it and the record is asked whether
-    /// it still stands.
+    /// a role, an invariant or a fact — **and a fill that passed the component's own gate**: the
+    /// record's `decision.source` is [`ComponentSource::Filled`], so the code, not only the prose, is
+    /// this component's.
     Filled,
+    /// The same kind of spec, described and **not** written: the record says
+    /// [`ComponentSource::Stated`] (the `idf_add_component` door, which stores the fill prose and
+    /// leaves the template in place) or [`ComponentSource::Stub`] (the backfill of a component that
+    /// predates its spec) — or there is no record at all. A row that said "filled" here would
+    /// describe work nobody has done; the gate beside it is where the code's evidence lives.
+    Stub,
     /// No stored spec, or one that still only repeats the tree: nothing has been said about this
     /// component yet, and its first edit is what decides it.
     Implied,
@@ -152,7 +161,15 @@ pub async fn component_status(
 
     let kind = stated.or_else(|| stored.as_ref().map(|spec| spec.kind));
     let fill = match &stored {
-        Some(spec) if spec.has_contract() => Fill::Filled,
+        Some(spec) if spec.has_contract() => {
+            // A contract says somebody described the component; the record says what came of it. The
+            // add stores the fill prose and decides it `Stated`, so the code beside that spec is the
+            // template until a fill is kept — which is what this row has to say.
+            match record.as_ref().map(|record| record.decision.source) {
+                Some(ComponentSource::Filled) => Fill::Filled,
+                _ => Fill::Stub,
+            }
+        }
         _ if kind.is_some() => Fill::Implied,
         _ => Fill::NoKind,
     };
@@ -326,6 +343,46 @@ mod tests {
             load_component_spec(&graph, &library, "sps30").await,
             Ok(None),
             "looking at a component is not a leg that writes one"
+        );
+    }
+
+    /// **A component the add described reads as a stub, not as filled.** The add stores the fill prose
+    /// and decides it [`ComponentSource::Stated`] — the contract is there, the code is still the
+    /// template — so the row says what a person sees in the tree. Only a fill that passed the
+    /// component's own gate decides [`ComponentSource::Filled`], and then the row says that instead.
+    #[tokio::test]
+    async fn a_just_added_component_reads_as_a_stub() {
+        let tree = library_with(&[("rolling_average", ComponentKind::Library)]);
+        let graph = fresh_graph(&tree.path().join("graph")).await;
+        let library = edit_history::library_name(&tree.path().to_string_lossy());
+
+        let mut added = ComponentSpec::new("rolling_average", ComponentKind::Library);
+        added.description =
+            "The mean of the last N samples, where N is the window it is constructed with."
+                .to_string();
+        store_component_spec(&graph, &library, &added)
+            .await
+            .expect("stored");
+        decide_component_spec(&graph, &library, &added, ComponentSource::Stated)
+            .await
+            .expect("decided");
+
+        let statuses = component_statuses(&graph, tree.path()).await.expect("read");
+        let status = status_of(&statuses, "rolling_average");
+        assert_eq!(
+            status.fill,
+            Fill::Stub,
+            "described by the add, and the code is still the template"
+        );
+        assert_eq!(status.kind, Some("library"));
+        assert_eq!(
+            status.freshness["state"], "current",
+            "the add's own decision"
+        );
+        assert_eq!(
+            status.gate,
+            serde_json::Value::Null,
+            "no fill has been run for it, which is not the same as one that was refused"
         );
     }
 
