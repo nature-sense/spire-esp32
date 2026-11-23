@@ -106,6 +106,128 @@ pub const CAPTURE_TOOL_ROUNDS: usize = 64;
 /// extraction and a correction pass without letting a stuck loop run unbounded.
 pub const COMPONENT_CREATE_TOOL_ROUNDS: usize = 32;
 
+/// Where the `component/create` flow has got to, and — once the skeleton exists — which component it
+/// is about.
+///
+/// The flow spans turns, and it has to: its first stage ends with the model asking whether the code
+/// is wanted as well, and the sentence that answers ("yes please", "now write it", "go ahead") names
+/// no component, no kind and no intent pattern. State is the only door that sentence has, so the
+/// flow remembers what the add reported rather than re-detecting anything.
+///
+/// The identity is the **add's own** — its `component`, `kind` and `root` — because the guidance for
+/// the filling stage has to name them and the completion check has to tell a kept fill of *this*
+/// component from any other edit. A `bool` said *that* a create was open; it could never say *which*.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComponentFlow {
+    /// The component is still being decided and added: `idf_add_component` has not returned its
+    /// files yet, so there is nothing to fill and nothing to name. The create guidance asks what it
+    /// should be, and the turn ends on the add.
+    Adding,
+    /// The skeleton is in the library: the code the host test gates is what is left. `kind` is the
+    /// string the add reported (`"driver"` / `"library"`), because it is read back out as prose in
+    /// the guidance and never matched against a type.
+    Filling {
+        name: String,
+        kind: String,
+        root: String,
+    },
+}
+
+impl ComponentFlow {
+    /// The component a fill turn is about, when the add has landed.
+    fn filling(&self) -> Option<(&str, &str, &str)> {
+        match self {
+            ComponentFlow::Adding => None,
+            ComponentFlow::Filling { name, kind, root } => {
+                Some((name.as_str(), kind.as_str(), root.as_str()))
+            }
+        }
+    }
+}
+
+/// The one transition the flow makes on a round of tool results: `Adding` → `Filling` when the add
+/// returns its files, and **closed** (`None`) when a fill of that same component is kept.
+///
+/// Returns the flow as the round leaves it, and whether the round **kept** a fill — the second value
+/// is the app's cue to re-read component status, for the same reason a create is one.
+///
+/// Two properties are the whole design:
+///
+///  * the identity comes from the result, not from the request — `component`, `kind` and `root` are
+///    what the add actually wrote, so a caller that omitted `root` still learns the real library;
+///  * a **refused** edit changes nothing. The tree was rolled back byte for byte, so the natural next
+///    sentence is a retry, and a flow that closed on a refusal would hand that retry to ordinary chat
+///    with the whole toolbelt and no guidance.
+///
+/// `up_to_date` needs no arm of its own: an edit whose files already said what was asked is
+/// `success: true`, and the component is filled either way.
+pub fn component_flow_after(
+    mut flow: Option<ComponentFlow>,
+    tool_results: &[serde_json::Value],
+) -> (Option<ComponentFlow>, bool) {
+    let mut kept_fill = false;
+    for result in tool_results {
+        let tool = result
+            .get("tool_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let text = |key: &str| {
+            result
+                .pointer(&format!("/result/{key}"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        };
+        match tool {
+            "idf_add_component" => {
+                let wrote_files = result
+                    .pointer("/result/files")
+                    .and_then(|v| v.as_array())
+                    .map(|files| !files.is_empty())
+                    .unwrap_or(false);
+                if !wrote_files {
+                    continue;
+                }
+                let (name, kind, root) = (text("component"), text("kind"), text("root"));
+                // A result that does not name what it wrote cannot be filled by name later, and a
+                // flow that guessed would name the wrong component. Staying in `Adding` is honest:
+                // the create guidance still holds, and the next turn asks rather than assumes.
+                if name.is_empty() || root.is_empty() {
+                    continue;
+                }
+                flow = Some(ComponentFlow::Filling { name, kind, root });
+            }
+            "idf_component_edit" => {
+                if result.pointer("/result/success").and_then(|v| v.as_bool()) != Some(true) {
+                    continue;
+                }
+                let edited = text("component");
+                match &flow {
+                    // A kept edit of the component this flow added is the fill it was waiting for.
+                    Some(ComponentFlow::Filling { name, .. })
+                        if edited.is_empty() || edited == *name =>
+                    {
+                        kept_fill = true;
+                        flow = None;
+                    }
+                    // A kept edit during `Adding` — the add was refused because the component
+                    // already exists, and the model filled it instead — completes the create too:
+                    // the user asked for a component and the component now has code that passed
+                    // its gate. Nothing is left for the flow to hold open.
+                    Some(ComponentFlow::Adding) => {
+                        kept_fill = true;
+                        flow = None;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    (flow, kept_fill)
+}
+
 /// The Coordinator actor routes requests to the appropriate sub-actors.
 pub struct CoordinatorActor {
     /// Sender for the chat actor.
@@ -154,14 +276,16 @@ pub struct CoordinatorActor {
     /// (`CHIP_CAPTURE_GUIDANCE` vs `BOARD_CAPTURE_GUIDANCE`) and ends on the right file — a chip
     /// write for a chip capture, a board write for a board capture.
     chip_capture_in_progress: std::sync::atomic::AtomicBool,
-    /// True while a `component/create` conversation is open.
+    /// The `component/create` flow, when one is open — the sibling of `capture_in_progress` for the
+    /// **component** authoring flow, and the reason it is not a `bool`: "Add component…" sends
+    /// "create a component", the model asks what to build, and the answer names no intent pattern.
+    /// The turn *after* the add is worse — "yes, write it" names no noun at all — so the flow carries
+    /// the component the add reported, and the filling guidance states it back.
     ///
-    /// The sibling of `capture_in_progress` for the **component** authoring flow: "Add component…"
-    /// sends "create a component", the model asks what to build, and the answer names no intent
-    /// pattern. Remembering the flow is what keeps `COMPONENT_CREATE_GUIDANCE` and
-    /// `COMPONENT_CREATE_TOOLS` in front of the model for the turns that follow. Cleared when the
-    /// add lands, when another named intent claims a turn, or when the user cancels.
-    component_create_in_progress: std::sync::atomic::AtomicBool,
+    /// Lives beside the capture flags because the chat fall-through that reads them is the loop that
+    /// owns the completion check: the flow moves on tool results, not on `platforms/reload`. Cleared
+    /// when the fill is kept, when another named intent claims a turn, or when the user cancels.
+    component_flow: std::sync::Mutex<Option<ComponentFlow>>,
 }
 
 impl CoordinatorActor {
@@ -197,7 +321,7 @@ impl CoordinatorActor {
             activity_tx: None,
             capture_in_progress: std::sync::atomic::AtomicBool::new(false),
             chip_capture_in_progress: std::sync::atomic::AtomicBool::new(false),
-            component_create_in_progress: std::sync::atomic::AtomicBool::new(false),
+            component_flow: std::sync::Mutex::new(None),
         }
     }
 
@@ -1893,6 +2017,11 @@ impl CoordinatorActor {
 
         serde_json::json!({
             "success": report.success,
+            // Which component this verdict is about. The chat flow reads completion from the
+            // *result* rather than from the model's prose, and a result that does not name its
+            // component cannot be told apart from an edit of a different one.
+            "component": backend.name,
+            "root": root_as_str,
             // The spec the component is left with — so a caller can refresh what it shows without a
             // second read. On a refused run it is the spec the run started from.
             "spec": serde_json::to_value(&spec).unwrap_or(serde_json::Value::Null),
@@ -3800,9 +3929,9 @@ impl CoordinatorActor {
                 // remembered rather than re-detected. It ends when the flow completes, when another
                 // named intent claims a turn, or on a cancel. `capture_in_progress` is the generic
                 // "a capture is open" gate (it narrows the tools and draws the step lines);
-                // `chip_capture_in_progress` says *which* capture; `component_create_in_progress`
-                // is the sibling for the component flow, which writes a library component rather
-                // than a platform entry.
+                // `chip_capture_in_progress` says *which* capture; `component_flow` is the sibling
+                // for the component flow, which writes a library component rather than a platform
+                // entry — and which remembers the component it is about, see [`ComponentFlow`].
                 let leaving_capture = ["cancel", "never mind", "nevermind", "forget it"]
                     .iter()
                     .any(|word| prompt.to_lowercase().contains(word));
@@ -3811,37 +3940,35 @@ impl CoordinatorActor {
                         .store(false, std::sync::atomic::Ordering::Relaxed);
                     self.chip_capture_in_progress
                         .store(false, std::sync::atomic::Ordering::Relaxed);
-                    self.component_create_in_progress
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    self.component_flow.lock().unwrap().take();
                 } else if chat_intent.as_deref() == Some("board/capture") {
                     self.capture_in_progress
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                     self.chip_capture_in_progress
                         .store(false, std::sync::atomic::Ordering::Relaxed);
-                    self.component_create_in_progress
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    self.component_flow.lock().unwrap().take();
                 } else if chat_intent.as_deref() == Some("chip/capture") {
                     self.capture_in_progress
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                     self.chip_capture_in_progress
                         .store(true, std::sync::atomic::Ordering::Relaxed);
-                    self.component_create_in_progress
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    self.component_flow.lock().unwrap().take();
                 } else if chat_intent.as_deref() == Some("component/create") {
                     self.capture_in_progress
                         .store(false, std::sync::atomic::Ordering::Relaxed);
                     self.chip_capture_in_progress
                         .store(false, std::sync::atomic::Ordering::Relaxed);
-                    self.component_create_in_progress
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    // A matched create is the flow **starting**, so whatever an earlier one had
+                    // filled is behind it: the stage goes back to `Adding` rather than staying
+                    // `Filling` on a component this sentence did not name.
+                    *self.component_flow.lock().unwrap() = Some(ComponentFlow::Adding);
                 } else if chat_intent.is_some() {
                     // A different named intent is the user leaving the authoring flow.
                     self.capture_in_progress
                         .store(false, std::sync::atomic::Ordering::Relaxed);
                     self.chip_capture_in_progress
                         .store(false, std::sync::atomic::Ordering::Relaxed);
-                    self.component_create_in_progress
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    self.component_flow.lock().unwrap().take();
                 }
                 let capture_turn = chat_intent.as_deref() == Some("board/capture")
                     || chat_intent.as_deref() == Some("chip/capture")
@@ -3857,11 +3984,12 @@ impl CoordinatorActor {
                         .load(std::sync::atomic::Ordering::Relaxed);
                 // The component flow is its own gate rather than a third `capture` kind: it narrows
                 // to different tools (`idf_add_component`, not `platform/write`) and completes on a
-                // different artifact (a component's files, not a board or chip YAML).
-                let component_turn = chat_intent.as_deref() == Some("component/create")
-                    || self
-                        .component_create_in_progress
-                        .load(std::sync::atomic::Ordering::Relaxed);
+                // different artifact (a component's files, not a board or chip YAML). The snapshot is
+                // what this turn reads: a fresh match has just opened `Adding`, a continuation turn
+                // carries whatever the add left behind.
+                let component_flow = self.component_flow.lock().unwrap().clone();
+                let component_turn =
+                    chat_intent.as_deref() == Some("component/create") || component_flow.is_some();
 
                 let tools = {
                     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -3923,7 +4051,19 @@ impl CoordinatorActor {
                 // catalogue; a component create authors a library component.
                 if component_turn {
                     system_msg.push_str("\n\n");
-                    system_msg.push_str(crate::actors::platform_tools::COMPONENT_CREATE_GUIDANCE);
+                    // `Filling` states the component the add reported, because the sentence that
+                    // opens this turn ("yes please") names nothing; `Adding` is the door that asks
+                    // what to build.
+                    let filling = component_flow.as_ref().and_then(|flow| flow.filling());
+                    match filling {
+                        Some((name, kind, root)) => system_msg.push_str(
+                            &crate::actors::platform_tools::component_fill_guidance(
+                                name, kind, root,
+                            ),
+                        ),
+                        None => system_msg
+                            .push_str(crate::actors::platform_tools::COMPONENT_CREATE_GUIDANCE),
+                    }
                 } else if capture_turn {
                     system_msg.push_str("\n\n");
                     system_msg.push_str(if chip_capture {
@@ -4009,8 +4149,18 @@ impl CoordinatorActor {
                 let mut wrote_platform_this_turn = false;
                 // A component create completes on `idf_add_component` returning its skeleton — the
                 // spec and the five files land in the same call, so a non-empty `files` is the
-                // whole artifact.
+                // whole artifact. Its **fill** is the second stage, and the flow's state is what
+                // tracks both: it moves on the results below rather than on the answer, so a model
+                // that claims a fill it did not land cannot close the flow.
                 let mut wrote_component_this_turn = false;
+                // A **kept** fill rewrites the component's code and its spec, so the app's component
+                // view is stale for the same reason a create makes it stale. Read from the tool
+                // result by `component_flow_after`, never from the answer.
+                let mut filled_component_this_turn = false;
+                // The flow as this turn leaves it, starting from the snapshot taken above. Kept in a
+                // local so the turn's guidance stays fixed while its state does not: the add and the
+                // fill can happen in different rounds of the same request.
+                let mut in_turn_flow = component_flow.clone();
 
                 for round in 0..max_tool_rounds {
                     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -4089,6 +4239,14 @@ impl CoordinatorActor {
                         );
                     }
                     let tool_results = self.execute_tool_calls(&tool_calls).await;
+                    // The component flow moves on what the tools **reported**, once per round, so an
+                    // add in round one and a kept fill in round two both land inside this turn.
+                    if component_turn {
+                        let (after, kept_fill) =
+                            component_flow_after(in_turn_flow.take(), &tool_results);
+                        in_turn_flow = after;
+                        filled_component_this_turn |= kept_fill;
+                    }
                     // A successful `platform/write` of `kind: board` is the concrete sign the
                     // catalogue entry landed; the write result carries the validation diagnostic,
                     // whose `kind` names what was written (`board` vs `chip`).
@@ -4161,26 +4319,30 @@ impl CoordinatorActor {
                     self.chip_capture_in_progress
                         .store(false, std::sync::atomic::Ordering::Relaxed);
                 }
-                if component_turn && answered && wrote_component_this_turn {
-                    self.component_create_in_progress
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                // The component flow is **not** closed on the add: it moves to `Filling`, which is
+                // what keeps the fill's guidance and its narrowed surface in front of the model for
+                // the turn that answers "want the code as well?". It closes when a fill is kept —
+                // and `component_flow_after` is the only thing that decides that, from the results.
+                if component_turn {
+                    *self.component_flow.lock().unwrap() = in_turn_flow.clone();
                 }
                 if !answered {
                     tracing::warn!(
-                        "[COORDINATOR] tool loop exhausted {} rounds (capture_turn={}, chip_capture={}, component_turn={}, wrote_board={}, wrote_chip={}, wrote_component={}); answering with the next step",
+                        "[COORDINATOR] tool loop exhausted {} rounds (capture_turn={}, chip_capture={}, component_turn={}, wrote_board={}, wrote_chip={}, wrote_component={}, filled_component={}); answering with the next step",
                         max_tool_rounds,
                         capture_turn,
                         chip_capture,
                         component_turn,
                         wrote_board_this_turn,
                         wrote_chip_this_turn,
-                        wrote_component_this_turn
+                        wrote_component_this_turn,
+                        filled_component_this_turn
                     );
                 }
 
                 if final_content.trim().is_empty() {
                     final_content =
-                        Self::unfinished_turn_message(capture_turn, chip_capture, component_turn);
+                        Self::unfinished_turn_message(capture_turn, chip_capture, &in_turn_flow);
                 }
 
                 serde_json::json!({
@@ -4189,10 +4351,10 @@ impl CoordinatorActor {
                     // when true, so a capture's new entry appears without a manual reload — and its
                     // appearing is the visible proof the capture succeeded.
                     "platforms_changed": wrote_platform_this_turn,
-                    // Whether this turn created a component. Kept separate from `platforms_changed`:
-                    // a component is a library artifact, so the app re-reads component status rather
-                    // than the platform catalogue.
-                    "components_changed": wrote_component_this_turn,
+                    // Whether this turn created a component, or filled one and kept the fill. Kept
+                    // separate from `platforms_changed`: a component is a library artifact, so the
+                    // app re-reads component status rather than the platform catalogue.
+                    "components_changed": wrote_component_this_turn || filled_component_this_turn,
                 })
             }
             "llm/stream" => {
@@ -5367,18 +5529,26 @@ impl CoordinatorActor {
     ///
     /// A capture that ran out of steps must still tell the user what to do next; the capture
     /// path's empty string is what the "Add board does nothing" report saw. A chip capture asks
-    /// for the chip it never had, a board capture for the board, and a component create for the
-    /// component (and its kind).
+    /// for the chip it never had, a board capture for the board, and a component flow for what it
+    /// is missing — the kind, before the add, and the code, after it (`Filling` names the component,
+    /// because that is the one thing the person does not have to repeat).
     fn unfinished_turn_message(
         capture_turn: bool,
         chip_capture: bool,
-        component_turn: bool,
+        component_flow: &Option<ComponentFlow>,
     ) -> String {
-        if component_turn {
-            "I ran out of steps before the component was created. Tell me what it should be — a \
-             driver (the part and its bus) or a library (what the code computes) — and I'll \
-             continue."
-                .to_string()
+        if let Some(flow) = component_flow {
+            match flow.filling() {
+                Some((name, _, _)) => format!(
+                    "I ran out of steps before `{name}`'s code was written and its host test \
+                     passed. Tell me what it should do — or what it got wrong — and I'll keep \
+                     filling it."
+                ),
+                None => "I ran out of steps before the component was created. Tell me what it \
+                         should be — a driver (the part and its bus) or a library (what the code \
+                         computes) — and I'll continue."
+                    .to_string(),
+            }
         } else if capture_turn && chip_capture {
             "I ran out of steps before the chip was captured. Tell me which chip you want to \
              capture and I'll continue."
@@ -10684,7 +10854,7 @@ wiring:
 /// burns every round executing nothing and shows the user an empty turn.
 #[cfg(test)]
 mod llm_tool_loop_tests {
-    use super::CoordinatorActor;
+    use super::{component_flow_after, ComponentFlow, CoordinatorActor};
 
     #[test]
     fn a_native_tool_call_is_a_tool_round_not_an_answer() {
@@ -10889,14 +11059,14 @@ mod llm_tool_loop_tests {
     /// the target it never had; any other chat asks for the detail it was missing.
     #[test]
     fn a_capped_turn_still_says_what_to_do_next() {
-        let board = CoordinatorActor::unfinished_turn_message(true, false, false);
+        let board = CoordinatorActor::unfinished_turn_message(true, false, &None);
         assert!(!board.trim().is_empty(), "a capped capture is not silent");
         assert!(
             board.contains("which board"),
             "it names the missing target: {board}"
         );
 
-        let chip = CoordinatorActor::unfinished_turn_message(true, true, false);
+        let chip = CoordinatorActor::unfinished_turn_message(true, true, &None);
         assert!(
             !chip.trim().is_empty(),
             "a capped chip capture is not silent"
@@ -10910,7 +11080,8 @@ mod llm_tool_loop_tests {
             "a chip capture must not ask for a board: {chip}"
         );
 
-        let component = CoordinatorActor::unfinished_turn_message(false, false, true);
+        let component =
+            CoordinatorActor::unfinished_turn_message(false, false, &Some(ComponentFlow::Adding));
         assert!(
             !component.trim().is_empty(),
             "a capped component create is not silent"
@@ -10924,11 +11095,189 @@ mod llm_tool_loop_tests {
             "a component create asks for neither a board nor a chip: {component}"
         );
 
-        let chat = CoordinatorActor::unfinished_turn_message(false, false, false);
+        // The stage after the add is a different question: the component exists, so the person is
+        // asked for its code — and the component is *named*, because an answer to this message is a
+        // sentence with no noun in it.
+        let filling = CoordinatorActor::unfinished_turn_message(
+            false,
+            false,
+            &Some(ComponentFlow::Filling {
+                name: "rolling_average".to_string(),
+                kind: "library".to_string(),
+                root: "/tmp/lib".to_string(),
+            }),
+        );
+        assert!(
+            filling.contains("rolling_average"),
+            "a capped fill names the component it was filling: {filling}"
+        );
+        assert!(
+            !filling.contains("driver") && !filling.contains("library"),
+            "the kind was decided by the add, so a capped fill must not ask for it again: {filling}"
+        );
+
+        let chat = CoordinatorActor::unfinished_turn_message(false, false, &None);
         assert!(!chat.trim().is_empty(), "a capped chat is not silent");
         assert!(
             !chat.contains("which board"),
             "a plain chat must not ask for a board: {chat}"
         );
+    }
+
+    // ── The component flow's transition table ────────────────────────────────────────────────
+    //
+    // One function decides whether the flow is open, what it is about, and whether it is finished,
+    // and it reads the *tool results* rather than the model's prose. That is what these tests pin:
+    // the table in `docs/in-app-component-authoring.md`, with the model held constant.
+
+    /// An `idf_add_component` result as the tool returns it: the identity it actually wrote, and the
+    /// files it wrote.
+    fn add_result(name: &str, kind: &str, root: &str, files: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "tool_call_id": "call_add",
+            "tool_name": "idf_add_component",
+            "result": {
+                "component": name,
+                "kind": kind,
+                "root": root,
+                "files": files,
+            }
+        })
+    }
+
+    /// An `idf_component_edit` result — kept or refused (in which case the tree was rolled back and
+    /// the result carries the refusal instead of a verdict).
+    fn edit_result(component: &str, success: bool) -> serde_json::Value {
+        serde_json::json!({
+            "tool_call_id": "call_edit",
+            "tool_name": "idf_component_edit",
+            "result": { "component": component, "success": success }
+        })
+    }
+
+    fn filling_at(name: &str, kind: &str, root: &str) -> Option<ComponentFlow> {
+        Some(ComponentFlow::Filling {
+            name: name.to_string(),
+            kind: kind.to_string(),
+            root: root.to_string(),
+        })
+    }
+
+    fn filling(name: &str) -> Option<ComponentFlow> {
+        filling_at(name, "library", "/tmp/lib")
+    }
+
+    /// The add is the transition into `Filling`, and it takes its identity from the **result**: the
+    /// chat flow never sends a `root`, so the library the tool resolved is the only thing that can
+    /// name where the component is.
+    #[test]
+    fn the_add_moves_the_flow_from_adding_to_filling() {
+        let round = [add_result(
+            "rolling_average",
+            "library",
+            "/tmp/lib-scratch",
+            &["include/rolling_average.hpp"],
+        )];
+        let (flow, kept) = component_flow_after(Some(ComponentFlow::Adding), &round);
+        assert_eq!(
+            flow,
+            filling_at("rolling_average", "library", "/tmp/lib-scratch")
+        );
+        assert!(!kept, "an add is not a fill");
+
+        // An add that wrote **nothing** — a refusal carries `error` and no `files` — leaves the
+        // flow where it was. The component is still to be decided, so the guidance still asks.
+        let refused = [serde_json::json!({
+            "tool_call_id": "call_add",
+            "tool_name": "idf_add_component",
+            "result": { "error": "components/rolling_average is already in this library" }
+        })];
+        let (flow, kept) = component_flow_after(Some(ComponentFlow::Adding), &refused);
+        assert_eq!(flow, Some(ComponentFlow::Adding));
+        assert!(!kept);
+
+        // And a result that does not name what it wrote cannot be filled by name later: staying in
+        // `Adding` is the honest answer rather than a flow that guesses.
+        let anonymous = [serde_json::json!({
+            "tool_call_id": "call_add",
+            "tool_name": "idf_add_component",
+            "result": { "files": ["include/x.hpp"] }
+        })];
+        let (flow, _) = component_flow_after(Some(ComponentFlow::Adding), &anonymous);
+        assert_eq!(flow, Some(ComponentFlow::Adding));
+    }
+
+    /// The fill is what ends the flow — and only a **kept** one. `up_to_date` counts, because the
+    /// files already said what was asked and the component is filled either way.
+    #[test]
+    fn a_kept_fill_closes_the_flow_and_a_refused_one_does_not() {
+        let kept = [edit_result("rolling_average", true)];
+        let (flow, kept_fill) = component_flow_after(filling("rolling_average"), &kept);
+        assert_eq!(flow, None, "a kept fill is the artifact the flow waits for");
+        assert!(kept_fill, "a kept fill moves the component's status");
+
+        let up_to_date = [serde_json::json!({
+            "tool_call_id": "call_edit",
+            "tool_name": "idf_component_edit",
+            "result": { "component": "rolling_average", "success": true, "up_to_date": true }
+        })];
+        let (flow, kept_fill) = component_flow_after(filling("rolling_average"), &up_to_date);
+        assert_eq!(flow, None);
+        assert!(kept_fill);
+
+        // A refused round was rolled back byte for byte, so nothing changed. The natural next
+        // sentence is a retry, and the flow has to still be there to carry it.
+        let refused = [edit_result("rolling_average", false)];
+        let (flow, kept_fill) = component_flow_after(filling("rolling_average"), &refused);
+        assert_eq!(flow, filling("rolling_average"));
+        assert!(!kept_fill);
+    }
+
+    /// A fill of a **different** component is not this flow's completion: the session may hold more
+    /// than one create's worth of work, and closing on the wrong edit would drop the guidance the
+    /// next turn still needs.
+    #[test]
+    fn a_fill_of_another_component_leaves_the_flow_open() {
+        let other = [edit_result("sht20", true)];
+        let (flow, kept_fill) = component_flow_after(filling("rolling_average"), &other);
+        assert_eq!(flow, filling("rolling_average"));
+        assert!(!kept_fill);
+    }
+
+    /// The add → fill pair inside **one** turn: two rounds move the state twice, which is why the
+    /// turn tracks it round by round instead of reading the results once at the end.
+    #[test]
+    fn the_add_and_the_fill_can_land_in_different_rounds_of_one_turn() {
+        let (flow, kept) = component_flow_after(
+            Some(ComponentFlow::Adding),
+            &[add_result(
+                "rolling_average",
+                "library",
+                "/tmp/lib-scratch",
+                &["include/rolling_average.hpp"],
+            )],
+        );
+        assert_eq!(
+            flow,
+            filling_at("rolling_average", "library", "/tmp/lib-scratch")
+        );
+        assert!(!kept);
+
+        let (flow, kept) = component_flow_after(flow, &[edit_result("rolling_average", true)]);
+        assert_eq!(flow, None);
+        assert!(kept);
+    }
+
+    /// The already-exists path: the add is refused because the component is there, the model fills
+    /// it instead, and the create is complete — the user asked for a component and now has one with
+    /// code that passed its gate.
+    #[test]
+    fn a_kept_fill_during_adding_completes_the_create() {
+        let (flow, kept) = component_flow_after(
+            Some(ComponentFlow::Adding),
+            &[edit_result("rolling_average", true)],
+        );
+        assert_eq!(flow, None);
+        assert!(kept);
     }
 }

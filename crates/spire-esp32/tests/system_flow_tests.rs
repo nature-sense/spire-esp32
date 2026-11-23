@@ -2042,6 +2042,179 @@ async fn a_component_create_stays_open_when_the_kind_arrives() {
     }
 }
 
+/// A library the add accepts: the marker is its first check, and an empty `components/` is what a
+/// live run writes into. The temp dir is the caller's, so the test owns when it goes away.
+fn scratch_library() -> tempfile::TempDir {
+    let library = tempfile::tempdir().expect("a temp dir");
+    std::fs::write(
+        library.path().join("CMakeLists.txt"),
+        format!(
+            "{}\nproject(sensors)\n",
+            spire_esp32::build::idf_projects::LIBRARY_MARKER
+        ),
+    )
+    .unwrap();
+    library
+}
+
+/// A model's `idf_add_component` call, shaped as the wire sends it — the round that starts the fill.
+fn add_component_call(root: &str, name: &str, kind: &str) -> serde_json::Value {
+    serde_json::json!({
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [{
+            "id": "call_add",
+            "type": "function",
+            "function": {
+                "name": "idf_add_component",
+                "arguments": serde_json::json!({
+                    "root": root,
+                    "name": name,
+                    "kind": kind,
+                })
+                .to_string(),
+            }
+        }]
+    })
+}
+
+/// The turn **after** the add is what phase 2 is about.
+///
+/// The create guidance ends by asking whether the code is wanted as well, and the answer ("yes
+/// please, write the code") names no component, no kind and no intent pattern. The flow now survives
+/// the add carrying the identity the add reported, so that turn still arrives as the component flow:
+/// the fill section in front of the model, naming the component, with the component tools and not the
+/// whole toolbelt. The add is a real one, into a scratch library, so the identity under test is the
+/// one the tool actually returned rather than a fixture's idea of it.
+#[tokio::test]
+async fn a_component_create_that_landed_is_still_open_for_the_fill() {
+    let library = scratch_library();
+    let root = library.path().to_string_lossy().to_string();
+
+    let add_call = add_component_call(&root, "rolling_average", "library");
+    let (url, _requests, bodies) = fake_llm_scripted(vec![
+        // Turn 1, round 1: the add. Round 2 answers it — and asks the question phase 2 exists for.
+        add_call,
+        serde_json::json!({
+            "role": "assistant",
+            "content": "Added rolling_average — want the code as well?"
+        }),
+        // Turn 2: the answer. It names no component, so only the remembered flow reaches the fill.
+        serde_json::json!({ "role": "assistant", "content": "Filling rolling_average now." }),
+    ]);
+    let sys = system_with_capture_intent(&url).await;
+
+    let first = sys
+        .call(
+            "llm/complete",
+            serde_json::json!({ "prompt": "create a component" }),
+        )
+        .await;
+    assert_eq!(
+        first["components_changed"],
+        serde_json::json!(true),
+        "the add is the artifact that starts the fill: {first}"
+    );
+    assert!(
+        library
+            .path()
+            .join("components/rolling_average/include/rolling_average.hpp")
+            .is_file(),
+        "the flow must be tested against a component that really exists: {first}"
+    );
+
+    let second = sys
+        .call(
+            "llm/complete",
+            serde_json::json!({ "prompt": "yes please, write the code" }),
+        )
+        .await;
+    assert_eq!(
+        second["content"].as_str(),
+        Some("Filling rolling_average now."),
+        "{second}"
+    );
+
+    let bodies = bodies.lock().unwrap();
+    // Turn 1's two rounds are the create; turn 2 is the fill.
+    assert_eq!(bodies.len(), 3, "one body per model call: {bodies:?}");
+    let create = &bodies[0];
+    assert!(
+        create.contains("## Component creation") && !create.contains("## Filling"),
+        "before the add the door is still 'what should it be': {create}"
+    );
+    let fill = &bodies[2];
+    assert!(
+        fill.contains("## Filling `rolling_average`"),
+        "the fill's guidance must name the component the add reported: {fill}"
+    );
+    assert!(
+        fill.contains(&root),
+        "and the library it reported, because the turn itself names neither: {fill}"
+    );
+    assert!(
+        fill.contains("idf_component_edit"),
+        "the fill is the edit tool: {fill}"
+    );
+    assert!(
+        !fill.contains("symbols_rename") && !fill.contains("platform_write"),
+        "the fill keeps the component surface rather than falling back to the toolbelt: {fill}"
+    );
+}
+
+/// The flow closes when the person moves on.
+///
+/// A remembered flow claims turns, so the way out has to be real: on the cancel words the flow is
+/// dropped *before* this turn's guidance is chosen, and the next turn arrives as ordinary chat — the
+/// whole toolbelt and neither discipline.
+#[tokio::test]
+async fn a_component_fill_closes_when_the_person_moves_on() {
+    let library = scratch_library();
+    let root = library.path().to_string_lossy().to_string();
+    let (url, _requests, bodies) = fake_llm_scripted(vec![
+        add_component_call(&root, "rolling_average", "library"),
+        serde_json::json!({
+            "role": "assistant",
+            "content": "Added rolling_average — want the code as well?"
+        }),
+        // The person changes their mind, then asks for something else.
+        serde_json::json!({ "role": "assistant", "content": "No problem." }),
+        serde_json::json!({ "role": "assistant", "content": "Ready for whatever is next." }),
+    ]);
+    let sys = system_with_capture_intent(&url).await;
+
+    for prompt in ["create a component", "never mind, forget it"] {
+        sys.call("llm/complete", serde_json::json!({ "prompt": prompt }))
+            .await;
+    }
+    let third = sys
+        .call(
+            "llm/complete",
+            serde_json::json!({ "prompt": "what else can you do?" }),
+        )
+        .await;
+    assert_eq!(
+        third["content"].as_str(),
+        Some("Ready for whatever is next."),
+        "{third}"
+    );
+
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 4, "one body per model call: {bodies:?}");
+    for (index, body) in bodies.iter().enumerate().skip(2) {
+        assert!(
+            !body.contains("## Filling") && !body.contains("## Component creation"),
+            "turn {} still carries the component flow after a cancel: {body}",
+            index
+        );
+        assert!(
+            body.contains("symbols_rename"),
+            "turn {} should be ordinary chat, with the whole toolbelt: {body}",
+            index
+        );
+    }
+}
+
 /// A component the library already has is refused **through the tool**, not only in the writer.
 ///
 /// The model's call is where the mistake is made — "add an sht20 driver" on a library that ships
@@ -2104,7 +2277,7 @@ async fn adding_a_component_the_library_already_has_is_refused_through_the_tool(
 
 // ─────────────────────────────────────────────────────────────────────────────────────
 // The component flow with a **REAL model**: does the door it opens on, and the guidance behind it,
-// actually put a component in the library?
+// actually put a component in the library — and then write its code?
 //
 // Everything else in this section holds the model's text constant, so the plumbing is on trial.
 // This one inverts that: the router, the intent, the guidance, the narrowed surface and the add are
@@ -2123,6 +2296,10 @@ async fn adding_a_component_the_library_already_has_is_refused_through_the_tool(
 // library would write a stub into it, and a second run against the same scratch root would be
 // refused (`components/<name> is already in this library`) rather than prove anything. Leaving the
 // root in place afterwards is the point of a person choosing it — the artifact is there to look at.
+//
+// Two turns, because the flow has two stages: the add, then the sentence that answers the model's
+// own "want the code as well?" — a sentence with no noun in it, which only the remembered flow can
+// route. The second turn runs the real host build, so it needs `cmake` and a C++ compiler.
 // ─────────────────────────────────────────────────────────────────────────────────────
 #[ignore = "live model: spends real API calls and writes a scratch library — run explicitly with `--ignored`"]
 #[tokio::test]
@@ -2161,8 +2338,7 @@ async fn a_real_model_adds_a_component_to_the_scratch_library() {
 
     // ── The turn ──
     // The sentence names a kind and a name, so the guidance has everything it needs to add without
-    // asking. "Just add it" keeps the run to the skeleton: filling it is `idf_component_edit`, which
-    // gates on a host build, and whether the *add* happens is what this test asks.
+    // asking. "Just add it" keeps this turn to the skeleton; the fill is the *next* turn, below.
     let first = "add a library called rolling_average that keeps the average of the last eight \
                  samples — just add it for now, don't write the code yet";
     // Said once, then repeated: a real model may still ask a question first ("a library, or a
@@ -2238,6 +2414,68 @@ async fn a_real_model_adds_a_component_to_the_scratch_library() {
             "components/{ident} is missing {file} — the add returned before the artifact was whole"
         );
     }
+
+    // ── The second turn: the fill ──
+    // "yes please, write the code" names no component, no kind and no intent pattern. If the flow did
+    // not survive the add, this turn arrives as ordinary chat — no fill guidance, the whole toolbelt —
+    // and the model is not even told which component the conversation is about. What is asserted is
+    // the artifact: the template is replaced only by a fill that passed the component's own host test.
+    let source = dir.join(format!("src/{ident}.cpp"));
+    let header = dir.join(format!("include/{ident}.hpp"));
+    let stub_source = std::fs::read_to_string(&source).expect("the skeleton's source");
+    let stub_header = std::fs::read_to_string(&header).expect("the skeleton's header");
+
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(900),
+        sys.call(
+            "llm/complete",
+            serde_json::json!({ "prompt": "yes please, write the code" }),
+        ),
+    )
+    .await
+    .expect("the live fill timed out — network/API or a host build, not the flow");
+    assert!(
+        reply.get("error").is_none(),
+        "the fill answered with an error: {reply}"
+    );
+    eprintln!(
+        "fill (components_changed={}): {}",
+        reply
+            .get("components_changed")
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "absent".to_string()),
+        reply.get("content").and_then(|v| v.as_str()).unwrap_or("")
+    );
+
+    // The flow's own completion fact, read from the tool result rather than the model's words: an
+    // `idf_component_edit` that the host test kept.
+    assert_eq!(
+        reply["components_changed"],
+        serde_json::json!(true),
+        "the fill did not land — no `idf_component_edit` was kept:\n{reply}"
+    );
+    // And the tree agrees: a kept run rewrites at least one of the three files, and a refused one
+    // leaves all three exactly as they were.
+    let filled_header = std::fs::read_to_string(&header).expect("the filled header");
+    let filled_source = std::fs::read_to_string(&source).expect("the filled source");
+    assert!(
+        filled_header != stub_header || filled_source != stub_source,
+        "a fill was reported but neither file moved — a fill that changes nothing cannot have \
+         passed a gate"
+    );
+
+    // The record is the other half of the same claim: a kept run is an `EditRecord` in the library's
+    // own store, so a later `component_status` row can say *code filled* rather than *described*.
+    let history = sys
+        .tool(
+            "idf_component_history",
+            serde_json::json!({ "root": root.to_string_lossy(), "name": ident, "limit": 5 }),
+        )
+        .await;
+    assert!(
+        history["count"].as_u64().unwrap_or(0) > 0,
+        "the fill left no edit history: {history}"
+    );
 }
 
 /// The components under `root`, sorted — the before/after reading the live test diffs.

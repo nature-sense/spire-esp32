@@ -795,6 +795,80 @@ Do not report success until `idf_add_component` returned its `files`. If a value
 which one and why — and never claim a driver works because its skeleton exists.
 "#;
 
+/// The guidance appended to the chat system prompt while the component flow is **filling**: the
+/// stage that begins when `idf_add_component` returns its files.
+///
+/// The create guidance ends by telling the model to ask whether the code is wanted as well, which is
+/// exactly the question whose answer ("yes please", "now write it") names no component, no kind and
+/// no intent. By the time those words arrive, the only place the component exists is the flow's
+/// state — so this section's first line is written by [`component_fill_guidance`], naming the
+/// component the add reported, and the rules below are what make a fill land rather than be claimed.
+pub const COMPONENT_FILL_GUIDANCE: &str = r#"### A skeleton is not the component
+
+`idf_add_component` wrote a template: a header with the shape, a source that returns nothing, and a
+host test that pins that nothing. Nothing in it computes anything yet. Do not describe it as
+working, and do not answer "done" for a turn that only added it — the fill is the work, and the
+component is what exists when its host test proves it.
+
+### Fill it with `idf_component_edit`
+
+One call, with:
+
+- `name` — the component named above, exactly;
+- `instruction` — the component restated as a whole: what it computes or the protocol it speaks, its
+  inputs and outputs, and the cases where it refuses. On success this becomes the spec's
+  `description`, which is what every later fill starts from, so a sentence about only this turn's
+  delta narrows the contract permanently.
+- `root` — omit it. The component is in the library named above; the edit resolves the same library
+  the add wrote into.
+
+The edit's scope is the component's **code**: the header, the source and the test. The manifest, the
+bus seam and the fake bus belong to the tool — a hand-written seam is a seam nothing checks.
+
+### The host test is the gate, and it is not negotiable
+
+A round is kept only if those files compile and the component's own host test passes. A refused
+round is rolled back **byte for byte**, so a refusal means *nothing changed*: read `build_output` (the
+compiler's own words) or `test_output` (the failing case and what it expected), fix the code, and
+call again with the same `name`. Never report a fill that was refused as done, and never narrow the
+test to make it pass — the test is what the component will be trusted on.
+
+### Report the verdict in the tool's words
+
+`verified`, `files_changed`, `files_reverted`, `caveats` say what happened; "it works" does not.
+`verified: HostOnly` means the code was proved against the host test and **not** against the part, so
+say what the test does not cover — a driver's protocol is checked against the fake bus, not the
+device it will talk to.
+
+### Cost and scope
+
+A fill of an existing component needs no research: its spec records the facts the add was given, and
+`component_edit_request` hands them to the model. Research again only when the spec is missing a fact
+the code cannot be written without — and then it is the datasheet, not a search for somebody else's
+driver.
+
+### If the person has moved on, say so and stop
+
+This flow stays open after the add so that "yes, write it" reaches the same discipline that created
+the component. If a turn is clearly about something else, answer that instead of filling.
+"#;
+
+/// The fill section for **one** component: [`COMPONENT_FILL_GUIDANCE`], behind a first line that
+/// names the component, its kind and the library it lives in.
+///
+/// The line is not decoration. The turn that opens the fill usually carries no noun at all, and the
+/// model has no other way to learn which component is meant: the add's identity is remembered by the
+/// flow and stated here, so `name` in the edit call is a fact rather than a recollection.
+pub fn component_fill_guidance(name: &str, kind: &str, root: &str) -> String {
+    format!(
+        "## Filling `{name}`\n\n\
+         You are filling `{name}`, a **{kind}** component in the component library at `{root}`. It \
+         exists as a skeleton the add wrote; its spec says what it should become, and its code is \
+         what is missing.\n\n\
+         {COMPONENT_FILL_GUIDANCE}"
+    )
+}
+
 /// The tools a capture turn is allowed to use: what [`BOARD_CAPTURE_GUIDANCE`] and
 /// [`CHIP_CAPTURE_GUIDANCE`] tell the model to call, plus the read-backs those calls need
 /// (`terminal_get_output`, `process_wait`).
@@ -1141,6 +1215,42 @@ mod tests {
                 "{platform_tool} belongs to a capture, not a component create"
             );
         }
+    }
+
+    /// The fill section has to **name the component**. The turn that opens it is typically "yes
+    /// please" — no noun, no kind, no library — so this line is the only thing that tells the model
+    /// what it is filling, and the rules behind it are what make the fill land rather than be
+    /// claimed.
+    #[test]
+    fn the_fill_guidance_names_the_component_it_is_filling() {
+        let guidance = component_fill_guidance("rolling_average", "library", "/tmp/lib-scratch");
+        assert!(
+            guidance.starts_with("## Filling `rolling_average`"),
+            "the component has to be the first thing said: {guidance}"
+        );
+        assert!(
+            guidance.contains("**library**") && guidance.contains("/tmp/lib-scratch"),
+            "it states the kind and the library the add reported: {guidance}"
+        );
+
+        // The rules the failure modes need: the skeleton is not the component, the fill is one
+        // call, the gate is the host test, and the verdict is reported in the tool's words.
+        for rule in [
+            "A skeleton is not the component",
+            "`idf_component_edit`",
+            "host test",
+            "rolled back",
+            "files_reverted",
+            "HostOnly",
+        ] {
+            assert!(guidance.contains(rule), "missing `{rule}` in: {guidance}");
+        }
+        // A fill needs the component's own tools — and the create still owns the add, so the
+        // surface check above stays the one place that decides which tools a component turn sees.
+        assert!(
+            !guidance.contains("platform/write"),
+            "a fill must not send the model to the platform writer: {guidance}"
+        );
     }
 
     fn valid_chip() -> String {

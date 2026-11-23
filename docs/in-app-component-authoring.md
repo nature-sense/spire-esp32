@@ -5,9 +5,8 @@ files — and how the sentence that follows it, "now write the code", becomes th
 
 The flow has two phases and one shape. **Phase 1 (landed)** is the *create*: the conversation
 reaches the component discipline, the model researches and calls `idf_add_component`, and a
-skeleton appears in the library. **Phase 2 (designed here)** is the *fill*: the same
-conversation continues into `idf_component_edit` and ends when the component's own host test
-passes.
+skeleton appears in the library. **Phase 2 (built here)** is the *fill*: the same conversation
+continues into `idf_component_edit` and ends when the component's own host test passes.
 
 Its twins are `docs/in-app-board-authoring.md` and `docs/in-app-application-authoring.md`. A
 board captures facts into the platform catalogue, an application design becomes a composition,
@@ -50,7 +49,8 @@ The proof is a live test: `a_real_model_adds_a_component_to_the_scratch_library`
 (`tests/system_flow_tests.rs`, `#[ignore]`) sends the sentence through the shipped router,
 guidance, narrowed surface and add, then asserts the artifact — `components/<id>/CMakeLists.txt`
 with `set(SPIRE_COMPONENT_KIND library)`, a header, a source, a host test and
-`SPIRE.component.yaml` — not the model's prose.
+`SPIRE.component.yaml` — not the model's prose. Since phase 2 landed the same test takes a second
+turn, `"yes please, write the code"` (see below), and asserts the fill.
 
 ## What the fill already has
 
@@ -91,6 +91,9 @@ and the guidance for every round of one request, so a model that adds and then e
 both inside one turn. What breaks is the **cross-turn** case — exactly the one the flow invites
 by ending with a question.
 
+**Landed**: the flow is a `ComponentFlow` (`Adding` → `Filling`) that survives the add, so the turn
+that answers the question still arrives as the component flow.
+
 ### 2. There is no door for the fill, and a pattern is the wrong door
 
 What follows an add is "now write it", "yes please", "fill it in", "go ahead", "implement the
@@ -101,6 +104,9 @@ nothing to do with a component.
 The discriminating fact is not in the words. It is *which component this conversation is about*
 — state, not a substring. So the door phase 2 needs is the remembered flow, which means the
 flow has to survive the add rather than close on it.
+
+**Landed** as an arrangement, not a new pattern: no `component/create` pattern was added, and the
+`component_turn` gate is unchanged in shape.
 
 ### 3. The navigator could not say "a skeleton, not yet written"
 
@@ -135,26 +141,22 @@ the next turn's guidance cannot name what it is filling, the completion check ca
 fill of *this* component from any other edit, and a sentence about a second component cannot be
 told apart from a sentence about the first.
 
+**Landed**: the boolean is gone; `component_flow` holds the add's `component`, `kind` and `root`,
+and the transition is one pure function the tests can drive without a model.
+
 ## The shape of phase 2
 
 Replace the boolean with the component it is about:
 
 ```rust
-/// Where a component create has got to, and what it is about. The name and the root are what the
-/// next turn's guidance needs; the stage is what decides which discipline is appended and which
+/// Where a component create has got to, and what it is about. The identity is the add's own, and it
+/// is what the next turn's guidance needs; the stage decides which discipline is appended and which
 /// artifact ends the flow.
-struct ComponentFlow {
-    name: String,
-    kind: ComponentKind,
-    root: PathBuf,
-    stage: Stage,
-}
-
-enum Stage {
-    /// The component does not exist yet: the turn ends on `idf_add_component`'s `files`.
+pub enum ComponentFlow {
+    /// No skeleton yet: the turn ends on `idf_add_component`'s `files`.
     Adding,
     /// The skeleton exists: the turn ends on a **kept** `idf_component_edit`.
-    Filling,
+    Filling { name: String, kind: String, root: String },
 }
 
 component_flow: std::sync::Mutex<Option<ComponentFlow>>,
@@ -162,28 +164,37 @@ component_flow: std::sync::Mutex<Option<ComponentFlow>>,
 
 `component_turn` keeps its shape — `chat_intent == "component/create" || component_flow.is_some()`.
 
+The stages are an enum with data rather than one struct with a stage field, because `Adding` has no
+component to name yet: a struct would carry three empty strings and invite a reader to believe them.
+
 ### When it opens, moves and closes
 
 | Event | `Adding` | `Filling` |
 |---|---|---|
-| `component/create` matched | opens | — |
+| `component/create` matched | opens (or re-opens, discarding an older flow's identity) | — |
 | `idf_add_component` returned `files` | → `Filling` (name, kind, root from the result) | stays |
-| add refused: the component already exists | → `Filling` with that name — the guidance already tells the model to say so and offer a fill | stays |
-| `idf_component_edit` for this component, `success: true` (`up_to_date` counts) | — | **closes** |
-| `idf_component_edit` refused | — | stays — a refused round is rolled back, so the natural next sentence is a retry |
+| add refused (the component already exists, or anything else) | stays — the create guidance already answers a refusal, and a fill of that component closes the flow instead | stays |
+| `idf_component_edit` for this component, `success: true` (`up_to_date` counts) | **closes** (the already-exists path) | **closes** |
+| `idf_component_edit` for another component, or a refusal | stays | stays — a refused round is rolled back, so the natural next sentence is a retry |
 | another named intent claims the turn | closes | closes |
-| the person cancels ("cancel", "stop", "never mind", "forget it") | closes | closes |
+| the person cancels ("cancel", "never mind", "forget it") | closes | closes |
+
+The transition is one pure function, `component_flow_after(flow, round_results) -> (flow, kept_fill)`,
+called **per tool round** — so an add in round one and a kept fill in round two both land inside one
+turn, which is the same-turn case that already worked and must keep working. `kept_fill` is what the
+reply reports as `components_changed`, for the same reason a create does.
 
 Two details the table hides:
 
-- **The root comes from the artifact, not from a guess.** The add's result should carry the root
-  it wrote into (`root_owned` is already resolved in the `idf_add_component` arm of
-  `build_manager.rs`; adding `"root"` to the returned JSON is one line, and a caller that
-  omitted `root` — which the guidance tells it to — gets the library the tool really used).
-- **Completion is read from the tool call, not the prose.** A fill counts when the round's
-  `arguments.name` is the flow's name and the result's `success` is true. The turn's answer is
-  appended after the results, so a claim the result contradicts is visible in the same
-  transcript.
+- **The root comes from the artifact, not from a guess.** The add's result carries the root it wrote
+  into (`root_owned` is already resolved in the `idf_add_component` arm of `build_manager.rs`), and
+  the identity is read from the **result** rather than the call's arguments: a caller that omitted
+  `root` — which the guidance tells it to — still gets the library the tool really used. An add whose
+  result names no component leaves the flow in `Adding` rather than guessing.
+- **Completion is read from the tool result, not the prose.** `idf_component_edit` reports the
+  `component` its verdict is about, so a kept fill of *this* component closes the flow and a kept
+  fill of another component does not. The turn's answer is appended after the results, so a claim the
+  result contradicts is visible in the same transcript.
 
 ### What phase 2 does not change
 
@@ -193,20 +204,25 @@ Two details the table hides:
   stages; `Filling` narrows nothing further.
 - **No bigger budget.** `COMPONENT_CREATE_TOOL_ROUNDS` (32) counts rounds of the agent loop, and
   a fill is **one** round — its retries happen inside the tool.
-- **No `src/flows` module.** The flow is four fields and six transitions inside the chat
+- **No `src/flows` module.** The flow is two stages and one transition function inside the chat
   fall-through that already reads `capture_in_progress` and `chip_capture_in_progress`. Moving
   it into a module would take the state away from the loop that owns the completion flags.
 
 ## The guidance, phase 2
 
 The create guidance's step 3 already tells the model to call `idf_component_edit` when the user
-asked for the code, and that is what makes a same-turn add-and-fill work. Phase 2 adds the
-section that covers the *next* turn, appended after `COMPONENT_CREATE_GUIDANCE` whenever a
-component turn is in flight — always, because a same-turn fill needs it too — with a first line
-naming the component when the flow is `Filling`:
+asked for the code, and that is what makes a same-turn add-and-fill work. Phase 2 adds
+`COMPONENT_FILL_GUIDANCE`, which `Filling` appends **in place of** `COMPONENT_CREATE_GUIDANCE` — not
+after it. The create section's first job is deciding what to build, and by `Filling` that has been
+decided and written down; leaving it in place would put "ask whether it is a driver or a library" in
+front of a component that already says which it is. What carries over instead is the flow's own
+identity, stated in the first line by `component_fill_guidance(name, kind, root)`:
 
-> You are filling `rolling_average`, a **library** in `<root>`. It exists as a skeleton; its spec
-> says what it should become.
+> ## Filling `rolling_average`
+>
+> You are filling `rolling_average`, a **library** component in the component library at `<root>`.
+> It exists as a skeleton the add wrote; its spec says what it should become, and its code is what is
+> missing.
 
 The rules, and why each one is not optional:
 
@@ -230,6 +246,9 @@ The rules, and why each one is not optional:
 6. **A fill that lands may leave something unproved** — a driver's protocol is proved against
    the fake bus, not the part. Name what the test does not cover rather than letting the pass
    imply more than it does.
+7. **If the person has moved on, say so and stop.** The state is the door, so a flow that survives
+   the add can claim a turn the person meant as something else; this rule is the mitigation for
+   that risk, and the cancel words and named intents in the table above are the mechanical half.
 
 ## Where the instruction comes from
 
@@ -291,8 +310,8 @@ the scratch library with nothing else configured.
 
 1. **The state is the door, so a wrong state is a wrong turn.** A flow that survives the add can
    claim a turn the person meant as something else. Mitigation: close on another named intent
-   and on cancel words, and make the guidance's first rule "if the person has moved on, say so
-   and stop" rather than filling anyway.
+   and on cancel words, and make the guidance say "if the person has moved on, say so and stop"
+   rather than filling anyway (rule 7 above).
 2. **`Fill::Stub` is user-visible.** Swift decodes an unknown value as `.implied`, so a core-first
    release reads "nothing has been said yet" over a described component — conservative, but
    wrong. Land the row change and the Swift case together, and pin both with
@@ -310,12 +329,20 @@ the scratch library with nothing else configured.
 1. **The row's fourth state.** *(landed)* `Fill::Stub`, decided from the `decision.source` the status
    read already loads; the Swift case; the deterministic status test. Small, no model, and it fixes a
    lie a person can see today.
-2. **The flow's state.** `ComponentFlow` + `Stage` in place of the boolean, `"root"` in the add's
-   result, the transition to `Filling` on the add (and on the already-exists refusal), the
-   closing rules, and `COMPONENT_FILL_GUIDANCE` with its naming first line.
-3. **The deterministic flow tests** above — keep-open, refused-fill-keeps-open, closes-on-kept-fill.
-4. **The live second turn**, extending the scratch-library test rather than adding a second
-   furnishing fixture.
+2. **The flow's state.** *(landed)* `ComponentFlow` in place of the boolean, `"root"` in the add's
+   result and `"component"` in the edit's, the transition table above as one pure function, and
+   `COMPONENT_FILL_GUIDANCE` with its naming first line.
+3. **The deterministic flow tests.** *(landed)* The transition table as unit tests (add → filling,
+   refused fill keeps the flow open, closes on a kept fill, an edit of another component does not
+   close it), plus the cross-turn case end to end: a real add into a scratch library, then a turn
+   whose prompt names nothing and whose request body carries the fill section naming the component.
+   A second test takes the cancel words and shows the next turn back on the whole toolbelt.
+4. **The live second turn.** *(landed)* The scratch-library test takes the turn phase 2 exists for —
+   `"yes please, write the code"`, which names nothing — and asserts the completion fact the flow
+   reads (`components_changed: true`, i.e. a kept `idf_component_edit`), that the header or source is
+   no longer the template, and that `idf_component_history` holds the record. Against
+   `deepseek-chat` the whole run is about half a minute: the add in turn one, a filled
+   `RollingAverage` with its host test passing in turn two.
 
 Nothing here needs a new tool, a new intent, or a bigger tool budget: the fill was built before
 the conversation that reaches it, which is exactly why the work left is conversation-shaped.

@@ -7590,6 +7590,10 @@ pub fn add_component(
     Ok(serde_json::json!({
         "component": ident,
         "kind": kind.as_str(),
+        // The library the skeleton went into — the one this call actually resolved, not the one a
+        // caller may have assumed. The chat flow never sends a `root`, so this is the only place its
+        // next turn can learn where the component is.
+        "root": root.display().to_string(),
         "bus": bus,
         "files": written,
         "fill": what_is_left,
