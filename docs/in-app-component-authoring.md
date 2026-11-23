@@ -32,7 +32,7 @@ started again.
 |---|---|---|
 | `component/create` intent | `actors/platform_tools.rs` (`component_create_intent`) | Opens the flow on the words a person uses: "create/add/make" × "a component", "a driver", "a library", with and without the article. Empty `handler`, so the router answers `RouteResult::Chat` *and names the intent*. |
 | `COMPONENT_CREATE_GUIDANCE` | same file | The discipline: ask before guessing, decide the kind and say why, research the part (device-facts → vendor → registry; one source is a candidate, two a fact), absence is omission, then `idf_add_component` with the fill prose as `description`. |
-| `COMPONENT_CREATE_TOOLS` | same file | The narrowed surface: the add, the fill, the research tools. Not `platform/write` — a component turn must not author the platform catalogue. |
+| `COMPONENT_CREATE_TOOLS` | same file | The narrowed surface: the add, the contract revision, the fill, the research tools. Not `platform/write` — a component turn must not author the platform catalogue. |
 | `component_turn` | `actors/coordinator.rs` | `chat_intent == "component/create"` **or** the flow is remembered, which is what keeps the guidance in front of the model for the turns that answer the model's own question. |
 | Completion | same file | The flow ends when the add returned its `files` — the artifact, not the prose. |
 
@@ -198,10 +198,13 @@ Two details the table hides:
 
 ### What phase 2 does not change
 
-- **No new tool.** `idf_component_edit` is the fill.
+- **The fill is still `idf_component_edit`.** The contract — the prose, the invariants, the roles and
+  the device — is what an add states. When a fill shows the contract is wrong, `idf_component_spec`
+  revises those fields (never the kind or the name, which the tree owns), and the fill resumes
+  against the corrected contract. The edit still writes the code only.
 - **No new intent pattern.** The state is the door (gap 2).
-- **No wider surface.** `COMPONENT_CREATE_TOOLS` already lists `idf_component_edit` for both
-  stages; `Filling` narrows nothing further.
+- **No wider surface.** `COMPONENT_CREATE_TOOLS` lists `idf_add_component`, `idf_component_spec` and
+  `idf_component_edit` for both stages; `Filling` narrows nothing further.
 - **No bigger budget.** `COMPONENT_CREATE_TOOL_ROUNDS` (32) counts rounds of the agent loop, and
   a fill is **one** round — its retries happen inside the tool.
 - **No `src/flows` module.** The flow is two stages and one transition function inside the chat
@@ -258,6 +261,7 @@ it:
 | Moment | What is written | Who reads it |
 |---|---|---|
 | The add | `description` = the fill prose (what it should become, and the facts) | the guidance for the next turn; `idf_component_edit`'s prompt |
+| A revision | `description` / `invariants` / `roles` / device = what the person restated | `idf_component_spec` — the same fields, validated as the add validated them, re-decided under the door the spec already came through |
 | A kept fill | `description` = the fill's instruction (the whole component, restated) | every later fill; the row's contract |
 | Each decision | a `ComponentRecord` holding that spec | `component_status`'s freshness, the record readers |
 
@@ -282,6 +286,10 @@ Deterministic first, because the state machine is what phase 2 adds and it needs
 - `a_just_added_component_reads_as_a_stub` — `component_status.rs`: a tree from `add_component`
   plus a `Stated` decision is `Fill::Stub`; the same spec decided `Filled` is `Fill::Filled`;
   no contract is `Implied`; no kind is `NoKind`.
+- `component_spec_tool_tests.rs` — `idf_component_spec` against the real `BuildManagerActor` and a
+  real graph: a revision replaces the stated fields and keeps the device, the rendered
+  `SPIRE.component.yaml` changes with it; a revision of a `Filled` component stays `Filled` (revising
+  the prose is not un-filling it); an unknown role is refused and the stored spec is untouched.
 
 Then the live counterpart, as a **second turn** on the existing one:
 `a_real_model_adds_a_component_to_the_scratch_library` already asserts the add's artifact; the
@@ -344,5 +352,7 @@ the scratch library with nothing else configured.
    `deepseek-chat` the whole run is about half a minute: the add in turn one, a filled
    `RollingAverage` with its host test passing in turn two.
 
-Nothing here needs a new tool, a new intent, or a bigger tool budget: the fill was built before
-the conversation that reaches it, which is exactly why the work left is conversation-shaped.
+Nothing here needs a new intent or a bigger tool budget, and the one tool it does need — revising the
+contract after the add — is `idf_component_spec`, beside the fill rather than instead of it: the fill
+was built before the conversation that reaches it, which is exactly why the work left is
+conversation-shaped.

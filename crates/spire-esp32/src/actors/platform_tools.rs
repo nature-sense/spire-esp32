@@ -825,6 +825,15 @@ One call, with:
 The edit's scope is the component's **code**: the header, the source and the test. The manifest, the
 bus seam and the fake bus belong to the tool — a hand-written seam is a seam nothing checks.
 
+### A wrong contract is revised, not bent
+
+`idf_component_edit` writes the code only; the invariants, the roles and the device are the contract
+the add stated, and the edit reads them, it does not change them. If the code the component needs
+cannot hold an invariant — or a role or a device is simply wrong — do not call `idf_component_edit`
+again hoping it will change the contract. Fix the contract with `idf_component_spec` (the same
+`name`, only the wrong fields), then fill the code against the corrected contract. The `description`
+a kept edit already rewrites, so `idf_component_spec` is for what an edit cannot reach.
+
 ### The host test is the gate, and it is not negotiable
 
 A round is kept only if those files compile and the component's own host test passes. A refused
@@ -912,6 +921,8 @@ pub const CAPTURE_TOOLS: &[&str] = &[
 pub const COMPONENT_CREATE_TOOLS: &[&str] = &[
     // Author the component: its skeleton and its spec.
     "idf_add_component",
+    // Revise that spec when the fill shows it was wrong.
+    "idf_component_spec",
     // Fill its code; kept only if the component's host test still passes.
     "idf_component_edit",
     // Research the device: its own facts first, then the vendor, then the registry.
@@ -1207,6 +1218,7 @@ mod tests {
     #[test]
     fn the_component_tools_are_the_component_surface() {
         assert!(COMPONENT_CREATE_TOOLS.contains(&"idf_add_component"));
+        assert!(COMPONENT_CREATE_TOOLS.contains(&"idf_component_spec"));
         assert!(COMPONENT_CREATE_TOOLS.contains(&"idf_component_edit"));
         assert!(COMPONENT_CREATE_TOOLS.contains(&"rag/search"));
         for platform_tool in ["platform/write", "platform/validate", "platforms/reload"] {

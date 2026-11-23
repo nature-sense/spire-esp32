@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 NatureSense
+
+//! The `idf_component_spec` tool: revising a component's contract after the add, through the real
+//! `BuildManagerActor` and a real memory graph — the actors the app runs.
+//!
+//! `idf_component_edit` writes only the code, so an invariant, a role or a device the add stated
+//! wrong had no door until this one. The kind and the name cannot move here (a new name orphans the
+//! directory, a new kind needs a different skeleton); everything else a spec states is replaced
+//! field by field, validated exactly as an add is, and re-decided **under the door the spec already
+//! came through** — revising the prose of a filled component is not un-filling it.
+
+use std::path::Path;
+
+use spire_core::actors::{Actor, MemoryGraphMessage};
+use spire_core::subsystems::graph::memory_graph::MemoryGraphActor;
+use spire_esp32::actors::{BuildManagerActor, BuildManagerMessage};
+use spire_esp32::build::edit_history;
+use spire_esp32::subsystems::project::component_persist;
+use spire_esp32::subsystems::project::component_spec::ComponentSource;
+use tokio::sync::{mpsc, oneshot};
+
+/// A real `MemoryGraphActor` over a fresh in-memory store, initialized like the app's.
+async fn fresh_graph(dir: &Path) -> mpsc::Sender<MemoryGraphMessage> {
+    let (tx, rx) = mpsc::channel(64);
+    let _join = MemoryGraphActor::new().spawn(rx);
+    let (reply, ready) = oneshot::channel();
+    tx.send(MemoryGraphMessage::InitializeInMemory {
+        data_dir: dir.to_path_buf(),
+        reply_to: reply,
+    })
+    .await
+    .expect("send InitializeInMemory");
+    ready.await.expect("init reply").expect("init");
+    tx
+}
+
+/// A library the add accepts: its `CMakeLists.txt` carries the marker, which is the add's first
+/// check.
+fn scratch_library() -> tempfile::TempDir {
+    let library = tempfile::tempdir().expect("a temp dir");
+    std::fs::write(
+        library.path().join("CMakeLists.txt"),
+        format!(
+            "{}\nproject(sensors)\n",
+            spire_esp32::build::idf_projects::LIBRARY_MARKER
+        ),
+    )
+    .unwrap();
+    library
+}
+
+/// One `BuildManagerMessage::CallTool` round trip.
+async fn call(
+    bm: &mpsc::Sender<BuildManagerMessage>,
+    tool: &str,
+    args: serde_json::Value,
+) -> serde_json::Value {
+    let (reply, rx) = oneshot::channel();
+    bm.send(BuildManagerMessage::CallTool {
+        tool_name: tool.to_string(),
+        args,
+        reply_to: reply,
+    })
+    .await
+    .expect("send CallTool");
+    rx.await.expect("CallTool reply")
+}
+
+/// The add that starts every test: a VEML7700 driver whose stated invariant the fill is about to
+/// discover is wrong.
+fn add_args(root: &str) -> serde_json::Value {
+    serde_json::json!({
+        "root": root,
+        "name": "veml7700",
+        "kind": "driver",
+        "bus": "i2c",
+        "part": "veml7700",
+        "address": "0x10",
+        "roles": ["sensing.light"],
+        "description": "Read ambient light from the VEML7700.",
+        "invariants": ["Returns a 16-bit raw count."]
+    })
+}
+
+#[tokio::test]
+async fn a_revision_replaces_the_stated_fields_and_keeps_the_adds_source() {
+    let library_dir = scratch_library();
+    let root = library_dir.path().to_string_lossy().to_string();
+    let graph = fresh_graph(library_dir.path()).await;
+    let (bm, bm_rx) = mpsc::channel(64);
+    let _bm = BuildManagerActor::new(graph.clone()).spawn(bm_rx);
+
+    let added = call(&bm, "idf_add_component", add_args(&root)).await;
+    assert!(added.get("error").is_none(), "the add succeeds: {added}");
+    assert!(added.get("files").and_then(|v| v.as_array()).is_some());
+
+    let revised = call(
+        &bm,
+        "idf_component_spec",
+        serde_json::json!({
+            "root": root,
+            "name": "veml7700",
+            "description": "Read ambient light in lux and return it.",
+            "invariants": ["Returns lux, not a raw count."],
+            "roles": ["sensing.light"]
+        }),
+    )
+    .await;
+    assert!(
+        revised.get("error").is_none(),
+        "the revision succeeds: {revised}"
+    );
+    assert_eq!(revised["component"], "veml7700");
+    assert_eq!(revised["source"], "stated", "the add's door is preserved");
+    assert_eq!(revised["changed"], true);
+
+    // The stored spec is what the caller stated, field for field.
+    let library = edit_history::library_name(&root);
+    let spec = component_persist::load_component_spec(&graph, &library, "veml7700")
+        .await
+        .unwrap()
+        .expect("stored");
+    assert_eq!(spec.description, "Read ambient light in lux and return it.");
+    assert_eq!(spec.invariants, vec!["Returns lux, not a raw count."]);
+    assert_eq!(spec.provides, vec!["sensing.light"]);
+    // The device was not stated, so it is kept from the add.
+    assert_eq!(spec.device.as_ref().unwrap().part, "veml7700");
+
+    // The record still says `stated`, versioned forward rather than re-stated.
+    let record = component_persist::load_component_record(&graph, &library, "veml7700")
+        .await
+        .unwrap()
+        .expect("recorded");
+    assert_eq!(record.decision.source, ComponentSource::Stated);
+
+    // The rendered copy on the tree changed with it.
+    let yaml = std::fs::read_to_string(
+        library_dir
+            .path()
+            .join("components/veml7700/SPIRE.component.yaml"),
+    )
+    .unwrap();
+    assert!(yaml.contains("Returns lux, not a raw count."), "{yaml}");
+}
+
+#[tokio::test]
+async fn a_revision_of_a_filled_component_stays_filled() {
+    let library_dir = scratch_library();
+    let root = library_dir.path().to_string_lossy().to_string();
+    let graph = fresh_graph(library_dir.path()).await;
+    let (bm, bm_rx) = mpsc::channel(64);
+    let _bm = BuildManagerActor::new(graph.clone()).spawn(bm_rx);
+
+    let added = call(&bm, "idf_add_component", add_args(&root)).await;
+    assert!(added.get("error").is_none(), "{added}");
+
+    // A kept fill records its spec as `Filled`. Revising its prose is not un-filling it.
+    let library = edit_history::library_name(&root);
+    let mut spec = component_persist::load_component_spec(&graph, &library, "veml7700")
+        .await
+        .unwrap()
+        .expect("stored");
+    spec.description = "Read ambient light in lux (filled).".to_string();
+    component_persist::store_component_spec(&graph, &library, &spec)
+        .await
+        .unwrap();
+    component_persist::decide_component_spec(&graph, &library, &spec, ComponentSource::Filled)
+        .await
+        .unwrap();
+
+    let revised = call(
+        &bm,
+        "idf_component_spec",
+        serde_json::json!({
+            "root": root,
+            "name": "veml7700",
+            "invariants": ["Returns lux, never a raw count."]
+        }),
+    )
+    .await;
+    assert!(revised.get("error").is_none(), "{revised}");
+    assert_eq!(
+        revised["source"], "filled",
+        "revising a filled component must not demote it to a stub"
+    );
+}
+
+#[tokio::test]
+async fn a_revision_that_names_an_unknown_role_is_refused_and_changes_nothing() {
+    let library_dir = scratch_library();
+    let root = library_dir.path().to_string_lossy().to_string();
+    let graph = fresh_graph(library_dir.path()).await;
+    let (bm, bm_rx) = mpsc::channel(64);
+    let _bm = BuildManagerActor::new(graph.clone()).spawn(bm_rx);
+
+    let added = call(&bm, "idf_add_component", add_args(&root)).await;
+    assert!(added.get("error").is_none(), "{added}");
+
+    let refused = call(
+        &bm,
+        "idf_component_spec",
+        serde_json::json!({"root": root, "name": "veml7700", "roles": ["sensing.bogus"]}),
+    )
+    .await;
+    assert!(
+        refused.get("error").is_some(),
+        "an unknown role is refused: {refused}"
+    );
+
+    // Nothing moved: the stored spec still provides the role the add stated.
+    let library = edit_history::library_name(&root);
+    let spec = component_persist::load_component_spec(&graph, &library, "veml7700")
+        .await
+        .unwrap()
+        .expect("stored");
+    assert_eq!(spec.provides, vec!["sensing.light"]);
+}

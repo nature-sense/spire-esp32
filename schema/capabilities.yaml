@@ -131,7 +131,11 @@ categories:
     # The BMM150 beside the BMI270: its own I2C address, a separate part, so its own name. Presence
     # is the claim; there is no shape to state yet.
     magnetometer: {}
-    # The LTR553's proximity half - again its own part with its own job, beside its ambient-light one.
+    # Ambient light in lux: the VEML7700, and the LTR553's other half beside `proximity`. Its own
+    # name rather than a property of `proximity` — one part can sense two different things, and a
+    # board or an application names the one it uses.
+    light:       {}
+    # The LTR553's proximity half, beside its ambient-light half (`light`).
     proximity:   {}
     # Counting particles (the SPS30). On a board it means built in; added to an application it is the
     # first resource the board did not supply, which is why the device is written with the application.

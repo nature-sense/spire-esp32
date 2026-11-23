@@ -1072,5 +1072,14 @@ mod catalogue_tests {
         assert!(media.1.iter().any(|p| p == "media.video.encode"));
         assert!(media.1.iter().any(|p| p == "media.display"));
         assert!(!media.1.iter().any(|p| p == "media.video"));
+
+        // A light sensor names the role the VEML7700 needs: `sensing.light` is what a driver
+        // provides, and `sensing.proximity` is the LTR553's other half beside it.
+        let sensing = catalogue
+            .iter()
+            .find(|(c, _)| c == "sensing")
+            .expect("sensing is a category");
+        assert!(sensing.1.iter().any(|p| p == "sensing.light"));
+        assert!(sensing.1.iter().any(|p| p == "sensing.proximity"));
     }
 }

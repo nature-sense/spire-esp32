@@ -2512,6 +2512,193 @@ impl BuildManagerActor {
                 }
             }
 
+            // Revising a component's **contract** after the add. `idf_component_edit` writes only
+            // the code, so an invariant, a role or a device the add stated wrong could never be
+            // corrected — this is the door for exactly those. The kind and the name are the tree's
+            // and do not move: a new name orphans the directory, and a new kind needs a different
+            // skeleton. Everything else a spec states is revisable, and validated exactly as the
+            // add validated it.
+            "idf_component_spec" => {
+                let root_owned = args
+                    .get("root")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| crate::library::library_root().display().to_string());
+                let name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string();
+                if name.is_empty() {
+                    serde_json::json!({
+                        "error": "idf_component_spec: 'name' (the component to revise) is required"
+                    })
+                } else {
+                    let library = crate::build::edit_history::library_name(root_owned.as_str());
+                    // Read the spec the graph holds; a component that predates the graph is
+                    // backfilled from its own tree first — the same door the first edit uses.
+                    match crate::subsystems::project::component_persist::backfill_component_spec(
+                        &self.memory_graph_tx,
+                        std::path::Path::new(&root_owned),
+                        &library,
+                        &name,
+                    )
+                    .await
+                    {
+                        Err(e) => serde_json::json!({
+                            "error": format!("idf_component_spec: {e}")
+                        }),
+                        Ok((mut spec, _backfilled)) => {
+                            // The record that already ratifies it names the door the spec arrived
+                            // through (`stated`, `filled`, `stub`). A revision must not change that
+                            // door — rewriting the prose of a filled component is not un-filling it —
+                            // so the same source is re-decided with the next version.
+                            let source = match crate::subsystems::project::component_persist::load_component_record(
+                                &self.memory_graph_tx,
+                                &library,
+                                &name,
+                            )
+                            .await
+                            {
+                                Ok(Some(record)) => record.decision.source,
+                                _ => crate::subsystems::project::component_spec::ComponentSource::Stated,
+                            };
+
+                            let mut changed = false;
+                            // Prose and promises are replaced only when the caller states them.
+                            if let Some(description) =
+                                args.get("description").and_then(|v| v.as_str())
+                            {
+                                spec.description = description.trim().to_string();
+                                changed = true;
+                            }
+                            if let Some(invariants) =
+                                args.get("invariants").and_then(|v| v.as_array())
+                            {
+                                spec.invariants = invariants
+                                    .iter()
+                                    .filter_map(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|v| !v.is_empty())
+                                    .map(str::to_string)
+                                    .collect();
+                                changed = true;
+                            }
+                            if let Some(roles) = args.get("roles").and_then(|v| v.as_array()) {
+                                spec.provides = roles
+                                    .iter()
+                                    .filter_map(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|v| !v.is_empty())
+                                    .map(str::to_string)
+                                    .collect();
+                                changed = true;
+                            }
+                            // The device, for a driver. A stated empty `part` clears it; a part with
+                            // a bus sets it (with the address when given). Absent keys leave it alone.
+                            if args.get("part").is_some()
+                                || args.get("bus").is_some()
+                                || args.get("address").is_some()
+                            {
+                                let part = args
+                                    .get("part")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .unwrap_or_default()
+                                    .to_string();
+                                if part.is_empty() {
+                                    spec.device = None;
+                                } else {
+                                    let bus = args
+                                        .get("bus")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::trim)
+                                        .unwrap_or_default()
+                                        .to_ascii_lowercase();
+                                    let address = args
+                                        .get("address")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::trim)
+                                        .filter(|v| !v.is_empty())
+                                        .map(str::to_string);
+                                    spec.device = Some(
+                                        crate::subsystems::project::component_spec::ComponentDevice {
+                                            part,
+                                            bus,
+                                            address,
+                                        },
+                                    );
+                                }
+                                changed = true;
+                            }
+
+                            if let Err(e) =
+                                crate::subsystems::project::component_persist::check_kind(
+                                    std::path::Path::new(&root_owned),
+                                    &spec,
+                                )
+                            {
+                                return serde_json::json!({
+                                    "error": format!("idf_component_spec: {e}")
+                                });
+                            }
+                            if let Err(e) = spec.validate() {
+                                return serde_json::json!({
+                                    "error": format!("idf_component_spec: {e}")
+                                });
+                            }
+
+                            match crate::subsystems::project::component_persist::store_component_spec(
+                                &self.memory_graph_tx,
+                                &library,
+                                &spec,
+                            )
+                            .await
+                            {
+                                Ok(_) => {
+                                    if let Err(e) =
+                                        crate::subsystems::project::component_persist::decide_component_spec(
+                                            &self.memory_graph_tx,
+                                            &library,
+                                            &spec,
+                                            source,
+                                        )
+                                        .await
+                                    {
+                                        tracing::warn!(
+                                            "[BUILD_MANAGER] idf_component_spec {name}: the spec was stored but not recorded: {e}"
+                                        );
+                                    }
+                                    if let Err(e) =
+                                        crate::subsystems::project::component_persist::write_component_spec_file(
+                                            std::path::Path::new(&root_owned),
+                                            &name,
+                                            &spec,
+                                        )
+                                    {
+                                        tracing::warn!(
+                                            "[BUILD_MANAGER] idf_component_spec {name}: SPIRE.component.yaml was not written: {e}"
+                                        );
+                                    }
+                                    serde_json::json!({
+                                        "component": name,
+                                        "root": root_owned,
+                                        "source": source.as_str(),
+                                        "changed": changed,
+                                        "spec": crate::subsystems::project::component_spec::render_yaml(&spec),
+                                    })
+                                }
+                                Err(e) => serde_json::json!({
+                                    "error": format!("idf_component_spec: {e}")
+                                }),
+                            }
+                        }
+                    }
+                }
+            }
             // Removing one: the directory, and nothing else. Refuses when another component is
             // built on it, rather than editing that component's `REQUIRES` on the caller's behalf.
             "idf_remove_component" => {
@@ -2945,6 +3132,18 @@ impl BuildManagerActor {
                   "invariants": { "type": "array", "items": { "type": "string" }, "description": "What the code must hold either way — the rules a later edit is judged against" }
               }),
               &["name", "kind"]),
+            t("idf_component_spec", "Revise an existing component's contract after it was added: the fill prose (`description`), the invariants, the roles it provides, and the device a driver drives. The kind and the name cannot change here — they decide the skeleton and the directory. Only the fields you pass are replaced; a field you omit is kept. The revision is validated exactly as an add is, and written back to the component's SPIRE.component.yaml. Use it when a fill has shown that what the add stated is wrong, instead of asking `idf_component_edit` to change a contract it only reads.",
+              serde_json::json!({
+                  "root": { "type": "string", "description": "The component library directory. Omitted, the vendored component library." },
+                  "name": { "type": "string", "description": "The component to revise, by directory name." },
+                  "description": { "type": "string", "description": "The new fill prose — what the component should become. Replaces the existing description." },
+                  "invariants": { "type": "array", "items": { "type": "string" }, "description": "The new invariants. Replaces the existing list; an empty list clears them." },
+                  "roles": { "type": "array", "items": { "type": "string" }, "description": "The new capability paths it provides, from the shared vocabulary. Replaces the existing list; an empty list clears them." },
+                  "part": { "type": "string", "description": "A driver's part number. Pass with `bus` to set the device; pass as an empty string to clear the device." },
+                  "bus": { "type": "string", "enum": ["i2c", "spi", "uart"], "description": "The bus the device sits on, when setting the device." },
+                  "address": { "type": "string", "description": "The bus address, when the part has one." }
+              }),
+              &["name"]),
             t("idf_remove_component", "Remove a component from an ESP-IDF component library: its directory, and nothing else. Refuses when another component REQUIRES it, so a shared component is never deleted out from under its users.",
               serde_json::json!({
                   "root": { "type": "string", "description": "The component library directory" },
