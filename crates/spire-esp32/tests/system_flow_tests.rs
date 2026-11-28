@@ -286,7 +286,7 @@ async fn system_with_llm(configs: LlmRoleConfigs, capture_intent: bool) -> Syste
     let _ = coord_tx
         .send(CoordinatorMessage::SetFfiDeps {
             registry,
-            state: std::sync::Arc::new(FfiSharedState {
+            state: Box::new(FfiSharedState {
                 project_root: std::sync::Mutex::new(None),
                 analysis: std::sync::Mutex::new(None),
                 watcher_out_tx: mock_sender(),

@@ -2851,15 +2851,15 @@ async fn spawn_coordinator_with_graph(
 
     if with_ffi_deps {
         let (watcher_tx, _watcher_rx) = mpsc::channel::<actors::FileChangeNotification>(8);
-        let ffi_state = std::sync::Arc::new(FfiSharedState {
+        let ffi_state = FfiSharedState {
             project_root: std::sync::Mutex::new(None),
             analysis: std::sync::Mutex::new(None),
             watcher_out_tx: watcher_tx,
-        });
+        };
         coord_tx
             .send(CoordinatorMessage::SetFfiDeps {
                 registry: std::sync::Arc::new(ServiceRegistry::new()),
-                state: ffi_state,
+                state: Box::new(ffi_state),
             })
             .await
             .unwrap();
@@ -2988,7 +2988,7 @@ async fn test_get_build_target_serves_per_target_deps_only() {
     };
 
     let (watcher_tx, _watcher_rx) = mpsc::channel::<actors::FileChangeNotification>(8);
-    let ffi_state = std::sync::Arc::new(FfiSharedState {
+    let ffi_state = FfiSharedState {
         project_root: std::sync::Mutex::new(None),
         analysis: std::sync::Mutex::new(Some(ProjectAnalysis {
             project_root: "/tmp/proj".to_string(),
@@ -3005,11 +3005,11 @@ async fn test_get_build_target_serves_per_target_deps_only() {
             total_lines: 0,
         })),
         watcher_out_tx: watcher_tx,
-    });
+    };
     coord_tx
         .send(CoordinatorMessage::SetFfiDeps {
             registry: std::sync::Arc::new(ServiceRegistry::new()),
-            state: ffi_state,
+            state: Box::new(ffi_state),
         })
         .await
         .unwrap();

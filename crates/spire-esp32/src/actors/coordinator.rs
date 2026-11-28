@@ -57,7 +57,10 @@ pub enum CoordinatorMessage {
     /// coordinator methods, so the moved handlers return a clear error there).
     SetFfiDeps {
         registry: Arc<ServiceRegistry>,
-        state: Arc<FfiSharedState>,
+        /// `Box`, not `Arc`: the coordinator is the sole owner after this message, and a
+        /// boxed pointer keeps this variant small (`FfiSharedState` embeds the last
+        /// `ProjectAnalysis`, which would otherwise bloat the whole message enum).
+        state: Box<FfiSharedState>,
     },
     /// Attach the UI's **activity log**: the same build-event log the Swift pane streams for a
     /// build, so a model writing code and the compiler checking it land in one scrolling
@@ -75,6 +78,12 @@ pub enum CoordinatorMessage {
 /// App-only state that lets the coordinator handle the FFI-inline RPC methods
 /// so ALL method routing lives in this one router instead of a parallel
 /// dispatch path in `ffi.rs::process_json_request`.
+///
+/// **Owned by the coordinator.** The FFI composition root builds one and hands it
+/// over in `CoordinatorMessage::SetFfiDeps`; it is not an `Arc` and nothing else
+/// holds it afterwards. The two `Mutex`es are therefore single-owner interior
+/// mutability (the handlers take `&self`), not state shared between actors — the
+/// mailbox is the only path in, exactly as the actor pattern requires.
 pub struct FfiSharedState {
     /// Currently opened project root (set by `project/open`).
     pub project_root: std::sync::Mutex<Option<PathBuf>>,
@@ -367,11 +376,16 @@ pub struct CoordinatorActor {
     /// Transport sender for forwarding VSC tool calls / notifications to the extension.
     transport_tx: mpsc::Sender<TransportMessage>,
     /// One free-form AppSpec design session per project (created lazily).
-    spec_design_sessions: Arc<Mutex<HashMap<String, mpsc::Sender<SpecDesignMessage>>>>,
+    ///
+    /// A plain map behind a `Mutex` because the handler that builds a session
+    /// (`spec_design_tx`) takes `&self`; the mutex guards **one actor's own map**,
+    /// not state shared with another task. (The `Arc` this used to carry was never
+    /// cloned to another owner — the actor is the map's sole holder.)
+    spec_design_sessions: Mutex<HashMap<String, mpsc::Sender<SpecDesignMessage>>>,
     /// App-only dispatch dependencies (registry + shared state), attached via
     /// `SetFfiDeps`. `None` in the standalone binary.
     registry: Option<Arc<ServiceRegistry>>,
-    ffi_state: Option<Arc<FfiSharedState>>,
+    ffi_state: Option<Box<FfiSharedState>>,
     /// Where the UI's live activity lines go (model calls, compiles, tests), attached via
     /// `SetActivitySink`. `None` in the standalone binary — the trace still records them.
     activity_tx: Option<mpsc::Sender<BuildEventLogMessage>>,
@@ -382,14 +396,14 @@ pub struct CoordinatorActor {
     /// intent test would therefore drop the guidance and the narrowed tool surface exactly when
     /// the capture begins. Cleared when `platforms/reload` proves the entry landed, when another
     /// named intent claims a turn, or when the user cancels.
-    capture_in_progress: std::sync::atomic::AtomicBool,
+    capture_in_progress: bool,
     /// True while a `chip/capture` conversation is open.
     ///
     /// The sibling of `capture_in_progress`: that flag is the generic "a capture is open" gate,
     /// while this one says *which* capture, so the coordinator appends the right guidance
     /// (`CHIP_CAPTURE_GUIDANCE` vs `BOARD_CAPTURE_GUIDANCE`) and ends on the right file — a chip
     /// write for a chip capture, a board write for a board capture.
-    chip_capture_in_progress: std::sync::atomic::AtomicBool,
+    chip_capture_in_progress: bool,
     /// The `component/create` flow, when one is open — the sibling of `capture_in_progress` for the
     /// **component** authoring flow, and the reason it is not a `bool`: "Add component…" sends
     /// "create a component", the model asks what to build, and the answer names no intent pattern.
@@ -399,7 +413,7 @@ pub struct CoordinatorActor {
     /// Lives beside the capture flags because the chat fall-through that reads them is the loop that
     /// owns the completion check: the flow moves on tool results, not on `platforms/reload`. Cleared
     /// when the fill is kept, when another named intent claims a turn, or when the user cancels.
-    component_flow: std::sync::Mutex<Option<ComponentFlow>>,
+    component_flow: Option<ComponentFlow>,
 }
 
 impl CoordinatorActor {
@@ -429,13 +443,13 @@ impl CoordinatorActor {
             tool_router_tx,
             plan_orchestrator_tx,
             transport_tx,
-            spec_design_sessions: Arc::new(Mutex::new(HashMap::new())),
+            spec_design_sessions: Mutex::new(HashMap::new()),
             registry: None,
             ffi_state: None,
             activity_tx: None,
-            capture_in_progress: std::sync::atomic::AtomicBool::new(false),
-            chip_capture_in_progress: std::sync::atomic::AtomicBool::new(false),
-            component_flow: std::sync::Mutex::new(None),
+            capture_in_progress: false,
+            chip_capture_in_progress: false,
+            component_flow: None,
         }
     }
 
@@ -3153,7 +3167,11 @@ fn llm_config_from_rpc(
 }
 
 impl CoordinatorActor {
-    async fn route_request(&self, method: &str, params: serde_json::Value) -> serde_json::Value {
+    async fn route_request(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> serde_json::Value {
         // project/getBuildTarget is invoked via the `tools/call` JSON-RPC
         // envelope from Swift:
         //   {"method":"tools/call","params":{"tool":"project/getBuildTarget","args":{"name":...}}}
@@ -4154,58 +4172,44 @@ impl CoordinatorActor {
                     .iter()
                     .any(|word| prompt.to_lowercase().contains(word));
                 if leaving_capture {
-                    self.capture_in_progress
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                    self.chip_capture_in_progress
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                    self.component_flow.lock().unwrap().take();
+                    self.capture_in_progress = false;
+                    self.chip_capture_in_progress = false;
+                    self.component_flow = None;
                 } else if chat_intent.as_deref() == Some("board/capture") {
-                    self.capture_in_progress
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                    self.chip_capture_in_progress
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                    self.component_flow.lock().unwrap().take();
+                    self.capture_in_progress = true;
+                    self.chip_capture_in_progress = false;
+                    self.component_flow = None;
                 } else if chat_intent.as_deref() == Some("chip/capture") {
-                    self.capture_in_progress
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                    self.chip_capture_in_progress
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                    self.component_flow.lock().unwrap().take();
+                    self.capture_in_progress = true;
+                    self.chip_capture_in_progress = true;
+                    self.component_flow = None;
                 } else if chat_intent.as_deref() == Some("component/create") {
-                    self.capture_in_progress
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                    self.chip_capture_in_progress
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    self.capture_in_progress = false;
+                    self.chip_capture_in_progress = false;
                     // A matched create is the flow **starting**, so whatever an earlier one had
                     // filled is behind it: the stage goes back to `Adding` rather than staying
                     // `Filling` on a component this sentence did not name.
-                    *self.component_flow.lock().unwrap() = Some(ComponentFlow::Adding);
+                    self.component_flow = Some(ComponentFlow::Adding);
                 } else if chat_intent.is_some() {
                     // A different named intent is the user leaving the authoring flow.
-                    self.capture_in_progress
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                    self.chip_capture_in_progress
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                    self.component_flow.lock().unwrap().take();
+                    self.capture_in_progress = false;
+                    self.chip_capture_in_progress = false;
+                    self.component_flow = None;
                 }
                 let capture_turn = chat_intent.as_deref() == Some("board/capture")
                     || chat_intent.as_deref() == Some("chip/capture")
-                    || self
-                        .capture_in_progress
-                        .load(std::sync::atomic::Ordering::Relaxed);
+                    || self.capture_in_progress;
                 // Which capture this turn belongs to. A fresh `chip/capture` match is a chip
                 // capture; otherwise the remembered kind decides, so a continuation turn keeps
                 // the guidance it started with.
-                let chip_capture = chat_intent.as_deref() == Some("chip/capture")
-                    || self
-                        .chip_capture_in_progress
-                        .load(std::sync::atomic::Ordering::Relaxed);
+                let chip_capture =
+                    chat_intent.as_deref() == Some("chip/capture") || self.chip_capture_in_progress;
                 // The component flow is its own gate rather than a third `capture` kind: it narrows
                 // to different tools (`idf_add_component`, not `platform/write`) and completes on a
                 // different artifact (a component's files, not a board or chip YAML). The snapshot is
                 // what this turn reads: a fresh match has just opened `Adding`, a continuation turn
                 // carries whatever the add left behind.
-                let component_flow = self.component_flow.lock().unwrap().clone();
+                let component_flow = self.component_flow.clone();
                 let component_turn =
                     chat_intent.as_deref() == Some("component/create") || component_flow.is_some();
 
@@ -4607,10 +4611,8 @@ impl CoordinatorActor {
                     wrote_board_this_turn
                 };
                 if capture_turn && answered && capture_completed {
-                    self.capture_in_progress
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                    self.chip_capture_in_progress
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    self.capture_in_progress = false;
+                    self.chip_capture_in_progress = false;
                 }
                 // The component flow is **not** closed on the add: it moves to `Filling`, which is
                 // what keeps the fill's guidance and its narrowed surface in front of the model for
@@ -4618,7 +4620,7 @@ impl CoordinatorActor {
                 // the record it left is **audited clean** (or repaired) — and `component_flow_after`
                 // is the only thing that decides any of that, from the results.
                 if component_turn {
-                    *self.component_flow.lock().unwrap() = in_turn_flow.clone();
+                    self.component_flow = in_turn_flow.clone();
                 }
                 if !answered {
                     tracing::warn!(
@@ -6117,9 +6119,9 @@ impl CoordinatorActor {
 impl CoordinatorActor {
     /// Borrow the app-only dispatch deps (registry + shared state). `None` in
     /// the standalone binary, whose extension flow uses the tools/ methods.
-    fn ffi_deps(&self) -> Result<(&Arc<ServiceRegistry>, &Arc<FfiSharedState>), &'static str> {
+    fn ffi_deps(&self) -> Result<(&Arc<ServiceRegistry>, &FfiSharedState), &'static str> {
         match (&self.registry, &self.ffi_state) {
-            (Some(r), Some(s)) => Ok((r, s)),
+            (Some(r), Some(s)) => Ok((r, s.as_ref())),
             _ => Err("FFI dispatch deps not attached (standalone binary)"),
         }
     }
@@ -9631,7 +9633,7 @@ impl CoordinatorActor {
         &self,
         project_name: &str,
     ) -> Result<tokio::sync::mpsc::Sender<SpecDesignMessage>, String> {
-        let map = self.spec_design_sessions.clone();
+        let map = &self.spec_design_sessions;
         if let Some(tx) = map
             .lock()
             .map(|g| g.get(project_name).cloned())

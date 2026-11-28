@@ -262,7 +262,7 @@ impl Seam {
         coord
             .send(CoordinatorMessage::SetFfiDeps {
                 registry: registry.clone(),
-                state: Arc::new(FfiSharedState {
+                state: Box::new(FfiSharedState {
                     project_root: Mutex::new(None),
                     analysis: Mutex::new(None),
                     watcher_out_tx: watcher_tx,
@@ -706,7 +706,7 @@ impl UnitSeam {
         coord
             .send(CoordinatorMessage::SetFfiDeps {
                 registry: Arc::new(ServiceRegistry::new()),
-                state: Arc::new(FfiSharedState {
+                state: Box::new(FfiSharedState {
                     project_root: Mutex::new(None),
                     analysis: Mutex::new(None),
                     watcher_out_tx: watcher_tx,

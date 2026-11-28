@@ -344,7 +344,7 @@ async fn main() -> Result<()> {
     coord_tx
         .send(CoordinatorMessage::SetFfiDeps {
             registry,
-            state: Arc::new(FfiSharedState {
+            state: Box::new(FfiSharedState {
                 project_root: Mutex::new(None),
                 analysis: Mutex::new(None),
                 watcher_out_tx: watcher_tx,

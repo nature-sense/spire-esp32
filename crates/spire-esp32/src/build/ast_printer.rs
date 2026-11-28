@@ -30,6 +30,13 @@
 //! exactly the house style versus the printer's style, with no token-level noise from
 //! a pretty-printer inventing spacing.
 //!
+//! **The measurement surface is test-only.** `roundtrip`, `RoundtripReport`, the
+//! `PrintStats` accessors and the helpers they need are `#[cfg(test)]`: they are the
+//! prototype's proof harness, not part of what ships. Production reaches only
+//! [`pretty_print`] — through `targeted_edit` → `autofix` — which renders a tree back
+//! to source and nothing else. The corpus measurements below are therefore reproduced
+//! by `cargo test`, not paid for in the running application.
+//!
 //! **What it is not.** It is not a type checker (tree-sitter has none), and it is not
 //! a formatter that re-spaces expressions — deliberately, because a re-spacer is where
 //! a "safe" printer quietly becomes an unsafe one. It is also not wired into any edit
@@ -99,7 +106,7 @@ pub fn pretty_print(source: &str) -> Option<String> {
 /// `pretty_print`, plus how the tree was rendered: what the printer understood and laid
 /// out by rule, and what it could only copy. That split is the measurement — a printer
 /// that copies most of a file is safe but normalizes nothing, and the ratio says which.
-pub fn print_with_stats(source: &str) -> Option<(String, PrintStats)> {
+fn print_with_stats(source: &str) -> Option<(String, PrintStats)> {
     let tree = parse(source)?;
     if tree.root_node().has_error() {
         return None;
@@ -149,6 +156,7 @@ pub struct PrintStats {
     pub total_nodes: usize,
 }
 
+#[cfg(test)]
 impl PrintStats {
     /// Copied share of the tree, 0.0–1.0. Includes ordinary statements, which are copied
     /// deliberately, so this is context rather than a score.
@@ -197,6 +205,7 @@ impl PrintStats {
 
 /// One file's round-trip result: does it still parse, is it still the same program,
 /// and how much of the original layout moved?
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoundtripReport {
     pub original_bytes: usize,
@@ -226,6 +235,7 @@ pub struct RoundtripReport {
     pub lines_unchanged: usize,
 }
 
+#[cfg(test)]
 impl RoundtripReport {
     /// True when the round-trip is *safe*: it parses, the program is unchanged down to
     /// the token stream, and no comment was lost. Layout churn is reported separately
@@ -737,6 +747,7 @@ fn strip_leading(line: &str, n: usize) -> &str {
 ///
 /// `None` when the input does not parse: there is no tree to lay out, and a printer
 /// that guesses at an error tree is the failure mode this is meant to exclude.
+#[cfg(test)]
 pub fn roundtrip(source: &str) -> Option<RoundtripReport> {
     let printed = pretty_print(source)?;
     let before = spine(source)?;
@@ -815,6 +826,7 @@ fn first_unit_kind_below(node: Node<'_>) -> Option<String> {
 /// Two files with equal token lists differ **only in layout**. That is the distinction
 /// a printer has to be judged on: re-indenting a file is a layout change and is fine;
 /// changing a token is a different program.
+#[cfg(test)]
 fn tokens(source: &str) -> Option<Vec<String>> {
     let tree = parse(source)?;
     let bytes = source.as_bytes();
@@ -841,6 +853,7 @@ fn tokens(source: &str) -> Option<Vec<String>> {
 /// order. Two files with the same spine are the same *program* as far as a printer
 /// can tell — different layout is exactly what this should allow, and a different
 /// program is exactly what it must not.
+#[cfg(test)]
 fn spine(source: &str) -> Option<Vec<String>> {
     let tree = parse(source)?;
     let mut out = Vec::new();
@@ -848,6 +861,7 @@ fn spine(source: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
+#[cfg(test)]
 fn collect_spine(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
     match node.kind() {
         "function_definition" => {
@@ -900,6 +914,7 @@ fn collect_spine(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
 
 /// The name a declarator declares, walking through pointer/reference/init/function
 /// declarators to the identifier at the bottom.
+#[cfg(test)]
 fn declared_name(node: Node<'_>, src: &[u8]) -> Option<String> {
     let mut current = node;
     loop {
@@ -916,12 +931,14 @@ fn declared_name(node: Node<'_>, src: &[u8]) -> Option<String> {
     }
 }
 
+#[cfg(test)]
 fn utf8<'a>(node: Node<'_>, src: &'a [u8]) -> &'a str {
     node.utf8_text(src).unwrap_or("")
 }
 
 /// Comment payloads in order, with leading indentation stripped so a comment that
 /// merely moved to a new depth still counts as preserved.
+#[cfg(test)]
 fn comments(source: &str) -> Option<Vec<String>> {
     let tree = parse(source)?;
     let mut out = Vec::new();
@@ -929,6 +946,7 @@ fn comments(source: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
+#[cfg(test)]
 fn collect_comments(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
     if node.kind() == "comment" {
         let payload = utf8(node, src)
@@ -958,6 +976,7 @@ fn collect_comments(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
 /// allocating an `n × n` table, and the table is then only as large as the changed middle.
 /// Without it, round-tripping a 10 000-line vendored file costs 10⁸ cells to report that
 /// nothing changed.
+#[cfg(test)]
 fn line_diff(original: &str, printed: &str) -> (usize, usize, usize) {
     let a: Vec<&str> = original.lines().collect();
     let b: Vec<&str> = printed.lines().collect();

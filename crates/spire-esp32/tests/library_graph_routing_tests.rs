@@ -166,7 +166,7 @@ async fn the_components_library_reads_its_own_store_before_any_project_is_opened
     coord
         .send(CoordinatorMessage::SetFfiDeps {
             registry: registry.clone(),
-            state: Arc::new(FfiSharedState {
+            state: Box::new(FfiSharedState {
                 project_root: Mutex::new(None),
                 analysis: Mutex::new(None),
                 watcher_out_tx: watcher_tx,

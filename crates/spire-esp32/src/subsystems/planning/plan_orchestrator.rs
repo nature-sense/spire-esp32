@@ -108,10 +108,14 @@ pub struct PlanOrchestrator {
     transport_tx: mpsc::Sender<TransportMessage>,
     max_retries: u32,
     /// In-memory plan registry (keyed by plan_id) for create → approve → execute.
-    /// Mutex interior mutability: actor handlers take `&self`.
-    plan_cache: std::sync::Mutex<HashMap<String, PlanStatusResult>>,
-    step_data_cache: std::sync::Mutex<HashMap<String, Vec<PlanStepData>>>,
-    workspace_roots: std::sync::Mutex<HashMap<String, String>>,
+    ///
+    /// These are **actor-owned state**: one task owns this actor for its whole life, so
+    /// the cache is a plain field mutated through `&mut self` — no lock, no interior
+    /// mutability. The previous `std::sync::Mutex` only existed so `&self` handlers could
+    /// write; a single-owner actor has no second writer to guard against.
+    plan_cache: HashMap<String, PlanStatusResult>,
+    step_data_cache: HashMap<String, Vec<PlanStepData>>,
+    workspace_roots: HashMap<String, String>,
 }
 
 /// Build an envelope `AttrNode` for a dynamically-typed ("Unknown") node.
@@ -154,16 +158,16 @@ impl PlanOrchestrator {
             chat_tx,
             transport_tx,
             max_retries: 1,
-            plan_cache: std::sync::Mutex::new(HashMap::new()),
-            step_data_cache: std::sync::Mutex::new(HashMap::new()),
-            workspace_roots: std::sync::Mutex::new(HashMap::new()),
+            plan_cache: HashMap::new(),
+            step_data_cache: HashMap::new(),
+            workspace_roots: HashMap::new(),
         }
     }
 
     // ── Create Plan ───────────────────────────────────────────────────
 
     async fn create_plan(
-        &self,
+        &mut self,
         goal: String,
         intent_name: Option<String>,
         _parameters: HashMap<String, String>,
@@ -227,20 +231,11 @@ impl PlanOrchestrator {
 
         // Cache the plan + step data in memory so approve/execute can find
         // them without relying on graph property round-tripping.
-        self.plan_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(plan_id.clone(), status.clone());
-        self.step_data_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(plan_id.clone(), steps.clone());
+        self.plan_cache.insert(plan_id.clone(), status.clone());
+        self.step_data_cache.insert(plan_id.clone(), steps.clone());
         if let Some(ref root) = workspace_root {
             if !root.is_empty() {
-                self.workspace_roots
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(plan_id.clone(), root.clone());
+                self.workspace_roots.insert(plan_id.clone(), root.clone());
             }
         }
 
@@ -531,7 +526,7 @@ impl PlanOrchestrator {
 
     // ── Approve Plan — Execute Steps ───────────────────────────────────
 
-    async fn approve_plan(&self, plan_id: &str) -> Result<()> {
+    async fn approve_plan(&mut self, plan_id: &str) -> Result<()> {
         info!("PlanOrchestrator: approving plan: {}", plan_id);
 
         // Update plan status
@@ -548,7 +543,7 @@ impl PlanOrchestrator {
     }
 
     /// Execute steps sequentially, handling dependencies and failures.
-    async fn execute_steps(&self, plan_id: &str, steps: &[PlanStepEntry]) -> Result<()> {
+    async fn execute_steps(&mut self, plan_id: &str, steps: &[PlanStepEntry]) -> Result<()> {
         let mut completed: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let _failed: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let _skipped: std::collections::HashSet<u32> = std::collections::HashSet::new();
@@ -604,13 +599,7 @@ impl PlanOrchestrator {
             // Resolve relative file paths in the step's params against the
             // plan's project root (from project/open) so filesystem tools
             // write into the REAL project, not the process CWD.
-            if let Some(root) = self
-                .workspace_roots
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(plan_id)
-                .cloned()
-            {
+            if let Some(root) = self.workspace_roots.get(plan_id).cloned() {
                 let path_keys = ["path", "src", "destination", "dir", "root", "file_path"];
                 for (k, v) in params.iter_mut() {
                     if path_keys.contains(&k.as_str()) && !v.starts_with('/') && !v.is_empty() {
@@ -765,7 +754,7 @@ impl PlanOrchestrator {
 
     // ── Plan Control Methods ───────────────────────────────────────────
 
-    async fn reject_plan(&self, plan_id: &str, reason: Option<String>) -> Result<()> {
+    async fn reject_plan(&mut self, plan_id: &str, reason: Option<String>) -> Result<()> {
         info!("PlanOrchestrator: rejecting plan: {}", plan_id);
         self.update_plan_status(plan_id, PlanStatus::Rejected)
             .await?;
@@ -790,14 +779,9 @@ impl PlanOrchestrator {
         Ok(())
     }
 
-    async fn get_plan_status(&self, plan_id: &str) -> Result<PlanStatusResult> {
+    async fn get_plan_status(&mut self, plan_id: &str) -> Result<PlanStatusResult> {
         // Prefer the in-memory cache created during plan creation.
-        if let Some(plan) = self
-            .plan_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(plan_id)
-        {
+        if let Some(plan) = self.plan_cache.get(plan_id) {
             return Ok(plan.clone());
         }
         // Fall back to querying the Plan node by name — plans are stored as
@@ -871,14 +855,9 @@ impl PlanOrchestrator {
     }
 
     /// Query PlanStep nodes for a plan, sorted by order.
-    async fn get_plan_steps(&self, plan_id: &str) -> Result<Vec<PlanStepEntry>> {
+    async fn get_plan_steps(&mut self, plan_id: &str) -> Result<Vec<PlanStepEntry>> {
         // Prefer the in-memory step cache (created during plan creation).
-        if let Some(data) = self
-            .step_data_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(plan_id)
-        {
+        if let Some(data) = self.step_data_cache.get(plan_id) {
             let steps: Vec<PlanStepEntry> = data
                 .iter()
                 .enumerate()
@@ -961,14 +940,9 @@ impl PlanOrchestrator {
     }
 
     /// Get PlanStepData from plan steps (for dependency resolution).
-    async fn get_step_data(&self, plan_id: &str) -> Result<Vec<PlanStepData>> {
+    async fn get_step_data(&mut self, plan_id: &str) -> Result<Vec<PlanStepData>> {
         // Prefer the in-memory step cache (created during plan creation).
-        if let Some(data) = self
-            .step_data_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(plan_id)
-        {
+        if let Some(data) = self.step_data_cache.get(plan_id) {
             return Ok(data.clone());
         }
         let (tx, rx) = oneshot::channel();
@@ -1030,26 +1004,16 @@ impl PlanOrchestrator {
 
     // ── State Management Helpers ───────────────────────────────────────
 
-    async fn update_plan_status(&self, plan_id: &str, status: PlanStatus) -> Result<()> {
+    async fn update_plan_status(&mut self, plan_id: &str, status: PlanStatus) -> Result<()> {
         // Keep the in-memory cache in sync so approve/execute can read it.
-        if let Some(plan) = self
-            .plan_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(plan_id)
-        {
+        if let Some(plan) = self.plan_cache.get_mut(plan_id) {
             plan.status = status.clone();
         }
 
         // The in-memory cache is the source of truth for approve/execute.
         // If the plan is cached, graph persistence is best-effort — the
         // graph row may be missing if property round-tripping failed.
-        if self
-            .plan_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(plan_id)
-        {
+        if self.plan_cache.contains_key(plan_id) {
             return Ok(());
         }
 
@@ -1168,7 +1132,7 @@ impl PlanOrchestrator {
     // ── Widget + Chat Helpers ──────────────────────────────────────────
 
     /// Emit a plan-list widget update via the transport.
-    async fn emit_plan_widget(&self, plan_id: &str) -> Result<()> {
+    async fn emit_plan_widget(&mut self, plan_id: &str) -> Result<()> {
         let status = self.get_plan_status(plan_id).await?;
         let _ = self
             .transport_tx

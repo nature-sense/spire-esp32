@@ -85,8 +85,11 @@ struct AppState {
     build_notify: std::sync::Arc<tokio::sync::Notify>,
 }
 
-unsafe impl Send for AppState {}
-unsafe impl Sync for AppState {}
+// `AppState` is `Send + Sync` by construction: `Sender`/`Receiver` are `Send + Sync`
+// (`Receiver` behind a `Mutex`, which is `Sync` because `Receiver: Send`), and
+// `Runtime`/`Arc<Notify>` are both. The manual `unsafe impl Send/Sync` that used to sit
+// here was therefore unnecessary — and an unnecessary `unsafe` is one more thing a reader
+// has to trust without proof. The compiler now proves it.
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static STATE: Lazy<Mutex<Option<AppState>>> = Lazy::new(|| Mutex::new(None));
@@ -893,15 +896,15 @@ fn init_actor_system() {
         // registry + state so those handlers can resolve actors and remember
         // the opened project / analysis / RAG domain. The standalone binary
         // never sends this — its extension flow uses the tools/ methods.
-        let ffi_state = std::sync::Arc::new(FfiSharedState {
+        let ffi_state = FfiSharedState {
             project_root: std::sync::Mutex::new(None),
             analysis: std::sync::Mutex::new(None),
             watcher_out_tx: watcher_out_tx.clone(),
-        });
+        };
         let _ = coord_tx
             .send(CoordinatorMessage::SetFfiDeps {
                 registry: registry.clone(),
-                state: ffi_state.clone(),
+                state: Box::new(ffi_state),
             })
             .await;
 
