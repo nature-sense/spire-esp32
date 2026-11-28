@@ -1000,8 +1000,6 @@ mod one_shot_tests {
 
 #[cfg(test)]
 mod app_scope_tests {
-    use super::*;
-
     /// **The standalone binary scopes itself exactly as the host does**, because every
     /// `~/.spire/<app>/…` path — the platform catalogue a build resolves a chip against, the LLM
     /// config, knowledge — is read through `config::app_name()`. A crate rename that missed `main`'s
