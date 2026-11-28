@@ -23,9 +23,8 @@
 use async_trait::async_trait;
 use serde_json::Value;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot};
 use tracing::info;
 
 use crate::subsystems::build::build_manager::BuildManagerMessage;
@@ -412,26 +411,37 @@ impl ProjectBuildActor {
 
         // Step 4: Dispatch builds in parallel
         //
-        // We use a shared `build_states` vector (protected by Arc<Mutex>) so that
-        // each spawned task can update its own slot and then emit a full
-        // `event/widget/update` notification with the complete builds array.
-        // This ensures the build-list widget shows real-time status transitions
-        // (pending → running → success/error) for every build system.
+        // Each build task reports its own status transitions over a channel to a
+        // single owner task, which owns the `builds` vector and emits a full
+        // `event/widget/update` snapshot on every change. Owning the vector in
+        // one task (rather than sharing an `Arc<Mutex<Vec>>`) keeps the
+        // build-list widget's real-time transitions without interior mutability:
+        // pending → running → success/error for every build system.
         let num_builds = dispatches.len();
-        let build_states: Arc<Mutex<Vec<Option<serde_json::Value>>>> =
-            Arc::new(Mutex::new(vec![None; num_builds]));
+        let (states_tx, mut states_rx) =
+            mpsc::channel::<(usize, serde_json::Value)>(num_builds.max(1) * 2);
         let mut handles = Vec::new();
-        let transport_tx = self.transport_tx.clone();
-        let build_widget_id_clone = build_widget_id.clone();
+        let transport_tx_for_states = self.transport_tx.clone();
+        let build_widget_id_for_states = build_widget_id.clone();
+        let states_handle = tokio::spawn(async move {
+            let mut builds: Vec<Option<serde_json::Value>> = vec![None; num_builds];
+            while let Some((i, item)) = states_rx.recv().await {
+                builds[i] = Some(item);
+                ProjectBuildActor::emit_widget_update(
+                    transport_tx_for_states.clone(),
+                    build_widget_id_for_states.clone(),
+                    &builds,
+                )
+                .await;
+            }
+        });
 
         for (i, dispatch) in dispatches.into_iter().enumerate() {
             let mcp_client_tx = self.mcp_client_tx.clone();
             let build_manager_tx = self.build_manager_tx.clone();
             let memory_graph_tx = self.memory_graph_tx.clone();
             let progress_tx = self.progress_tx.clone();
-            let transport_tx = transport_tx.clone();
-            let build_widget_id = build_widget_id_clone.clone();
-            let build_states = build_states.clone();
+            let states_tx = states_tx.clone();
             let mode = mode.to_string();
             let project_name = dispatch
                 .project_name
@@ -440,23 +450,20 @@ impl ProjectBuildActor {
             let build_type = dispatch.build_type.clone();
 
             handles.push(tokio::spawn(async move {
-                // Notify: starting individual build — update shared state and emit widget update
-                {
-                    let mut states = build_states.lock().await;
-                    states[i] = Some(serde_json::json!({
-                        "name": project_name,
-                        "type": build_type,
-                        "status": "running",
-                        "duration_ms": null,
-                        "log": null,
-                    }));
-                    ProjectBuildActor::emit_widget_update(
-                        transport_tx.clone(),
-                        build_widget_id.clone(),
-                        &states,
-                    )
+                // Notify: starting individual build — report the "running"
+                // transition; the owner task emits the full widget snapshot.
+                let _ = states_tx
+                    .send((
+                        i,
+                        serde_json::json!({
+                            "name": project_name,
+                            "type": build_type,
+                            "status": "running",
+                            "duration_ms": null,
+                            "log": null,
+                        }),
+                    ))
                     .await;
-                }
 
                 let _ = progress_tx
                     .send(ProgressMessage::Publish {
@@ -550,22 +557,18 @@ impl ProjectBuildActor {
                     .or_else(|| result.as_ref().err().map(|e| e.as_str()))
                     .map(|s| s.to_string());
 
-                {
-                    let mut states = build_states.lock().await;
-                    states[i] = Some(serde_json::json!({
-                        "name": project_name,
-                        "type": build_type,
-                        "status": status,
-                        "duration_ms": build_duration,
-                        "log": log,
-                    }));
-                    ProjectBuildActor::emit_widget_update(
-                        transport_tx.clone(),
-                        build_widget_id.clone(),
-                        &states,
-                    )
+                let _ = states_tx
+                    .send((
+                        i,
+                        serde_json::json!({
+                            "name": project_name,
+                            "type": build_type,
+                            "status": status,
+                            "duration_ms": build_duration,
+                            "log": log,
+                        }),
+                    ))
                     .await;
-                }
 
                 let _ = progress_tx
                     .send(ProgressMessage::Publish {
@@ -595,6 +598,10 @@ impl ProjectBuildActor {
                 )
             }));
         }
+
+        // All workers hold their own clone; drop ours so the owner task's channel
+        // closes once the last build finishes.
+        drop(states_tx);
 
         // Step 5: Collect results
         let mut system_results = Vec::new();
@@ -644,6 +651,9 @@ impl ProjectBuildActor {
                 }
             }
         }
+
+        // Flush the last widget snapshots before reporting completion.
+        let _ = states_handle.await;
 
         let duration = start.elapsed().as_secs_f64();
         info!(
