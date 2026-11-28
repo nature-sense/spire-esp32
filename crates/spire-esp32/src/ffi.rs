@@ -21,7 +21,9 @@ use crate::subsystems::project::project_creation::{ProjectCreationActor, Project
 use crate::subsystems::project::project_install::{ProjectInstallActor, ProjectInstallMessage};
 use crate::subsystems::project::project_lint::{ProjectLintActor, ProjectLintMessage};
 use crate::subsystems::project::project_test::{ProjectTestActor, ProjectTestMessage};
-use crate::{BuildModuleMessage, CmakeBuildModule, IdfBuildModule, ModuleCapability};
+use crate::{
+    BuildModuleMessage, CmakeBuildModule, IdfBuildModule, ModuleCapability, RustSourceModule,
+};
 use spire_core::actors::rag::{RagActor, RagMessage};
 use spire_core::actors::tool_providers::ToolRouterActor;
 use spire_core::actors::{
@@ -401,6 +403,7 @@ fn build_app_state() -> AppState {
                 crate::actors::platform_tools::board_capture_intent(),
                 crate::actors::platform_tools::chip_capture_intent(),
                 crate::actors::platform_tools::component_create_intent(),
+                crate::actors::platform_tools::application_create_intent(),
             ];
             match crate::actors::startup_phases::seed_intents(&knowledge_graph_tx, &builtin).await {
                 Ok(count) => tracing::info!(
@@ -520,10 +523,18 @@ fn build_app_state() -> AppState {
         // The esp capability, alongside the module it belongs to.
         module_mcp_servers.push(idf_cap);
 
-
         let cmake_module_tx = spawn_module(CmakeBuildModule::new());
         let _ = registry.register::<BuildModuleMessage>("build_module_cmake", cmake_module_tx.clone());
         let cap = register_build_module("cmake", cmake_module_tx, &bm_tx).await;
+        module_mcp_servers.push(cap);
+
+        // The `rs` extension's parser. Source-only: it declares no config file, so a
+        // Cargo project's analysis still belongs to whichever module owns
+        // `Cargo.toml` — this one only answers `ParseSourceFile` for `.rs`.
+        let rust_source_tx = spawn_module(RustSourceModule::new());
+        let _ = registry
+            .register::<BuildModuleMessage>("build_module_rust_source", rust_source_tx.clone());
+        let cap = register_build_module("rust_source", rust_source_tx, &bm_tx).await;
         module_mcp_servers.push(cap);
 
         let _ = registry.register::<BuildManagerMessage>("build_manager", bm_tx.clone());

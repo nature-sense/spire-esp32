@@ -956,11 +956,15 @@ impl BuildManagerActor {
         let mut stored_ids: Vec<Option<String>> = Vec::with_capacity(result.nodes.len());
         let mut top_level_ids: Vec<String> = Vec::new();
         for node in &result.nodes {
+            // The discriminator names the *category* (`astFunction`), because
+            // `GraphSymbol::from_attr_node` projects by it. The precise language
+            // kind (`method`, `struct`, `trait`, `macro`, ...) rides in the `kind`
+            // property — a free-form string the symbol tools filter on.
             let node_type = match node.node_type.as_str() {
-                "function" | "method" => "AstFunction",
-                "class" => "AstClass",
-                "import" => "AstImport",
-                "variable" => "AstVariable",
+                "function" | "method" => "astFunction",
+                "class" => "astClass",
+                "import" => "astImport",
+                "variable" => "astVariable",
                 _ => {
                     // Blocks and other structural nodes are not stored as
                     // first-class graph nodes; their edges are skipped too.
@@ -972,7 +976,9 @@ impl BuildManagerActor {
             let mut props = HashMap::new();
             props.insert(
                 "kind".to_string(),
-                serde_json::Value::String(node.node_type.clone()),
+                serde_json::Value::String(
+                    node.kind.clone().unwrap_or_else(|| node.node_type.clone()),
+                ),
             );
             props.insert(
                 "text".to_string(),
@@ -1024,6 +1030,29 @@ impl BuildManagerActor {
                 props.insert(
                     "return_type".to_string(),
                     serde_json::Value::String(rt.clone()),
+                );
+            }
+            if let Some(dt) = &node.data_type {
+                props.insert(
+                    "data_type".to_string(),
+                    serde_json::Value::String(dt.clone()),
+                );
+            }
+            // `scope` qualifies the name (`Foo::bar`, `outer::inner`) so two
+            // same-named members are distinguishable without reading line numbers.
+            if let Some(scope) = &node.scope {
+                props.insert(
+                    "scope".to_string(),
+                    serde_json::Value::String(scope.clone()),
+                );
+            }
+            if let Some(path) = &node.path {
+                props.insert("path".to_string(), serde_json::Value::String(path.clone()));
+            }
+            if let Some(alias) = &node.alias {
+                props.insert(
+                    "alias".to_string(),
+                    serde_json::Value::String(alias.clone()),
                 );
             }
 
@@ -1109,6 +1138,11 @@ impl BuildManagerActor {
                     "field".to_string(),
                     serde_json::Value::String(field.clone()),
                 );
+            }
+            // Occurrences of this (caller, callee) pair in this file — one edge
+            // per pair rather than one per site keeps a hotspot readable.
+            if let Some(count) = edge.count {
+                props.insert("count".to_string(), serde_json::Value::Number(count.into()));
             }
 
             Self::send_stream_op(
@@ -2949,6 +2983,9 @@ impl BuildManagerActor {
             },
         ];
         tools.extend(Self::component_tool_definitions());
+        // The application-authoring doors, advertised for the **New application…** chat flow and
+        // answered by the coordinator (see `create_project_tool_definitions`).
+        tools.extend(Self::create_project_tool_definitions());
         tools
     }
 
@@ -3031,6 +3068,102 @@ impl BuildManagerActor {
             // Helpers.
             t("cpp_syntax_check", "Run a lightweight C++ syntax check on a file.",
               serde_json::json!({ "path": { "type": "string" } }), &["path"]),
+        ]
+    }
+
+    /// The **application-authoring doors** — `createProject/*` — advertised so the **New
+    /// application…** chat flow can offer them to a model.
+    ///
+    /// They are **not handled here**: the
+    /// [`CoordinatorActor`](crate::actors::coordinator::CoordinatorActor) intercepts every
+    /// `createProject/*` name before the registry (`is_coordinator_tool` →
+    /// `dispatch_create_project`), because the compose leg needs the LLM actor and the reviewed
+    /// design, which this actor does not own. It is the same arrangement as `build_autofix` and
+    /// `idf_component_edit` above: a tool has to be *advertised* to be offered, and
+    /// `build_default_registry` registers exactly what `ListTools` returns.
+    ///
+    /// Only the doors the chat flow names are here. The wizard's own RPC methods still answer their
+    /// bare names; this list is the model-facing surface, not the app's API.
+    fn create_project_tool_definitions() -> Vec<spire_core::actors::ToolInfo> {
+        fn t(
+            name: &str,
+            description: &str,
+            properties: serde_json::Value,
+            required: &[&str],
+        ) -> spire_core::actors::ToolInfo {
+            spire_core::actors::ToolInfo {
+                name: name.to_string(),
+                description: description.to_string(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": properties,
+                    "required": required,
+                }),
+            }
+        }
+
+        vec![
+            t("createProject/BriefApplication",
+              "Read a description of an ESP-IDF application into a **design brief**, before a board is chosen: the capabilities it needs (as vocabulary paths), the units it implies, and the description read against six fixed points (`purpose`, `senses`, `acts_on`, `reacts_to`, `timing`, `missing`) — each with what the text `said` and what was `decided` where it said nothing — plus `contracts`, the shape of a message it decided (a name and its fields). Returns `{brief}`. Reads nothing on disk and writes nothing; every `requires` path is checked against the shared vocabulary, so a path the brief carries is one the rest of the system knows.",
+              serde_json::json!({
+                  "description": { "type": "string", "description": "The application in the person's own words — what it does, what it senses, what it acts on" }
+              }),
+              &["description"]),
+            t("createProject/ComposeApplication",
+              "Compose the **composition** of an ESP-IDF application from a design brief and a board: the resources, the units, the messages and the wiring, in the shape `composition.spire` parses. Checked before it comes back — the structural rules *and* the board's own wiring, buses and addresses — and repaired up to three times, so a `spec` here is one a tree can be built from rather than a draft. The brief's `contracts` (the message shapes it decided) are carried into `messages:` before the check, so pass the brief verbatim rather than retyping a shape it states. Returns `{spec, composition, marker, board, board_resolved, note, wiring}`: `composition` is the YAML a person opens, `wiring` is the board's pins for each resource. The board must be in this machine's catalogue.",
+              serde_json::json!({
+                  "brief": { "type": "object", "description": "The brief `createProject/BriefApplication` returned, passed verbatim" },
+                  "description": { "type": "string", "description": "Alternative to `brief`: a description to read into a brief in the same call" },
+                  "board": {
+                      "type": "object",
+                      "description": "The board the application is built for: `{board, chip, bsp}`, where `board` is a `boards/<id>.yaml` id",
+                      "properties": {
+                          "board": { "type": "string" },
+                          "chip": { "type": "string" },
+                          "bsp": { "type": "string" },
+                          "hal": { "type": "string" }
+                      },
+                      "required": ["board", "chip"]
+                  },
+                  "name": { "type": "string", "description": "The application's name, for the request" },
+                  "libraryRoot": { "type": "string", "description": "The component library to design against, when one is in play: its components and its `SPIRE.md` reach the request, so `source: existing` is checked rather than guessed" }
+              }),
+              &["board"]),
+            t("createProject/Scaffold",
+              "Write the ESP-IDF tree a reviewed composition describes: the structural scaffold (CMake, component manifest, `main/`, the board facts header) with the composition as `application`. Only after a person asks for the tree.",
+              serde_json::json!({
+                  "rootDir": { "type": "string", "description": "Where the tree is written" },
+                  "projectName": { "type": "string" },
+                  "platforms": { "type": "array", "items": { "type": "string" }, "description": "Build platforms, e.g. `[\"esp-idf\"]`" },
+                  "application": { "type": "object", "description": "The reviewed composition — the `spec` `createProject/ComposeApplication` returned" },
+                  "designSource": { "type": "string", "description": "The door the design came through (`model`, `composition_file`), recorded as the decision behind the composition" }
+              }),
+              &["rootDir"]),
+            t("createProject/Fill",
+              "Write the code a scaffolded composition describes — the units, the wiring and the messages — from the review it was accepted with. A change is kept only where it compiles and the gates pass. Only after a person asks for the code.",
+              serde_json::json!({
+                  "rootDir": { "type": "string", "description": "The application root" },
+                  "goal": { "type": "string", "description": "What the fill is for, in the person's words" }
+              }),
+              &["rootDir", "goal"]),
+            t("createProject/VerifyApplication",
+              "Check that the fill landed the composition: the framework and the components the sources actually reference. Structural, because a fill that ignored the design still compiles and nothing else would notice.",
+              serde_json::json!({
+                  "rootDir": { "type": "string", "description": "The application root" }
+              }),
+              &["rootDir"]),
+            t("createProject/FinalizeManifest",
+              "Correct an application's `main/idf_component.yml` against the sources the fill wrote, so a composition that reaches for no board support pins none. Idempotent, and it writes only the manifest.",
+              serde_json::json!({
+                  "rootDir": { "type": "string", "description": "The application root" }
+              }),
+              &["rootDir"]),
+            t("createProject/BuildComposition",
+              "Composition in, built application out: the design held against the tree, the manifest settled from it, and the build with the repair loop, in the one order they belong in. Refuses to build a tree that does not match its design.",
+              serde_json::json!({
+                  "rootDir": { "type": "string", "description": "The application root" }
+              }),
+              &["rootDir"]),
         ]
     }
 }
@@ -4185,5 +4318,138 @@ mod tests {
 
         assert!(manager.extension_router.contains_key("rs"));
         assert!(!manager.extension_router.contains_key("py"));
+    }
+
+    /// **The AST discriminator the writer stores must be the one the symbol tools query.**
+    ///
+    /// `GraphSymbol::from_attr_node` projects from `astFunction`/`astClass`/`astImport`/
+    /// `astVariable`, so a writer that spells them `AstFunction` stores symbols no tool can
+    /// find — every AST node persisted and none of them readable. The precise language kind
+    /// (`method`, `struct`, `trait`, …) rides in `kind`, the owning type in `scope`, and a
+    /// call carries its occurrence total in `count`, so a re-parsed file stays queryable
+    /// without re-reading the source.
+    ///
+    /// The real graph actor and the real `cmake` module are used: the round trip under test
+    /// is the one the app runs.
+    #[tokio::test]
+    async fn a_parsed_file_is_stored_under_the_props_the_symbol_tools_read() {
+        use spire_core::subsystems::graph::memory_graph::MemoryGraphActor;
+
+        async fn query(graph: &mpsc::Sender<MemoryGraphMessage>, node_type: &str) -> Vec<AttrNode> {
+            let (tx, rx) = oneshot::channel();
+            graph
+                .send(MemoryGraphMessage::QueryAttrNodes {
+                    node_type: Some(node_type.to_string()),
+                    subtype: None,
+                    name: None,
+                    limit: Some(100),
+                    reply_to: tx,
+                })
+                .await
+                .expect("send QueryAttrNodes");
+            rx.await.expect("query reply").expect("query")
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("widget.cpp");
+        std::fs::write(
+            &file,
+            "class Widget {\npublic:\n    int count_;\n    void tick();\n};\n\n\
+             void Widget::tick() {\n    helper();\n    helper();\n}\n\nvoid helper() {}\n",
+        )
+        .unwrap();
+
+        let (mg_tx, mg_rx) = mpsc::channel(64);
+        let _join = MemoryGraphActor::new().spawn(mg_rx);
+        let (reply, ready) = oneshot::channel();
+        mg_tx
+            .send(MemoryGraphMessage::InitializeInMemory {
+                data_dir: tmp.path().join("graph"),
+                reply_to: reply,
+            })
+            .await
+            .expect("send InitializeInMemory");
+        ready.await.expect("init reply").expect("init");
+
+        let mut manager = BuildManagerActor::new(mg_tx.clone());
+        let (module_tx, module_rx) = mpsc::channel(8);
+        CmakeBuildModule::new().spawn(module_rx);
+        let (tx, rx) = oneshot::channel();
+        module_tx
+            .send(BuildModuleMessage::DescribeCapabilities { reply_to: tx })
+            .await
+            .expect("send DescribeCapabilities");
+        manager.add_module(rx.await.expect("capability"), module_tx);
+
+        let summary = manager
+            .parse_and_store_source_file(&file)
+            .await
+            .expect("parsed and stored");
+        assert!(!summary.skipped, "{summary:?}");
+
+        // The class lands under `astClass`, its language kind in `kind`.
+        let classes = query(&mg_tx, "astClass").await;
+        assert_eq!(classes.len(), 1, "one class: {classes:?}");
+        let widget = &classes[0];
+        assert_eq!(widget.name(), "Widget");
+        assert_eq!(
+            widget.get("kind").and_then(|v| v.as_str()),
+            Some("class"),
+            "`kind` is the precise language kind, not the discriminator"
+        );
+
+        // Both `tick` nodes (declaration and definition) merge by name, so one
+        // symbol carries the method's scope.
+        let functions = query(&mg_tx, "astFunction").await;
+        let names: Vec<String> = functions.iter().map(|n| n.name().to_string()).collect();
+        assert_eq!(names.len(), 2, "tick + helper: {names:?}");
+        let tick = functions
+            .iter()
+            .find(|n| n.name() == "tick")
+            .expect("tick stored");
+        assert_eq!(tick.get("kind").and_then(|v| v.as_str()), Some("method"));
+        assert_eq!(tick.get("scope").and_then(|v| v.as_str()), Some("Widget"));
+        assert!(
+            tick.get("signature").is_some(),
+            "the header is kept: {tick:?}"
+        );
+
+        // A member variable keeps its type and owner.
+        let vars = query(&mg_tx, "astVariable").await;
+        let count = vars
+            .iter()
+            .find(|n| n.name() == "count_")
+            .expect("count_ stored");
+        assert_eq!(count.get("data_type").and_then(|v| v.as_str()), Some("int"));
+        assert_eq!(count.get("scope").and_then(|v| v.as_str()), Some("Widget"));
+
+        // Two call sites are one edge carrying their total.
+        let helper = functions
+            .iter()
+            .find(|n| n.name() == "helper")
+            .expect("helper stored");
+        let (tx, rx) = oneshot::channel();
+        mg_tx
+            .send(MemoryGraphMessage::GetRelationships {
+                node_id: tick.id().to_string(),
+                reply_to: tx,
+            })
+            .await
+            .expect("send GetRelationships");
+        let edges = rx.await.expect("edges reply").expect("edges");
+        let call = edges
+            .iter()
+            .find(|e| e.to_id == helper.id() && matches!(&e.edge_type, RelationshipType::AstCalls))
+            .expect("the call edge");
+        assert_eq!(
+            call.properties.get("count").and_then(|v| v.as_u64()),
+            Some(2),
+            "one edge per (caller, callee) pair, with its occurrence total"
+        );
+
+        // Nothing was written under the old PascalCase spelling, so a symbol
+        // query that filters on the discriminator finds what the writer stored.
+        assert!(query(&mg_tx, "AstFunction").await.is_empty());
+        assert!(query(&mg_tx, "AstClass").await.is_empty());
     }
 }

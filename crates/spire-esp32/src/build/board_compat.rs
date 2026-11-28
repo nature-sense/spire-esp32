@@ -329,6 +329,140 @@ impl BoardFacts {
         }
     }
 
+    /// **The board's facts, rendered for a design prompt** — the same facts [`Self::load`] and
+    /// [`check`] act on, as prose a compose prompt carries verbatim.
+    ///
+    /// A design that names `via: board` on a part, puts a device on a bus, or claims a capability the
+    /// board realizes has to be written against the board's own wiring. This is that wiring, for the
+    /// one reader that cannot ask the catalogue itself: a model composing from a brief. Without it the
+    /// model invents a pin, an address or a bus, and the resolution refuses the design a round later —
+    /// after the person had already read it. With it, every fact the prompt needs is on the page.
+    ///
+    /// Deterministic: the lines are sorted, so the same board renders the same block twice. The block
+    /// says nothing the resolution does not already enforce — it is the input half of the same rules.
+    pub fn design_block(&self) -> String {
+        let mut out = format!(
+            "Board `{}`: chip `{}`, BSP {}.\n",
+            self.id,
+            self.chip,
+            match self.bsp.trim() {
+                "" => "none (Spire generates its own backend)".to_string(),
+                bsp => format!("`{bsp}`"),
+            }
+        );
+
+        // The wiring: every bus the board offers, with the pins it puts on it.
+        if self.pins.is_empty() {
+            out.push_str(
+                "\nWiring: this board declares no `pins:` — do not place a resource on a bus, and \
+                 only name a `via: board` part whose capability is realized below.\n",
+            );
+        } else {
+            let mut buses: Vec<String> = Vec::new();
+            for (key, value) in &self.pins {
+                match value.as_object() {
+                    Some(port) if port.values().all(Value::is_object) => {
+                        for sub in port.keys() {
+                            let name = format!("{key}.{sub}");
+                            if let Some(pins) = self.pin_value(&name) {
+                                buses.push(format!("`{name}` ({})", format_pins(pins)));
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(pins) = self.pin_value(key) {
+                            buses.push(format!("`{key}` ({})", format_pins(pins)));
+                        }
+                    }
+                }
+            }
+            buses.sort();
+            out.push_str(&format!(
+                "\nWiring (`pins:` — a resource's `bus` is one of these names, never a pin): {}\n",
+                buses.join(", ")
+            ));
+        }
+
+        // The parts fitted on it: what a `via: board` resource may be.
+        if !self.devices.is_empty() {
+            let mut parts: Vec<String> = Vec::new();
+            for (name, device) in &self.devices {
+                let part = device.get("part").and_then(Value::as_str).unwrap_or(name);
+                let bus = device
+                    .get("bus")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let address = device
+                    .get("address")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let mut roles: Vec<&str> = Vec::new();
+                if let Some(role) = device.get("role").and_then(Value::as_str) {
+                    roles.push(role);
+                }
+                if let Some(list) = device.get("roles").and_then(Value::as_array) {
+                    roles.extend(list.iter().filter_map(Value::as_str));
+                }
+                let mut where_ = String::new();
+                if !bus.is_empty() {
+                    where_.push_str(&format!(" on `{bus}`"));
+                }
+                if !address.is_empty() {
+                    where_.push_str(&format!(" at `{address}`"));
+                }
+                let roles = if roles.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — roles {}", roles.join(", "))
+                };
+                parts.push(format!("`{name}` ({part}){where_}{roles}"));
+            }
+            parts.sort();
+            out.push_str(&format!(
+                "\nFitted parts (`devices:` — a `via: board` resource is one of these): {}\n",
+                parts.join("; ")
+            ));
+        }
+
+        // The capabilities it realizes, as the paths a `via: board` role must match.
+        let mut realized = self.realized_paths();
+        realized.sort();
+        realized.dedup();
+        if !realized.is_empty() {
+            out.push_str(&format!(
+                "\nCapabilities realized (`realized:` — a `via: board` role is one of these): {}\n",
+                realized.join(", ")
+            ));
+        }
+
+        // The silicon it carries beside its chip: reached over a link, not over a `pins:` function.
+        if !self.companions.is_empty() {
+            let mut companions: Vec<String> = Vec::new();
+            for companion in &self.companions {
+                let chip = companion
+                    .get("chip")
+                    .and_then(Value::as_str)
+                    .unwrap_or("a companion");
+                let bus = companion
+                    .pointer("/link/bus")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if bus.is_empty() {
+                    companions.push(format!("`{chip}`"));
+                } else {
+                    companions.push(format!("`{chip}` over `{bus}`"));
+                }
+            }
+            companions.sort();
+            out.push_str(&format!(
+                "\nCompanions (reached over their own link, not a `pins:` function): {}\n",
+                companions.join("; ")
+            ));
+        }
+
+        out.trim_end().to_string()
+    }
+
     /// **The property a role depends on**, when the board's own facts contradict it.
     ///
     /// One rule, on purpose, and it is the one that reached hardware: `timekeeping.rtc` is a promise

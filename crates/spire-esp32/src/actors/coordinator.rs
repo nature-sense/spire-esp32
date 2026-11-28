@@ -351,6 +351,72 @@ fn provenance_entry<'a>(
         })
 }
 
+/// The budget for an `application/create` turn.
+///
+/// Shorter than a capture and longer than an ordinary turn, because the flow is **two** doors — a
+/// brief and a composition — and each door is a checked round trip that may itself repair (the
+/// composition's repair loop is inside the one call). 24 leaves room for a research call or two and
+/// the two doors, without letting a model that cannot settle the design loop unbounded.
+pub const APPLICATION_CREATE_TOOL_ROUNDS: usize = 24;
+
+/// Where the `application/create` flow has got to.
+///
+/// The sibling of [`ComponentFlow`], and the same reason it is state rather than a per-turn test:
+/// "New application…" sends "create an application", the model asks what it should do, and the answer
+/// ("a PM2.5 meter with a touch screen") matches no intent pattern. The flow has **two** stages
+/// because the work has two, and the artifact is the second one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplicationFlow {
+    /// The brief is not back yet: the description is what the turn is looking for.
+    Describing,
+    /// `createProject/BriefApplication` answered, so the person's words are a reading already. The
+    /// composition is what is left.
+    Briefed,
+}
+
+/// The one transition the flow makes on a round of tool results: `Describing` → `Briefed` when a
+/// brief comes back, and **closed** (`None`) when a composition comes back.
+///
+/// Read from the results, never from the answer — the same rule [`component_flow_after`] follows. A
+/// result carrying an `error` changes nothing: the door names what was wrong, and the natural next
+/// sentence is a correction, which is still this flow's turn.
+pub fn application_flow_after(
+    mut flow: Option<ApplicationFlow>,
+    tool_results: &[serde_json::Value],
+) -> Option<ApplicationFlow> {
+    for result in tool_results {
+        let tool = result
+            .get("tool_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let body = result.get("result");
+        // A door that refused is a problem to correct, not a stage change — and the refusal travels
+        // inside the call's own `result` (`{"error": …}`), or as the record's `error`.
+        let failed = result.get("error").is_some()
+            || body
+                .and_then(|body| body.get("error"))
+                .map(|error| !error.is_null())
+                .unwrap_or(false);
+        if failed {
+            continue;
+        }
+        match tool {
+            "createProject/BriefApplication" => {
+                if body.and_then(|body| body.get("brief")).is_some() {
+                    flow = Some(ApplicationFlow::Briefed);
+                }
+            }
+            "createProject/ComposeApplication" => {
+                if body.and_then(|body| body.get("spec")).is_some() {
+                    flow = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    flow
+}
+
 /// The Coordinator actor routes requests to the appropriate sub-actors.
 pub struct CoordinatorActor {
     /// Sender for the chat actor.
@@ -414,6 +480,11 @@ pub struct CoordinatorActor {
     /// owns the completion check: the flow moves on tool results, not on `platforms/reload`. Cleared
     /// when the fill is kept, when another named intent claims a turn, or when the user cancels.
     component_flow: Option<ComponentFlow>,
+    /// The `application/create` flow, when one is open — the sibling of [`ComponentFlow`] for the
+    /// **application** authoring flow: "New application…" sends "create an application", the model
+    /// asks what it should do, and the answer names no intent pattern. The flow remembers which of
+    /// its two stages a continuation turn belongs to, and closes when a composition comes back.
+    application_flow: Option<ApplicationFlow>,
 }
 
 impl CoordinatorActor {
@@ -450,6 +521,7 @@ impl CoordinatorActor {
             capture_in_progress: false,
             chip_capture_in_progress: false,
             component_flow: None,
+            application_flow: None,
         }
     }
 
@@ -3298,6 +3370,24 @@ impl CoordinatorActor {
             };
             return self.handle_idf_component_record(tool, &args).await;
         }
+
+        // **The `createProject/*` doors through the `tools/call` envelope.** The UI sends them as
+        // bare methods and the chat loop calls them by function name; answering the envelope too
+        // keeps one door for all three — and keeps a model that asks through `tools/call` from
+        // reaching the build manager, which advertises the names but does not handle them.
+        if method == "tools/call" {
+            if let Some(tool) = params.get("tool").and_then(|v| v.as_str()) {
+                if tool.starts_with("createProject/") {
+                    let args = params
+                        .get("args")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    if let Some(reply) = self.dispatch_create_project(tool, &args).await {
+                        return reply;
+                    }
+                }
+            }
+        }
         if method == "idf-env/check" {
             return self.call_tool_json("idf_env_check", params.clone()).await;
         }
@@ -3347,12 +3437,29 @@ impl CoordinatorActor {
             "createProject/BriefApplication" => {
                 return self.handle_create_project_brief_application(&params).await;
             }
+            // **The chat's composition door.** The brief and the board read into a validated
+            // composition — the same artifact `createProject/ParseComposition` reads, produced rather
+            // than handed in. Same handler as the chat loop's `createProject/*` dispatch, so a model's
+            // tool call and a caller's RPC reach one implementation.
+            "createProject/ComposeApplication" => {
+                return self
+                    .handle_create_project_compose_application(&params)
+                    .await;
+            }
             // **A composition a person already wrote.** The design's one door: read a decomposition
             // out of a `composition.spire` — the same file the scaffold writes and a person edits.
             // What comes back is the spec the wizard's review step and everything after it already
             // handle: what a person approves is what is scaffolded.
             "createProject/ParseComposition" => {
                 Self::handle_create_project_parse_composition(&params)
+            }
+            // **The same reading, saved.** `ParseComposition` is where a composition is *read* and
+            // writes nothing; this is its sibling for the panel that edits a tree's own file — the one
+            // parser, the same six rules, and only once the text holds together, the write. It exists
+            // so that "does my edit hold?" and "does the file I saved hold?" are the same answer: a save
+            // that skipped the check would leave the panel approving a file the scaffold then refuses.
+            "createProject/SaveComposition" => {
+                Self::handle_create_project_save_composition(&params)
             }
             // **The design a project states, read back for reading only.** The composition panel's whole
             // answer: what an application in front of the user is *made of*. It is the same reading
@@ -4175,14 +4282,17 @@ impl CoordinatorActor {
                     self.capture_in_progress = false;
                     self.chip_capture_in_progress = false;
                     self.component_flow = None;
+                    self.application_flow = None;
                 } else if chat_intent.as_deref() == Some("board/capture") {
                     self.capture_in_progress = true;
                     self.chip_capture_in_progress = false;
                     self.component_flow = None;
+                    self.application_flow = None;
                 } else if chat_intent.as_deref() == Some("chip/capture") {
                     self.capture_in_progress = true;
                     self.chip_capture_in_progress = true;
                     self.component_flow = None;
+                    self.application_flow = None;
                 } else if chat_intent.as_deref() == Some("component/create") {
                     self.capture_in_progress = false;
                     self.chip_capture_in_progress = false;
@@ -4190,11 +4300,21 @@ impl CoordinatorActor {
                     // filled is behind it: the stage goes back to `Adding` rather than staying
                     // `Filling` on a component this sentence did not name.
                     self.component_flow = Some(ComponentFlow::Adding);
+                    self.application_flow = None;
+                } else if chat_intent.as_deref() == Some("application/create") {
+                    self.capture_in_progress = false;
+                    self.chip_capture_in_progress = false;
+                    self.component_flow = None;
+                    // A matched application create is the flow **starting**: the description is what
+                    // this turn is looking for, so the stage is `Describing` even if an earlier
+                    // application left a brief behind.
+                    self.application_flow = Some(ApplicationFlow::Describing);
                 } else if chat_intent.is_some() {
                     // A different named intent is the user leaving the authoring flow.
                     self.capture_in_progress = false;
                     self.chip_capture_in_progress = false;
                     self.component_flow = None;
+                    self.application_flow = None;
                 }
                 let capture_turn = chat_intent.as_deref() == Some("board/capture")
                     || chat_intent.as_deref() == Some("chip/capture")
@@ -4212,6 +4332,12 @@ impl CoordinatorActor {
                 let component_flow = self.component_flow.clone();
                 let component_turn =
                     chat_intent.as_deref() == Some("component/create") || component_flow.is_some();
+                // The application flow is its own gate too: it narrows to the compose doors and
+                // completes on a **composition**, which is neither a platform entry nor a component.
+                // The snapshot is what this turn reads; a fresh match has just opened `Describing`.
+                let application_flow = self.application_flow;
+                let application_turn = chat_intent.as_deref() == Some("application/create")
+                    || application_flow.is_some();
 
                 let tools = {
                     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -4261,6 +4387,14 @@ impl CoordinatorActor {
                         narrowed.iter().map(|ti| &ti.name).collect::<Vec<_>>()
                     );
                     narrowed
+                } else if application_turn {
+                    let narrowed = Self::application_create_tool_surface(tools);
+                    tracing::info!(
+                        "[COORDINATOR] application/create: narrowed tools to {}: {:?}",
+                        narrowed.len(),
+                        narrowed.iter().map(|ti| &ti.name).collect::<Vec<_>>()
+                    );
+                    narrowed
                 } else {
                     tools
                 };
@@ -4299,6 +4433,23 @@ impl CoordinatorActor {
                     } else {
                         crate::actors::platform_tools::BOARD_CAPTURE_GUIDANCE
                     });
+                } else if application_turn {
+                    system_msg.push_str("\n\n");
+                    system_msg.push_str(crate::actors::platform_tools::APPLICATION_CREATE_GUIDANCE);
+                    // The stage decides what the turn is *for*: the description before a brief is
+                    // back, the composition after it. Stated beside the guidance because the
+                    // sentence that opens the second stage ("yes, that's right") names nothing —
+                    // and because a model handed both doors will happily read a second brief.
+                    if application_flow == Some(ApplicationFlow::Briefed) {
+                        system_msg.push_str(
+                            "\n\n### The brief is decided\n\n\
+                             `createProject/BriefApplication` has answered, so the reading is already \
+                             in this conversation. Call `createProject/ComposeApplication` with that \
+                             `brief` object **verbatim** and the board the person named, then report \
+                             the composition it returns. Do not read the description into a second \
+                             brief.",
+                        );
+                    }
                 }
 
                 let mut messages: Vec<spire_core::subsystems::chat::chat::ChatMessageData> =
@@ -4359,6 +4510,8 @@ impl CoordinatorActor {
                     COMPONENT_CREATE_TOOL_ROUNDS
                 } else if capture_turn {
                     CAPTURE_TOOL_ROUNDS
+                } else if application_turn {
+                    APPLICATION_CREATE_TOOL_ROUNDS
                 } else {
                     MAX_TOOL_ROUNDS
                 };
@@ -4393,6 +4546,9 @@ impl CoordinatorActor {
                 // local so the turn's guidance stays fixed while its state does not: the add and the
                 // fill can happen in different rounds of the same request.
                 let mut in_turn_flow = component_flow.clone();
+                // The application flow as this turn leaves it: `Describing` until a brief comes
+                // back, `Briefed` until a composition does.
+                let mut in_turn_application_flow = application_flow;
                 // Set when a round **kept** a fill and left the flow in `Auditing`: the fill owes the
                 // record's own answer, and this turn's guidance was chosen before the fill existed.
                 // The step is therefore stated in the transcript (below) and, if the model answers
@@ -4486,6 +4642,18 @@ impl CoordinatorActor {
                             format!("Step {}: {}", round + 1, names.join(", ")),
                             None,
                         );
+                    } else if application_turn {
+                        let names: Vec<&str> = tool_calls
+                            .iter()
+                            .filter_map(|tc| tc["function"]["name"].as_str())
+                            .collect();
+                        self.activity(
+                            "application/create",
+                            "compose",
+                            "info",
+                            format!("Step {}: {}", round + 1, names.join(", ")),
+                            None,
+                        );
                     }
                     let tool_results = self.execute_tool_calls(&tool_calls).await;
                     // The component flow moves on what the tools **reported**, once per round, so an
@@ -4518,6 +4686,12 @@ impl CoordinatorActor {
                                 audit_owed = Some(name.clone());
                             }
                         }
+                    }
+                    // The application flow moves on its own doors' answers, from the results: a
+                    // brief closes `Describing`, a composition closes the flow. Never from prose.
+                    if application_turn {
+                        in_turn_application_flow =
+                            application_flow_after(in_turn_application_flow, &tool_results);
                     }
                     // A repair rewrote a record, so the rows drawn from it are stale.
                     repaired_component_this_turn |= tool_results.iter().any(|r| {
@@ -4622,6 +4796,11 @@ impl CoordinatorActor {
                 if component_turn {
                     self.component_flow = in_turn_flow.clone();
                 }
+                // The application flow's end is a **composition**: the door returned a `spec`, and
+                // the artifact this flow exists to produce exists. A brief alone leaves it open.
+                if application_turn {
+                    self.application_flow = in_turn_application_flow;
+                }
                 if !answered {
                     tracing::warn!(
                         "[COORDINATOR] tool loop exhausted {} rounds (capture_turn={}, chip_capture={}, component_turn={}, wrote_board={}, wrote_chip={}, wrote_component={}, filled_component={}, audit_due={}); answering with the next step",
@@ -4638,8 +4817,12 @@ impl CoordinatorActor {
                 }
 
                 if final_content.trim().is_empty() {
-                    final_content =
-                        Self::unfinished_turn_message(capture_turn, chip_capture, &in_turn_flow);
+                    final_content = Self::unfinished_turn_message(
+                        capture_turn,
+                        chip_capture,
+                        &in_turn_flow,
+                        in_turn_application_flow,
+                    );
                 }
 
                 serde_json::json!({
@@ -5825,6 +6008,24 @@ impl CoordinatorActor {
             .collect()
     }
 
+    /// Narrow the advertised tool set to the application-authoring workflow.
+    ///
+    /// [`APPLICATION_CREATE_TOOLS`](crate::actors::platform_tools::APPLICATION_CREATE_TOOLS) is the
+    /// list the guidance names; this filter makes it the only surface an `application/create` turn
+    /// sees. It is its own surface because an application turn writes a **composition** — neither a
+    /// platform entry (`platform/write`) nor a library component (`idf_add_component`) — and offering
+    /// another flow's writer is how one flow ends up writing another flow's artifact.
+    fn application_create_tool_surface(
+        tools: Vec<spire_core::actors::messages::ToolInfo>,
+    ) -> Vec<spire_core::actors::messages::ToolInfo> {
+        tools
+            .into_iter()
+            .filter(|ti| {
+                crate::actors::platform_tools::APPLICATION_CREATE_TOOLS.contains(&ti.name.as_str())
+            })
+            .collect()
+    }
+
     /// The reply for a turn the loop could not finish — typically the cap reached on a
     /// tool-calling round, whose text is empty.
     ///
@@ -5838,7 +6039,24 @@ impl CoordinatorActor {
         capture_turn: bool,
         chip_capture: bool,
         component_flow: &Option<ComponentFlow>,
+        application_flow: Option<ApplicationFlow>,
     ) -> String {
+        // The application flow first: it is its own gate, so a turn that belongs to it never also
+        // belongs to a capture or a component.
+        if let Some(flow) = application_flow {
+            return match flow {
+                ApplicationFlow::Describing => {
+                    "I ran out of steps before the application was read into a brief. Tell me what \
+                     it should do — and which board it runs on — and I'll continue."
+                        .to_string()
+                }
+                ApplicationFlow::Briefed => {
+                    "I ran out of steps before the composition was made. The brief is ready; tell \
+                     me which board to build it for and I'll compose it."
+                        .to_string()
+                }
+            };
+        }
         if let Some(flow) = component_flow {
             if let Some((name, _, _)) = flow.filling() {
                 format!(
@@ -5903,6 +6121,48 @@ impl CoordinatorActor {
         (Vec::new(), response.to_string())
     }
 
+    /// **The `createProject/*` doors, dispatched for the chat loop.**
+    ///
+    /// The UI reaches these through `route_request`'s `match method`; a model reaches them through
+    /// [`Self::execute_tool_calls`]. Both call the **same handlers**, so a button and a tool call
+    /// cannot create two different applications — the only thing this adds is the name test, because
+    /// the registry's handlers know nothing about creating a project.
+    ///
+    /// `None` for a name this does not own, so a caller can fall through rather than be told
+    /// "unknown build tool" about a tool the model was just offered.
+    async fn dispatch_create_project(
+        &self,
+        name: &str,
+        params: &serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        Some(match name {
+            "createProject/Plan" => self.handle_create_project_plan(params).await,
+            "createProject/GeneratePlan" => self.handle_create_project_generate_plan(params).await,
+            "createProject/Scaffold" => self.handle_create_project_scaffold(params).await,
+            "createProject/Fill" => self.handle_create_project_fill(params).await,
+            "createProject/GenerateSpec" => self.handle_create_project_generate_spec(params).await,
+            "createProject/BriefApplication" => {
+                self.handle_create_project_brief_application(params).await
+            }
+            "createProject/ComposeApplication" => {
+                self.handle_create_project_compose_application(params).await
+            }
+            "createProject/ParseComposition" => {
+                Self::handle_create_project_parse_composition(params)
+            }
+            "createProject/RepairFromBuild" => {
+                self.handle_create_project_repair_from_build(params).await
+            }
+            "createProject/VerifyApplication" => self.handle_verify_application(params).await,
+            "createProject/FinalizeManifest" => Self::finalize_manifest(params),
+            "createProject/BuildComposition" => self.handle_build_composition(params).await,
+            "createProject/GenerateCode" => self.handle_create_project_generate_code(params).await,
+            "createProject/ExecutePlan" => self.handle_create_project_execute_plan(params).await,
+            "createProject/ExecuteStep" => self.handle_create_project_execute_step(params).await,
+            _ => return None,
+        })
+    }
+
     /// The tools that another actor **advertises** — the build manager lists them in
     /// `tool_definitions()` — but the coordinator **answers**, because their planning leg needs the
     /// LLM actor, which the build manager does not own.
@@ -5911,6 +6171,12 @@ impl CoordinatorActor {
     /// is how the UI reaches them. The chat loop has to come through the same door: left to the
     /// registry, a tool the model was just offered comes back "Unknown build tool".
     fn is_coordinator_tool(name: &str) -> bool {
+        // **The `createProject/*` doors** are answered here too, and by prefix rather than one at a
+        // time: the authoring flow offers the whole set to the model, and a door it was given must
+        // not come back "Unknown build tool". [`Self::dispatch_create_project`] is the list.
+        if name.starts_with("createProject/") {
+            return true;
+        }
         matches!(
             name,
             "build_autofix"
@@ -5976,6 +6242,16 @@ impl CoordinatorActor {
                             self.handle_idf_component_record(function_name, &function_args)
                                 .await
                         }
+                        // **The project-authoring doors**, dispatched by the same list the UI's
+                        // `route_request` uses, so a model's call and a button cannot diverge.
+                        name if name.starts_with("createProject/") => self
+                            .dispatch_create_project(name, &function_args)
+                            .await
+                            .unwrap_or_else(|| {
+                                serde_json::json!({
+                                    "error": format!("unknown createProject tool: {name}")
+                                })
+                            }),
                         _ => self.handle_idf_component_history(&function_args).await,
                     };
                     Ok(result)
@@ -8225,7 +8501,10 @@ impl CoordinatorActor {
     ///
     /// Nothing is written, and the only thing required is `description` — the person's own words. The
     /// answer is `{ "brief": … }`; every capability in the brief's `requires` has been checked against
-    /// the vocabulary, so a path the caller receives is one the rest of the system knows.
+    /// the vocabulary, so a path the caller receives is one the rest of the system knows — and the
+    /// message shapes it decided are in `contracts`, held to the field rules a `messages:` declaration
+    /// is held to, because those are the one part of a brief the compose leg carries straight into the
+    /// design (`promote_contracts`) rather than asking a model for again.
     async fn handle_create_project_brief_application(
         &self,
         params: &serde_json::Value,
@@ -8252,6 +8531,201 @@ impl CoordinatorActor {
             Err(e) => {
                 serde_json::json!({ "error": format!("the brief could not be serialized: {e}") })
             }
+        }
+    }
+
+    /// `createProject/ComposeApplication` — **the chat's composition door**: the brief and the board
+    /// read into a validated composition, so a conversation produces the `composition.spire` itself
+    /// rather than only guidance towards one.
+    ///
+    /// It is the second leg of the description-first flow, and the only difference from
+    /// `createProject/ParseComposition` is where the spec comes from: there, a person wrote the file;
+    /// here, [`compose_application`](crate::build::application_spec::compose_application) reads the
+    /// brief and the board into one. What comes back is the shape the review step already handles —
+    /// `spec`, `marker`, `board`, `board_resolved`, `note`, `wiring` — plus `composition`, the YAML
+    /// the scaffold can take as the file a person opens, so nothing downstream needs a second reading
+    /// of a composed design.
+    ///
+    /// `brief` (or a `description` to read one from) and `board` are required. The brief is held to
+    /// `application_spec::validate_brief` **before** the model is asked anything — its `contracts` become
+    /// structure in the design, so a brief that does not hold together is the caller's to fix, not a
+    /// composition's to repair — and the message shapes it decided are carried into the answer by
+    /// `application_spec::promote_contracts`, whether or not the model declared them itself. The board
+    /// must be in this machine's catalogue: a composition is resolved against it, so a board nobody holds
+    /// would let the model invent the wiring the resolution exists to check. An optional `libraryRoot`
+    /// gives the model the library's components and `SPIRE.md`, so `source: existing` is a claim it can
+    /// check rather than a guess.
+    ///
+    /// An optional `rootDir` **writes the composition into that tree** as `composition.spire`, through
+    /// [`write_composition`](crate::build::idf_projects::write_composition), and the answer then carries
+    /// `file: { path, written, note }`. This is what makes a composed design survive its turn: a
+    /// composition that lives only in an answer is a design no tree has, and the tree's own file is the
+    /// authority every later leg reads (`idf_projects::design_for_scaffold`). A file that holds a comment
+    /// or a hand edit is kept byte for byte and `note` says so — a redesign does not overwrite the one
+    /// file in a tree a person edits.
+    async fn handle_create_project_compose_application(
+        &self,
+        params: &serde_json::Value,
+    ) -> serde_json::Value {
+        use crate::build::application_spec::{board_from_json, compose_application, DesignBrief};
+        use crate::build::board_compat::{check, BoardFacts};
+        use crate::build::idf_projects::render_composition;
+
+        // **The brief.** Handed in already, or read out of the description — the same leg the UI's
+        // brief step calls, so a chat that never showed the brief still starts from one.
+        let brief = if let Some(value) = params.get("brief").filter(|value| !value.is_null()) {
+            match serde_json::from_value::<DesignBrief>(value.clone()) {
+                Ok(brief) => brief,
+                Err(e) => {
+                    return serde_json::json!({
+                        "error": format!(
+                            "`brief` is not a design brief ({e}) — see createProject/BriefApplication"
+                        )
+                    })
+                }
+            }
+        } else {
+            let description = params
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if description.is_empty() {
+                return serde_json::json!({
+                    "error": "createProject/ComposeApplication needs 'brief', or a 'description' to \
+                              read one from"
+                });
+            }
+            match self.brief_application(&description).await {
+                Ok(brief) => brief,
+                Err(e) => return serde_json::json!({ "error": e }),
+            }
+        };
+
+        // **The board**, required and in the catalogue — see the doc comment for why.
+        let Some(board_value) = params.get("board").filter(|value| !value.is_null()) else {
+            return serde_json::json!({
+                "error": "createProject/ComposeApplication needs 'board': the board the application \
+                          is built for, as {board, chip, bsp}"
+            });
+        };
+        let board = match board_from_json(board_value) {
+            Ok(board) => board,
+            Err(e) => return serde_json::json!({ "error": e }),
+        };
+        let facts = match BoardFacts::load(board.board.trim()) {
+            Ok(facts) => facts,
+            Err(e) => return serde_json::json!({ "error": e }),
+        };
+
+        // **The library**, when a caller names one: what it has, and what its author wrote about
+        // using it. Absent, every component the design writes is a stub — said in the request rather
+        // than guessed as `existing`.
+        let library = params
+            .get("libraryRoot")
+            .or_else(|| params.get("library"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|root| !root.is_empty())
+            .map(|root| crate::build::idf_projects::library_facts(std::path::Path::new(root)));
+        let name = params
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("the application");
+
+        let spec = match compose_application(
+            &brief,
+            &facts,
+            library.as_ref(),
+            name,
+            |prompt| async move { self.plan_completion(prompt).await },
+        )
+        .await
+        {
+            Ok(spec) => spec,
+            Err(e) => return serde_json::json!({ "error": e }),
+        };
+
+        // **The board is the caller's, not the model's guess.** A composition is resolved against
+        // the board it states, and the wiring was already checked against the facts loaded from the
+        // caller's board — so the design is stamped with that board rather than failing a model that
+        // repeated the chip but dropped the id. The stamp changes what the file **says**, not what
+        // was verified: `compose_application` checked the units against these same facts.
+        //
+        // Only the fields the caller stated are stamped, so a `hal` or an `sdkconfig` the caller left
+        // out stays the model's (the board's abstraction is a design decision, not a hardware fact).
+        let mut spec = spec;
+        spec.board.board = board.board.clone();
+        spec.board.chip = board.chip.clone();
+        if !board.bsp.trim().is_empty() {
+            spec.board.bsp = board.bsp.clone();
+        }
+        if !board.hal.trim().is_empty() {
+            spec.board.hal = board.hal.clone();
+        }
+        if !board.sdkconfig.is_empty() {
+            spec.board.sdkconfig = board.sdkconfig.clone();
+        }
+
+        let report = check(&spec, &facts);
+        let composition = match render_composition(&spec) {
+            Ok(composition) => composition,
+            Err(e) => return serde_json::json!({ "error": e }),
+        };
+
+        // **The file, when the caller named the tree it belongs in.** A composition that lives only in
+        // this answer is a design no tree has: the next leg reads the tree, finds a design that says
+        // something else (or nothing at all), and no part of the round trip says so. So a `rootDir` is
+        // written through the one rule a composition is ever replaced by
+        // ([`write_composition`](crate::build::idf_projects::write_composition)) — a file that holds
+        // hand edits is kept and the answer says which file to edit.
+        //
+        // A tree that cannot take the file is **reported, not raised**: the composition is this door's
+        // product, and a mistyped root must not lose it.
+        let file = params
+            .get("rootDir")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|root| !root.is_empty())
+            .map(|root| {
+                use crate::build::idf_projects::{write_composition, COMPOSITION_FILE};
+                let directory = std::path::Path::new(root);
+                let path = directory.join(COMPOSITION_FILE);
+                let (written, note) = match write_composition(directory, &composition) {
+                    Ok(write) => (write.written, write.note),
+                    Err(e) => (false, Some(e)),
+                };
+                serde_json::json!({
+                    "path": path.to_string_lossy(),
+                    "written": written,
+                    "note": note,
+                })
+            });
+
+        let marker = spec.framework.marker_line();
+        match serde_json::to_value(&spec) {
+            Ok(spec) => {
+                let mut answer = serde_json::json!({
+                    "spec": spec,
+                    "composition": composition,
+                    "marker": marker,
+                    "source": DesignSource::Model.as_str(),
+                    "board": report.board,
+                    "board_resolved": report.resolved,
+                    "note": report.note,
+                    "wiring": report.wiring,
+                });
+                if let (Some(file), Some(object)) = (file, answer.as_object_mut()) {
+                    object.insert("file".to_string(), file);
+                }
+                answer
+            }
+            Err(e) => serde_json::json!({
+                "error": format!("the composition could not be serialized: {e}")
+            }),
         }
     }
 
@@ -8346,6 +8820,61 @@ impl CoordinatorActor {
         }
     }
 
+    /// `createProject/SaveComposition` — **a composition edited in place**, held to the same rules
+    /// before it lands.
+    ///
+    /// The composition panel's save. Its answer is [`Self::handle_create_project_parse_composition`]'s
+    /// answer plus `file`: done this way, the refusals a person reads under the editor and the rules the
+    /// file is held to when it is written are *one* answer rather than two readings that would have to
+    /// be kept agreeing — which is the whole reason the panel validates through the core instead of
+    /// growing a YAML reader of its own (risk 4 of `docs/in-app-application-authoring.md`).
+    ///
+    /// `rootDir` is the tree the composition belongs to — the name `ComposeApplication` writes through,
+    /// with `root` accepted because the reading door beside it names it that. Writing goes through
+    /// [`idf_projects::save_composition`], which checks before it writes and lets the record follow the
+    /// file, so a save leaves the tree's three statements of its design in agreement.
+    fn handle_create_project_save_composition(params: &serde_json::Value) -> serde_json::Value {
+        let root = params
+            .get("rootDir")
+            .or_else(|| params.get("root"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|root| !root.is_empty());
+        let Some(root) = root else {
+            return serde_json::json!({
+                "error": "createProject/SaveComposition needs 'rootDir': the project whose \
+                          composition.spire is being edited"
+            });
+        };
+        let text = params
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+
+        // The reading first — its refusal is the answer when the text does not hold together, and it is
+        // the same sentence the panel shows while typing.
+        let mut answer = Self::handle_create_project_parse_composition(params);
+        if answer.get("error").is_some() {
+            return answer;
+        }
+        match crate::build::idf_projects::save_composition(std::path::Path::new(root), text) {
+            Ok(write) => {
+                if let Some(object) = answer.as_object_mut() {
+                    object.insert(
+                        "file".to_string(),
+                        serde_json::json!({
+                            "path": write.path.display().to_string(),
+                            "written": write.written,
+                            "note": write.note,
+                        }),
+                    );
+                }
+                answer
+            }
+            Err(e) => serde_json::json!({ "error": e }),
+        }
+    }
+
     /// `project/applicationDesign` — **the design a project states, read back for reading only.**
     ///
     /// The composition panel's whole answer: what the application in front of the user is *made of*. It
@@ -8404,9 +8933,22 @@ impl CoordinatorActor {
         } else {
             APPLICATION_FILE
         };
-        let yaml = match render_composition(&spec) {
-            Ok(yaml) => yaml,
-            Err(e) => return serde_json::json!({ "error": e }),
+        // **The composition as the file holds it** — the file's own bytes, not a re-render of them.
+        // The difference is a comment: a render drops it, and a panel that edits this text would then
+        // save a design with a person's notes removed. Where no composition exists the record is the
+        // design, and its render is the most the tree can be shown as.
+        let yaml = if file == COMPOSITION_FILE {
+            match std::fs::read_to_string(root.join(COMPOSITION_FILE)) {
+                Ok(text) => text,
+                Err(e) => {
+                    return serde_json::json!({ "error": format!("{COMPOSITION_FILE} could not be read: {e}") })
+                }
+            }
+        } else {
+            match render_composition(&spec) {
+                Ok(yaml) => yaml,
+                Err(e) => return serde_json::json!({ "error": e }),
+            }
         };
         match serde_json::to_value(&spec) {
             Ok(spec) => serde_json::json!({ "file": file, "spec": spec, "yaml": yaml }),
@@ -10934,6 +11476,80 @@ mod application_design_tests {
             "the refusal names the field it needs: {reply}"
         );
     }
+
+    /// **The panel's save is the panel's reading plus a write** — the same spec, the same board answer,
+    /// and the file it landed in, so the review beside an editor can follow an edit without a second
+    /// call. And the text is written **as typed**: a comment is what the file's own editing keeps, which
+    /// is the whole difference between this door and the compose door.
+    ///
+    /// The refusal is the other half: a text the core does not accept leaves the tree exactly as it was,
+    /// so the panel saving an edit can never be how a broken composition reaches a project.
+    #[test]
+    fn a_saved_composition_is_its_reading_plus_the_file_it_landed_in() {
+        use crate::build::application_spec::{examples, parse_spec};
+        use crate::build::idf_projects::{render_composition, COMPOSITION_FILE};
+
+        let spec = parse_spec(examples::PM25_METER).expect("the worked example parses");
+        let root = tempfile::tempdir().expect("a temp dir");
+        let edited = format!(
+            "# edited in the design panel\n{}",
+            render_composition(&spec).unwrap()
+        );
+
+        let reply = CoordinatorActor::handle_create_project_save_composition(&serde_json::json!({
+            "rootDir": root.path().to_string_lossy(),
+            "text": edited,
+        }));
+        assert!(
+            reply.get("error").is_none(),
+            "a design that holds together is saved: {reply}"
+        );
+        assert_eq!(
+            reply["spec"],
+            serde_json::to_value(&spec).expect("the design serializes"),
+            "the answer is the reading, so a caller decodes one thing: {reply}"
+        );
+        assert_eq!(
+            reply["file"]["written"],
+            serde_json::json!(true),
+            "and it says the text is the file's now: {reply}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join(COMPOSITION_FILE)).unwrap(),
+            edited,
+            "written as typed — the comment is the file's own"
+        );
+
+        // **A refused save lands nothing.** The file still holds the design the tree is built from, so a
+        // typo cannot reach a project through this door.
+        let reply = CoordinatorActor::handle_create_project_save_composition(&serde_json::json!({
+            "rootDir": root.path().to_string_lossy(),
+            "text": "framework: actors\nunits: [\n",
+        }));
+        assert!(
+            reply["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("not a composition")),
+            "the refusal is the parser's own words: {reply}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join(COMPOSITION_FILE)).unwrap(),
+            edited,
+            "a refused save writes nothing"
+        );
+
+        // The tree it writes into is required, and named when it is missing.
+        let reply = CoordinatorActor::handle_create_project_save_composition(
+            &serde_json::json!({ "text": "framework: actors\n" }),
+        );
+        assert!(
+            reply["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("'rootDir'"),
+            "the refusal names the field it needs: {reply}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -11212,7 +11828,10 @@ wiring:
 /// burns every round executing nothing and shows the user an empty turn.
 #[cfg(test)]
 mod llm_tool_loop_tests {
-    use super::{component_flow_after, ComponentFlow, CoordinatorActor};
+    use super::{
+        application_flow_after, component_flow_after, ApplicationFlow, ComponentFlow,
+        CoordinatorActor,
+    };
 
     #[test]
     fn a_native_tool_call_is_a_tool_round_not_an_answer() {
@@ -11360,6 +11979,15 @@ mod llm_tool_loop_tests {
             "idf_component_audit",
             "idf_component_repair",
             "idf_component_spec",
+            // The project-authoring doors: a model offered one must reach the same handler the UI
+            // does, or it comes back "Unknown build tool".
+            "createProject/BriefApplication",
+            "createProject/ComposeApplication",
+            "createProject/Scaffold",
+            "createProject/Fill",
+            "createProject/VerifyApplication",
+            "createProject/FinalizeManifest",
+            "createProject/BuildComposition",
         ] {
             assert!(
                 CoordinatorActor::is_coordinator_tool(owned),
@@ -11428,18 +12056,139 @@ mod llm_tool_loop_tests {
         }
     }
 
+    /// The application filter is its own surface: the compose doors survive, and neither another
+    /// flow's writer (`platform/write`, `idf_add_component`) nor the repository-exploration tools do.
+    #[test]
+    fn an_application_create_is_offered_only_the_compose_doors() {
+        let registry = vec![
+            tool("createProject/BriefApplication"),
+            tool("createProject/ComposeApplication"),
+            tool("createProject/Scaffold"),
+            tool("createProject/Fill"),
+            tool("createProject/VerifyApplication"),
+            tool("createProject/BuildComposition"),
+            tool("rag/search"),
+            tool("search/web"),
+            tool("platform/write"),
+            tool("idf_add_component"),
+            tool("filesystem_list"),
+            tool("workspace/getFolders"),
+            tool("build_build"),
+        ];
+
+        let surface = CoordinatorActor::application_create_tool_surface(registry);
+        let names: Vec<&str> = surface.iter().map(|t| t.name.as_str()).collect();
+
+        for kept in [
+            "createProject/BriefApplication",
+            "createProject/ComposeApplication",
+            "createProject/Scaffold",
+            "createProject/Fill",
+            "createProject/VerifyApplication",
+            "createProject/BuildComposition",
+            "rag/search",
+            "search/web",
+        ] {
+            assert!(names.contains(&kept), "`{kept}` is the workflow: {names:?}");
+        }
+        for withheld in [
+            "platform/write",
+            "idf_add_component",
+            "filesystem_list",
+            "workspace/getFolders",
+            "build_build",
+        ] {
+            assert!(
+                !names.contains(&withheld),
+                "`{withheld}` belongs to another flow: {names:?}"
+            );
+        }
+    }
+
+    /// The application flow has exactly two transitions, and both are read from the doors' own
+    /// results: a brief moves `Describing` → `Briefed`, a composition closes it, and a refusal moves
+    /// nothing — the sentence that answers a refusal is still this flow's turn.
+    #[test]
+    fn the_application_flow_moves_only_on_a_door_that_answered() {
+        let brief = serde_json::json!({
+            "tool_call_id": "call_1",
+            "tool_name": "createProject/BriefApplication",
+            "result": { "brief": { "summary": "a PM2.5 meter" } },
+        });
+        assert_eq!(
+            application_flow_after(Some(ApplicationFlow::Describing), &[brief.clone()]),
+            Some(ApplicationFlow::Briefed)
+        );
+
+        let composed = serde_json::json!({
+            "tool_call_id": "call_2",
+            "tool_name": "createProject/ComposeApplication",
+            "result": { "spec": { "framework": "actors" }, "composition": "…" },
+        });
+        assert_eq!(
+            application_flow_after(Some(ApplicationFlow::Briefed), &[composed]),
+            None,
+            "a composition is the flow's end"
+        );
+
+        let refused = serde_json::json!({
+            "tool_call_id": "call_3",
+            "tool_name": "createProject/ComposeApplication",
+            "result": { "error": "the composition names an unknown capability" },
+        });
+        assert_eq!(
+            application_flow_after(Some(ApplicationFlow::Briefed), &[refused]),
+            Some(ApplicationFlow::Briefed),
+            "a refusal leaves the flow where the person can answer it"
+        );
+
+        // A tool call that is not one of the doors changes nothing, and opens nothing.
+        let other = serde_json::json!({
+            "tool_call_id": "call_4",
+            "tool_name": "search/web",
+            "result": { "results": [] },
+        });
+        assert_eq!(
+            application_flow_after(Some(ApplicationFlow::Describing), &[other.clone()]),
+            Some(ApplicationFlow::Describing)
+        );
+        assert_eq!(
+            application_flow_after(None, &[other]),
+            None,
+            "nothing outside a description opens the flow"
+        );
+
+        // A brief and a composition in one round leave nothing open — a model that did both in one
+        // turn is finished, not stuck between stages.
+        assert_eq!(
+            application_flow_after(
+                Some(ApplicationFlow::Describing),
+                &[brief, composed_again()]
+            ),
+            None
+        );
+    }
+
+    fn composed_again() -> serde_json::Value {
+        serde_json::json!({
+            "tool_call_id": "call_5",
+            "tool_name": "createProject/ComposeApplication",
+            "result": { "spec": { "framework": "actors" } },
+        })
+    }
+
     /// The cap must never surface as an empty turn. A capture that ran out of steps asks for
     /// the target it never had; any other chat asks for the detail it was missing.
     #[test]
     fn a_capped_turn_still_says_what_to_do_next() {
-        let board = CoordinatorActor::unfinished_turn_message(true, false, &None);
+        let board = CoordinatorActor::unfinished_turn_message(true, false, &None, None);
         assert!(!board.trim().is_empty(), "a capped capture is not silent");
         assert!(
             board.contains("which board"),
             "it names the missing target: {board}"
         );
 
-        let chip = CoordinatorActor::unfinished_turn_message(true, true, &None);
+        let chip = CoordinatorActor::unfinished_turn_message(true, true, &None, None);
         assert!(
             !chip.trim().is_empty(),
             "a capped chip capture is not silent"
@@ -11453,8 +12202,12 @@ mod llm_tool_loop_tests {
             "a chip capture must not ask for a board: {chip}"
         );
 
-        let component =
-            CoordinatorActor::unfinished_turn_message(false, false, &Some(ComponentFlow::Adding));
+        let component = CoordinatorActor::unfinished_turn_message(
+            false,
+            false,
+            &Some(ComponentFlow::Adding),
+            None,
+        );
         assert!(
             !component.trim().is_empty(),
             "a capped component create is not silent"
@@ -11479,6 +12232,7 @@ mod llm_tool_loop_tests {
                 kind: "library".to_string(),
                 root: "/tmp/lib".to_string(),
             }),
+            None,
         );
         assert!(
             filling.contains("rolling_average"),
@@ -11499,6 +12253,7 @@ mod llm_tool_loop_tests {
                 kind: "library".to_string(),
                 root: "/tmp/lib".to_string(),
             }),
+            None,
         );
         assert!(
             auditing.contains("rolling_average") && auditing.contains("idf_component_audit"),
@@ -11509,11 +12264,34 @@ mod llm_tool_loop_tests {
             "the fill already landed, so a capped audit must not ask what to build: {auditing}"
         );
 
-        let chat = CoordinatorActor::unfinished_turn_message(false, false, &None);
+        let chat = CoordinatorActor::unfinished_turn_message(false, false, &None, None);
         assert!(!chat.trim().is_empty(), "a capped chat is not silent");
         assert!(
             !chat.contains("which board"),
             "a plain chat must not ask for a board: {chat}"
+        );
+
+        // The application flow's two stages need two different things: a description and a board
+        // before the brief, a board and the composition after it.
+        let describing = CoordinatorActor::unfinished_turn_message(
+            false,
+            false,
+            &None,
+            Some(ApplicationFlow::Describing),
+        );
+        assert!(
+            describing.contains("which board"),
+            "a capped description asks for the board it cannot compose without: {describing}"
+        );
+        let briefed = CoordinatorActor::unfinished_turn_message(
+            false,
+            false,
+            &None,
+            Some(ApplicationFlow::Briefed),
+        );
+        assert!(
+            briefed.contains("composition") && briefed.contains("board"),
+            "a capped composition names the artifact and the missing board: {briefed}"
         );
     }
 

@@ -1462,6 +1462,136 @@ pub fn read_application_and_sync_record(root: &Path) -> Result<Option<Applicatio
     Ok(Some(spec))
 }
 
+/// **A composed design written into a tree, and whether the write happened.**
+///
+/// The two facts a caller cannot infer: whether the file on disk now holds this composition, and — when
+/// it does not — the sentence saying why, so a person is told rather than left to find out later.
+#[derive(Debug, Clone)]
+pub struct CompositionWrite {
+    /// The file the composition was written to, or the one kept instead of it.
+    pub path: PathBuf,
+    /// `true` when the file now holds the composition it was handed.
+    pub written: bool,
+    /// `Some` when it does not, in the words a caller can show.
+    pub note: Option<String>,
+}
+
+/// **A composed design landing in a tree** — written by the one rule a composition is ever replaced by.
+///
+/// This is the door [`createProject/ComposeApplication`](crate::actors::coordinator) writes through, and
+/// what it is for is risk #3 of `docs/in-app-application-authoring.md`: two authorities for one design.
+/// The file decides and the record follows, so a composition that exists only in a conversation is a
+/// design no tree has — the next leg would read a tree that states something else, and nothing would say
+/// so. Writing it here is what makes the answer's `composition` a *file* rather than a suggestion.
+///
+/// Three cases, and the difference between the first two is the whole rule:
+///
+/// - **No file**: written.
+/// - **A file that holds nothing but the design** ([`holds_only_the_design`]): written. There is no
+///   comment and no hand edit to lose, and this is the shape a previous compose or scaffold left behind.
+/// - **A file that holds something else** — a comment, a hand edit, a design a person wrote: **kept, byte
+///   for byte**, and the note says so. A redesign is not a reason to write over the one file in a tree a
+///   person edits; it is a reason to say which file to edit.
+///
+/// A record beside the composition follows it — through
+/// [`read_application_and_sync_record`], which is what owns that agreement — but only where a tree already
+/// keeps one. The record is written by the scaffold that builds the tree, so a directory that holds none
+/// is not given one behind the person's back.
+pub fn write_composition(root: &Path, composition: &str) -> Result<CompositionWrite, String> {
+    if !root.is_dir() {
+        return Err(format!(
+            "`{}` is not a directory — a composition is written into a project's own root",
+            root.display()
+        ));
+    }
+    let path = root.join(COMPOSITION_FILE);
+    let existing = std::fs::read_to_string(&path).ok();
+    // A file that holds anything besides the design — a comment, a hand edit — is the person's.
+    if existing
+        .as_deref()
+        .is_some_and(|existing| !holds_only_the_design(existing))
+    {
+        return Ok(CompositionWrite {
+            path,
+            written: false,
+            note: Some(format!(
+                "{COMPOSITION_FILE} was left as it is: it holds edits of its own, and a design \
+                 changes by editing that file. The composed design is in this answer."
+            )),
+        });
+    }
+    // A file that is the tool's own render and already says this is not rewritten: an untouched file
+    // keeps its timestamp and its place in a person's diff.
+    if existing.as_deref() != Some(composition) {
+        std::fs::write(&path, composition)
+            .map_err(|e| format!("{COMPOSITION_FILE} could not be written: {e}"))?;
+    }
+    // **The record follows the file**, and it is settled even when the file did not have to be written:
+    // a record that has fallen behind the composition is exactly what this puts back in agreement.
+    if root.join(APPLICATION_FILE).is_file() {
+        read_application_and_sync_record(root)?;
+    }
+    Ok(CompositionWrite {
+        path,
+        written: true,
+        note: None,
+    })
+}
+
+/// **A person's own edit, saved** — the composition panel's write, and the one door where the text is
+/// kept exactly as it was typed.
+///
+/// [`write_composition`] is the *tool's* door, and its rule is that a file the tool did not author is
+/// the person's: a comment or a hand edit is kept and the answer says which file to edit instead. That
+/// rule protects an editor's work from a redesign. This door is the same person *in* the editor, so
+/// there is nothing to protect the file from: the text handed in is the design they just wrote, and it
+/// is written as it stands — comments, ordering and all, because those are the file's own contents and
+/// the fill and the scaffold read the parse, not the layout.
+///
+/// What does **not** bend is the check. The text is held to the same parser
+/// ([`parse_composition`](crate::build::application_spec::parse_composition)) and the same rules
+/// ([`design_that_holds_together`]) a file on a tree is read with, **before** anything is written, so a
+/// save can never leave behind a `composition.spire` the next leg refuses — the editor's refusals and
+/// the tree's are one answer rather than two that have to agree. A refused save writes nothing at all.
+///
+/// The record follows the file, through [`read_application_and_sync_record`], exactly as it does for a
+/// composed design: `composition.spire` decides and `SPIRE.application.json` agrees with it. A tree
+/// that keeps no record is not given one — the scaffold writes that, and a save is not a scaffold.
+pub fn save_composition(root: &Path, text: &str) -> Result<CompositionWrite, String> {
+    use crate::build::application_spec::parse_composition;
+
+    if !root.is_dir() {
+        return Err(format!(
+            "`{}` is not a directory — a composition is written into a project's own root",
+            root.display()
+        ));
+    }
+    // **Checked first, written second.** The order is the guarantee: whatever the panel did, a file
+    // that does not hold together is never the one a tree is left carrying.
+    let spec = parse_composition(text)
+        .map_err(|e| format!("The text is not a composition, so nothing was written: {e}"))?;
+    design_that_holds_together(COMPOSITION_FILE, spec).map_err(|e| {
+        format!("{e}\n\nNothing was written: a save lands only a design that holds together.")
+    })?;
+
+    let path = root.join(COMPOSITION_FILE);
+    let existing = std::fs::read_to_string(&path).ok();
+    // An unchanged file is not rewritten: it keeps its timestamp and its place in a person's diff,
+    // which is also why the panel can offer a save that does nothing rather than a save that touches.
+    if existing.as_deref() != Some(text) {
+        std::fs::write(&path, text)
+            .map_err(|e| format!("{COMPOSITION_FILE} could not be written: {e}"))?;
+    }
+    if root.join(APPLICATION_FILE).is_file() {
+        read_application_and_sync_record(root)?;
+    }
+    Ok(CompositionWrite {
+        path,
+        written: true,
+        note: None,
+    })
+}
+
 /// **The design in force for a tree**: the one the tree already carries, else the one the caller
 /// named.
 ///
@@ -1543,6 +1673,20 @@ pub fn reconcile_sources_with_library(root: &Path, spec: &mut ApplicationSpec) -
 /// application with one word out of date, and comparing the raw pair would report the caller's copy as
 /// dropped over a correction that was about to be made anyway. What comes back is the corrected
 /// design, so the wiring, `REQUIRES`, the record and the graph are all written from what is true.
+/// **Whether a composition holds nothing but the design.**
+///
+/// It parses and renders back byte for byte, so there is no comment in it and no hand edit — nothing a
+/// write could destroy. That makes it the one question a writer asks before replacing a file, and it is
+/// asked here once: the scaffold's heal ([`resolve_design`]) and a composed design landing in a tree
+/// ([`write_composition`]) both decide by it, so neither can keep a file the other would overwrite.
+///
+/// A file that fails it is the person's, and is kept.
+pub fn holds_only_the_design(text: &str) -> bool {
+    crate::build::application_spec::parse_composition(text)
+        .and_then(|parsed| render_composition(&parsed))
+        .is_ok_and(|rendered| rendered == text)
+}
+
 fn resolve_design(
     root: &Path,
     requested: Option<ApplicationSpec>,
@@ -1552,14 +1696,11 @@ fn resolve_design(
     // the correction and loses nothing. A file with a comment — or any hand edit — does not render
     // back, and that file is the person's: it is left alone and the correction is *reported*
     // instead. Decided here, where the file is read, so the message and the write cannot disagree
-    // about whether the file was already corrected.
+    // about whether the file was already corrected. The question itself is
+    // [`holds_only_the_design`]'s, asked in two places and answered by one rule.
     let heals_composition = std::fs::read_to_string(root.join(COMPOSITION_FILE))
         .ok()
-        .is_some_and(|text| {
-            crate::build::application_spec::parse_composition(&text)
-                .and_then(|parsed| render_composition(&parsed))
-                .is_ok_and(|rendered| rendered == text)
-        });
+        .is_some_and(|text| holds_only_the_design(&text));
     // The caller's copy, held to the library's facts first — only so the comparison below is between
     // two statements of the same kind. Its corrections are the report only when it is the design in
     // force; when the tree decides, the corrections that matter are the tree's.
@@ -15644,6 +15785,224 @@ units: []
                 .expect("the record parses"),
             read,
             "and the record no longer describes the design that was replaced"
+        );
+    }
+
+    /// **Whether a composition holds only its design** is the question both writers ask before they
+    /// replace a file, so it is pinned directly: a render is nothing but the design, a comment is not,
+    /// and a file that does not parse is not either.
+    #[test]
+    fn only_a_file_with_nothing_but_the_design_may_be_replaced() {
+        use crate::build::application_spec::{examples, parse_spec};
+
+        let spec = parse_spec(examples::PM25_METER).expect("the worked example parses");
+        let rendered = render_composition(&spec).expect("it renders");
+        assert!(
+            holds_only_the_design(&rendered),
+            "the tool's own render carries nothing a write could destroy"
+        );
+
+        // A person's comment is exactly what a re-render would lose, and it is the file's own reason
+        // for existing.
+        let commented = format!("# why this design looks like this\n{rendered}");
+        assert!(
+            !holds_only_the_design(&commented),
+            "a comment is not the tool's to drop"
+        );
+
+        assert!(!holds_only_the_design("framework: actors\nunits: [\n"));
+    }
+
+    /// **A composition this tool wrote reads back as the design it was written from.**
+    ///
+    /// The compose door writes a design into a tree, and the scaffold that follows reads that file back
+    /// as the design in force ([`resolve_design`]) — which is only the *same* design, and only stays
+    /// silent about one having been dropped, when the render is lossless. So the round trip is pinned
+    /// here: the spec in, the same spec out of the file it rendered.
+    #[test]
+    fn a_written_composition_reads_back_as_the_design_it_was_written_from() {
+        use crate::build::application_spec::{examples, parse_composition, parse_spec};
+
+        let spec = parse_spec(examples::PM25_METER).expect("the worked example parses");
+        let rendered = render_composition(&spec).expect("it renders");
+        assert_eq!(
+            parse_composition(&rendered).expect("the tool's own render parses"),
+            spec,
+            "a file the tool wrote is the design it wrote, so the scaffold after a compose write \
+             reads the same design rather than reporting a difference that is only the file's \
+             formatting"
+        );
+    }
+
+    /// **A composed design lands in the tree it names** — the composition written, and the record beside
+    /// it brought into agreement, by the rule the scaffold heals by.
+    ///
+    /// This is risk #3 of `docs/in-app-application-authoring.md` closed on the compose side: the answer's
+    /// `composition` is a *file* afterwards, so the next leg reads the design a person just reviewed
+    /// rather than a tree that states something else.
+    #[test]
+    fn a_composed_design_is_written_into_the_tree_it_names() {
+        use crate::build::application_spec::{examples, parse_spec};
+
+        let approved = parse_spec(examples::PM25_METER).expect("the worked example parses");
+        let mut revised = approved.clone();
+        revised.justification = "composed from the brief, second pass".to_string();
+        let composition = render_composition(&revised).expect("it renders");
+
+        // **A directory nobody has designed yet.** The file is written, and no record is conjured: the
+        // record is the scaffold's to write when it builds the tree.
+        let unborn = tempfile::tempdir().unwrap();
+        let write = write_composition(unborn.path(), &composition).expect("it writes");
+        assert!(write.written, "a tree with no composition takes one");
+        assert_eq!(write.note, None, "an ordinary write has nothing to report");
+        assert_eq!(
+            write.path,
+            unborn.path().join(COMPOSITION_FILE),
+            "and it lands in the one file a person opens"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&write.path).unwrap(),
+            composition,
+            "byte for byte what the door returned"
+        );
+        assert!(
+            !unborn.path().join(APPLICATION_FILE).exists(),
+            "a directory that keeps no record is not given one behind the person's back"
+        );
+
+        // **A tree that already keeps a record** — the record follows the file, which is the whole rule.
+        std::fs::write(
+            unborn.path().join(APPLICATION_FILE),
+            format!("{}\n", serde_json::to_string_pretty(&approved).unwrap()),
+        )
+        .unwrap();
+        assert!(
+            write_composition(unborn.path(), &composition)
+                .expect("it writes")
+                .written
+        );
+        assert_eq!(
+            parse_spec(&std::fs::read_to_string(unborn.path().join(APPLICATION_FILE)).unwrap())
+                .expect("the record parses"),
+            revised,
+            "the record no longer describes the design that was replaced"
+        );
+
+        // **The same design again**: the file is the tool's and it already says this, so nothing is
+        // written — a file left untouched keeps its timestamp and its place in a person's diff.
+        let before = std::fs::metadata(unborn.path().join(COMPOSITION_FILE)).unwrap();
+        let again = write_composition(unborn.path(), &composition).expect("it answers");
+        assert!(again.written && again.note.is_none());
+        assert_eq!(
+            std::fs::metadata(unborn.path().join(COMPOSITION_FILE))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            before.modified().unwrap(),
+            "a file that is already right is not rewritten"
+        );
+
+        // **A file a person has edited** — kept byte for byte, and the answer says which file to edit.
+        let authored = tempfile::tempdir().unwrap();
+        let hand_edited = format!(
+            "# reviewed with the greenhouse team\n{}",
+            render_composition(&approved).unwrap()
+        );
+        std::fs::write(authored.path().join(COMPOSITION_FILE), &hand_edited).unwrap();
+        let kept = write_composition(authored.path(), &composition).expect("it answers");
+        assert!(
+            !kept.written,
+            "a redesign does not overwrite the one file in a tree a person edits"
+        );
+        let note = kept.note.expect("and it says so");
+        assert!(
+            note.contains(COMPOSITION_FILE)
+                && note.contains("holds edits of its own")
+                && note.contains("in this answer"),
+            "the note names the file, the reason, and where the design still is: {note}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(authored.path().join(COMPOSITION_FILE)).unwrap(),
+            hand_edited,
+            "the person's file is untouched, comment and all"
+        );
+
+        // A root that cannot take the file is refused by name rather than written somewhere else.
+        let err = write_composition(&authored.path().join("missing"), &composition)
+            .expect_err("a directory that does not exist is not a tree");
+        assert!(
+            err.contains("is not a directory"),
+            "the refusal says what is wrong with the root: {err}"
+        );
+    }
+
+    /// **A save lands a design that holds together, and nothing else** — the panel's write, pinned.
+    ///
+    /// Two things make an editor honest, and both are here: the text is written **as it was typed** (a
+    /// comment is the file's own, and the editor's door is the one place it is not a reason to keep the
+    /// file instead), and a text the core refuses is **not written at all** — the file on disk stays the
+    /// design the tree is actually built from, so a failed save cannot leave behind a `composition.spire`
+    /// the next leg refuses. The record follows the file, which is the rule a composition is ever
+    /// replaced by (`design_for_scaffold`).
+    #[test]
+    fn a_save_writes_the_text_it_was_handed_and_refuses_to_land_a_broken_one() {
+        use crate::build::application_spec::{examples, parse_spec};
+
+        let approved = parse_spec(examples::PM25_METER).expect("the worked example parses");
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join(COMPOSITION_FILE),
+            render_composition(&approved).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join(APPLICATION_FILE),
+            format!("{}\n", serde_json::to_string_pretty(&approved).unwrap()),
+        )
+        .unwrap();
+
+        // **An edit, comment and all.** The file a person is editing is theirs, so the text is kept
+        // exactly — the rule `write_composition` applies to a compose does not apply to its author.
+        let mut revised = approved.clone();
+        revised.justification = "the greenhouse wanted the screen to show one decimal".to_string();
+        let edited = format!(
+            "# edited in the design panel\n{}",
+            render_composition(&revised).unwrap()
+        );
+        let write = save_composition(root.path(), &edited).expect("a design that holds is written");
+        assert!(write.written, "the file now holds the edit");
+        assert_eq!(write.note, None, "a save that lands has nothing to report");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join(COMPOSITION_FILE)).unwrap(),
+            edited,
+            "the text is written as it was typed — the comment is the file's own"
+        );
+        assert_eq!(
+            read_application(root.path()).expect("the tree reads back"),
+            Some(revised),
+            "and what the tree states is the design the edit describes"
+        );
+
+        // **A design that does not hold together writes nothing.** The file keeps the design in force,
+        // so a save refused for a typo cannot become the design the next scaffold is handed.
+        let broken = edited.replace("units:", "units: [");
+        let err = save_composition(root.path(), &broken).expect_err("a broken edit is refused");
+        assert!(
+            err.to_lowercase().contains("nothing was written"),
+            "the refusal says the tree is unchanged rather than leaving a person to guess: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join(COMPOSITION_FILE)).unwrap(),
+            edited,
+            "the refused text never reached the file"
+        );
+
+        // And a root that is not a tree is refused by name rather than written somewhere else.
+        let err = save_composition(&root.path().join("missing"), &edited)
+            .expect_err("a directory that does not exist is not a tree");
+        assert!(
+            err.contains("is not a directory"),
+            "the refusal says what is wrong with the root: {err}"
         );
     }
 

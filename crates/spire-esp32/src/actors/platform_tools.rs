@@ -690,6 +690,109 @@ Do not report success until `platform/write` returned `written: true`. If a valu
 which one and why.
 "#;
 
+/// The guidance appended to the chat system prompt when the matched intent is `application/create`.
+///
+/// An application is its **composition** — the board, the resources, the units, the messages and the
+/// wiring a tree is built from — and this flow's product is that file, not a paragraph about it. The
+/// failure mode it exists for is a *sketch*: a model that describes an architecture well and leaves
+/// the person to draw it. The two doors it names turn words into a **validated** `composition.spire`,
+/// and each is a real check rather than a suggestion.
+pub const APPLICATION_CREATE_GUIDANCE: &str = r#"## Application creation
+
+You are creating an **application** — its `composition.spire`: the board, the resources, the units,
+the messages and the wiring an ESP-IDF tree is built from. The product of this flow is a **validated
+composition**, not a description of one. Do not hand the person an architecture to draw; compose it.
+
+### Ask for the target first
+
+If the user has not said what the application should do — the **New application…** action sends only
+"create an application" — ask what it should do, in their own words, and wait. A sentence or two is
+enough ("a PM2.5 meter with a touch screen, logging to an SD card"). Do not guess an application, and
+do not browse the local repository for candidates: this flow starts from what the person wants.
+
+You also need the **board** it is built for. If they have not named it, ask which board (or read it
+from the project's board step) and wait. A composition is resolved against its board, and a board
+nobody named is one whose buses, addresses and pins would be invented.
+
+### The two doors, in this order
+
+1. **`createProject/BriefApplication { description }`** → `{ brief }`. The brief is the application
+   read into capabilities, suggested units and the six points (`purpose`, `senses`, `acts_on`,
+   `reacts_to`, `timing`, `missing`). Its `decided` cells are the reading the design carries, so read
+   the brief back in a sentence or two — the summary, the capabilities, and anything you decided for
+   the person — and let them correct it before you compose. Its `contracts` are the message shapes it
+   decided; pass them on verbatim and do not restate them.
+
+2. **`createProject/ComposeApplication { brief, board, name }`** → `{ spec, composition, marker,
+   wiring }`. This is the composition: `spec` is the design, `composition` is the YAML a person
+   opens, `marker` is the framework line the scaffold writes, and `wiring` is the board's own pins for
+   each resource. It is checked before it comes back — the structural rules *and* the board's facts —
+   so a `spec` here is one a tree can be built from, not a draft.
+
+   Pass the `brief` object from step 1 **verbatim**, and the `board` as the person named it:
+   `{ "board": "<catalogue id>", "chip": "<chip>", "bsp": "<bsp>" }`. When a library root is in play,
+   pass it as `libraryRoot`, so `source: existing` is checked against the components that exist.
+
+   **When the person is redesigning a project that already exists on disk**, pass its root as
+   `rootDir`. The door then writes `composition.spire` there and answers `file: { path, written,
+   note }`: `written: true` means the tree now states this design, and a `note` with `written: false`
+   means the file holds edits of its own and was left alone — say so, and name the file to edit rather
+   than editing it yourself. Do not pass a `rootDir` for a project that does not exist yet: there is
+   nothing to write into, and the scaffold writes the file when it creates the tree.
+
+### Then report the composition, and stop
+
+Say what the composition contains — the framework, the resources, the units and the edges — and that
+the file is `composition.spire`. A person who wants the tree created, filled and built says so next;
+those are `createProject/Scaffold`, `createProject/Fill`, `createProject/VerifyApplication` and
+`createProject/BuildComposition`, and they are a **separate, explicit** request. Do not scaffold a
+tree the person has not asked for.
+
+### The honesty rules
+
+- **The board is a fact, not a guess.** Copy its id, chip and BSP from the person or the project;
+  never invent a board, a bus, a pin or an address — the composition is resolved against the board's
+  own wiring, and a guessed one is refused.
+- **The brief is the design's memory.** Carry its `decided` cells into the composition; do not
+  re-decide a point the person has already seen and accepted. Its `contracts` — the message shapes it
+  decided — are carried for you: `ComposeApplication` puts them into `messages:` before the design is
+  checked, so pass the brief **verbatim** and do not retype a shape it already states.
+- **The composition is the application.** Do not add a device, a unit or an edge the brief did not ask
+  for. A superset is not a richer design; it is a different one.
+- When a door returns `error`, report it in the check's own words and fix what it names — the errors
+  are written to be repaired from.
+
+Do not report success until `createProject/ComposeApplication` returned a `spec`. A brief is not an
+application.
+"#;
+
+/// The tools an `application/create` turn is allowed to use: the two doors that produce the brief and
+/// the composition, the tree doors for the person who asks for one, and the research a design may
+/// need.
+///
+/// It is its own surface rather than a third capture: an application turn writes a *composition*,
+/// which is neither a platform entry (`platform/write`) nor a library component
+/// (`idf_add_component`). Offering those here is how one flow ends up writing another flow's
+/// artifact.
+pub const APPLICATION_CREATE_TOOLS: &[&str] = &[
+    // The flow itself: a brief, then a composition.
+    "createProject/BriefApplication",
+    "createProject/ComposeApplication",
+    // The person's next request may be the tree. The doors are here so "and scaffold it" is the
+    // same flow rather than a dead end.
+    "createProject/Scaffold",
+    "createProject/Fill",
+    "createProject/VerifyApplication",
+    "createProject/FinalizeManifest",
+    "createProject/BuildComposition",
+    // Research what a part is, and whether a driver already exists.
+    "rag/search",
+    "search/web",
+    "search/web_extract",
+    "registry/search",
+    "registry/component",
+];
+
 /// The guidance appended to the chat system prompt when the matched intent is `component/create`.
 ///
 /// A component is a **library** artifact, not a project: the add writes a skeleton and a
@@ -1137,6 +1240,52 @@ pub fn component_create_intent() -> Value {
     })
 }
 
+/// The `application/create` intent, shipped **in the binary** for the same reason as the captures and
+/// the component create: creating an application is foundation, not project data. Opening a different
+/// project must not remove the way to create one.
+///
+/// `handler` is deliberately empty — an empty handler is what makes the router answer
+/// [`RouteResult::Chat`](crate::subsystems::planning::intent_router::RouteResult::Chat) while still
+/// naming the intent, which is how the coordinator knows to append [`APPLICATION_CREATE_GUIDANCE`],
+/// narrow the surface to [`APPLICATION_CREATE_TOOLS`] and remember the flow across turns. Give it a
+/// handler and the compose discipline never fires.
+///
+/// The patterns are the application's own words. They deliberately do not overlap a board capture or a
+/// component create: "create an app" is not "create a component", and the two flows write different
+/// artifacts (`createProject/ComposeApplication` vs `idf_add_component`).
+///
+/// **`"new app"` is deliberately absent.** The router matches by substring (`query.contains`), so that
+/// pattern would also be inside *"let's take a new approach"* — a sentence that asks for neither flow
+/// and would be claimed by this one. `"new application"` and `"an app that"` say the same thing
+/// without the collision.
+pub fn application_create_intent() -> Value {
+    json!({
+        "name": "application/create",
+        "description": "Create an application — its composition — from a description and a board",
+        "patterns": [
+            "create an application",
+            "create application",
+            "new application",
+            "make an application",
+            "build an application",
+            "application create",
+            "create an app",
+            "make an app",
+            "build an app",
+            // How a person asks for the thing when they are describing it rather than naming it:
+            // "I want an app that reads a PM2.5 sensor and shows it".
+            "an app that",
+            // What a person says when the application is the product: "build a firmware app that
+            // reads a sensor" names no other noun this router knows.
+            "a firmware app",
+            "firmware application",
+        ],
+        "handler": "",
+        "action": "create_application",
+        "priority": 6,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1233,6 +1382,7 @@ mod tests {
             board_capture_intent(),
             chip_capture_intent(),
             component_create_intent(),
+            application_create_intent(),
         ] {
             let name = intent["name"].to_string();
             let patterns = intent["patterns"].as_array().expect("patterns array");
@@ -1276,6 +1426,7 @@ mod tests {
             ("board/capture", board_capture_intent()),
             ("chip/capture", chip_capture_intent()),
             ("component/create", component_create_intent()),
+            ("application/create", application_create_intent()),
         ];
         for (name, intent) in &flows {
             let own = intent["patterns"].as_array().unwrap();
@@ -1318,6 +1469,58 @@ mod tests {
             assert!(
                 !COMPONENT_CREATE_TOOLS.contains(&platform_tool),
                 "{platform_tool} belongs to a capture, not a component create"
+            );
+        }
+    }
+
+    /// The application intent has the same chat shape, and the prompt the **New application…** action
+    /// sends is one of its patterns — so the button lands in the compose flow rather than in ordinary
+    /// chat with a create tool somewhere on the belt.
+    #[test]
+    fn the_application_create_intent_is_chat_shaped() {
+        let intent = application_create_intent();
+        assert_eq!(intent["name"], "application/create");
+        assert_eq!(intent["handler"], "");
+        assert_eq!(intent["action"], "create_application");
+        assert_eq!(intent["priority"], 6);
+
+        let patterns = intent["patterns"].as_array().expect("patterns array");
+        for expected in [
+            "create an application",
+            "new application",
+            "create an app",
+            "an app that",
+            "a firmware app",
+        ] {
+            assert!(
+                patterns.iter().any(|p| p == expected),
+                "missing pattern {expected:?} in {patterns:?}"
+            );
+        }
+    }
+
+    /// The flow's two doors are on its surface, the tree doors are there for the person who asks for
+    /// them, and the writer of another flow's artifact is not.
+    #[test]
+    fn the_application_tools_are_the_application_surface() {
+        assert!(APPLICATION_CREATE_TOOLS.contains(&"createProject/BriefApplication"));
+        assert!(APPLICATION_CREATE_TOOLS.contains(&"createProject/ComposeApplication"));
+        for tree_tool in [
+            "createProject/Scaffold",
+            "createProject/Fill",
+            "createProject/VerifyApplication",
+            "createProject/FinalizeManifest",
+            "createProject/BuildComposition",
+        ] {
+            assert!(
+                APPLICATION_CREATE_TOOLS.contains(&tree_tool),
+                "{tree_tool} is the person's next request, so it belongs on this surface"
+            );
+        }
+        for other in ["platform/write", "idf_add_component"] {
+            assert!(
+                !APPLICATION_CREATE_TOOLS.contains(&other),
+                "{other} writes another flow's artifact"
             );
         }
     }

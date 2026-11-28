@@ -69,6 +69,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::build::board_compat::BoardFacts;
 use crate::build::idf_projects::message_type_name;
 
 /// The `CMakeLists.txt` marker that records an application's framework.
@@ -1753,7 +1754,7 @@ pub const BRIEF_FORK_CEILING: usize = 2;
 /// or any of it is decomposed.
 ///
 /// This is the first step of the description-first flow, and it stops deliberately short of the
-/// [application spec](ApplicationSpec). It reads a description into five things and no more:
+/// [application spec](ApplicationSpec). It reads a description into six things and no more:
 ///
 /// * a `summary` — the application in a paragraph, for the person to confirm;
 /// * a `framework` — derived from the description, and
@@ -1765,6 +1766,9 @@ pub const BRIEF_FORK_CEILING: usize = 2;
 ///   naming what it senses **and** what it acts on (a display and a touch screen are units);
 /// * `points` — the description read against **each of the six questions** ([`BRIEF_POINTS`]): what the
 ///   description **said** about the point, and what was **decided** where it said nothing;
+/// * `contracts` — the **shape of a message** the brief decided: its name and the fields that cross the
+///   edge ([`BriefContract`]), stated in the same schema a `messages:` declaration uses so the compose
+///   leg can carry it rather than ask for it again;
 ///
 /// It also carries `forks`: the rare either/or decision the description cannot settle *and* the brief
 /// will not settle alone, because the answer changes which capabilities or units the application is
@@ -1772,16 +1776,21 @@ pub const BRIEF_FORK_CEILING: usize = 2;
 /// open question — **the model drafts and the person edits, so the brief never asks the person to
 /// enumerate what is missing.**
 ///
-/// What the brief never does is name a board, a resource, a driver or a wiring edge. Those are steps
-/// two and three's to decide, and a brief that guessed them would be a decomposition nobody asked for
-/// — the exact collision the brief exists to avoid.
+/// What the brief never does is name a board, a resource, a driver, a wiring edge or a *unit's* kind.
+/// Those are steps two and three's to decide, and a brief that guessed them would be a decomposition
+/// nobody asked for — the exact collision the brief exists to avoid. `contracts` is the one exception,
+/// and it is not one in spirit: a message's **shape** is a decision the brief already made in prose
+/// ("the shape of a message" is named among the proposals its prompt asks for), and stating it
+/// structurally is what stops the fill from making the same decision a third time from memory. A
+/// contract names no mailbox, no edge and no unit — it says what one message *is*, never who sends it.
 ///
 /// The brief is a **guide, not a gate**. Its `requires` produces badges, a board-fit readout and soft
 /// warnings; a capability nothing in the composition covers is reported, not refused, because the
-/// person is mid-design and the rule the core enforces is the *spec's*, not the brief's. The one thing
-/// checked here is that each `requires` path is a capability the vocabulary knows — an unknown path is
-/// a misspelling rather than a new capability, exactly as a device's `roles` and a resource's `roles`
-/// are checked.
+/// person is mid-design and the rule the core enforces is the *spec's*, not the brief's. What is checked
+/// here is what a later stage cannot recover from: each `requires` path is a capability the vocabulary
+/// knows, and each contract is a message **name** with **field names** — an unknown path or a field that
+/// is not an identifier is a misspelling rather than a new thing, exactly as a device's `roles` and a
+/// resource's `roles` are checked.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesignBrief {
     /// The application in a paragraph, in the model's words, for the person to confirm.
@@ -1813,6 +1822,25 @@ pub struct DesignBrief {
     /// `decided`. Nothing here is a count, so nothing here can be counted differently twice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub points: Vec<BriefPointRead>,
+    /// The **message contracts** the brief decided: the shape of a message, stated as the fields that
+    /// cross the edge ([`BriefContract`]).
+    ///
+    /// This is the one **structure** a brief holds, and it is here because the alternative is worse. The
+    /// shape of a message is decided at brief time, in the `decided` prose of the `senses` and `acts_on`
+    /// points; the decomposition keeps only its *name*; and the fill then re-decides the shape by hand
+    /// inside the stub the scaffold wrote. Three statements of one decision, two of them from memory.
+    /// A contract states it once, in the same schema a declaration uses, so the compose leg can carry it
+    /// into `messages:` instead of asking for it again (`docs/composition-stages.md`).
+    ///
+    /// It is **not** a decomposition: a contract names no unit, no resource, no board and no edge, and
+    /// says nothing about how many messages an inbox takes — a *set* is the decomposition's question. A
+    /// contract for a message the composition never uses is not carried at all (see
+    /// [`promote_contracts`]), because a declaration nothing names is refused by [`validate`].
+    ///
+    /// Empty is the ordinary answer: a brief that decided no message's shape leaves the type to the
+    /// fill, exactly as one that decided nothing else leaves its point to the person.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contracts: Vec<BriefContract>,
     /// The decisions the description cannot settle and the brief will not settle alone — **at most
     /// [`BRIEF_FORK_CEILING`]**, each a pick between named alternatives that carry the `requires` and
     /// `suggests` they would add.
@@ -1849,6 +1877,37 @@ pub struct BriefPointRead {
     /// message's shape). Empty exactly when the description answered the point.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub decided: String,
+}
+
+/// One **message contract** a brief decides: the shape of a message, as the fields that cross the edge.
+///
+/// The fields are [`MessageField`]s rather than a parallel type, and that is the whole point: the brief
+/// and the composition state a field **identically** — `name`, an optional `type` carried verbatim, an
+/// optional `description` — so carrying a contract into `messages:` is a move rather than a translation,
+/// and the two cannot drift into two spellings of one field.
+///
+/// A contract is a **type**, never a set: `message` is the id an actor's `message` refers to it by, and
+/// `fields` are the members of the `struct` the fill writes. A set is *how many* messages an inbox takes,
+/// which is the decomposition's question; the brief decides what one message **is**.
+///
+/// Checked by [`validate_brief`] for the one thing a later stage cannot recover: `message` is a name (the
+/// same rule a declaration's `id` is held to), each field's `name` is a bare identifier, and each is
+/// stated once. The `type` is a hint here exactly as it is there — a schema that policed C++ types would
+/// invent a type system rather than carry a decision.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BriefContract {
+    /// The message this contract is about — the id an actor's `message` names it by, and the name of the
+    /// C++ type the fill writes (`Reading`, `Gesture`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message: String,
+    /// One line a reviewer reads: what this message carries, and what an actor does with it. It leads the
+    /// generated type's doc comment, exactly as a declaration's `description` does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The fields the message carries, in the order they cross the edge — each a name, a type, and the
+    /// line a person reads above the member.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<MessageField>,
 }
 
 /// A decision the brief could not settle from the description **and** could not settle alone: the answer
@@ -1914,6 +1973,11 @@ pub struct BriefChoice {
 /// `forks` is the one place a question survives, and it is stated as a **ceiling the model can count** —
 /// [`BRIEF_FORK_CEILING`], and only for a decision that would change what the application is given — so
 /// the prompt, [`validate_brief`]'s check and the person's screen all read from the same constant.
+///
+/// It also asks for **`contracts`**: the shape of a message the brief decided, in the same field schema a
+/// `messages:` declaration uses ([`BriefContract`]). That is the one structure a brief holds, and it is
+/// asked for beside the `decided` cell it belongs to — the shape was already being decided in prose
+/// there, so the request only says where it goes.
 pub fn brief_request(description: &str) -> String {
     format!(
         r#"You are reading the **description** of an ESP-IDF application, before a board is chosen
@@ -1936,7 +2000,9 @@ Each of the six gets one entry in `points`, and each entry has two cells:
   the rest of the design is built on this reading, so a decision you can defend is worth more to the
   person than a question they have to answer. Your own proposals belong here too — the look of a screen,
   the shape of a message, the numbers a display shows — so the person reviews a concrete decision rather
-  than being asked for one. `decided` is `""` exactly when the description answered the point.
+  than being asked for one. `decided` is `""` exactly when the description answered the point. When the
+  thing you decided is **what a message carries**, state it in `contracts` as well: that shape is the one
+  part of a reading that otherwise gets re-decided in code.
 
 **Never hand the person a question to answer in their own words.** A question here means they edit their
 description, you read it again, and the answer may differ the next time — the slowest loop there is, and
@@ -1993,6 +2059,13 @@ name that is not on the list (an SD card is `storage.sd`, a real-time clock is `
     {{ "point": "timing",    "said": "…", "decided": "…" }},
     {{ "point": "missing",   "said": "…", "decided": "…" }}
   ],
+  "contracts": [
+    {{ "message": "Reading", "description": "what this message carries, in one line",
+       "fields": [
+         {{ "name": "pm_2_5", "type": "uint16", "description": "what the field carries" }},
+         {{ "name": "pm_10",  "type": "uint16", "description": "…" }}
+       ] }}
+  ],
   "forks": [
     {{ "point": "acts_on",
        "question": "the decision you cannot settle, phrased as the choice it is",
@@ -2022,6 +2095,14 @@ name that is not on the list (an SD card is `storage.sd`, a real-time clock is `
   what you decided where it says nothing, empty when the description answered it. A point whose `said`
   is empty is a point the description left open, and the decision you put in `decided` is what carries
   the design forward;
+* `contracts` — the **shape of a message** you decided, each `{{ "message": "<a message name>", … }}`. The
+  fields are what cross the edge: `{{ "name": "pm_2_5", "type": "uint16", "description": "…" }}`. The
+  `type` is a **hint** carried verbatim into the code (`uint16`, `float`, `enum(tap, long_press)`), so
+  write the type the thing at the other end really speaks; `name` is a bare identifier and the one part
+  checked. A contract is a **type, never a mailbox**: it names no unit, no edge and no board, and says
+  nothing about how many messages an inbox takes. State one only where a `decided` cell decided what a
+  message *carries* — that decision is otherwise made again, by hand, in the fill. Empty is the ordinary
+  answer;
 * `forks` — **at most {fork_ceiling}**, and only for a decision that would change which capabilities or
   units the application is given. Each is `{{ "point": "<id>", "question": "…", "choices": [ … ] }}` with
   **at least two choices**, each `{{ "label": "…", "requires": […], "suggests": […] }}`, and at least two
@@ -2083,19 +2164,23 @@ pub fn parse_brief(text: &str) -> Result<DesignBrief, String> {
     serde_json::from_str(body).map_err(|e| {
         format!(
             "the design brief did not parse: {e}. It is JSON of the form {{summary, framework, \
-             requires, suggests, points, forks}} — see the brief request for the exact fields."
+             requires, suggests, points, contracts, forks}} — see the brief request for the exact \
+             fields."
         )
     })
 }
 
 /// The rules a brief is held to: every `requires` path — the brief's own and the ones its forks offer —
 /// is a capability the **vocabulary** knows; every `points` entry names one of the six points
-/// ([`BRIEF_POINTS`]) and names it once; and `forks` keeps to its ceiling ([`BRIEF_FORK_CEILING`]) with
+/// ([`BRIEF_POINTS`]) and names it once; every `contracts` entry names a message and gives it fields that
+/// are field names, each stated once; and `forks` keeps to its ceiling ([`BRIEF_FORK_CEILING`]) with
 /// choices that actually differ.
 ///
 /// Returns every problem rather than the first, exactly as [`validate`] does, so a repair round can fix
 /// as much as it can in one turn. The rest of a brief is prose — a `summary`, a `said`, a `decided`, a
-/// name — and **prose is not checked**: the brief guides a person, it does not gate them.
+/// name — and **prose is not checked**: the brief guides a person, it does not gate them. A contract is
+/// the exception because it is not prose: it becomes a `struct` in the generated code, so its names are
+/// the compiler's to read and are checked here, where the model can still be told.
 ///
 /// What *is* checked is what a person **cannot see from the screen**. A misspelled capability reads as a
 /// capability. An entry pointing at `purpose2` reads as a reading that simply never appeared beside the
@@ -2158,6 +2243,62 @@ pub fn validate_brief(brief: &DesignBrief) -> Result<(), Vec<String>> {
                  entry with neither has read nothing",
                 read.point
             ));
+        }
+    }
+
+    // **The message contracts.** A contract is the one *structure* a brief holds, so it is the one part of
+    // a brief a later stage must not have to re-decide — which means it has to be legible to that stage:
+    // a message **name**, and fields that are field names, because those fields become the members of the
+    // `struct` the fill writes (`validate`'s own rule, applied one stage earlier so the model is told in
+    // the turn that wrote it rather than in the compose turn that carries it).
+    let mut contracted: BTreeSet<String> = BTreeSet::new();
+    for (index, contract) in brief.contracts.iter().enumerate() {
+        let position = index + 1;
+        let message = message_type_name(contract.message.trim());
+        if message.is_empty() {
+            problems.push(format!(
+                "contract {position} names no message — a contract is `{{ \"message\": \"Reading\", \
+                 \"fields\": [ … ] }}`, and the message is the id an actor's `message` refers to it by \
+                 (`Reading`, `reading`)"
+            ));
+            continue;
+        }
+        if !contracted.insert(message.clone()) {
+            problems.push(format!(
+                "contract {position} states the message '{}' twice — a message has one shape, and two \
+                 contracts for one message are two answers with nothing to say which the design used",
+                contract.message
+            ));
+        }
+        // A contract with no fields decides no *shape* — a name with nothing under it is a **declared
+        // stub**, which is what the decomposition already states by naming the message at all. Refused
+        // rather than carried, because an empty declaration in the brief reads as a decision that was
+        // made and would arrive in `messages:` looking like one.
+        if contract.fields.is_empty() {
+            problems.push(format!(
+                "contract {position} ('{}') states no `fields` — a contract is the *shape* of a message, \
+                 and a message whose shape is not decided is a name the decomposition states on its own",
+                contract.message
+            ));
+        }
+        let mut members: BTreeSet<String> = BTreeSet::new();
+        for field in &contract.fields {
+            let name = field.name.trim();
+            if !is_field_name(name) {
+                problems.push(format!(
+                    "contract {position} ('{}') has a field '{}' that is not a name — a field is a member \
+                     of the generated `struct`, so it is a bare identifier (`pm_2_5`)",
+                    contract.message, field.name
+                ));
+                continue;
+            }
+            if !members.insert(name.to_string()) {
+                problems.push(format!(
+                    "contract {position} ('{}') states the field '{}' twice — `fields` is a list of \
+                     distinct members, and two that mean one name are one field written twice",
+                    contract.message, field.name
+                ));
+            }
         }
     }
 
@@ -2275,6 +2416,522 @@ where
          answer's problems were:\n  - {}",
         last_problems.join("\n  - ")
     ))
+}
+
+/// A brief, rendered for the compose prompt: what it read and decided, in the words the person
+/// reviewed.
+///
+/// The compose leg is downstream of the brief, so it must not re-read the description and reach a
+/// different conclusion — it starts from the reading the person already confirmed. `decided` is
+/// carried verbatim and prominently, because it is the answer the brief supplied where the
+/// description was silent: a composition that dropped it would silently re-decide a point a person
+/// had seen.
+fn brief_for_prompt(brief: &DesignBrief) -> String {
+    let mut out = String::new();
+    if !brief.summary.trim().is_empty() {
+        out.push_str(&format!("Summary: {}\n\n", brief.summary.trim()));
+    }
+    if let Some(framework) = brief.framework {
+        out.push_str(&format!("Framework (derived): {}\n\n", framework.as_str()));
+    }
+    if !brief.requires.is_empty() {
+        out.push_str(&format!(
+            "Capabilities it needs: {}\n\n",
+            brief.requires.join(", ")
+        ));
+    }
+    if !brief.suggests.is_empty() {
+        out.push_str(&format!(
+            "Units it implies: {}\n\n",
+            brief.suggests.join(", ")
+        ));
+    }
+    if !brief.points.is_empty() {
+        out.push_str("Read against the six points:\n");
+        for read in &brief.points {
+            let said = match read.said.trim() {
+                "" => "(nothing said)".to_string(),
+                said => format!("\"{said}\""),
+            };
+            out.push_str(&format!("- `{}`: said {said}", read.point));
+            if !read.decided.trim().is_empty() {
+                out.push_str(&format!(" — decided: \"{}\"", read.decided.trim()));
+            }
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    if !brief.contracts.is_empty() {
+        out.push_str(
+            "Message contracts it decided (declare each one the composition uses in `messages:`, with \
+             exactly these `fields` — a later stage refines a name, it does not re-decide it):\n",
+        );
+        for contract in &brief.contracts {
+            let message = contract.message.trim();
+            match contract
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+            {
+                Some(line) => out.push_str(&format!("- `{message}` — {line}\n")),
+                None => out.push_str(&format!("- `{message}`\n")),
+            }
+            for field in &contract.fields {
+                let name = field.name.trim();
+                let kind = field
+                    .r#type
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|kind| !kind.is_empty());
+                let about = field
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty());
+                match (kind, about) {
+                    (Some(kind), Some(about)) => {
+                        out.push_str(&format!("  - `{name}` ({kind}) — {about}\n"))
+                    }
+                    (Some(kind), None) => out.push_str(&format!("  - `{name}` ({kind})\n")),
+                    (None, Some(about)) => out.push_str(&format!("  - `{name}` — {about}\n")),
+                    (None, None) => out.push_str(&format!("  - `{name}`\n")),
+                }
+            }
+        }
+        out.push('\n');
+    }
+    out.trim_end().to_string()
+}
+
+/// A component library, rendered for the compose prompt: what it has, and what its author wrote
+/// about how it is meant to be used.
+///
+/// `source: existing` is a claim about this library, so a design asked for without it is a design
+/// guessing which parts already exist. The `SPIRE.md` hints are the architecture the design has to
+/// respect rather than invent around. Absent, the prompt says so and tells the model to mark every
+/// component it writes as a stub — the honest answer, rather than a silent `existing`.
+fn library_for_prompt(library: Option<&LibraryFacts>) -> String {
+    let Some(library) = library else {
+        return "None was read — mark every component this design writes as `source: \"stub\"`, and do \
+                not name a component as `existing`."
+            .to_string();
+    };
+    let mut out = if library.components.is_empty() {
+        format!(
+            "The library at `{}` has no components yet.",
+            library.root.trim()
+        )
+    } else {
+        let names: Vec<String> = library
+            .components
+            .iter()
+            .map(|component| format!("`{}`", component.name))
+            .collect();
+        format!(
+            "The library at `{}` has these components: {}. A component on this list may be \
+             `source: \"existing\"`; one that is not is a stub this project writes.",
+            library.root.trim(),
+            names.join(", ")
+        )
+    };
+    if let Some(hints) = library
+        .hints
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        out.push_str(&format!(
+            "\n\nWhat its author wrote about how it is meant to be used (`SPIRE.md`):\n\n{hints}"
+        ));
+    }
+    out
+}
+
+/// The **compose request**: the second leg of the description-first flow — a brief and a board read
+/// into a composition.
+///
+/// The brief said *what the application has to do*; the board says *what it may reach*. This prompt
+/// carries both, and it carries the board's **real facts** ([`BoardFacts::design_block`]) rather than
+/// its name, because the failure this leg exists to stop is a design that invents a pin, an address
+/// or a bus the board does not have — a fact the resolution would refuse a round later, and only
+/// after the person had read the design.
+///
+/// The answer is the **same shape** a `composition.spire` parses ([`ApplicationSpec`]), so what the
+/// model returns is a composition rather than a sketch of one, and the checks that follow are the
+/// checks the file itself is held to.
+///
+/// The brief's **`contracts`** are carried in it as its decided message shapes, field by field, with the
+/// rule that a later stage refines a name rather than re-deciding it — so the model declares what the
+/// brief decided instead of inventing a second shape for the same message.
+pub fn compose_request(
+    brief: &DesignBrief,
+    board: &BoardFacts,
+    library: Option<&LibraryFacts>,
+    name: &str,
+) -> String {
+    let name = match name.trim() {
+        "" => "the application",
+        name => name,
+    };
+    let framework_field = match brief.framework {
+        Some(framework) => format!("\"{}\"", framework.as_str()),
+        None => "\"actors\" | \"ramen\"".to_string(),
+    };
+    format!(
+        r#"You are designing the **composition** of an ESP-IDF application called `{name}`. Its
+description has already been read into a **brief**, and its board has been chosen. Read both into a
+single validated composition, in JSON, of exactly the shape below.
+
+## The brief — what the application has to do
+
+{brief}
+
+## The board it is built for
+
+{board}
+
+## The component library it is built against
+
+{library}
+
+## The framework
+
+{framework_rule}
+
+## The capability vocabulary
+
+A resource's `roles` entry is a path on this list, spelled exactly — never a paraphrase:
+
+{vocabulary}
+
+## The composition
+
+```json
+{{
+  "description": "the application in a paragraph, carried verbatim into the generated headers",
+  "framework": {framework_field},
+  "justification": "one line: why this framework",
+  "board": {{ "board": "{board_id}", "chip": "{chip}", "bsp": "{bsp}", "hal": "" }},
+  "resources": [
+    {{ "name": "sps30", "roles": ["sensing.particulate"], "via": "library",
+       "bus": "i2c_internal", "address": "0x69" }}
+  ],
+  "messages": [
+    {{ "id": "Reading", "fields": [ {{ "name": "pm_2_5", "type": "uint16", "description": "…" }} ] }},
+    {{ "id": "supervision", "kinds": ["Reading", "Command"] }}
+  ],
+  "units": [
+    {{ "id": "sps30", "kind": "component", "role": "driver", "source": "existing",
+       "bus": "i2c", "provides": "one line a reviewer reads" }},
+    {{ "id": "air_quality", "kind": "actor", "message": "Reading",
+       "uses": ["sps30", "rolling_average"], "sends_to": ["view"],
+       "state": "the last reading", "description": "what this actor does" }},
+    {{ "id": "view", "kind": "actor", "message": "Reading", "description": "what it shows" }}
+  ],
+  "wiring": ["air_quality -> view"]
+}}
+```
+
+The rules the checks hold it to:
+
+- `framework` matches the rule above. A composition states it outright, so it must be exactly
+  `actors` or `ramen` — and it is the same framework for every unit.
+- `board.board` is exactly `{board_id}`; `board.chip` and `board.bsp` are the board's own, copied
+  from above and never invented.
+- Every `resources[].roles` path is on the vocabulary. A device that is more than one capability
+  (`sensing.temperature` and `sensing.humidity`) lists every one of them.
+- A resource's `bus` is a **wiring function the board states above** (`i2c_internal`, `sd`,
+  `grove.a`) — never a protocol name and never a pin. Its `address` is the part's own; leave it empty
+  when the part has none.
+- `via` is `board` for a part the board fits or realizes (it is still declared here, with its roles),
+  `library` for a part driven by a component of this project, and `published` for a managed
+  dependency.
+- Every unit's `uses` reaches a **declared resource** (a device) or a **declared unit** (a pure
+  component). A device is held in **exactly one** unit's state — the owner — and every other unit
+  that needs it messages the owner.
+- Every unit's `kind` is the framework's: `actors` has `actor` and `component` units, `ramen` has
+  `stage` and `component` units. Never a mixed application.
+- Every `actor` states a `message`; every `stage` states a `pulls` or a `pushes` (a source has only
+  `pushes`, a sink only `pulls`).
+- `wiring` states every edge as `"from -> to"` by unit id, and an actor's `sends_to` agrees with it.
+- `source` is `existing` only for a component the library lists; otherwise `stub` (a component this
+  project writes) or `published` (with its `registry` name).
+- The brief's **message contracts** are decisions, not suggestions. Where the composition uses one of
+  those messages, declare it in `messages:` with the brief's `fields` — the same names, the same `type`s,
+  in the brief's order, and its `description` carried into the declaration. Do not re-decide a field the
+  brief already named, and do not declare a contract the composition never uses: a message nothing
+  receives, carries or ports is refused as invented.
+- Design only what the brief says the application does. Do not add a device, a unit or an edge the
+  brief did not ask for — the composition **is** the application, not a superset of it.
+
+Respond with **only the JSON object**, and nothing else."#,
+        name = name,
+        brief = brief_for_prompt(brief),
+        board = board.design_block(),
+        library = library_for_prompt(library),
+        framework_rule = framework_rule(brief.framework),
+        vocabulary = vocabulary_for_prompt(),
+        framework_field = framework_field,
+        board_id = board.id.trim(),
+        chip = board.chip.trim(),
+        bsp = board.bsp.trim(),
+    )
+}
+
+/// The **compose phase's LLM stage**: brief + board → parse → check → repair, bounded by
+/// [`MAX_DESIGN_ATTEMPTS`].
+///
+/// Shaped like [`brief_application`], for the same reasons: the LLM is an injected async `call`, the
+/// repair turn is a whole self-contained message, and the attempts are bounded — so the composition
+/// is tested on canned answers with no live actor and no network, and a model that cannot produce
+/// one is reported rather than asked forever.
+///
+/// The check is the **same** one a `composition.spire` is held to: [`validate`]'s structural rules,
+/// then [`crate::build::board_compat::check`] against the facts already in hand (no second catalogue
+/// read, so the facts the prompt carried and the facts the answer is held to are the same facts).
+/// A design this leg calls finished is therefore one the file reader and the reviewer will accept,
+/// not a second reading that could drift.
+///
+/// **The brief's message contracts are carried, not asked for again.** [`promote_contracts`] runs on
+/// each parsed answer before the check, so the `fields` a brief decided are in the design the model's
+/// answer is validated as — including answers that declared none — and the one disagreement a model can
+/// still have with a contract (a field's type) is a problem the repair turn is asked to settle.
+///
+/// The brief itself is the caller's input, so it is held to [`validate_brief`] here: a contract injects
+/// structure into the design, and a brief that does not hold together cannot be repaired by a model
+/// answering about a composition. That refusal happens before the first call, and it names what is wrong.
+pub async fn compose_application<F, Fut>(
+    brief: &DesignBrief,
+    board: &BoardFacts,
+    library: Option<&LibraryFacts>,
+    name: &str,
+    call: F,
+) -> Result<ApplicationSpec, String>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+{
+    if let Err(problems) = validate_brief(brief) {
+        return Err(format!(
+            "the brief does not hold together, so no model can carry it into a composition:\n  - {}",
+            problems.join("\n  - ")
+        ));
+    }
+    let request = compose_request(brief, board, library, name);
+    let mut prompt = request.clone();
+    let mut last_problems: Vec<String> = Vec::new();
+
+    for attempt in 1..=MAX_DESIGN_ATTEMPTS {
+        let answer = call(prompt.clone()).await.map_err(|e| {
+            format!(
+                "the composition request was not answered (attempt {attempt} of \
+                 {MAX_DESIGN_ATTEMPTS}): {e}"
+            )
+        })?;
+        let problems = match parse_spec(&answer) {
+            // A parse failure is a problem like any other, so a model that answered in prose gets
+            // told so and asked again rather than failing the whole compose phase on a habit.
+            Err(parse_problem) => vec![parse_problem],
+            Ok(mut spec) => {
+                // **The brief's decisions, carried** — stage 0's message shapes become stage 1's
+                // `fields` before the check, so the design that is validated is the design the brief
+                // decided. A contract the answer contradicts is a problem like any other, which is what
+                // makes the repair turn the place a disagreement is settled rather than an overwrite.
+                let mut problems = promote_contracts(brief, &mut spec);
+                if let Err(more) = validate(&spec) {
+                    problems.extend(more);
+                }
+                problems.extend(crate::build::board_compat::check(&spec, board).problems);
+                if problems.is_empty() {
+                    return Ok(spec);
+                }
+                problems
+            }
+        };
+        prompt = repair_request(&request, &answer, &problems);
+        last_problems = problems;
+    }
+
+    Err(format!(
+        "the compose phase produced no valid composition in {MAX_DESIGN_ATTEMPTS} attempts. The \
+         last answer's problems were:\n  - {}",
+        last_problems.join("\n  - ")
+    ))
+}
+
+/// Carry a brief's **message contracts** into a parsed composition — the promotion
+/// `docs/composition-stages.md` describes, and the half that note left as a proposal.
+///
+/// The stages narrow: the brief decides in prose *and* in `contracts` ([`BriefContract`]), the
+/// decomposition names what exists, and the fill writes the members. The invariant between them is that a
+/// later stage **refines a name the earlier one introduced and never re-decides it** — so a shape the
+/// brief decided is carried here, before [`validate`] sees the design, rather than left for a person to
+/// retype in the fill from a `decided` cell they read three steps ago.
+///
+/// Three rules, and each is that invariant applied to one case:
+///
+/// * a contract for a message the composition **never names** is not declared. [`validate`] refuses a
+///   declaration nothing receives, carries or ports, so declaring it would fail the design for a
+///   proposal the decomposition declined — and the brief's unused proposal is not part of this design;
+/// * a message the composition **names but does not declare** gets the brief's declaration: its `fields`
+///   in the brief's order, and the `description` that leads the generated type's doc comment. This is the
+///   case the promotion exists for — the stub the scaffold would have written, stated;
+/// * a message the composition **does declare** is refined rather than replaced: a field only the brief
+///   names is added, a `type` or `description` the declaration left empty is filled from the brief, and a
+///   field only the declaration names **stays**, because the decomposition is where the design refines.
+///
+/// The one thing that cannot be refined is a field whose `type` the two stages state **differently** —
+/// that is the same decision made twice with two answers. It comes back as a problem for the repair turn
+/// (which names the exact line to state), never as a silent overwrite, because a design that contradicts
+/// its own brief is a design a person should see refused rather than quietly corrected.
+///
+/// Returns the problems, as [`validate`] does, so the compose loop can ask for one more answer.
+fn promote_contracts(brief: &DesignBrief, spec: &mut ApplicationSpec) -> Vec<String> {
+    let mut problems: Vec<String> = Vec::new();
+
+    for contract in &brief.contracts {
+        let name = message_type_name(contract.message.trim());
+        if name.is_empty() {
+            // Refused by `validate_brief`, which compose runs before the first call — a contract with no
+            // message is the brief's problem, not the answer's.
+            continue;
+        }
+        // **Does this design use the name at all?** The three ways a type is used, plus the wire contract
+        // a phone discovers — every one of them is a place a declaration nothing names is refused.
+        let used = spec.units.iter().any(|unit| match unit.kind {
+            UnitKind::Actor => {
+                message_type_name(unit.message.as_deref().unwrap_or_default()) == name
+            }
+            UnitKind::Stage => [unit.pulls.as_deref(), unit.pushes.as_deref()]
+                .iter()
+                .any(|port| message_type_name(port.unwrap_or_default()) == name),
+            UnitKind::Component => false,
+        }) || spec.messages.iter().any(|decl| {
+            decl.kinds
+                .iter()
+                .any(|kind| message_type_name(kind) == name)
+        }) || spec
+            .network
+            .as_ref()
+            .and_then(|network| network.ble.as_ref())
+            .is_some_and(|ble| {
+                ble.characteristics.iter().any(|characteristic| {
+                    characteristic
+                        .messages
+                        .iter()
+                        .any(|message| message_type_name(message) == name)
+                })
+            });
+        if !used {
+            continue;
+        }
+
+        let Some(index) = spec
+            .messages
+            .iter()
+            .position(|decl| message_type_name(&decl.id) == name)
+        else {
+            spec.messages.push(MessageDecl {
+                id: contract.message.trim().to_string(),
+                kinds: Vec::new(),
+                fields: contract.fields.clone(),
+                description: contract.description.clone(),
+            });
+            continue;
+        };
+
+        let decl = &mut spec.messages[index];
+        // A **set** is a `std::variant` of its kinds, so the fields belong to the kind rather than to the
+        // inbox. Nothing here can guess which kind the brief meant, so the design is refused with the
+        // kinds it has to choose between.
+        if !decl.kinds.is_empty() {
+            problems.push(format!(
+                "the brief decides the fields of '{}', but the composition declares it as a **set** of \
+                 kinds ({}) — a set is a `std::variant` of other types, so state the fields on the kind \
+                 the brief meant, or give the set another name",
+                contract.message,
+                decl.kinds.join(", ")
+            ));
+            continue;
+        }
+        for field in &contract.fields {
+            let field_name = field.name.trim();
+            if field_name.is_empty() {
+                continue; // `validate_brief`'s problem, named there.
+            }
+            let decided = field
+                .r#type
+                .as_deref()
+                .map(str::trim)
+                .filter(|kind| !kind.is_empty());
+            match decl
+                .fields
+                .iter_mut()
+                .find(|held| held.name.trim() == field_name)
+            {
+                // The composition did not name the field, so the brief adds it — the refinement the
+                // design did not make and the brief did.
+                None => decl.fields.push(field.clone()),
+                Some(held) => {
+                    let stated = held
+                        .r#type
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|kind| !kind.is_empty());
+                    match (stated, decided) {
+                        (Some(stated), Some(decided)) if stated != decided => {
+                            problems.push(format!(
+                                "the field '{field_name}' of the message '{}' — the brief decided `{decided}` \
+                                 and the composition states `{stated}`. The brief's shape is carried, not \
+                                 re-decided: state it as `{{ \"name\": \"{field_name}\", \"type\": \
+                                 \"{decided}\" }}`",
+                                contract.message
+                            ));
+                        }
+                        // The declaration stated the member and not its type, so the brief's hint is the
+                        // only one there is — filling it in is refinement, not a contradiction.
+                        (None, Some(decided)) => held.r#type = Some(decided.to_string()),
+                        _ => {}
+                    }
+                    if held
+                        .description
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                    {
+                        if let Some(line) = field
+                            .description
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|line| !line.is_empty())
+                        {
+                            held.description = Some(line.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if decl
+            .description
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
+            if let Some(line) = contract
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+            {
+                decl.description = Some(line.to_string());
+            }
+        }
+    }
+
+    problems
 }
 
 /// The board a design request names, from the `board` object a caller passed.
@@ -4330,6 +4987,497 @@ mod tests {
     fn an_unreachable_llm_is_reported_for_the_brief_too() {
         let llm = FakeLlm::new(vec![Err("no API key configured".to_string())]);
         let err = brief_with(&llm).expect_err("no answer, so a refusal");
+        assert!(err.contains("was not answered"), "{err}");
+        assert!(err.contains("no API key configured"), "{err}");
+        assert_eq!(llm.prompts().len(), 1, "an unreachable LLM is not retried");
+    }
+
+    // --- the composition: a brief and a board read into a design -----------------------------------
+
+    /// The board a compose turn is given, written the way the catalogue writes one — the same facts
+    /// the prompt carries and the answer is checked against.
+    fn compose_board() -> BoardFacts {
+        BoardFacts::from_blocks(
+            "m5stack-core-s3",
+            "esp32s3",
+            "m5stack_core_s3",
+            &serde_json::json!({
+                "pins": { "grove": { "a": { "i2c": ["GPIO2", "GPIO1"] } } },
+                "devices": {},
+                "realized": {
+                    "media": { "display": { "interface": "spi" }, "touch": {} },
+                    "radio": { "wifi": {} }
+                },
+                "companions": [],
+            }),
+        )
+    }
+
+    /// One run of the compose phase against a fake LLM, over the PM2.5 meter's brief and board.
+    fn compose_with(llm: &FakeLlm) -> Result<ApplicationSpec, String> {
+        compose_brief_with(
+            llm,
+            parse_brief(PM25_BRIEF).expect("the brief fixture parses"),
+        )
+    }
+
+    /// The same run over **a brief of the caller's** — the compose leg takes a brief, not a description,
+    /// so a test about a decision the brief carries starts from the brief that carries it.
+    fn compose_brief_with(llm: &FakeLlm, brief: DesignBrief) -> Result<ApplicationSpec, String> {
+        let llm = llm.clone();
+        let board = compose_board();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(compose_application(
+                &brief,
+                &board,
+                None,
+                "air_quality_meter",
+                move |prompt| {
+                    let llm = llm.clone();
+                    async move { llm.call(prompt).await }
+                },
+            ))
+    }
+
+    #[test]
+    fn a_valid_composition_is_read_without_repair() {
+        let llm = FakeLlm::new(vec![Ok(PM25_METER.to_string())]);
+        let spec = compose_with(&llm).expect("a valid answer is the composition");
+
+        assert_eq!(spec.framework, ApplicationFramework::Actors);
+        assert_eq!(spec.board.board, "m5stack-core-s3");
+        assert!(spec.resources.iter().any(|r| r.name == "sps30"));
+        assert_eq!(llm.prompts().len(), 1, "one round trip, no repair");
+    }
+
+    #[test]
+    fn the_compose_request_carries_the_board_the_brief_and_its_decisions() {
+        let brief = parse_brief(PM25_BRIEF).expect("the brief fixture parses");
+        let request = compose_request(&brief, &compose_board(), None, "air_quality_meter");
+
+        // The board's **real wiring**, not its name: the pin function a resource may be placed on.
+        assert!(request.contains("grove.a"), "the wiring is in the request");
+        // The board the design must state, copied rather than invented.
+        assert!(
+            request.contains("m5stack-core-s3"),
+            "the board id is stated"
+        );
+        // The brief's capabilities, as the vocabulary the design's roles are checked against.
+        assert!(request.contains("sensing.particulate"));
+        // And the decision the brief supplied where the description was silent — carried verbatim,
+        // so the composition cannot silently re-decide a point the person had seen.
+        assert!(
+            request
+                .contains("a screen that says the reading is unavailable, keeping the last value"),
+            "the brief's `decided` cell is carried into the compose request"
+        );
+        // No library was read, so the request says so rather than letting `existing` be a guess.
+        assert!(request.contains("None was read"), "{request}");
+    }
+
+    // --- the brief's message contracts: one decision, carried -----------------------------------------
+
+    /// One field as a brief states one: a name, the type it crosses the edge as, and the line above it.
+    fn field(name: &str, kind: &str) -> MessageField {
+        MessageField {
+            name: name.to_string(),
+            r#type: Some(kind.to_string()),
+            description: Some(format!("what {name} carries")),
+        }
+    }
+
+    /// The PM2.5 meter's brief **with the contract it should have decided**: the shape of the `Reading`
+    /// its `air_quality` actor receives. The fixture itself stays contract-free, so the ordinary case —
+    /// a brief that decided no shape — keeps its own tests.
+    fn brief_with_a_reading_contract() -> DesignBrief {
+        let mut brief = parse_brief(PM25_BRIEF).expect("the brief fixture parses");
+        brief.contracts.push(BriefContract {
+            message: "Reading".to_string(),
+            description: Some("one particulate sample, as a plain value".to_string()),
+            fields: vec![field("pm_2_5", "uint16"), field("pm_10", "uint16")],
+        });
+        brief
+    }
+
+    #[test]
+    fn a_brief_contract_is_a_message_and_its_fields_or_it_is_refused() {
+        // A contract is the one part of a brief that becomes a `struct`, so its names are checked where
+        // the model can still be told — a message name, field names, each stated once. Everything else
+        // in a brief is prose and is deliberately not read.
+        let contract = |message: &str, fields: Vec<MessageField>| BriefContract {
+            message: message.to_string(),
+            description: None,
+            fields,
+        };
+        let problems_of = |contract: BriefContract| {
+            validate_brief(&DesignBrief {
+                contracts: vec![contract],
+                ..DesignBrief::default()
+            })
+        };
+
+        let problems = problems_of(contract("", vec![field("pm_2_5", "uint16")]))
+            .expect_err("a contract with no message carries nothing");
+        assert!(problems[0].contains("names no message"), "{problems:?}");
+
+        // A name with no fields is a declared stub, which the decomposition states by naming the message
+        // at all — so it is not a contract, and arriving in `messages:` it would look like a decision.
+        let problems =
+            problems_of(contract("Reading", vec![])).expect_err("a shape with no fields");
+        assert!(problems[0].contains("states no `fields`"), "{problems:?}");
+
+        let problems = problems_of(contract("Reading", vec![field("pm 2.5", "uint16")]))
+            .expect_err("a field that is not an identifier");
+        assert!(problems[0].contains("not a name"), "{problems:?}");
+
+        let problems = problems_of(contract(
+            "Reading",
+            vec![field("pm_2_5", "uint16"), field("pm_2_5", "float")],
+        ))
+        .expect_err("one field written twice");
+        assert!(
+            problems[0].contains("states the field 'pm_2_5' twice"),
+            "{problems:?}"
+        );
+
+        // Two contracts for one message are two shapes with nothing to say which the design used — and
+        // the ids are normalised, so `Reading` and `reading` are the same message.
+        let problems = validate_brief(&DesignBrief {
+            contracts: vec![
+                contract("Reading", vec![field("pm_2_5", "uint16")]),
+                contract("reading", vec![field("pm_10", "uint16")]),
+            ],
+            ..DesignBrief::default()
+        })
+        .expect_err("the same message twice");
+        assert!(
+            problems.iter().any(|problem| problem.contains("twice")),
+            "{problems:?}"
+        );
+
+        // And a contract that holds together is not a problem: one name, two fields, in order.
+        validate_brief(&DesignBrief {
+            contracts: vec![contract(
+                "Reading",
+                vec![field("pm_2_5", "uint16"), field("pm_10", "uint16")],
+            )],
+            ..DesignBrief::default()
+        })
+        .expect("a message name and its field names");
+    }
+
+    #[test]
+    fn the_brief_request_asks_for_the_shape_a_message_carries() {
+        // The brief prompt already told the model its proposals belong in `decided`, naming a message's
+        // shape among them — so a shape decided there was thrown away at decomposition time and retyped
+        // in the fill. The prompt now says where a shape goes, and what a contract is not.
+        let request = brief_request("a PM2.5 meter with a touch screen");
+        for phrase in [
+            "\"contracts\": [",
+            "the **shape of a message** you decided",
+            "A contract is a **type, never a mailbox**",
+            "Empty is the ordinary",
+            "state it in `contracts` as well",
+        ] {
+            assert!(
+                request.contains(phrase),
+                "the brief request asks for a message's shape, missing {phrase:?}:\n{request}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_compose_request_carries_the_contract_the_brief_decided() {
+        let request = compose_request(
+            &brief_with_a_reading_contract(),
+            &compose_board(),
+            None,
+            "air_quality_meter",
+        );
+        // The shape itself, field by field, so the model declares it rather than inventing a second one.
+        assert!(
+            request.contains("Message contracts it decided"),
+            "the contract is in the request:\n{request}"
+        );
+        assert!(
+            request.contains("`Reading` — one particulate sample, as a plain value"),
+            "the message and its line are carried:\n{request}"
+        );
+        assert!(
+            request.contains("`pm_2_5` (uint16) — what pm_2_5 carries"),
+            "a field's name, type and line are carried:\n{request}"
+        );
+        // And the rule that makes them decisions rather than suggestions.
+        assert!(
+            request.contains("are decisions, not suggestions"),
+            "the rule is stated:\n{request}"
+        );
+    }
+
+    #[test]
+    fn a_brief_contract_becomes_the_fields_of_the_message_it_decided() {
+        // The gap `docs/composition-stages.md` opened with: the shape of a message is decided at brief
+        // time, named at decomposition time, and re-decided by hand in the fill. The meter below names
+        // `Reading` and declares nothing about it, so every field asserted here is the **brief's**
+        // decision carried — the model never wrote one, and still the design states them.
+        let llm = FakeLlm::new(vec![Ok(PM25_METER.to_string())]);
+        let spec = compose_brief_with(&llm, brief_with_a_reading_contract())
+            .expect("a valid answer is the composition");
+
+        assert_eq!(
+            llm.prompts().len(),
+            1,
+            "nothing to repair: the contract is carried, not asked for"
+        );
+        let reading = spec
+            .message_decl("Reading")
+            .expect("the brief's contract declares the message it decided");
+        assert_eq!(
+            reading
+                .fields
+                .iter()
+                .map(|held| (held.name.as_str(), held.r#type.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![("pm_2_5", Some("uint16")), ("pm_10", Some("uint16"))],
+            "the brief's fields, in the brief's order"
+        );
+        assert_eq!(
+            reading.description.as_deref(),
+            Some("one particulate sample, as a plain value"),
+            "and the sentence that leads the generated type's doc comment"
+        );
+        validate(&spec).expect("a carried contract is a valid declaration");
+
+        // A file's worth of design, not only an answer's: `composition.spire` is where the scaffold reads
+        // it, so the fields have to survive the render.
+        let rendered = crate::build::idf_projects::render_composition(&spec)
+            .expect("the composition renders as a file");
+        assert!(
+            rendered.contains("pm_2_5"),
+            "the brief's fields reach the file:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn a_contract_for_a_message_the_design_never_names_is_not_declared() {
+        // The decomposition is where the design decides what exists, so a brief may propose a shape for a
+        // message it did not end up using. Declaring it anyway would be refused — a type nothing receives
+        // is invented — so the promotion leaves the decision in the brief instead of failing the design
+        // for a proposal the decomposition declined.
+        let mut brief = parse_brief(PM25_BRIEF).expect("the brief fixture parses");
+        brief.contracts.push(BriefContract {
+            message: "Verdict".to_string(),
+            description: Some("a decision the decomposition never asked for".to_string()),
+            fields: vec![field("ok", "bool")],
+        });
+        let llm = FakeLlm::new(vec![Ok(PM25_METER.to_string())]);
+        let spec = compose_brief_with(&llm, brief).expect("the design itself stands");
+
+        assert!(
+            spec.message_decl("Verdict").is_none(),
+            "nothing receives it, so nothing declares it: {:?}",
+            spec.messages
+        );
+        assert_eq!(
+            llm.prompts().len(),
+            1,
+            "and it is not a repair round either"
+        );
+        validate(&spec).expect("the design is unchanged by an unused proposal");
+    }
+
+    #[test]
+    fn a_contract_the_composition_contradicts_is_repaired_rather_than_overwritten() {
+        // The one disagreement the promotion cannot settle by itself: the brief decided `uint16` and the
+        // answer states `float`. Neither silently wins — the design is refused and the repair turn names
+        // the line to write, because a composition that contradicts its own brief is a thing a person
+        // should see refused rather than quietly corrected.
+        let contradicts = PM25_METER.replace(
+            "\"units\": [",
+            "\"messages\": [ { \"id\": \"Reading\", \"fields\": [ \
+             { \"name\": \"pm_2_5\", \"type\": \"float\" } ] } ],\n      \"units\": [",
+        );
+        assert_ne!(contradicts, PM25_METER, "the fixture has a `units` list");
+        let llm = FakeLlm::new(vec![Ok(contradicts), Ok(PM25_METER.to_string())]);
+        let spec = compose_brief_with(&llm, brief_with_a_reading_contract())
+            .expect("the second answer agrees with the brief");
+
+        let prompts = llm.prompts();
+        assert_eq!(prompts.len(), 2, "the disagreement is a repair round");
+        assert!(
+            prompts[1].contains("the brief decided `uint16`"),
+            "the repair turn names the decision it is being held to:\n{}",
+            prompts[1]
+        );
+        let reading = spec.message_decl("Reading").expect("the message");
+        assert_eq!(
+            reading
+                .fields
+                .iter()
+                .find(|held| held.name == "pm_2_5")
+                .and_then(|held| held.r#type.as_deref()),
+            Some("uint16"),
+            "the field the brief decided, as the brief decided it"
+        );
+    }
+
+    #[test]
+    fn a_contract_refines_a_declared_message_rather_than_replacing_it() {
+        // Two stages meet on one type here: `DECLARED_READING` states the shape, and the brief decided
+        // three of its fields. What the design added stays (that is the refinement the decomposition is
+        // for), what only the brief named is added, and an empty cell on either side is filled rather
+        // than left as a gap — while the type's own sentence stays the design's, because it has one.
+        let mut spec = spec(DECLARED_READING);
+        let brief = DesignBrief {
+            contracts: vec![BriefContract {
+                message: "Reading".to_string(),
+                description: Some("the brief's line for the type".to_string()),
+                fields: vec![
+                    field("pm_2_5", "uint16"),
+                    MessageField {
+                        name: "pm_10".to_string(),
+                        r#type: Some("uint16".to_string()),
+                        description: Some("the brief's line for pm_10".to_string()),
+                    },
+                    field("humidity", "float"),
+                ],
+            }],
+            ..DesignBrief::default()
+        };
+
+        let problems = promote_contracts(&brief, &mut spec);
+        assert!(problems.is_empty(), "nothing here disagrees: {problems:?}");
+
+        let reading = spec.message_decl("Reading").expect("declared");
+        assert_eq!(
+            reading
+                .fields
+                .iter()
+                .map(|held| held.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["pm_2_5", "pm_10", "temperature", "humidity"],
+            "the design's fields keep their order and the brief's new one is added"
+        );
+        assert_eq!(
+            reading.fields[0].description.as_deref(),
+            Some("PM2.5 as a raw count"),
+            "a line the design already wrote is not overwritten"
+        );
+        assert_eq!(
+            reading.fields[1].description.as_deref(),
+            Some("the brief's line for pm_10"),
+            "a line the design left empty is filled from the brief"
+        );
+        assert_eq!(
+            reading.description.as_deref(),
+            Some("One SPS30 sample, as the driver reported it."),
+            "the type keeps the design's own sentence"
+        );
+        validate(&spec).expect("the merged design holds together");
+    }
+
+    #[test]
+    fn a_contract_on_a_set_names_the_kinds_to_choose_between() {
+        // A set is a `std::variant` of its kinds, so a contract naming the set's id cannot be carried
+        // anywhere: the fields belong to a kind, and nothing here can guess which one the brief meant.
+        // Refused with the kinds named, rather than dropping the decision or picking for the person.
+        let mut spec = spec(SUPERVISED_TRIAGE);
+        let brief = DesignBrief {
+            contracts: vec![BriefContract {
+                message: "supervision".to_string(),
+                description: None,
+                fields: vec![field("pm_2_5", "uint16")],
+            }],
+            ..DesignBrief::default()
+        };
+
+        let problems = promote_contracts(&brief, &mut spec);
+        assert_eq!(problems.len(), 1, "one problem, named once: {problems:?}");
+        assert!(
+            problems[0].contains("declares it as a **set**"),
+            "{problems:?}"
+        );
+        assert!(
+            problems[0].contains("Reading, Command, Heartbeat"),
+            "and the kinds it has to choose between: {problems:?}"
+        );
+        assert_eq!(spec.messages.len(), 1, "the set is untouched");
+        assert!(spec.messages[0].fields.is_empty());
+    }
+
+    #[test]
+    fn a_composition_naming_an_unknown_capability_is_repaired() {
+        // The words a model reaches for: `sensing.pm25` reads like a capability and is not one.
+        let broken = PM25_METER.replace("sensing.particulate", "sensing.pm25");
+        let llm = FakeLlm::new(vec![Ok(broken), Ok(PM25_METER.to_string())]);
+        let spec = compose_with(&llm).expect("the second answer is valid");
+
+        assert!(spec
+            .resources
+            .iter()
+            .any(|resource| resource.roles.contains(&"sensing.particulate".to_string())));
+        let prompts = llm.prompts();
+        assert_eq!(prompts.len(), 2, "one repair round trip");
+        assert!(
+            prompts[1].contains("sensing.pm25"),
+            "the repair turn carries the answer it is asking to fix"
+        );
+    }
+
+    #[test]
+    fn a_composition_putting_a_part_on_a_bus_the_board_lacks_is_repaired() {
+        // `grove.a` is the wiring this board states; `grove.z` is the port a model guessed.
+        let broken = PM25_METER.replace("grove.a", "grove.z");
+        let llm = FakeLlm::new(vec![Ok(broken), Ok(PM25_METER.to_string())]);
+        let spec = compose_with(&llm).expect("the second answer is on a real bus");
+
+        assert!(spec
+            .resources
+            .iter()
+            .all(|resource| resource.bus == "grove.a"));
+        assert_eq!(llm.prompts().len(), 2, "the board's facts are the check");
+    }
+
+    #[test]
+    fn a_composition_declaring_one_unit_id_twice_is_repaired() {
+        let broken = PM25_METER.replace("\"id\": \"view\"", "\"id\": \"air_quality\"");
+        assert_ne!(broken, PM25_METER, "the fixture names a `view` unit");
+        let llm = FakeLlm::new(vec![Ok(broken), Ok(PM25_METER.to_string())]);
+        let spec = compose_with(&llm).expect("the second answer names each unit once");
+
+        assert!(spec.units.iter().any(|unit| unit.id == "view"));
+        assert_eq!(
+            spec.units
+                .iter()
+                .filter(|unit| unit.id == "air_quality")
+                .count(),
+            1
+        );
+        assert_eq!(llm.prompts().len(), 2);
+    }
+
+    #[test]
+    fn the_compose_phase_gives_up_naming_what_was_wrong() {
+        let broken = PM25_METER.replace("sensing.particulate", "sensing.pm25");
+        let llm = FakeLlm::new(vec![Ok(broken)]);
+        let err = compose_with(&llm).expect_err("no valid composition, so a refusal");
+
+        assert!(
+            err.contains("no valid composition in 3 attempts"),
+            "the attempts are bounded: {err}"
+        );
+        assert!(
+            err.contains("sensing.pm25"),
+            "and the refusal names the bad path: {err}"
+        );
+        assert_eq!(llm.prompts().len(), MAX_DESIGN_ATTEMPTS);
+    }
+
+    #[test]
+    fn an_unreachable_llm_is_reported_for_the_composition_too() {
+        let llm = FakeLlm::new(vec![Err("no API key configured".to_string())]);
+        let err = compose_with(&llm).expect_err("no answer, so a refusal");
         assert!(err.contains("was not answered"), "{err}");
         assert!(err.contains("no API key configured"), "{err}");
         assert_eq!(llm.prompts().len(), 1, "an unreachable LLM is not retried");

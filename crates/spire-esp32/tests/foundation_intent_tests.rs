@@ -11,7 +11,7 @@
 
 use spire_core::actors::{Actor, MemoryGraphActor, MemoryGraphMessage};
 use spire_esp32::actors::platform_tools::{
-    board_capture_intent, chip_capture_intent, component_create_intent,
+    application_create_intent, board_capture_intent, chip_capture_intent, component_create_intent,
 };
 use spire_esp32::actors::startup_phases::seed_intents;
 use spire_esp32::subsystems::planning::{IntentRouterActor, IntentRouterMessage, RouteResult};
@@ -82,12 +82,16 @@ async fn the_built_in_board_capture_intent_routes_to_chat_without_a_config_file(
     }
 }
 
-/// The three authoring doors are opened by the words a person types, and by no others.
+/// The four authoring doors are opened by the words a person types, and by no others.
 ///
-/// The component flow's patterns are the widest of the three — a person who knows what they want
+/// The component flow's patterns are the widest of the four — a person who knows what they want
 /// asks for "a driver" or "a library", not for "a component" — so this is where a widened door has
 /// to be seen to still open exactly one door: each sentence lands in the flow that writes its
 /// artifact, and conversation that names none stays free-form.
+///
+/// The application door is the one that has to be **narrowed** rather than widened: "new app" is
+/// inside "let's take a new approach", and the router matches by substring, so that sentence is
+/// asserted here to be nobody's.
 #[tokio::test]
 async fn every_authoring_door_opens_the_flow_that_writes_its_artifact() {
     let graph = spawn_graph("authoring-doors").await;
@@ -98,11 +102,12 @@ async fn every_authoring_door_opens_the_flow_that_writes_its_artifact() {
                 board_capture_intent(),
                 chip_capture_intent(),
                 component_create_intent(),
+                application_create_intent(),
             ]
         )
         .await
         .expect("seed the built-in intents"),
-        3
+        4
     );
 
     for (query, expected) in [
@@ -120,6 +125,22 @@ async fn every_authoring_door_opens_the_flow_that_writes_its_artifact() {
         ("add library", "component/create"),
         ("new library", "component/create"),
         ("make a library", "component/create"),
+        // An application opens on the words that name an application — and on the description of one,
+        // because that is how a person asks for the thing they have not named yet.
+        ("create an application", "application/create"),
+        ("new application", "application/create"),
+        (
+            "make an application for the greenhouse",
+            "application/create",
+        ),
+        (
+            "I want an app that reads a PM2.5 sensor and shows it",
+            "application/create",
+        ),
+        (
+            "build a firmware app that reads a sensor",
+            "application/create",
+        ),
     ] {
         match route(&graph, query).await {
             RouteResult::Chat { intent_name } => assert_eq!(
@@ -137,6 +158,9 @@ async fn every_authoring_door_opens_the_flow_that_writes_its_artifact() {
         "how do i sort a vec",
         "why is my build failing",
         "what does the sht20 datasheet say",
+        // The application door's near-miss: this is what `"new app"` would have claimed, and it asks
+        // for neither an application nor a capture.
+        "let's take a new approach to the sensor wiring",
     ] {
         match route(&graph, query).await {
             RouteResult::Chat { intent_name } => {

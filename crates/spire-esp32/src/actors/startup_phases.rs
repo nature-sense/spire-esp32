@@ -1699,6 +1699,7 @@ impl StartupPhase for IntentsBootstrapPhase {
                         crate::actors::platform_tools::board_capture_intent(),
                         crate::actors::platform_tools::chip_capture_intent(),
                         crate::actors::platform_tools::component_create_intent(),
+                        crate::actors::platform_tools::application_create_intent(),
                     ];
                     match seed_intents(&memory_graph_tx, &builtin).await {
                         Ok(count) => info!(
