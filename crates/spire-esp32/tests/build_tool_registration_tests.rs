@@ -117,6 +117,27 @@ async fn ui_build_actions_are_routable_through_tools_call() {
         );
     }
 
+    // Component provenance: the three legs of the Components sheet — what a record can be followed by,
+    // the correction where it is computable, and the retrospective spec. Advertised but unroutable is a
+    // button that fails instantly, which is exactly what happened to `build_clean`.
+    for name in [
+        "idf_component_audit",
+        "idf_component_repair",
+        "idf_component_backfill",
+    ] {
+        assert!(
+            registered.iter().any(|n| n == name),
+            "'{name}' is handled by BuildManagerActor::call_tool but is NOT in the ToolRegistry, so \
+             tools/call cannot reach it. Registered: {registered:?}"
+        );
+        assert!(
+            registry
+                .call(name, serde_json::json!({ "root": "/nonexistent" }))
+                .is_some(),
+            "'{name}' is listed but the registry resolves no handler for it"
+        );
+    }
+
     // Board authoring: the graph-free half of what a `board/capture` intent calls. A tool that is
     // advertised but not registered is a tool the capture loop cannot use.
     for name in ["platform/validate", "platform/write"] {

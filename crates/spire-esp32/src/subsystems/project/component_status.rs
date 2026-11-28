@@ -15,6 +15,10 @@
 //! - **what the last write's gate decided**, from the `EditRecord` `idf_component_edit` keeps. A
 //!   component that compiled yesterday and was refused today reads as refused, which is the fact a
 //!   reader wants; the code may be exactly as it was and the request still did not land.
+//! - **whether the record can be followed**, from
+//!   [`component_provenance::provenance_problems`] — the same check `idf_component_audit` reports and
+//!   the shipped-spec test runs. A row that shows a contract should say whether the documents it
+//!   stands on exist and are its own, in the sentence that names the one that is not.
 //!
 //! # A read, and only a read
 //!
@@ -37,6 +41,7 @@ use spire_core::subsystems::graph::memory_graph::MemoryGraphMessage;
 use tokio::sync::mpsc;
 
 use super::component_persist;
+use super::component_provenance;
 use super::component_spec::{self, ComponentSource, ComponentSpec};
 use super::decision::{freshness_json, DesignFreshness};
 use crate::build::edit_history;
@@ -56,6 +61,10 @@ pub enum Fill {
     /// leaves the template in place) or [`ComponentSource::Stub`] (the backfill of a component that
     /// predates its spec) — or there is no record at all. A row that said "filled" here would
     /// describe work nobody has done; the gate beside it is where the code's evidence lives.
+    ///
+    /// A fill that was **kept** but whose decision did not land leaves exactly this spec beside a
+    /// kept gate — [`ComponentStatus::record_undecided`] is how a row tells that one failure apart
+    /// from a fill nobody has asked for yet.
     Stub,
     /// No stored spec, or one that still only repeats the tree: nothing has been said about this
     /// component yet, and its first edit is what decides it.
@@ -84,6 +93,16 @@ pub struct ComponentStatus {
     pub framework: Option<String>,
     /// How much of the contract exists.
     pub fill: Fill,
+    /// Whether the newest **kept** run left the record undecided: the code was written and the gate
+    /// accepted it, but the decision that would mark the spec [`ComponentSource::Filled`] did not
+    /// land — so the row's two dots would otherwise disagree, a kept gate beside a half-shaded stub.
+    ///
+    /// A fact of this same read, not a guess: [`Fill::Stub`] means a contract exists and no fill is
+    /// recorded, and a kept gate ([`ComponentStatus::gate`]'s `success`) means one ran and its files
+    /// were kept. Their conjunction is exactly the state a fill leaves if its record write failed,
+    /// and it is the one failure a row must not describe as "still the skeleton". `false` for a
+    /// component never written (there is no run) and for a refused one (its code was put back).
+    pub record_undecided: bool,
     /// Whether the record still ratifies the spec beside it — the same shape
     /// `project/componentSpec` answers, so a reader decodes one model. `absent` for a component with
     /// no stored spec, which is the honest "nobody has decided this yet".
@@ -91,6 +110,16 @@ pub struct ComponentStatus {
     /// The last `idf_component_edit` run recorded for it, reduced to the verdict a row shows —
     /// `null` when it has never been written, which is not the same as a run that failed.
     pub gate: serde_json::Value,
+    /// Whether the record can be followed, in
+    /// [`provenance_problems`](super::component_provenance::provenance_problems)' own words: the
+    /// part's own `device-facts` document, a kind the manifest agrees with, a device a driver has.
+    ///
+    /// Empty for a component nobody has described — there is no record to follow, which is not the
+    /// same as a record that cannot be followed — and for a shipped one, whose record is the
+    /// template's. A row that shows a contract should say whether the contract holds, and this is the
+    /// same check `idf_component_audit` reports and the shipped-spec test runs: one answer, asked of
+    /// the spec this read already holds.
+    pub problems: Vec<String>,
 }
 
 /// Every component a library's tree holds, sorted by name.
@@ -182,12 +211,30 @@ pub async fn component_status(
 
     // One record is enough: what a row shows is the last run; the history pane is where the rest of
     // the log lives.
-    let gate = edit_history::component_edit_history(mg_tx, &root.to_string_lossy(), name, 1)
+    let last_edit = edit_history::component_edit_history(mg_tx, &root.to_string_lossy(), name, 1)
         .await
         .into_iter()
-        .next()
-        .map(gate_json)
-        .unwrap_or(serde_json::Value::Null);
+        .next();
+    // A kept run beside a stub spec is the one disagreement that means the write happened and the
+    // record of it did not: the decision that would mark the spec `Filled` never landed. A refusal is
+    // not this — its files were put back — and neither is a component no fill has run for.
+    let record_undecided = fill == Fill::Stub
+        && last_edit
+            .as_ref()
+            .and_then(|record| record["success"].as_bool())
+            .unwrap_or(false);
+    let gate = last_edit.map(gate_json).unwrap_or(serde_json::Value::Null);
+
+    // A row that shows a contract should say whether that contract can be followed, and this is the
+    // same `provenance_problems` the audit reports and the shipped-spec test runs — asked of the spec
+    // this read already holds, so there is no second read and still no write. A component nobody has
+    // described has no record to follow, which is not a record that cannot be followed.
+    let problems = match &stored {
+        Some(spec) if !is_framework_component(name) => {
+            component_provenance::provenance_problems(root, spec)
+        }
+        _ => Vec::new(),
+    };
 
     Ok(ComponentStatus {
         name: name.to_string(),
@@ -195,8 +242,10 @@ pub async fn component_status(
         // The shipped components are the tool's list, not this read's: a name in it arrives complete.
         framework: is_framework_component(name).then(|| name.to_string()),
         fill,
+        record_undecided,
         freshness: freshness_json(&freshness),
         gate,
+        problems,
     })
 }
 
@@ -316,6 +365,47 @@ mod tests {
             status_of(&statuses, "sps30").framework,
             None,
             "the library's own work is not shipped"
+        );
+    }
+
+    /// **A row says whether the record can be followed**, in the check's own words — the same sentences
+    /// `idf_component_audit` reports, asked of the spec this read already holds. A component nobody has
+    /// described has no problem to show: there is no record to follow, which is not the same as a record
+    /// that cannot be followed.
+    #[tokio::test]
+    async fn a_row_reports_a_record_that_cannot_be_followed() {
+        let tree = library_with(&[
+            ("sps30", ComponentKind::Driver),
+            ("blank", ComponentKind::Library),
+        ]);
+        let graph = fresh_graph(&tree.path().join("graph")).await;
+        let library = edit_history::library_name(&tree.path().to_string_lossy());
+
+        // A driver described with no document of its own — the state an add leaves, and a record that
+        // cannot be followed. `validate` allows it (nothing in it contradicts anything); this check is
+        // what refuses it.
+        let mut driver = ComponentSpec::new("sps30", ComponentKind::Driver);
+        driver.description = "Read PM2.5 from the SPS30 over I2C.".to_string();
+        driver.device = Some(ComponentDevice {
+            part: "sps30".to_string(),
+            bus: "i2c".to_string(),
+            address: None,
+        });
+        store_component_spec(&graph, &library, &driver)
+            .await
+            .expect("stored");
+
+        let statuses = component_statuses(&graph, tree.path()).await.expect("read");
+        let status = status_of(&statuses, "sps30");
+        assert_eq!(status.problems.len(), 1, "{:?}", status.problems);
+        assert!(
+            status.problems[0].contains("records no device-facts document of its own"),
+            "{:?}",
+            status.problems
+        );
+        assert!(
+            status_of(&statuses, "blank").problems.is_empty(),
+            "nothing has been said about it, so there is no record to follow"
         );
     }
 
@@ -540,6 +630,100 @@ mod tests {
         assert!(
             gate["at"].as_str().is_some_and(|at| at.contains('T')),
             "the run is stamped with when it happened: {gate}"
+        );
+    }
+
+    /// **A kept run beside a stub spec is reported as what it is**: the code was written and the gate
+    /// kept it, but the decision that would mark the spec filled never landed. Without this the row
+    /// would show a green gate and a half-shaded stub beside each other and explain neither; this is
+    /// the one failure (`spec_recorded: false` in `idf_component_edit`'s answer) where the two dots
+    /// would otherwise describe different worlds.
+    #[tokio::test]
+    async fn a_kept_run_whose_decision_did_not_land_reads_as_undecided() {
+        let tree = library_with(&[("sps30", ComponentKind::Driver)]);
+        let graph = fresh_graph(&tree.path().join("graph")).await;
+        let library = edit_history::library_name(&tree.path().to_string_lossy());
+        let root = tree.path().to_string_lossy().to_string();
+        let no_files: Vec<String> = Vec::new();
+        let no_caveats: Vec<String> = Vec::new();
+
+        // The add's spec, still `Stated`: the stub a fill starts from.
+        let mut added = ComponentSpec::new("sps30", ComponentKind::Driver);
+        added.description = "Read PM2.5 from the SPS30 over I2C.".to_string();
+        added.device = Some(ComponentDevice {
+            part: "sps30".to_string(),
+            bus: "i2c".to_string(),
+            address: None,
+        });
+        store_component_spec(&graph, &library, &added)
+            .await
+            .expect("stored");
+        decide_component_spec(&graph, &library, &added, ComponentSource::Stated)
+            .await
+            .expect("decided");
+
+        // A run whose files were kept — but the decision write failed, so the spec still reads
+        // `Stated`. This is exactly what `idf_component_edit` leaves when `spec_recorded` is false.
+        edit_history::record_component_edit(
+            &graph,
+            &edit_history::EditFacts {
+                instruction: "Read PM2.5 from the SPS30 over I2C.",
+                component: "sps30",
+                root: &root,
+                success: true,
+                verified: "HostOnly",
+                up_to_date: false,
+                files_changed: &["components/sps30/src/sps30.cpp".to_string()],
+                files_reverted: &no_files,
+                files_skipped: &no_files,
+                chip_build: "not run: no chip named",
+                caveats: &no_caveats,
+            },
+        )
+        .await
+        .expect("the kept run is recorded");
+
+        let statuses = component_statuses(&graph, tree.path()).await.expect("read");
+        let status = status_of(&statuses, "sps30");
+        assert_eq!(status.fill, Fill::Stub, "the decision did not land");
+        assert_eq!(status.gate["success"], true, "but the run itself was kept");
+        assert!(
+            status.record_undecided,
+            "a kept run beside a stub is the disagreement the row must call out: {status:?}"
+        );
+
+        // A later **refusal** is not the same state: the files were put back, so the row says the run
+        // was refused rather than that a kept write went unrecorded.
+        edit_history::record_component_edit(
+            &graph,
+            &edit_history::EditFacts {
+                instruction: "Return the humidity too.",
+                component: "sps30",
+                root: &root,
+                success: false,
+                verified: "HostOnly",
+                up_to_date: false,
+                files_changed: &no_files,
+                files_reverted: &["components/sps30/src/sps30.cpp".to_string()],
+                files_skipped: &no_files,
+                chip_build: "not run: no chip named",
+                caveats: &no_caveats,
+            },
+        )
+        .await
+        .expect("the refused run is recorded");
+
+        let statuses = component_statuses(&graph, tree.path()).await.expect("read");
+        let status = status_of(&statuses, "sps30");
+        assert_eq!(
+            status.fill,
+            Fill::Stub,
+            "a refusal writes no decision either"
+        );
+        assert_eq!(status.gate["success"], false);
+        assert!(
+            !status.record_undecided,
+            "a refusal put the code back, so it is not a kept-but-unrecorded fill"
         );
     }
 }

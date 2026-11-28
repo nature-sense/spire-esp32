@@ -856,6 +856,14 @@ A fill of an existing component needs no research: its spec records the facts th
 the code cannot be written without — and then it is the datasheet, not a search for somebody else's
 driver.
 
+### What follows a kept fill
+
+A kept fill is not the end of the flow: it moves to the record's **audit**. The next step is
+`idf_component_audit` with the same `name` and no `root`, which answers whether the record the fill
+left can be followed — the spec's kind, its device, the documents it stands on. Report its `problems`
+in its own words; do not re-read the tree yourself, and do not treat the host test's pass as the
+record's verdict. They are two answers about two things, and neither stands in for the other.
+
 ### If the person has moved on, say so and stop
 
 This flow stays open after the add so that "yes, write it" reaches the same discipline that created
@@ -875,6 +883,73 @@ pub fn component_fill_guidance(name: &str, kind: &str, root: &str) -> String {
          exists as a skeleton the add wrote; its spec says what it should become, and its code is \
          what is missing.\n\n\
          {COMPONENT_FILL_GUIDANCE}"
+    )
+}
+
+/// The guidance appended to the chat system prompt while the component flow is **auditing**: the
+/// stage that begins when a fill of the component was kept.
+///
+/// It is short on purpose, and every rule in it is about *reading* rather than judging. The verdict
+/// is `idf_component_audit`'s, computed by
+/// [`provenance_problems`](crate::subsystems::project::component_provenance::provenance_problems) —
+/// the same function a navigator row, the component pane and the shipped-spec test read. Asking the
+/// model to decide whether a record is followable would be a second answer to a question that
+/// already has one, and the two would agree until they did not. So the stage exists, the rule does
+/// not move into the chat: the model forwards `problems` and offers the repair.
+pub const COMPONENT_AUDIT_GUIDANCE: &str = r#"### The code passed; the record has not been read yet
+
+A kept fill means the component's own host test accepted the code. It says nothing about the
+**record** — the spec the graph holds, the kind its manifest states, the device, and the documents
+its facts stand on. That is what `idf_component_audit` answers: one call, `name` set exactly, `root`
+omitted. It reads and writes nothing, so it is always safe to call.
+
+### Report its `problems`; add nothing of your own
+
+`problems` is the whole finding, in the check's own words: one sentence per way the record cannot be
+followed. Quote them. Do not add a finding it did not report, do not soften one it did, and do not
+decide a verdict of your own — the same function draws the row and the pane, so a second opinion here
+would be a second answer.
+
+`problems: 0` at the top — an empty `problems` on this component's entry — is an answer, not a
+missing one: say the record is followable and stop. It is **not** a claim that the device works. The
+host test stands for the code and the audit stands for the record; saying one is the other is the one
+thing this stage must not do.
+
+### If there are problems, offer the correction — never invent one
+
+`idf_component_repair` is the deterministic half: it records the part's own `device-facts` document
+(`ident_of(part).md`) and nothing beside it. Call it with the same `name` when the person asks for the
+record to be corrected. It refuses rather than half-fixing — no device, no shipped document of that
+part's own, or any other problem with the spec — and a refusal writes nothing and carries its
+`reason`.
+
+On a refusal, quote the `reason` and name what only a person can decide: the prose, the invariants,
+the roles and the device are the **contract**, and `idf_component_spec` is the door that changes them.
+Do not write a document, do not invent a part number, and do not call the repair again hoping for a
+different answer.
+
+### A repair corrects the record; it does not re-decide it
+
+`outcome: "repaired"` and `outcome: "clean"` both end this flow. `outcome: "refused"` does not: the
+reason is what the next sentence answers, so report it and leave the person a way to answer it.
+
+### If the person has moved on, say so and stop
+
+The flow stayed open because the fill left one step, not because it owns the conversation. "Thanks,
+that's fine" is an answer: give the record's report and stop.
+"#;
+
+/// The audit section for **one** component: [`COMPONENT_AUDIT_GUIDANCE`], behind a first line naming
+/// the component, its kind and the library it lives in — the same shape as
+/// [`component_fill_guidance`], for the same reason. The turn that follows a kept fill can be
+/// "thanks" or "is its record complete?", and only the flow's state knows which component is meant.
+pub fn component_audit_guidance(name: &str, kind: &str, root: &str) -> String {
+    format!(
+        "## Auditing `{name}`\n\n\
+         You are auditing `{name}`, a **{kind}** component in the component library at `{root}`. Its \
+         fill was kept — the code passed the component's own host test — and what is left is whether \
+         the record can be followed.\n\n\
+         {COMPONENT_AUDIT_GUIDANCE}"
     )
 }
 
@@ -910,14 +985,21 @@ pub const CAPTURE_TOOLS: &[&str] = &[
     "process_wait",
 ];
 
-/// The tools a `component/create` turn is allowed to use: the add, the fill, and the research the
-/// guidance tells the model to do first.
+/// The tools a `component/create` turn is allowed to use: the add, the fill, the record's own audit,
+/// and the research the guidance tells the model to do first.
 ///
 /// Deliberately not [`CAPTURE_TOOLS`]: a capture authors *platform* YAML through `platform/*`, while
 /// a component is a **library** artifact written through `idf_add_component` and proved through
 /// `idf_component_edit`'s host test. Sharing one list would put the platform writer in front of a
 /// component turn and the component writer in front of a board turn. The research half is the same
 /// on purpose — a driver's protocol and a board's pin table are both read off a datasheet.
+///
+/// The audit pair is the **end of the flow**, not a second gate: a kept fill says the code passed its
+/// host test, and `idf_component_audit` says whether the record the fill left can be followed. It
+/// belongs on this surface because a component turn is the only turn that has a fill to audit — and
+/// because the audit's answer (`provenance_problems`) is the same one the row and the pane draw, so
+/// the chat reports it rather than deciding it. `idf_component_repair` is beside it for the one
+/// correction that is computable from the corpus.
 pub const COMPONENT_CREATE_TOOLS: &[&str] = &[
     // Author the component: its skeleton and its spec.
     "idf_add_component",
@@ -925,6 +1007,10 @@ pub const COMPONENT_CREATE_TOOLS: &[&str] = &[
     "idf_component_spec",
     // Fill its code; kept only if the component's host test still passes.
     "idf_component_edit",
+    // Read the record the fill left: whether it can be followed, in the check's own words.
+    "idf_component_audit",
+    // Correct it where the correction is computable — the part's own document, nothing beside it.
+    "idf_component_repair",
     // Research the device: its own facts first, then the vendor, then the registry.
     "rag/search",
     "search/web",
@@ -1215,11 +1301,18 @@ mod tests {
 
     /// A component turn writes through the component tools, never through the platform writer: the
     /// two tool surfaces are the other half of the intent decision.
+    ///
+    /// The audit pair is part of that surface because a component turn is the only one that has a
+    /// fill to audit. They are the flow's **end**, not a second gate: `idf_component_audit` answers
+    /// whether the record a kept fill left can be followed, in the same words the row and the pane
+    /// use. A flow that could not reach it could not finish.
     #[test]
     fn the_component_tools_are_the_component_surface() {
         assert!(COMPONENT_CREATE_TOOLS.contains(&"idf_add_component"));
         assert!(COMPONENT_CREATE_TOOLS.contains(&"idf_component_spec"));
         assert!(COMPONENT_CREATE_TOOLS.contains(&"idf_component_edit"));
+        assert!(COMPONENT_CREATE_TOOLS.contains(&"idf_component_audit"));
+        assert!(COMPONENT_CREATE_TOOLS.contains(&"idf_component_repair"));
         assert!(COMPONENT_CREATE_TOOLS.contains(&"rag/search"));
         for platform_tool in ["platform/write", "platform/validate", "platforms/reload"] {
             assert!(
@@ -1262,6 +1355,47 @@ mod tests {
         assert!(
             !guidance.contains("platform/write"),
             "a fill must not send the model to the platform writer: {guidance}"
+        );
+    }
+
+    /// The audit section names the component for the same reason the fill's does — the turn that
+    /// opens it is usually "thanks" or "is its record complete?", naming nothing — and, more
+    /// importantly, it keeps the **verdict** in the tool. A test that only checked "names the
+    /// component" would pass with rules that let a model re-derive the check in prose, which is the
+    /// failure this stage exists to avoid: one answer, three doors (row, pane, tool).
+    #[test]
+    fn the_audit_guidance_names_the_component_and_leaves_the_verdict_to_the_tool() {
+        let guidance = component_audit_guidance("rolling_average", "library", "/tmp/lib-scratch");
+        assert!(
+            guidance.starts_with("## Auditing `rolling_average`"),
+            "the component has to be the first thing said: {guidance}"
+        );
+        assert!(
+            guidance.contains("**library**") && guidance.contains("/tmp/lib-scratch"),
+            "it states the kind and the library the flow carries: {guidance}"
+        );
+        for rule in [
+            // The read that answers it, and the correction that is computable.
+            "`idf_component_audit`",
+            "`idf_component_repair`",
+            "`problems`",
+            // The split this stage must not blur: the gate proves the code, the audit the record.
+            "host test",
+            "record",
+            // A refusal is an answer, and the contract is what only a person changes.
+            "refused",
+            "`idf_component_spec`",
+        ] {
+            assert!(guidance.contains(rule), "missing `{rule}` in: {guidance}");
+        }
+        // The rule stays in the tool: the model forwards `problems` rather than deciding them.
+        assert!(
+            guidance.contains("Do not add a finding it did not report"),
+            "the audit's findings must be reported, not re-derived: {guidance}"
+        );
+        assert!(
+            !guidance.contains("platform/write"),
+            "an audit must not send the model to the platform writer: {guidance}"
         );
     }
 

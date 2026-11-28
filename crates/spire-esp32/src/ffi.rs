@@ -417,9 +417,10 @@ fn init_actor_system() {
         // NOTE: MemoryGraph is initialized per-project via `project/open`
         // (it creates <root>/.spire/data and sends Initialize + InitializeEmbedder).
         // `library_graph` above is NOT initialized here: the coordinator opens
-        // <libraryRoot>/.spire/data on the first component read (a store takes one
-        // writer lock, and `project/open` on the library itself needs that store),
-        // and releases it again for exactly that case.
+        // <libraryRoot>/.spire/data on the first component access — a read of the
+        // record or a write to it (`component_graph_for`) — because a store takes
+        // one writer lock, and `project/open` on the library itself needs that
+        // store, and releases it again for exactly that case.
 
         // ── Load persisted global LLM profiles from ~/.spire/<app>/llm-profiles.json ──
         // Shared across all projects — independent of any project's graph. The

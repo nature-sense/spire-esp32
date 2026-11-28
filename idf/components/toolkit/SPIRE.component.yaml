@@ -1,3 +1,0 @@
-name: toolkit
-kind: library
-description: 'One loop on a FreeRTOS task of its own, and the one logging seam: the seam both application frameworks stand on.'

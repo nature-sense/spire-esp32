@@ -3193,6 +3193,9 @@ async fn test_build_registry_drops_hal_tools_and_keeps_idf_tools() {
         "build_analyze",
         "idf_add_component",
         "idf_remove_component",
+        "idf_component_audit",
+        "idf_component_repair",
+        "idf_component_backfill",
         "cpp_syntax_check",
     ] {
         assert!(

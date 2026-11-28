@@ -41,6 +41,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
 use spire_core::models::memory_graph::AttrNode;
 use spire_core::subsystems::graph::memory_graph::MemoryGraphMessage;
 use tracing::{info, warn};
@@ -559,6 +560,326 @@ pub fn write_component_spec_file(
     std::fs::write(&path, component_spec::render_yaml(spec))
         .map_err(|e| format!("{} could not be written: {e}", path.display()))?;
     Ok(path)
+}
+
+/// How a backfill answered for one row of [`component_rows`](super::component_rows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackfillVerdict {
+    /// The component is here and nothing described it yet: the row was stored, decided and rendered.
+    Written,
+    /// The graph or the copy beside the component already says what it is, so the row was not read.
+    Kept,
+    /// The row names a component this project does not have — it belongs to another project.
+    Absent,
+    /// The row disagrees with the component's own manifest, or states something a spec cannot hold.
+    Refused,
+}
+
+/// One component a backfill considered, and what it did about it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BackfilledComponent {
+    pub component: String,
+    pub outcome: BackfillVerdict,
+    /// Why it was kept or refused, in the words the check itself used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// **Give the components that predate this graph the spec their own tree implies** — the table's
+/// door into the store, one row at a time.
+///
+/// The same three calls the first edit makes when it backfills a spec (`store_component_spec`,
+/// `decide_component_spec` with [`ComponentSource::Stated`], `write_component_spec_file`), so the
+/// graph and the rendered copy say the same thing afterwards and the component is editable without
+/// the tree being re-read.
+///
+/// The rules, in the order they matter:
+///
+/// 1. **A row is only read where neither source says anything yet.** A stored spec (the graph's
+///    authority) or a `SPIRE.component.yaml` beside the component (the copy the first edit backfills
+///    from) is [`BackfillVerdict::Kept`]: this walks blanks, it does not overwrite anybody's record —
+///    that is `idf_component_spec`'s business, and it is asked for by name.
+/// 2. **A row for a component the project does not have is skipped, not failed**
+///    ([`row_is_here`](super::component_rows::row_is_here)): one table serves every project, and
+///    minting a spec for a component whose directory is absent would put a contract in the graph for
+///    code that is not there.
+/// 3. **The framework is not this library's record.** The table carries the three shipped components
+///    (`FRAMEWORK_COMPONENTS`), and they arrive complete with the template, so a row naming one is
+///    [`BackfillVerdict::Kept`] with
+///    [`framework_record_refusal`](crate::build::idf_projects::framework_record_refusal) as its
+///    reason — nothing is wrong, and nothing was written. `Kept` rather than `Refused` because a
+///    refusal would read as a problem on every clean library.
+/// 4. **The manifest is authoritative** ([`check_kind`]): a row that disagrees with the component's
+///    own `CMakeLists.txt` is [`BackfillVerdict::Refused`] with both sides named, and nothing is
+///    written.
+///
+/// `Err` is a store or write failure, not a verdict — every answer about a component is an outcome.
+/// A failure ends the walk naming what could not be written; re-running resumes, because a row that
+/// was written is [`BackfillVerdict::Kept`] the second time.
+pub async fn backfill_from_rows(
+    mg_tx: &tokio::sync::mpsc::Sender<MemoryGraphMessage>,
+    root: &Path,
+) -> Result<Vec<BackfilledComponent>, String> {
+    use super::component_rows::{row_is_here, rows, spec_from_row};
+
+    let library = crate::build::edit_history::library_name(&root.to_string_lossy());
+    let mut outcomes = Vec::with_capacity(rows().len());
+    for row in rows() {
+        let ident = row.name.to_string();
+        let mut answer = |outcome: BackfillVerdict, reason: Option<String>| {
+            outcomes.push(BackfilledComponent {
+                component: ident.clone(),
+                outcome,
+                reason,
+            })
+        };
+
+        if !row_is_here(root, row) {
+            answer(
+                BackfillVerdict::Absent,
+                Some(format!("this project has no components/{ident}")),
+            );
+            continue;
+        }
+        // The framework's components arrive complete with the template: a row naming one has nothing
+        // to give it, and a spec beside it would describe this project and nowhere else. Checked
+        // before the store is asked, so a backfill can never be the first write to one.
+        if crate::build::idf_projects::is_framework_component(&ident) {
+            answer(
+                BackfillVerdict::Kept,
+                Some(crate::build::idf_projects::framework_record_refusal(&ident)),
+            );
+            continue;
+        }
+        if load_component_spec(mg_tx, &library, &ident)
+            .await?
+            .is_some()
+        {
+            answer(
+                BackfillVerdict::Kept,
+                Some("the graph already holds a spec for it".to_string()),
+            );
+            continue;
+        }
+        let copy = root
+            .join("components")
+            .join(&ident)
+            .join(COMPONENT_SPEC_FILE);
+        if copy.is_file() {
+            answer(
+                BackfillVerdict::Kept,
+                Some(format!(
+                    "components/{ident}/{COMPONENT_SPEC_FILE} is already beside it, and the first \
+                     edit backfills the graph from that copy"
+                )),
+            );
+            continue;
+        }
+
+        let spec = spec_from_row(row);
+        if let Err(e) = check_kind(root, &spec) {
+            answer(BackfillVerdict::Refused, Some(e));
+            continue;
+        }
+        // `store_component_spec` validates too; asking first keeps a refused row out of the store
+        // rather than relying on the write to bounce.
+        if let Err(e) = spec.validate() {
+            answer(BackfillVerdict::Refused, Some(e));
+            continue;
+        }
+        store_component_spec(mg_tx, &library, &spec).await?;
+        decide_component_spec(mg_tx, &library, &spec, ComponentSource::Stated).await?;
+        write_component_spec_file(root, &ident, &spec)?;
+        answer(BackfillVerdict::Written, None);
+    }
+    Ok(outcomes)
+}
+
+/// **What a backfill answers** — the counts the sheet draws and one outcome per row, whichever graph
+/// the caller reads.
+///
+/// Beside [`backfill_from_rows`] rather than in either caller, for the same reason
+/// [`super::component_provenance::audit_answer`] is beside its check: the tool router (a model's
+/// `idf_component_backfill`) and the coordinator (the sheet's `idf-component/backfill`) hand back one
+/// shape, and the graph they read is the caller's choice — a library nobody has opened is backfilled
+/// from the library's own store, not from the unopened project's.
+pub async fn backfill_answer(
+    mg_tx: &tokio::sync::mpsc::Sender<MemoryGraphMessage>,
+    args: &serde_json::Value,
+) -> serde_json::Value {
+    let root = super::component_provenance::requested_root(args);
+    match backfill_from_rows(mg_tx, Path::new(&root)).await {
+        Ok(outcomes) => {
+            let count =
+                |verdict: BackfillVerdict| outcomes.iter().filter(|o| o.outcome == verdict).count();
+            serde_json::json!({
+                "root": root,
+                "written": count(BackfillVerdict::Written),
+                "kept": count(BackfillVerdict::Kept),
+                "absent": count(BackfillVerdict::Absent),
+                "refused": count(BackfillVerdict::Refused),
+                "components": outcomes,
+            })
+        }
+        Err(e) => serde_json::json!({ "error": format!("idf_component_backfill: {e}") }),
+    }
+}
+
+/// **Revise a component's contract** — the body both doors call.
+///
+/// `idf_component_edit` writes only the code, so an invariant, a role or a device the add stated
+/// wrong could never be corrected; this is the door for exactly those. The kind and the name are
+/// the tree's and do not move — a new name orphans the directory, and a new kind needs a different
+/// skeleton. Everything else a spec states is revisable, replaced field by field and validated
+/// exactly as the add validated it.
+///
+/// It lives here rather than in either caller for the reason [`backfill_answer`] does: the build
+/// manager's `tools/call` handler and the coordinator's `tools/call` intercept hand back one shape,
+/// and **which graph** the record lives in is the caller's choice — the library's own store for a
+/// library nobody has opened as a project, the project graph for the open one. The answer names the
+/// root it revised, so a caller can tell which store it wrote.
+pub async fn revise_component_spec(
+    mg_tx: &tokio::sync::mpsc::Sender<MemoryGraphMessage>,
+    args: &serde_json::Value,
+) -> serde_json::Value {
+    let root = super::component_provenance::requested_root(args);
+    let name = args
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    if name.is_empty() {
+        return serde_json::json!({
+            "error": "idf_component_spec: 'name' (the component to revise) is required"
+        });
+    }
+    let library = crate::build::edit_history::library_name(root.as_str());
+    // Read the spec the graph holds; a component that predates the graph is backfilled from its own
+    // tree first — the same door the first edit uses.
+    let (mut spec, _backfilled) =
+        match backfill_component_spec(mg_tx, Path::new(&root), &library, &name).await {
+            Ok(found) => found,
+            Err(e) => return serde_json::json!({ "error": format!("idf_component_spec: {e}") }),
+        };
+    // The record that already ratifies it names the door the spec arrived through (`stated`,
+    // `filled`, `stub`). A revision must not change that door — rewriting the prose of a filled
+    // component is not un-filling it — so the same source is re-decided with the next version.
+    let source = match load_component_record(mg_tx, &library, &name).await {
+        Ok(Some(record)) => record.decision.source,
+        _ => ComponentSource::Stated,
+    };
+
+    let mut changed = false;
+    // Prose and promises are replaced only when the caller states them.
+    if let Some(description) = args.get("description").and_then(|v| v.as_str()) {
+        spec.description = description.trim().to_string();
+        changed = true;
+    }
+    if let Some(invariants) = args.get("invariants").and_then(|v| v.as_array()) {
+        spec.invariants = invariants
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .collect();
+        changed = true;
+    }
+    if let Some(roles) = args.get("roles").and_then(|v| v.as_array()) {
+        spec.provides = roles
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .collect();
+        changed = true;
+    }
+    // The corpus documents the spec stands on — the provenance a reader checks to tell a protocol
+    // written from the datasheet from one written from nothing. Replaced when stated; an empty
+    // array clears them. An entry missing its corpus or its document is kept as stated and refused
+    // by `validate`, never silently dropped: a fact quietly dropped is provenance quietly lost,
+    // which is the very drift this field exists to record.
+    if let Some(facts) = args.get("facts").and_then(|v| v.as_array()) {
+        spec.facts = facts
+            .iter()
+            .map(|fact| component_spec::FactRef {
+                corpus: fact
+                    .get("corpus")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string(),
+                source: fact
+                    .get("source")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string(),
+            })
+            .collect();
+        changed = true;
+    }
+    // The device, for a driver. A stated empty `part` clears it; a part with a bus sets it (with the
+    // address when given). Absent keys leave it alone.
+    if args.get("part").is_some() || args.get("bus").is_some() || args.get("address").is_some() {
+        let part = args
+            .get("part")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        if part.is_empty() {
+            spec.device = None;
+        } else {
+            let bus = args
+                .get("bus")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let address = args
+                .get("address")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string);
+            spec.device = Some(component_spec::ComponentDevice { part, bus, address });
+        }
+        changed = true;
+    }
+
+    if let Err(e) = check_kind(Path::new(&root), &spec) {
+        return serde_json::json!({ "error": format!("idf_component_spec: {e}") });
+    }
+    if let Err(e) = spec.validate() {
+        return serde_json::json!({ "error": format!("idf_component_spec: {e}") });
+    }
+
+    match store_component_spec(mg_tx, &library, &spec).await {
+        Ok(_) => {
+            if let Err(e) = decide_component_spec(mg_tx, &library, &spec, source).await {
+                warn!(
+                    "[ComponentPersist] idf_component_spec {name}: the spec was stored but not recorded: {e}"
+                );
+            }
+            if let Err(e) = write_component_spec_file(Path::new(&root), &name, &spec) {
+                warn!(
+                    "[ComponentPersist] idf_component_spec {name}: SPIRE.component.yaml was not written: {e}"
+                );
+            }
+            serde_json::json!({
+                "component": name,
+                "root": root,
+                "source": source.as_str(),
+                "changed": changed,
+                "spec": component_spec::render_yaml(&spec),
+            })
+        }
+        Err(e) => serde_json::json!({ "error": format!("idf_component_spec: {e}") }),
+    }
 }
 
 #[cfg(test)]

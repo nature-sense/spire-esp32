@@ -19,6 +19,8 @@ use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+use spire_esp32::build::idf_projects::{component_kind_line, ComponentKind, LIBRARY_MARKER};
+
 /// Helper to build the spire-esp32 binary and return its path.
 fn build_binary() -> std::path::PathBuf {
     // The crate lives in a CARGO WORKSPACE: artifacts land in the shared
@@ -228,6 +230,27 @@ impl CoreProcess {
             if parsed.get("id").and_then(|v| v.as_u64()) == Some(id) {
                 return parsed;
             }
+        }
+    }
+    /// Send a request until its handler stops answering `GraphDb not initialized`.
+    ///
+    /// `spawn` waits for `ping`, but the standalone binary answers that as soon as its transport is
+    /// bound — deliberately, so the app can connect and watch startup progress. The graph is opened by
+    /// the phase chain that runs *after* the port is printed, so the first request to reach a
+    /// graph-backed handler can find it not open yet. This wait tolerates exactly that one answer and
+    /// returns anything else at once: a real failure is never retried.
+    fn wait_for_graph(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let reply = self.request(method, params.clone());
+            let not_yet = reply["result"]["error"]
+                .as_str()
+                .map(|error| error.contains("GraphDb not initialized"))
+                .unwrap_or(false);
+            if !not_yet || std::time::Instant::now() >= deadline {
+                return reply;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }
@@ -644,5 +667,128 @@ fn test_idf_component_history_is_answerable_over_both_names() {
             .unwrap_or("")
             .contains("name"),
         "the refusal names the argument that was missing: {refused}"
+    );
+}
+
+/// **The three provenance doors** — `idf-component/audit`, `.../repair` and `.../backfill` — are
+/// answerable over the dashed names the bridge sends, and their answers carry the counts and the
+/// per-component outcomes the Components sheet parses.
+///
+/// The tree is a temp library with one component directory and no record: exactly a component that
+/// predates the graph, which is the state that separates the three verbs.
+///
+/// - the **audit** reports it as `implied` — nothing has been said about it, so there is no record to
+///   follow and no finding to report (an absence, not a fault);
+/// - the **repair** refuses it, because a repair corrects a record and never mints one — and the
+///   refusal leaves no copy behind, which is the assertion that makes "writes nothing" testable;
+/// - the **backfill** writes it from the row table, copy and all, and is a no-op on a second run
+///   because the first one's record is now something to read rather than a blank to fill.
+///
+/// The record lands in the binary's own graph and the copy lands in the temp tree, so this is the real
+/// binary answering about a real tree, with nothing ambient read or written. The standalone binary
+/// attaches no FFI deps, so its `component_graph_for` answers these verbs from the project graph; which
+/// *store* the coordinator picks for the library root — the library's own — is the subject of
+/// `library_graph_routing_tests`, where the registry is wired the way the app wires it.
+#[test]
+fn test_component_provenance_routes_audit_refuse_and_backfill() {
+    let mut core = CoreProcess::spawn();
+    let library = tempfile::tempdir().expect("a temp library");
+    std::fs::write(
+        library.path().join("CMakeLists.txt"),
+        format!("{LIBRARY_MARKER}\nproject(sensors)\n"),
+    )
+    .expect("the library's own manifest");
+    let component = library.path().join("components").join("veml7700");
+    std::fs::create_dir_all(&component).expect("the component's directory");
+    std::fs::write(
+        component.join("CMakeLists.txt"),
+        format!("{}\n", component_kind_line(ComponentKind::Driver)),
+    )
+    .expect("the component's manifest");
+    let root = library.path().to_string_lossy().to_string();
+    let copy = component.join("SPIRE.component.yaml");
+
+    // 1. The audit reads the tree, not a record: a component nobody has described is `implied` and
+    //    has no finding, because there is no record to follow.
+    let audit = core.wait_for_graph("idf-component/audit", serde_json::json!({ "root": root }));
+    assert!(
+        audit["result"].get("error").is_none(),
+        "the method must be dispatched, not answered with `Method not found`: {audit}"
+    );
+    assert_eq!(audit["result"]["audited"], 1, "{audit}");
+    assert_eq!(
+        audit["result"]["components"][0]["origin"], "implied",
+        "{audit}"
+    );
+    assert_eq!(
+        audit["result"]["problems"], 0,
+        "nothing has been said about it, which is not a record that cannot be followed: {audit}"
+    );
+
+    // 2. The repair refuses it — and a refusal writes nothing, not even the copy it would have
+    //    corrected.
+    let repair = core.request(
+        "idf-component/repair",
+        serde_json::json!({ "root": root, "name": "veml7700" }),
+    );
+    assert!(repair["result"].get("error").is_none(), "{repair}");
+    assert_eq!(repair["result"]["refused"], 1, "{repair}");
+    assert_eq!(repair["result"]["repaired"], 0, "{repair}");
+    assert_eq!(
+        repair["result"]["components"][0]["outcome"], "refused",
+        "{repair}"
+    );
+    assert!(
+        repair["result"]["components"][0]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no provenance to repair"),
+        "the refusal says there was nothing to correct: {repair}"
+    );
+    assert!(
+        !copy.exists(),
+        "a refused repair must not have written a record: {}",
+        copy.display()
+    );
+
+    // 3. The backfill gives it the spec its own tree implies, from the table — and writes the copy
+    //    beside it, which is the half of the answer the pane can see on disk.
+    let backfill = core.request(
+        "idf-component/backfill",
+        serde_json::json!({ "root": root }),
+    );
+    assert!(backfill["result"].get("error").is_none(), "{backfill}");
+    assert_eq!(
+        backfill["result"]["written"], 1,
+        "the tree's one row, and nothing invented for the rest of the table: {backfill}"
+    );
+    assert!(copy.is_file(), "the record's rendered copy: {backfill}");
+    let rendered = std::fs::read_to_string(&copy).expect("the copy reads");
+    assert!(
+        rendered.contains("veml7700"),
+        "it names the component: {rendered}"
+    );
+    assert!(
+        rendered.contains("device-facts"),
+        "and the document it stands on: {rendered}"
+    );
+
+    // 4. A second run is a no-op: what the first one wrote is now something to read, and a backfill
+    //    never overwrites a record.
+    let again = core.request(
+        "idf-component/backfill",
+        serde_json::json!({ "root": root }),
+    );
+    assert_eq!(again["result"]["written"], 0, "{again}");
+    let kept = again["result"]["components"]
+        .as_array()
+        .expect("a components list")
+        .iter()
+        .find(|c| c["component"] == "veml7700")
+        .unwrap_or_else(|| panic!("the table describes veml7700: {again}"));
+    assert_eq!(kept["outcome"], "kept", "{again}");
+    assert!(
+        kept["reason"].as_str().unwrap_or("").contains("already"),
+        "the reason names the source that kept it: {again}"
     );
 }

@@ -117,6 +117,12 @@ pub const COMPONENT_CREATE_TOOL_ROUNDS: usize = 32;
 /// The identity is the **add's own** — its `component`, `kind` and `root` — because the guidance for
 /// the filling stage has to name them and the completion check has to tell a kept fill of *this*
 /// component from any other edit. A `bool` said *that* a create was open; it could never say *which*.
+///
+/// The flow has three stages because the work has three: decide and add (a write), fill and pass the
+/// gate (a write the tool proves), and read the record the fill left (a read that decides nothing).
+/// The last one exists so a component authoring turn ends with **one** artifact and **one** verdict
+/// for each question it raised — the host test for the code, `provenance_problems` for the record —
+/// rather than a model's summary standing in for either.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComponentFlow {
     /// The component is still being decided and added: `idf_add_component` has not returned its
@@ -131,33 +137,72 @@ pub enum ComponentFlow {
         kind: String,
         root: String,
     },
+    /// The fill was **kept**: the component's own host test accepted the code, so what is left is
+    /// what the component's *record* says about it.
+    ///
+    /// This is not a second gate. The gate already spoke, and `idf_component_audit` answers a
+    /// different question — can the record be followed (`provenance_problems`: the kind the
+    /// manifest states, the device a driver has, the documents its facts stand on). Keeping the two
+    /// stages apart is the point: a model asked to judge the record in prose could contradict the
+    /// row and the pane it was shown, while the audit's `problems` is one answer all three read.
+    ///
+    /// The identity is carried over from [`Self::Filling`] rather than re-read, because an audit is
+    /// asked *about a component* and the name the add reported is the one it must be asked about.
+    Auditing {
+        name: String,
+        kind: String,
+        root: String,
+    },
 }
 
 impl ComponentFlow {
     /// The component a fill turn is about, when the add has landed.
     fn filling(&self) -> Option<(&str, &str, &str)> {
         match self {
-            ComponentFlow::Adding => None,
             ComponentFlow::Filling { name, kind, root } => {
                 Some((name.as_str(), kind.as_str(), root.as_str()))
             }
+            _ => None,
+        }
+    }
+
+    /// The component an audit turn is about: the fill has been kept, and the record's own answer is
+    /// what is left.
+    ///
+    /// Separate from [`Self::filling`] rather than widened into it, because the two stages append
+    /// different guidance and end on different artifacts — an audit is a read, a fill is a write,
+    /// and a `Filling` turn handed the audit section would be told to stop before it wrote.
+    fn auditing(&self) -> Option<(&str, &str, &str)> {
+        match self {
+            ComponentFlow::Auditing { name, kind, root } => {
+                Some((name.as_str(), kind.as_str(), root.as_str()))
+            }
+            _ => None,
         }
     }
 }
 
 /// The one transition the flow makes on a round of tool results: `Adding` → `Filling` when the add
-/// returns its files, and **closed** (`None`) when a fill of that same component is kept.
+/// returns its files, `Filling` → `Auditing` when a fill of that component is kept, and **closed**
+/// (`None`) when the record the fill left is audited clean — or repaired.
 ///
 /// Returns the flow as the round leaves it, and whether the round **kept** a fill — the second value
 /// is the app's cue to re-read component status, for the same reason a create is one.
 ///
-/// Two properties are the whole design:
+/// Five properties are the whole design:
 ///
 ///  * the identity comes from the result, not from the request — `component`, `kind` and `root` are
 ///    what the add actually wrote, so a caller that omitted `root` still learns the real library;
 ///  * a **refused** edit changes nothing. The tree was rolled back byte for byte, so the natural next
 ///    sentence is a retry, and a flow that closed on a refusal would hand that retry to ordinary chat
-///    with the whole toolbelt and no guidance.
+///    with the whole toolbelt and no guidance;
+///  * a **kept** fill moves the flow to `Auditing` instead of closing it: the gate has spoken, and the
+///    record — the thing `idf_component_audit` reads — has not been asked yet;
+///  * the audit closes the flow **only** when this component's entry reports no `problems`. A finding
+///    keeps it open, because "fix it" reaches `idf_component_repair` through this state and nothing
+///    else, and a repair that lands (`repaired` / `clean`) closes it;
+///  * an answer about **another** component changes nothing. An audit of the whole library and an
+///    error both leave the flow where it was: only an entry naming this component is evidence.
 ///
 /// `up_to_date` needs no arm of its own: an edit whose files already said what was asked is
 /// `success: true`, and the component is filled either way.
@@ -204,17 +249,24 @@ pub fn component_flow_after(
                 }
                 let edited = text("component");
                 match &flow {
-                    // A kept edit of the component this flow added is the fill it was waiting for.
-                    Some(ComponentFlow::Filling { name, .. })
+                    // A kept edit of the component this flow added is the fill it was waiting for —
+                    // and the gate having spoken is exactly what makes the record the next question.
+                    Some(ComponentFlow::Filling { name, kind, root })
                         if edited.is_empty() || edited == *name =>
                     {
                         kept_fill = true;
-                        flow = None;
+                        flow = Some(ComponentFlow::Auditing {
+                            name: name.clone(),
+                            kind: kind.clone(),
+                            root: root.clone(),
+                        });
                     }
                     // A kept edit during `Adding` — the add was refused because the component
                     // already exists, and the model filled it instead — completes the create too:
                     // the user asked for a component and the component now has code that passed
-                    // its gate. Nothing is left for the flow to hold open.
+                    // its gate. Nothing in this result names the kind or the library the edit
+                    // resolved, so the record's answer is left to ordinary chat rather than guessed
+                    // at: an audit asked about a guessed root reads the wrong store.
                     Some(ComponentFlow::Adding) => {
                         kept_fill = true;
                         flow = None;
@@ -222,10 +274,72 @@ pub fn component_flow_after(
                     _ => {}
                 }
             }
+            // The record's own answer, for the component this flow filled. A clean record is the
+            // flow's end; a finding keeps it in `Auditing`, because the correction — and the words a
+            // person needs in order to ask for one — live on the other side of that state.
+            "idf_component_audit" => {
+                let Some(entry) = provenance_entry(flow.as_ref(), result) else {
+                    continue;
+                };
+                let problems = entry
+                    .get("problems")
+                    .and_then(|v| v.as_array())
+                    .map(|problems| problems.len())
+                    // An entry without `problems` is not something this transition understands;
+                    // treating it as a finding keeps the flow open rather than closing on a shape
+                    // that was not read.
+                    .unwrap_or(1);
+                if problems == 0 {
+                    flow = None;
+                }
+            }
+            // The one correction that is computable. `clean` means there was nothing to correct and
+            // `repaired` that the correction landed; `refused` writes nothing and carries the reason,
+            // so the flow stays open for the sentence that answers it.
+            "idf_component_repair" => {
+                let Some(entry) = provenance_entry(flow.as_ref(), result) else {
+                    continue;
+                };
+                match entry.get("outcome").and_then(|v| v.as_str()) {
+                    Some("clean") | Some("repaired") => flow = None,
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
     (flow, kept_fill)
+}
+
+/// This flow's component as a provenance answer lists it, or `None` when the answer is about
+/// something else.
+///
+/// Both `audit_answer` and `repair_answer` list one entry per component under `components`, and each
+/// names the component by its **ident** (`ident_of`). The comparison is therefore made on idents: a
+/// flow that added `SHT-20` and an audit that reports `sht_20` are about the same component, and an
+/// audit of the whole library is only evidence for the entry that names this one. An `error` answer
+/// has no `components` at all, so it is not evidence for anything.
+fn provenance_entry<'a>(
+    flow: Option<&ComponentFlow>,
+    result: &'a serde_json::Value,
+) -> Option<&'a serde_json::Value> {
+    let name = match flow? {
+        ComponentFlow::Auditing { name, .. } => name,
+        _ => return None,
+    };
+    let ident = crate::build::idf_projects::ident_of(name);
+    result
+        .pointer("/result/components")
+        .and_then(|v| v.as_array())
+        .and_then(|entries| {
+            entries.iter().find(|entry| {
+                entry
+                    .get("component")
+                    .and_then(|v| v.as_str())
+                    .map(|reported| crate::build::idf_projects::ident_of(reported) == ident)
+                    .unwrap_or(false)
+            })
+        })
 }
 
 /// The Coordinator actor routes requests to the appropriate sub-actors.
@@ -1721,9 +1835,15 @@ impl CoordinatorActor {
         // `CMakeLists.txt` states its kind, and that is the least anyone can honestly say without
         // asking — so every component, old or new, reaches the fill through one door.
         let library = crate::build::edit_history::library_name(&root.to_string_lossy());
+        // **One door for the record**, the same one the audit verbs use: the library's own store for
+        // the library root, the project graph for an application's component. This edit *writes* the
+        // history and the spec that `idf_component_history` and `idf_component_audit` read, so a
+        // record written to a different graph from the one those read is a record nobody sees — which
+        // is exactly what a chat fill did whenever the library was not also the open project.
+        let record_graph = self.component_graph_for(&root).await;
         let (mut spec, backfilled) =
             match crate::subsystems::project::component_persist::backfill_component_spec(
-                &self.memory_graph_tx,
+                &record_graph,
                 &root,
                 &library,
                 &name,
@@ -1916,7 +2036,7 @@ impl CoordinatorActor {
         // It is what answers "why does this file look like this" months later, and until it is in
         // the graph its only home is a chat transcript. So the run is written down as typed nodes —
         // a `Module` spine per component, an `EditRecord` per run, and a `has_edit` edge between
-        // them — on the project graph, so it survives restarts the way the composition does.
+        // them — in the component's own store, so it survives restarts the way the composition does.
         //
         // Prior history is read *first*: what a caller wants from `history` is what was asked
         // **before** this run, not an echo of the record this run just wrote.
@@ -1926,14 +2046,14 @@ impl CoordinatorActor {
         // failed one because memory did not land is the one outcome worth avoiding.
         let root_as_str = backend.root.to_string_lossy().to_string();
         let history = crate::build::edit_history::component_edit_history(
-            &self.memory_graph_tx,
+            &record_graph,
             &root_as_str,
             &backend.name,
             crate::build::edit_history::RESPONSE_HISTORY_LIMIT,
         )
         .await;
         let recorded = crate::build::edit_history::record_component_edit(
-            &self.memory_graph_tx,
+            &record_graph,
             &crate::build::edit_history::EditFacts {
                 instruction: &asked,
                 component: &backend.name,
@@ -1964,7 +2084,16 @@ impl CoordinatorActor {
         // what the record beside the spec ratifies.
         //
         // Best-effort like the history above: the code is kept and checked, so a graph that cannot be
-        // written is a lost note rather than a failed edit.
+        // written is a lost note rather than a failed edit — *said*, though, because a decision that
+        // did not land while the answer said `success: true` is how a record goes stale in silence.
+        //
+        // What did land is reported as well. The record this fill read can be the one thing in the app
+        // that is wrong (`sen66` cited a neighbour's page), and the store refuses such a fact: keeping
+        // it would drop the decision on the floor. So the facts this component cannot follow are
+        // dropped *before* the store sees them, and named in the answer.
+        let mut spec_recorded = false;
+        let mut spec_error: Option<String> = None;
+        let mut spec_dropped_facts: Vec<String> = Vec::new();
         if report.success {
             if !asked.trim().is_empty() {
                 spec.description = asked.trim().to_string();
@@ -1973,17 +2102,22 @@ impl CoordinatorActor {
                 &mut spec.facts,
                 &reference.facts,
             );
+            spec_dropped_facts =
+                crate::subsystems::project::component_provenance::drop_unfollowable_facts(
+                    &mut spec,
+                );
             match crate::subsystems::project::component_persist::store_component_spec(
-                &self.memory_graph_tx,
+                &record_graph,
                 &library,
                 &spec,
             )
             .await
             {
                 Ok(_) => {
+                    spec_recorded = true;
                     let decided =
                         crate::subsystems::project::component_persist::decide_component_spec(
-                            &self.memory_graph_tx,
+                            &record_graph,
                             &library,
                             &spec,
                             crate::subsystems::project::component_spec::ComponentSource::Filled,
@@ -2008,10 +2142,13 @@ impl CoordinatorActor {
                         );
                     }
                 }
-                Err(e) => tracing::warn!(
-                    "[COORDINATOR] idf_component_edit {}: the spec was not updated: {e}",
-                    backend.name
-                ),
+                Err(e) => {
+                    tracing::warn!(
+                        "[COORDINATOR] idf_component_edit {}: the spec was not updated: {e}",
+                        backend.name
+                    );
+                    spec_error = Some(e);
+                }
             }
         }
 
@@ -2031,6 +2168,13 @@ impl CoordinatorActor {
             // facts answered and the precedents did not is a different situation from one where
             // neither did, and only the names say which happened.
             "reference": reference.report(),
+            // What became of the **record**, not the code — the one thing this answer used to leave a
+            // caller to guess. `spec_recorded` false with a `spec_error` is a decision that did not
+            // land; `spec_dropped_facts` names the documents the fill had to drop, in the check's own
+            // words, because the record it read cited them and this component cannot follow them.
+            "spec_recorded": spec_recorded,
+            "spec_error": spec_error,
+            "spec_dropped_facts": spec_dropped_facts,
             "files_changed": report.files_changed,
             "files_reverted": report.files_reverted,
             "files_skipped": report.files_skipped,
@@ -2101,6 +2245,43 @@ impl CoordinatorActor {
             "count": history.len(),
             "history": history,
         })
+    }
+
+    /// `idf-component/audit`, `idf-component/repair`, `idf-component/backfill` and
+    /// `idf-component/spec` — the verbs that read and write a component's *record*, for the same
+    /// reason as the history above: the record lives in a graph this actor reaches and which is not
+    /// always the project's.
+    ///
+    /// They used to go straight to the build manager, which holds only the project graph: with no
+    /// project open that answer was `GraphDb not initialized`, the sheet's buttons did nothing, and a
+    /// library nobody had opened looked like a library with no record. So the door and the store are
+    /// chosen here ([`Self::component_graph_for`]): the library's own store for the library root, the
+    /// project graph for an application's components.
+    ///
+    /// The revision rides in this door although it is not a *check*: it writes the record the three
+    /// checks read, so a revision written to one store and an audit read from another is a revision
+    /// nobody sees.
+    ///
+    /// The answer's *shape* stays in the subsystems
+    /// ([`crate::subsystems::project::component_provenance::audit_answer`] and its siblings, and
+    /// [`crate::subsystems::project::component_persist::revise_component_spec`]) where a model's
+    /// `tools/call` reads it too, so a button and a tool call cannot describe one tree two ways.
+    async fn handle_idf_component_record(
+        &self,
+        tool: &str,
+        args: &serde_json::Value,
+    ) -> serde_json::Value {
+        use crate::subsystems::project::{component_persist, component_provenance};
+        let root = component_provenance::requested_root(args);
+        let graph = self
+            .component_graph_for(&std::path::PathBuf::from(&root))
+            .await;
+        match tool {
+            "idf_component_audit" => component_provenance::audit_answer(&graph, args).await,
+            "idf_component_repair" => component_provenance::repair_answer(&graph, args).await,
+            "idf_component_spec" => component_persist::revise_component_spec(&graph, args).await,
+            _ => component_persist::backfill_answer(&graph, args).await,
+        }
     }
 
     /// What the knowledge store already holds about a component's device, as prompt-ready markdown.
@@ -3062,6 +3243,43 @@ impl CoordinatorActor {
         // named here only so the dashed method names have a home beside the other `idf-*` verbs;
         // there is no model in the loop, so both forward straight through the ToolRouter to the build
         // manager, which is exactly the path `tools/call` takes for them.
+        //
+        // The record verbs beside them (`idf-component/audit`, `.../repair`, `.../backfill`,
+        // `.../spec`) are *not* forwarded: they read and write a component's record, and the
+        // record's graph is chosen here rather than by the build manager, which only knows the open
+        // project. Both spellings are answered — the dashed one the sheet sends and the tool name a
+        // model asks for — so a button and a tool call read the same store.
+        //
+        // Provenance is decided by what the tree and the corpus hold, and asking a model what a part's
+        // document is called would be inventing the record the audit exists to check. The revision
+        // rides in this door because it writes the record the checks read.
+        let record_tool = match method {
+            "idf-component/audit" => Some("idf_component_audit"),
+            "idf-component/repair" => Some("idf_component_repair"),
+            "idf-component/backfill" => Some("idf_component_backfill"),
+            "idf-component/spec" => Some("idf_component_spec"),
+            "tools/call" => match params.get("tool").and_then(|v| v.as_str()) {
+                tool @ Some(
+                    "idf_component_audit"
+                    | "idf_component_repair"
+                    | "idf_component_backfill"
+                    | "idf_component_spec",
+                ) => tool,
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(tool) = record_tool {
+            let args = if method == "tools/call" {
+                params
+                    .get("args")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null)
+            } else {
+                params.clone()
+            };
+            return self.handle_idf_component_record(tool, &args).await;
+        }
         if method == "idf-env/check" {
             return self.call_tool_json("idf_env_check", params.clone()).await;
         }
@@ -4051,17 +4269,23 @@ impl CoordinatorActor {
                 // catalogue; a component create authors a library component.
                 if component_turn {
                     system_msg.push_str("\n\n");
-                    // `Filling` states the component the add reported, because the sentence that
-                    // opens this turn ("yes please") names nothing; `Adding` is the door that asks
-                    // what to build.
-                    let filling = component_flow.as_ref().and_then(|flow| flow.filling());
-                    match filling {
-                        Some((name, kind, root)) => system_msg.push_str(
+                    // The stage decides the discipline. `Adding` is the door that asks what to
+                    // build; `Filling` states the component the add reported, because the sentence
+                    // that opens the fill ("yes please") names nothing; `Auditing` states the
+                    // component the *fill* left, because the gate has spoken and what is left is
+                    // what its record says.
+                    match component_flow.as_ref() {
+                        Some(ComponentFlow::Filling { name, kind, root }) => system_msg.push_str(
                             &crate::actors::platform_tools::component_fill_guidance(
                                 name, kind, root,
                             ),
                         ),
-                        None => system_msg
+                        Some(ComponentFlow::Auditing { name, kind, root }) => system_msg.push_str(
+                            &crate::actors::platform_tools::component_audit_guidance(
+                                name, kind, root,
+                            ),
+                        ),
+                        _ => system_msg
                             .push_str(crate::actors::platform_tools::COMPONENT_CREATE_GUIDANCE),
                     }
                 } else if capture_turn {
@@ -4157,10 +4381,20 @@ impl CoordinatorActor {
                 // view is stale for the same reason a create makes it stale. Read from the tool
                 // result by `component_flow_after`, never from the answer.
                 let mut filled_component_this_turn = false;
+                // A **repair** rewrites a record, which is what a row's `problems` are read from, so
+                // the row is stale for the same reason a fill makes it stale. A clean audit writes
+                // nothing, so it does not set this.
+                let mut repaired_component_this_turn = false;
                 // The flow as this turn leaves it, starting from the snapshot taken above. Kept in a
                 // local so the turn's guidance stays fixed while its state does not: the add and the
                 // fill can happen in different rounds of the same request.
                 let mut in_turn_flow = component_flow.clone();
+                // Set when a round **kept** a fill and left the flow in `Auditing`: the fill owes the
+                // record's own answer, and this turn's guidance was chosen before the fill existed.
+                // The step is therefore stated in the transcript (below) and, if the model answers
+                // without taking it, asked for once more — the audit is the end of the flow, not an
+                // optional extra the turn may skip.
+                let mut audit_due = false;
 
                 for round in 0..max_tool_rounds {
                     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -4193,6 +4427,17 @@ impl CoordinatorActor {
                     // plain-text answer — one classifier for all three shapes.
                     let (tool_calls, text) = Self::tool_calls_or_text(&llm_response);
                     if tool_calls.is_empty() {
+                        // A kept fill this turn owes the record's own answer. An answer that arrives
+                        // without it is not the end of the turn: the audit is the step the fill
+                        // leaves, the transcript already names it, and the flow would otherwise wait
+                        // for a sentence the person has no reason to send. Once only — a second
+                        // answer is accepted, so a model that will not call the audit cannot hold
+                        // the turn open.
+                        if audit_due {
+                            audit_due = false;
+                            final_content = text;
+                            continue;
+                        }
                         final_content = text;
                         answered = true;
                         break;
@@ -4241,12 +4486,43 @@ impl CoordinatorActor {
                     let tool_results = self.execute_tool_calls(&tool_calls).await;
                     // The component flow moves on what the tools **reported**, once per round, so an
                     // add in round one and a kept fill in round two both land inside this turn.
+                    //
+                    // A kept fill leaves the flow in `Auditing` — the gate has spoken, the record has
+                    // not. The turn's guidance was chosen when it began (the fill), so the step the
+                    // fill leaves is stated here, beside the result that created it, and `audit_due`
+                    // remembers that the turn is not finished until it is taken. Skipped when the
+                    // round already ran the audit, so a model that did both in one round is not told
+                    // to do it twice.
+                    let mut audit_owed: Option<String> = None;
                     if component_turn {
                         let (after, kept_fill) =
                             component_flow_after(in_turn_flow.take(), &tool_results);
                         in_turn_flow = after;
                         filled_component_this_turn |= kept_fill;
+                        // Whether this round already asked for the record — about **this**
+                        // component. An audit of the whole library, or of something else, is not
+                        // this flow's step and does not stop the step from being stated.
+                        let probed = tool_results.iter().any(|r| {
+                            matches!(
+                                r.get("tool_name").and_then(|v| v.as_str()),
+                                Some("idf_component_audit") | Some("idf_component_repair")
+                            ) && provenance_entry(in_turn_flow.as_ref(), r).is_some()
+                        });
+                        if kept_fill && !probed {
+                            if let Some(ComponentFlow::Auditing { name, .. }) = &in_turn_flow {
+                                audit_due = true;
+                                audit_owed = Some(name.clone());
+                            }
+                        }
                     }
+                    // A repair rewrote a record, so the rows drawn from it are stale.
+                    repaired_component_this_turn |= tool_results.iter().any(|r| {
+                        r.get("tool_name").and_then(|v| v.as_str()) == Some("idf_component_repair")
+                            && r.pointer("/result/repaired")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0)
+                                > 0
+                    });
                     // A successful `platform/write` of `kind: board` is the concrete sign the
                     // catalogue entry landed; the write result carries the validation diagnostic,
                     // whose `kind` names what was written (`board` vs `chip`).
@@ -4296,6 +4572,23 @@ impl CoordinatorActor {
                         timestamp: chrono::Utc::now().to_rfc3339(),
                         widget: None,
                     });
+                    // The fill that just landed owes the record's own answer, and this turn was handed
+                    // the *fill* guidance when it began. The step is a sequence, not a rule: the
+                    // audit's findings are the audit's, and this message only says which call comes
+                    // next.
+                    if let Some(name) = audit_owed {
+                        messages.push(spire_core::subsystems::chat::chat::ChatMessageData {
+                            id: format!("component-audit-{}", round + 1),
+                            role: "user".to_string(),
+                            content: format!(
+                                "The fill of `{name}` was kept: its code passed the component's own \
+                                 host test. One step is left — call `idf_component_audit` with `name` \
+                                 `{name}` (omit `root`) and report what it answers."
+                            ),
+                            timestamp: chrono::Utc::now().to_rfc3339(),
+                            widget: None,
+                        });
+                    }
                     // If the cap is reached on a tool-calling round, the model never
                     // answered. Its text is empty, and returning that is the empty turn
                     // users read as "Add board does nothing" — answer with the next step
@@ -4321,14 +4614,15 @@ impl CoordinatorActor {
                 }
                 // The component flow is **not** closed on the add: it moves to `Filling`, which is
                 // what keeps the fill's guidance and its narrowed surface in front of the model for
-                // the turn that answers "want the code as well?". It closes when a fill is kept —
-                // and `component_flow_after` is the only thing that decides that, from the results.
+                // the turn that answers "want the code as well?". It closes when a fill is kept and
+                // the record it left is **audited clean** (or repaired) — and `component_flow_after`
+                // is the only thing that decides any of that, from the results.
                 if component_turn {
                     *self.component_flow.lock().unwrap() = in_turn_flow.clone();
                 }
                 if !answered {
                     tracing::warn!(
-                        "[COORDINATOR] tool loop exhausted {} rounds (capture_turn={}, chip_capture={}, component_turn={}, wrote_board={}, wrote_chip={}, wrote_component={}, filled_component={}); answering with the next step",
+                        "[COORDINATOR] tool loop exhausted {} rounds (capture_turn={}, chip_capture={}, component_turn={}, wrote_board={}, wrote_chip={}, wrote_component={}, filled_component={}, audit_due={}); answering with the next step",
                         max_tool_rounds,
                         capture_turn,
                         chip_capture,
@@ -4336,7 +4630,8 @@ impl CoordinatorActor {
                         wrote_board_this_turn,
                         wrote_chip_this_turn,
                         wrote_component_this_turn,
-                        filled_component_this_turn
+                        filled_component_this_turn,
+                        audit_due
                     );
                 }
 
@@ -4351,10 +4646,14 @@ impl CoordinatorActor {
                     // when true, so a capture's new entry appears without a manual reload — and its
                     // appearing is the visible proof the capture succeeded.
                     "platforms_changed": wrote_platform_this_turn,
-                    // Whether this turn created a component, or filled one and kept the fill. Kept
-                    // separate from `platforms_changed`: a component is a library artifact, so the
-                    // app re-reads component status rather than the platform catalogue.
-                    "components_changed": wrote_component_this_turn || filled_component_this_turn,
+                    // Whether this turn created a component, filled one and kept the fill, or
+                    // corrected a record. Kept separate from `platforms_changed`: a component is a
+                    // library artifact, so the app re-reads component status rather than the
+                    // platform catalogue. A **clean** audit writes nothing and is deliberately not
+                    // here — the rows it read are still the rows they were.
+                    "components_changed": wrote_component_this_turn
+                        || filled_component_this_turn
+                        || repaired_component_this_turn,
                 })
             }
             "llm/stream" => {
@@ -5530,24 +5829,36 @@ impl CoordinatorActor {
     /// A capture that ran out of steps must still tell the user what to do next; the capture
     /// path's empty string is what the "Add board does nothing" report saw. A chip capture asks
     /// for the chip it never had, a board capture for the board, and a component flow for what it
-    /// is missing — the kind, before the add, and the code, after it (`Filling` names the component,
-    /// because that is the one thing the person does not have to repeat).
+    /// is missing — the kind, before the add; the code, after it (`Filling` names the component,
+    /// because that is the one thing the person does not have to repeat); the record's audit, once
+    /// the fill is kept.
     fn unfinished_turn_message(
         capture_turn: bool,
         chip_capture: bool,
         component_flow: &Option<ComponentFlow>,
     ) -> String {
         if let Some(flow) = component_flow {
-            match flow.filling() {
-                Some((name, _, _)) => format!(
+            if let Some((name, _, _)) = flow.filling() {
+                format!(
                     "I ran out of steps before `{name}`'s code was written and its host test \
                      passed. Tell me what it should do — or what it got wrong — and I'll keep \
                      filling it."
-                ),
-                None => "I ran out of steps before the component was created. Tell me what it \
-                         should be — a driver (the part and its bus) or a library (what the code \
-                         computes) — and I'll continue."
-                    .to_string(),
+                )
+            } else if let Some((name, _, _)) = flow.auditing() {
+                // The fill landed; what is missing is the read that says whether the record the
+                // fill left can be followed. `idf_component_audit` is the one call that answers it,
+                // so the message names the component and the call rather than asking a question.
+                format!(
+                    "I ran out of steps before `{name}`'s record was audited. Its fill was kept — \
+                     the code passed the component's own host test — and `idf_component_audit` is \
+                     what says whether the record can be followed. Ask me to audit `{name}` and I'll \
+                     finish the step."
+                )
+            } else {
+                "I ran out of steps before the component was created. Tell me what it should be \
+                 — a driver (the part and its bus) or a library (what the code computes) — and \
+                 I'll continue."
+                    .to_string()
             }
         } else if capture_turn && chip_capture {
             "I ran out of steps before the chip was captured. Tell me which chip you want to \
@@ -5600,7 +5911,20 @@ impl CoordinatorActor {
     fn is_coordinator_tool(name: &str) -> bool {
         matches!(
             name,
-            "build_autofix" | "modify_code" | "idf_component_edit" | "idf_component_history"
+            "build_autofix"
+                | "modify_code"
+                | "idf_component_edit"
+                | "idf_component_history"
+                // The record verbs read and write a component's **record**, and which store that is
+                // depends on the root (`component_graph_for`): the library's own store for a
+                // library, the project graph for an application's components. The registry's
+                // handlers hold only the project graph, so a chat turn about a component in the
+                // library would answer `GraphDb not initialized` — the same bug the sheet's buttons
+                // had. Routing them here keeps one door for the button and the model. The revision
+                // is one of them because it writes what the three checks read.
+                | "idf_component_audit"
+                | "idf_component_repair"
+                | "idf_component_spec"
         )
     }
 
@@ -5642,6 +5966,13 @@ impl CoordinatorActor {
                         "modify_code" => self.handle_modify_code(&function_args).await,
                         "idf_component_edit" => {
                             self.handle_idf_component_edit(&function_args).await
+                        }
+                        // Dispatched exactly as `handle_message`'s `tools/call` intercept
+                        // dispatches them, so the sheet's button and the model's call read the
+                        // same store.
+                        "idf_component_audit" | "idf_component_repair" | "idf_component_spec" => {
+                            self.handle_idf_component_record(function_name, &function_args)
+                                .await
                         }
                         _ => self.handle_idf_component_history(&function_args).await,
                     };
@@ -5810,17 +6141,30 @@ impl CoordinatorActor {
     /// is the only handle allowed on that store — so routing follows the open project rather than
     /// assuming one store per screen.
     ///
-    /// The library store is opened **lazily**, on the first read that needs it, and `Initialize`
-    /// is a no-op for a directory this actor already holds, so repeated reads cost one message
+    /// The library store is opened **lazily**, on the first access that needs it, and `Initialize`
+    /// is a no-op for a directory this actor already holds, so repeated accesses cost one message
     /// rather than one recovery. A store that cannot be opened falls back to the project graph,
     /// which is the pre-library-graph behaviour (the tree still fills the list; the record is
     /// simply absent) rather than a read that refuses to answer.
+    ///
+    /// **Both directions of the record come through here.** The history and the audit/repair/backfill
+    /// verbs read it; a fill (`idf_component_edit`) and a contract revision (`idf_component_spec`) write
+    /// it. A record written through one graph and read through another is a record nobody sees, so the
+    /// store is chosen once — by the root, never by the caller — for every door.
     async fn component_graph_for(
         &self,
         root: &std::path::Path,
     ) -> mpsc::Sender<MemoryGraphMessage> {
+        // Canonicalised once, here, and every comparison and path below taken from the result — the
+        // comparisons already canonicalise, and what they did not do was carry it forward. A root that
+        // arrived from the environment (`SPIRE_LIBRARY_ROOT`, as the UI passes it) and one that
+        // arrived from `library_root()` (as an omitted tool argument resolves) are two spellings of
+        // one directory on macOS, and this actor keys a store by the path it was handed: the second
+        // `Initialize` for the same store then fails on the one-writer lock and falls back to the
+        // project graph, which answers `GraphDb not initialized` for a record the library does hold.
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let library_root = crate::library::library_root();
-        if !Self::same_root(root, &library_root) {
+        if !Self::same_root(&root, &library_root) {
             return self.memory_graph_tx.clone();
         }
         let open_project = self
@@ -5828,7 +6172,7 @@ impl CoordinatorActor {
             .as_ref()
             .and_then(|state| state.project_root.lock().ok().and_then(|root| root.clone()));
         if let Some(open) = open_project {
-            if Self::same_root(&open, root) {
+            if Self::same_root(&open, &root) {
                 return self.memory_graph_tx.clone();
             }
         }
@@ -8172,6 +8516,15 @@ impl CoordinatorActor {
             }),
         };
         let yaml = spec.as_ref().map(component_spec::render_yaml);
+        // The same check the audit reports, so a pane opened on a component says whether its record can
+        // be followed without a second call. A shipped component's record is the template's, and a
+        // component nobody has described has no record to follow.
+        let problems = match &spec {
+            Some(spec) if !crate::build::idf_projects::is_framework_component(&name) => {
+                crate::subsystems::project::component_provenance::provenance_problems(&root, spec)
+            }
+            _ => Vec::new(),
+        };
         let file = root
             .join("components")
             .join(crate::build::idf_projects::ident_of(&name))
@@ -8188,6 +8541,9 @@ impl CoordinatorActor {
             "stored": stored,
             "record": record_json,
             "freshness": freshness_json(&freshness),
+            // Why the record cannot be followed, in the check's own words — the same sentences
+            // `idf_component_audit` reports and `idf_component_repair` acts on.
+            "problems": problems,
         })
     }
 
@@ -10985,7 +11341,13 @@ mod llm_tool_loop_tests {
     /// A tool the build manager **lists** but the coordinator **answers** has to be dispatched by
     /// the chat loop as well, not sent on to the registry: `idf_component_edit` is what a component
     /// turn fills through, and the registry's build-manager handler does not know the name. The same
-    /// is true of the other three, which the chat surface advertises in ordinary turns.
+    /// is true of the others, which the chat surface advertises in ordinary turns.
+    ///
+    /// The record verbs are on this list for a reason of its own: the registry's handler reads **and
+    /// writes** the project graph, while a component in the library lives in the library's own store
+    /// (`component_graph_for`). Routed the other way, the audit of a component the flow just filled
+    /// would answer `GraphDb not initialized` with no project open — the bug the sheet's buttons had,
+    /// reached from the other end — and a revision would land in a store none of the reads look at.
     #[test]
     fn the_chat_loop_answers_the_tools_the_coordinator_owns() {
         for owned in [
@@ -10993,6 +11355,9 @@ mod llm_tool_loop_tests {
             "modify_code",
             "idf_component_edit",
             "idf_component_history",
+            "idf_component_audit",
+            "idf_component_repair",
+            "idf_component_spec",
         ] {
             assert!(
                 CoordinatorActor::is_coordinator_tool(owned),
@@ -11015,6 +11380,8 @@ mod llm_tool_loop_tests {
         let registry = vec![
             tool("idf_add_component"),
             tool("idf_component_edit"),
+            tool("idf_component_audit"),
+            tool("idf_component_repair"),
             tool("rag/search"),
             tool("search/web"),
             tool("registry/search"),
@@ -11033,6 +11400,10 @@ mod llm_tool_loop_tests {
         for kept in [
             "idf_add_component",
             "idf_component_edit",
+            // The flow's end: the record a kept fill left is read by the audit, corrected where
+            // the correction is computable by the repair.
+            "idf_component_audit",
+            "idf_component_repair",
             "rag/search",
             "search/web",
             "registry/search",
@@ -11116,6 +11487,26 @@ mod llm_tool_loop_tests {
             "the kind was decided by the add, so a capped fill must not ask for it again: {filling}"
         );
 
+        // And once the fill is kept, the missing step is the record's answer — named, because the
+        // next sentence is the one that has to send the model back to the audit.
+        let auditing = CoordinatorActor::unfinished_turn_message(
+            false,
+            false,
+            &Some(ComponentFlow::Auditing {
+                name: "rolling_average".to_string(),
+                kind: "library".to_string(),
+                root: "/tmp/lib".to_string(),
+            }),
+        );
+        assert!(
+            auditing.contains("rolling_average") && auditing.contains("idf_component_audit"),
+            "a capped audit names the component and the call that finishes it: {auditing}"
+        );
+        assert!(
+            !auditing.contains("a driver (the part and its bus)"),
+            "the fill already landed, so a capped audit must not ask what to build: {auditing}"
+        );
+
         let chat = CoordinatorActor::unfinished_turn_message(false, false, &None);
         assert!(!chat.trim().is_empty(), "a capped chat is not silent");
         assert!(
@@ -11167,6 +11558,68 @@ mod llm_tool_loop_tests {
         filling_at(name, "library", "/tmp/lib")
     }
 
+    fn auditing_at(name: &str, kind: &str, root: &str) -> Option<ComponentFlow> {
+        Some(ComponentFlow::Auditing {
+            name: name.to_string(),
+            kind: kind.to_string(),
+            root: root.to_string(),
+        })
+    }
+
+    fn auditing(name: &str) -> Option<ComponentFlow> {
+        auditing_at(name, "library", "/tmp/lib")
+    }
+
+    /// An `idf_component_audit` result as `audit_answer` shapes it: one entry per component, each
+    /// with the findings the check reported. The top-level `problems` is a **count**, which is why
+    /// the transition reads the entry that names the component rather than the total.
+    fn audit_result(entries: &[(&str, &[&str])]) -> serde_json::Value {
+        let components: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|(component, problems)| {
+                serde_json::json!({
+                    "component": component,
+                    "origin": "graph",
+                    "problems": problems,
+                })
+            })
+            .collect();
+        let problems: usize = entries.iter().map(|(_, problems)| problems.len()).sum();
+        serde_json::json!({
+            "tool_call_id": "call_audit",
+            "tool_name": "idf_component_audit",
+            "result": {
+                "root": "/tmp/lib",
+                "audited": components.len(),
+                "problems": problems,
+                "components": components,
+            }
+        })
+    }
+
+    /// An `idf_component_repair` result: one outcome per component, with the counts the sheet draws.
+    fn repair_result(component: &str, outcome: &str) -> serde_json::Value {
+        let repaired = usize::from(outcome == "repaired");
+        let refused = usize::from(outcome == "refused");
+        let clean = usize::from(outcome == "clean");
+        serde_json::json!({
+            "tool_call_id": "call_repair",
+            "tool_name": "idf_component_repair",
+            "result": {
+                "root": "/tmp/lib",
+                "repaired": repaired,
+                "refused": refused,
+                "clean": clean,
+                "components": [{
+                    "component": component,
+                    "outcome": outcome,
+                    "problems": [],
+                    "facts": [],
+                }]
+            }
+        })
+    }
+
     /// The add is the transition into `Filling`, and it takes its identity from the **result**: the
     /// chat flow never sends a `root`, so the library the tool resolved is the only thing that can
     /// name where the component is.
@@ -11207,13 +11660,18 @@ mod llm_tool_loop_tests {
         assert_eq!(flow, Some(ComponentFlow::Adding));
     }
 
-    /// The fill is what ends the flow — and only a **kept** one. `up_to_date` counts, because the
-    /// files already said what was asked and the component is filled either way.
+    /// A **kept** fill is the gate's answer, and the record is the next question: the flow moves to
+    /// `Auditing` instead of closing. `up_to_date` counts, because the files already said what was
+    /// asked and the component is filled either way.
     #[test]
-    fn a_kept_fill_closes_the_flow_and_a_refused_one_does_not() {
+    fn a_kept_fill_moves_the_flow_to_auditing_and_a_refused_one_does_not() {
         let kept = [edit_result("rolling_average", true)];
         let (flow, kept_fill) = component_flow_after(filling("rolling_average"), &kept);
-        assert_eq!(flow, None, "a kept fill is the artifact the flow waits for");
+        assert_eq!(
+            flow,
+            auditing("rolling_average"),
+            "the gate spoke; the record has not been asked"
+        );
         assert!(kept_fill, "a kept fill moves the component's status");
 
         let up_to_date = [serde_json::json!({
@@ -11222,7 +11680,7 @@ mod llm_tool_loop_tests {
             "result": { "component": "rolling_average", "success": true, "up_to_date": true }
         })];
         let (flow, kept_fill) = component_flow_after(filling("rolling_average"), &up_to_date);
-        assert_eq!(flow, None);
+        assert_eq!(flow, auditing("rolling_average"));
         assert!(kept_fill);
 
         // A refused round was rolled back byte for byte, so nothing changed. The natural next
@@ -11231,6 +11689,29 @@ mod llm_tool_loop_tests {
         let (flow, kept_fill) = component_flow_after(filling("rolling_average"), &refused);
         assert_eq!(flow, filling("rolling_average"));
         assert!(!kept_fill);
+    }
+
+    /// The audit is the flow's end — and only a **clean** one. A finding keeps it in `Auditing`,
+    /// because the correction (and the words a person needs in order to ask for one) lives on the
+    /// other side of that state.
+    #[test]
+    fn a_clean_audit_ends_the_flow_and_a_finding_keeps_it() {
+        let clean = [audit_result(&[("rolling_average", &[])])];
+        let (flow, kept) = component_flow_after(auditing("rolling_average"), &clean);
+        assert_eq!(flow, None, "a followable record is the flow's end");
+        assert!(!kept, "an audit is a read, not a fill");
+
+        let finding = [audit_result(&[(
+            "rolling_average",
+            &["the device `SHT20` is not named by a driver"],
+        )])];
+        let (flow, kept) = component_flow_after(auditing("rolling_average"), &finding);
+        assert_eq!(
+            flow,
+            auditing("rolling_average"),
+            "a finding leaves the correction reachable"
+        );
+        assert!(!kept);
     }
 
     /// A fill of a **different** component is not this flow's completion: the session may hold more
@@ -11263,14 +11744,28 @@ mod llm_tool_loop_tests {
         );
         assert!(!kept);
 
+        // The kept fill moves it on, carrying the identity the add reported — the audit is asked
+        // about the library the add actually wrote into, not about the caller's `root`.
         let (flow, kept) = component_flow_after(flow, &[edit_result("rolling_average", true)]);
-        assert_eq!(flow, None);
+        assert_eq!(
+            flow,
+            auditing_at("rolling_average", "library", "/tmp/lib-scratch")
+        );
         assert!(kept);
+
+        // And the audit closes it.
+        let (flow, _) = component_flow_after(flow, &[audit_result(&[("rolling_average", &[])])]);
+        assert_eq!(flow, None);
     }
 
     /// The already-exists path: the add is refused because the component is there, the model fills
     /// it instead, and the create is complete — the user asked for a component and now has one with
     /// code that passed its gate.
+    ///
+    /// It closes rather than moving to `Auditing`, and that is deliberate: the edit's result names
+    /// the component but not the **library** it resolved, and an audit asked about a guessed root
+    /// reads the wrong store. Ordinary chat can still ask for it by name; the flow must not invent a
+    /// root to ask it with.
     #[test]
     fn a_kept_fill_during_adding_completes_the_create() {
         let (flow, kept) = component_flow_after(
@@ -11279,5 +11774,88 @@ mod llm_tool_loop_tests {
         );
         assert_eq!(flow, None);
         assert!(kept);
+    }
+
+    /// An audit of the **whole library** names every component, so only the entry that names this
+    /// flow's component is evidence. The top-level `problems` is a count: closing on it would end
+    /// this flow on somebody else's finding.
+    #[test]
+    fn an_audit_is_only_evidence_for_the_component_it_names() {
+        let others = [audit_result(&[
+            ("sht20", &["the device is not a part's own document"]),
+            ("rolling_average", &[]),
+        ])];
+        let (flow, _) = component_flow_after(auditing("rolling_average"), &others);
+        assert_eq!(flow, None, "this component's own entry is clean");
+
+        // And the other way round: this component's entry carries the finding while the others are
+        // clean, so the top-level count would have closed the flow.
+        let own = [audit_result(&[
+            (
+                "rolling_average",
+                &["the kind `library` is not the manifest's"],
+            ),
+            ("sht20", &[]),
+        ])];
+        let (flow, _) = component_flow_after(auditing("rolling_average"), &own);
+        assert_eq!(flow, auditing("rolling_average"));
+
+        // An answer that never mentions it — or an error — is not evidence at all.
+        let elsewhere = [audit_result(&[("sht20", &[])])];
+        let (flow, _) = component_flow_after(auditing("rolling_average"), &elsewhere);
+        assert_eq!(flow, auditing("rolling_average"));
+
+        let error = [serde_json::json!({
+            "tool_call_id": "call_audit",
+            "tool_name": "idf_component_audit",
+            "result": { "error": "idf_component_audit: the graph could not be read" }
+        })];
+        let (flow, _) = component_flow_after(auditing("rolling_average"), &error);
+        assert_eq!(flow, auditing("rolling_average"));
+    }
+
+    /// A provenance answer names a component by its **ident**, not by the name the add reported, so
+    /// the comparison is made on idents: `SHT-20` and `sht_20` are one component, and an answer
+    /// about one is an answer about the other.
+    #[test]
+    fn the_audits_identity_is_the_ident_the_tree_uses() {
+        let clean = [audit_result(&[("sht_20", &[])])];
+        let (flow, _) = component_flow_after(
+            Some(ComponentFlow::Auditing {
+                name: "SHT-20".to_string(),
+                kind: "driver".to_string(),
+                root: "/tmp/lib".to_string(),
+            }),
+            &clean,
+        );
+        assert_eq!(flow, None);
+    }
+
+    /// The correction is the other ending: `repaired` and `clean` both land, a refusal writes
+    /// nothing and leaves the reason in the result, so the flow stays open for the sentence that
+    /// answers it.
+    #[test]
+    fn a_repair_ends_the_flow_unless_it_refuses() {
+        let (flow, _) = component_flow_after(
+            auditing("rolling_average"),
+            &[repair_result("rolling_average", "repaired")],
+        );
+        assert_eq!(flow, None, "the correction landed");
+
+        let (flow, _) = component_flow_after(
+            auditing("rolling_average"),
+            &[repair_result("rolling_average", "clean")],
+        );
+        assert_eq!(flow, None, "there was nothing to correct");
+
+        let (flow, _) = component_flow_after(
+            auditing("rolling_average"),
+            &[repair_result("rolling_average", "refused")],
+        );
+        assert_eq!(
+            flow,
+            auditing("rolling_average"),
+            "a refusal writes nothing, and its reason is what the next sentence answers"
+        );
     }
 }

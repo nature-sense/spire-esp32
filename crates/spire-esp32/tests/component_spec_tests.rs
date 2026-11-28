@@ -21,8 +21,8 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use serde_yaml::Value;
-use spire_esp32::actors::rag_bundle;
-use spire_esp32::build::idf_projects::{self, document_is_the_parts_own, ComponentKind};
+use spire_esp32::build::idf_projects::{self, ComponentKind};
+use spire_esp32::subsystems::project::{component_provenance, component_spec};
 
 const SPEC_FILE: &str = "SPIRE.component.yaml";
 
@@ -62,103 +62,14 @@ fn problems_with(root: &Path, spec_path: &Path) -> Vec<String> {
         problems.push(format!("names '{name}', but ships in components/{ident}"));
     }
 
-    // The manifest is authoritative — it decided the skeleton — and a component whose manifest states
-    // nothing is one no door can read back (`implied_component_spec` refuses it by name).
-    let stated_kind = doc.get("kind").and_then(Value::as_str);
-    match (stated_kind, idf_projects::component_kind(root, &ident)) {
-        (Some(stated), Some(actual)) if stated == actual.as_str() => {}
-        (Some(stated), Some(actual)) => problems.push(format!(
-            "says it is a {stated}, but components/{ident}/CMakeLists.txt states `{}`",
-            actual.as_str()
-        )),
-        (None, Some(_)) => problems.push("states no kind".to_string()),
-        (_, None) => problems.push(format!(
-            "components/{ident}/CMakeLists.txt states no kind, so no edit door can read this component"
-        )),
-    }
-
-    // A device belongs to a driver, and the part is the authoritative `device-facts` key.
-    let device = doc.get("device");
-    let part = device
-        .and_then(|d| d.get("part"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim();
-    let bus = device
-        .and_then(|d| d.get("bus"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim();
-    match (stated_kind, device) {
-        (Some("driver"), Some(_)) => {
-            if part.is_empty() {
-                problems.push("is a driver but names no part".to_string());
-            }
-            if bus.is_empty() {
-                problems.push("is a driver but names no bus".to_string());
-            }
-        }
-        (Some("driver"), None) => problems.push("is a driver but names no device".to_string()),
-        (_, Some(_)) => problems.push(format!(
-            "names a device, but a {} has none",
-            stated_kind.unwrap_or("component")
-        )),
-        (_, None) => {}
-    }
-
-    // Each fact is a document something can go and get again. For `device-facts` the corpus is keyed
-    // by part — one document per part, named for it — so a fact there is either *this* part's
-    // document or it is another device's protocol recorded as this one's.
-    let facts = doc
-        .get("facts")
-        .and_then(Value::as_sequence)
-        .cloned()
-        .unwrap_or_default();
-    let mut records_own_document = false;
-    for (index, fact) in facts.iter().enumerate() {
-        let corpus = fact
-            .get("corpus")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim();
-        let source = fact
-            .get("source")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim();
-        if corpus.is_empty() || source.is_empty() {
-            problems.push(format!("fact {} names no corpus or no document", index + 1));
-            continue;
-        }
-        if corpus != idf_projects::DEVICE_FACTS_DOMAIN {
-            continue;
-        }
-        if part.is_empty() {
-            problems.push(format!(
-                "stands on '{source}' from device-facts with no device to look it up by"
-            ));
-            continue;
-        }
-        if !document_is_the_parts_own(part, source) {
-            problems.push(format!(
-                "records '{source}' as a fact about '{part}', but that is another part's document"
-            ));
-            continue;
-        }
-        records_own_document = true;
-        if !rag_bundle::FACTS_DOCS
-            .iter()
-            .any(|(name, _)| *name == source)
-        {
-            problems.push(format!(
-                "records '{source}', which is not in FACTS_DOCS — the corpus ships no such document"
-            ));
-        }
-    }
-    if stated_kind == Some("driver") && !part.is_empty() && !records_own_document {
-        problems.push(format!(
-            "is a driver for '{part}' but records no device-facts document of its own"
-        ));
+    // Everything else is the core's one rule, and it is deliberately *not* restated here: the same
+    // `provenance_problems` answers `idf_component_audit` and `idf_component_repair`, so the file CI
+    // checks and the record a person repairs cannot drift apart.
+    match component_spec::parse_yaml(&text) {
+        Ok(spec) => problems.extend(component_provenance::provenance_problems(root, &spec)),
+        // A copy that does not parse is a record nobody can follow, which is the finding — not a
+        // reason to stop the walk with one component's problem standing for every other's.
+        Err(e) => problems.push(format!("is not a component spec: {e}")),
     }
 
     problems
@@ -359,5 +270,27 @@ facts:
             .iter()
             .any(|p| p.contains("names no corpus or no document")),
         "{empty_fact:?}"
+    );
+
+    // A second corpus beside the part's own document: `device-facts` is keyed by part, so the page
+    // that is not the part's own is another device's protocol kept as this one's.
+    let beside = check(
+        "sps30",
+        "\
+name: sps30
+kind: driver
+device:
+  part: sps30
+  bus: i2c
+facts:
+- corpus: device-facts
+  source: sps30.md
+- corpus: esp-idf-lib
+  source: sht20
+",
+    );
+    assert!(
+        beside.iter().any(|p| p.contains("beside 'sps30.md'")),
+        "a corpus beside the part's own page has to be refused: {beside:?}"
     );
 }

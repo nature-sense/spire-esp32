@@ -1,3 +1,0 @@
-name: actors
-kind: library
-description: 'A classical actor: a mailbox, a task of its own and on_message.'

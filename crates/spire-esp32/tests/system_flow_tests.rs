@@ -2156,6 +2156,12 @@ async fn a_component_create_that_landed_is_still_open_for_the_fill() {
         fill.contains("idf_component_edit"),
         "the fill is the edit tool: {fill}"
     );
+    // The stage after a kept fill is the record's audit, so the tool has to be on the surface the
+    // fill turn is offered — a flow whose next step is not callable cannot finish.
+    assert!(
+        fill.contains("idf_component_audit"),
+        "the audit is the stage a kept fill hands over to, so it must be on the surface: {fill}"
+    );
     assert!(
         !fill.contains("symbols_rename") && !fill.contains("platform_write"),
         "the fill keeps the component surface rather than falling back to the toolbelt: {fill}"

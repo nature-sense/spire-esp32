@@ -9,6 +9,9 @@
 //! directory, a new kind needs a different skeleton); everything else a spec states is replaced
 //! field by field, validated exactly as an add is, and re-decided **under the door the spec already
 //! came through** — revising the prose of a filled component is not un-filling it.
+//!
+//! The last test is about the other end of the same record: the seed the add stores, and what a seed
+//! that lands in the wrong graph costs (one backfill — the copy beside the component carries the rest).
 
 use std::path::Path;
 
@@ -305,4 +308,84 @@ async fn a_revision_that_names_an_unknown_role_is_refused_and_changes_nothing() 
         .unwrap()
         .expect("stored");
     assert_eq!(spec.provides, vec!["sensing.light"]);
+}
+
+/// **The add's seed is a note, not the contract.**
+///
+/// `idf_add_component` stores the spec it was given through the graph it holds — the project graph —
+/// while a library's records are read from the library's own store. When those are two different
+/// graphs the seed lands where nothing looks, and what saves the contract is that the same call also
+/// renders the spec beside the component (`SPIRE.component.yaml`), which is what
+/// `implied_component_spec` reads. So the cost of a misrouted seed is one backfill, and the prose,
+/// the roles and the device arrive in full. That is the claim the architecture doc makes for leaving
+/// that write where it is, and this is it checked rather than asserted in prose.
+#[tokio::test]
+async fn an_add_seeded_into_another_graph_costs_a_backfill_and_not_the_prose() {
+    let library_dir = scratch_library();
+    let root = library_dir.path().to_string_lossy().to_string();
+    let library = edit_history::library_name(&root);
+
+    // The graph the add holds — the project's…
+    let project_graph = fresh_graph(library_dir.path()).await;
+    let (bm, bm_rx) = mpsc::channel(64);
+    let _bm = BuildManagerActor::new(project_graph.clone()).spawn(bm_rx);
+    // …and the store the library's reads use, over the same tree and a graph of its own.
+    let library_graph = fresh_graph(&library_dir.path().join(".spire").join("data")).await;
+
+    let added = call(&bm, "idf_add_component", add_args(&root)).await;
+    assert!(added.get("error").is_none(), "the add succeeds: {added}");
+
+    // The seed is a real write, into the graph the add holds…
+    assert!(
+        component_persist::load_component_spec(&project_graph, &library, "veml7700")
+            .await
+            .unwrap()
+            .is_some(),
+        "the add seeds the spec into the graph it holds"
+    );
+    // …and the store the library's record reads use holds nothing yet.
+    assert!(
+        component_persist::load_component_spec(&library_graph, &library, "veml7700")
+            .await
+            .unwrap()
+            .is_none(),
+        "a seed in another graph is a note no library read sees"
+    );
+
+    // The first read in the library's store is a backfill, and it reads the copy the add rendered.
+    let (backfilled, was_backfilled) = component_persist::backfill_component_spec(
+        &library_graph,
+        Path::new(&root),
+        &library,
+        "veml7700",
+    )
+    .await
+    .expect("the tree states what the component is");
+    assert!(
+        was_backfilled,
+        "nothing was stored there, so this read backfilled"
+    );
+
+    // Nothing the add stated was lost on the way: this is the whole contract, not just the kind.
+    assert_eq!(
+        backfilled.description,
+        "Read ambient light from the VEML7700."
+    );
+    assert_eq!(backfilled.invariants, vec!["Returns a 16-bit raw count."]);
+    assert_eq!(backfilled.provides, vec!["sensing.light"]);
+    let device = backfilled
+        .device
+        .as_ref()
+        .expect("the device the add stated");
+    assert_eq!(device.part, "veml7700");
+    assert_eq!(device.bus, "i2c");
+    assert_eq!(device.address.as_deref(), Some("0x10"));
+
+    // …and the row reads `stub` again rather than blank, which is what the add's own decision would
+    // have said had it reached this store.
+    let record = component_persist::load_component_record(&library_graph, &library, "veml7700")
+        .await
+        .unwrap()
+        .expect("the backfill records what it wrote");
+    assert_eq!(record.decision.source, ComponentSource::Stub);
 }

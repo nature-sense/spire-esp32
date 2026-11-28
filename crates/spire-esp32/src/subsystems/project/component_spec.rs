@@ -239,19 +239,19 @@ pub struct ComponentSpec {
     /// What it is — and the question the skeleton follows from.
     pub kind: ComponentKind,
     /// The **fill prose**: what this component should become, in the words the edit box starts from.
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
     /// What it must hold true regardless of how it is written.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub invariants: Vec<String>,
     /// The device behind it, when it drives one.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<ComponentDevice>,
     /// The capability paths it provides, in the order the spec states them.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provides: Vec<String>,
     /// The corpus documents the spec stands on.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub facts: Vec<FactRef>,
 }
 

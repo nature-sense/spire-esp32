@@ -2514,219 +2514,49 @@ impl BuildManagerActor {
 
             // Revising a component's **contract** after the add. `idf_component_edit` writes only
             // the code, so an invariant, a role or a device the add stated wrong could never be
-            // corrected — this is the door for exactly those. The kind and the name are the tree's
-            // and do not move: a new name orphans the directory, and a new kind needs a different
-            // skeleton. Everything else a spec states is revisable, and validated exactly as the
-            // add validated it.
+            // corrected — this is the door for exactly those. The body lives in
+            // `component_persist::revise_component_spec`, because the coordinator answers this tool
+            // too (one door for the record, and the store is the root's, not the actor's); this arm
+            // serves the callers that reach the build manager directly.
             "idf_component_spec" => {
-                let root_owned = args
-                    .get("root")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| crate::library::library_root().display().to_string());
-                let name = args
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .unwrap_or_default()
-                    .to_string();
-                if name.is_empty() {
-                    serde_json::json!({
-                        "error": "idf_component_spec: 'name' (the component to revise) is required"
-                    })
-                } else {
-                    let library = crate::build::edit_history::library_name(root_owned.as_str());
-                    // Read the spec the graph holds; a component that predates the graph is
-                    // backfilled from its own tree first — the same door the first edit uses.
-                    match crate::subsystems::project::component_persist::backfill_component_spec(
-                        &self.memory_graph_tx,
-                        std::path::Path::new(&root_owned),
-                        &library,
-                        &name,
-                    )
-                    .await
-                    {
-                        Err(e) => serde_json::json!({
-                            "error": format!("idf_component_spec: {e}")
-                        }),
-                        Ok((mut spec, _backfilled)) => {
-                            // The record that already ratifies it names the door the spec arrived
-                            // through (`stated`, `filled`, `stub`). A revision must not change that
-                            // door — rewriting the prose of a filled component is not un-filling it —
-                            // so the same source is re-decided with the next version.
-                            let source = match crate::subsystems::project::component_persist::load_component_record(
-                                &self.memory_graph_tx,
-                                &library,
-                                &name,
-                            )
-                            .await
-                            {
-                                Ok(Some(record)) => record.decision.source,
-                                _ => crate::subsystems::project::component_spec::ComponentSource::Stated,
-                            };
-
-                            let mut changed = false;
-                            // Prose and promises are replaced only when the caller states them.
-                            if let Some(description) =
-                                args.get("description").and_then(|v| v.as_str())
-                            {
-                                spec.description = description.trim().to_string();
-                                changed = true;
-                            }
-                            if let Some(invariants) =
-                                args.get("invariants").and_then(|v| v.as_array())
-                            {
-                                spec.invariants = invariants
-                                    .iter()
-                                    .filter_map(|v| v.as_str())
-                                    .map(str::trim)
-                                    .filter(|v| !v.is_empty())
-                                    .map(str::to_string)
-                                    .collect();
-                                changed = true;
-                            }
-                            if let Some(roles) = args.get("roles").and_then(|v| v.as_array()) {
-                                spec.provides = roles
-                                    .iter()
-                                    .filter_map(|v| v.as_str())
-                                    .map(str::trim)
-                                    .filter(|v| !v.is_empty())
-                                    .map(str::to_string)
-                                    .collect();
-                                changed = true;
-                            }
-                            // The corpus documents the spec stands on — the provenance a reader
-                            // checks to tell a protocol written from the datasheet from one
-                            // written from nothing. Replaced when stated; an empty array clears
-                            // them. An entry missing its corpus or its document is kept as stated
-                            // and refused by `validate`, never silently dropped: a fact quietly
-                            // dropped is provenance quietly lost, which is the very drift this
-                            // field exists to record.
-                            if let Some(facts) = args.get("facts").and_then(|v| v.as_array()) {
-                                spec.facts = facts
-                                    .iter()
-                                    .map(|fact| {
-                                        crate::subsystems::project::component_spec::FactRef {
-                                            corpus: fact
-                                                .get("corpus")
-                                                .and_then(|v| v.as_str())
-                                                .map(str::trim)
-                                                .unwrap_or_default()
-                                                .to_string(),
-                                            source: fact
-                                                .get("source")
-                                                .and_then(|v| v.as_str())
-                                                .map(str::trim)
-                                                .unwrap_or_default()
-                                                .to_string(),
-                                        }
-                                    })
-                                    .collect();
-                                changed = true;
-                            }
-                            // The device, for a driver. A stated empty `part` clears it; a part with
-                            // a bus sets it (with the address when given). Absent keys leave it alone.
-                            if args.get("part").is_some()
-                                || args.get("bus").is_some()
-                                || args.get("address").is_some()
-                            {
-                                let part = args
-                                    .get("part")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::trim)
-                                    .unwrap_or_default()
-                                    .to_string();
-                                if part.is_empty() {
-                                    spec.device = None;
-                                } else {
-                                    let bus = args
-                                        .get("bus")
-                                        .and_then(|v| v.as_str())
-                                        .map(str::trim)
-                                        .unwrap_or_default()
-                                        .to_ascii_lowercase();
-                                    let address = args
-                                        .get("address")
-                                        .and_then(|v| v.as_str())
-                                        .map(str::trim)
-                                        .filter(|v| !v.is_empty())
-                                        .map(str::to_string);
-                                    spec.device = Some(
-                                        crate::subsystems::project::component_spec::ComponentDevice {
-                                            part,
-                                            bus,
-                                            address,
-                                        },
-                                    );
-                                }
-                                changed = true;
-                            }
-
-                            if let Err(e) =
-                                crate::subsystems::project::component_persist::check_kind(
-                                    std::path::Path::new(&root_owned),
-                                    &spec,
-                                )
-                            {
-                                return serde_json::json!({
-                                    "error": format!("idf_component_spec: {e}")
-                                });
-                            }
-                            if let Err(e) = spec.validate() {
-                                return serde_json::json!({
-                                    "error": format!("idf_component_spec: {e}")
-                                });
-                            }
-
-                            match crate::subsystems::project::component_persist::store_component_spec(
-                                &self.memory_graph_tx,
-                                &library,
-                                &spec,
-                            )
-                            .await
-                            {
-                                Ok(_) => {
-                                    if let Err(e) =
-                                        crate::subsystems::project::component_persist::decide_component_spec(
-                                            &self.memory_graph_tx,
-                                            &library,
-                                            &spec,
-                                            source,
-                                        )
-                                        .await
-                                    {
-                                        tracing::warn!(
-                                            "[BUILD_MANAGER] idf_component_spec {name}: the spec was stored but not recorded: {e}"
-                                        );
-                                    }
-                                    if let Err(e) =
-                                        crate::subsystems::project::component_persist::write_component_spec_file(
-                                            std::path::Path::new(&root_owned),
-                                            &name,
-                                            &spec,
-                                        )
-                                    {
-                                        tracing::warn!(
-                                            "[BUILD_MANAGER] idf_component_spec {name}: SPIRE.component.yaml was not written: {e}"
-                                        );
-                                    }
-                                    serde_json::json!({
-                                        "component": name,
-                                        "root": root_owned,
-                                        "source": source.as_str(),
-                                        "changed": changed,
-                                        "spec": crate::subsystems::project::component_spec::render_yaml(&spec),
-                                    })
-                                }
-                                Err(e) => serde_json::json!({
-                                    "error": format!("idf_component_spec: {e}")
-                                }),
-                            }
-                        }
-                    }
-                }
+                crate::subsystems::project::component_persist::revise_component_spec(
+                    &self.memory_graph_tx,
+                    &args,
+                )
+                .await
+            }
+            // Auditing a component's **provenance** — whether each spec describes a record something
+            // can go and follow. The rules live in `component_provenance`, which is also what the
+            // shipped-spec test runs on every test run: a tree that passes here passes there, because
+            // there is one answer rather than two that agree until they do not. Reads only.
+            "idf_component_audit" => {
+                crate::subsystems::project::component_provenance::audit_answer(
+                    &self.memory_graph_tx,
+                    &args,
+                )
+                .await
+            }
+            // Repairing it — the deterministic half: the part's own document is computable, so a
+            // repair either finds it in the corpus or refuses. It never asks a model and never
+            // invents prose (that is `idf_component_spec`), and a refusal writes nothing.
+            "idf_component_repair" => {
+                crate::subsystems::project::component_provenance::repair_answer(
+                    &self.memory_graph_tx,
+                    &args,
+                )
+                .await
+            }
+            // Giving the components that predate this graph the spec their own tree implies. The
+            // prose is not written here and not asked of a model: it is `component_rows`, the one
+            // table the `backfill_component_specs` example reads too, so the app and that example
+            // cannot disagree about what a component is. Reads a row only where neither the graph nor
+            // the copy beside the component says anything yet.
+            "idf_component_backfill" => {
+                crate::subsystems::project::component_persist::backfill_answer(
+                    &self.memory_graph_tx,
+                    &args,
+                )
+                .await
             }
             // Removing one: the directory, and nothing else. Refuses when another component is
             // built on it, rather than editing that component's `REQUIRES` on the caller's behalf.
@@ -3174,6 +3004,24 @@ impl BuildManagerActor {
                   "address": { "type": "string", "description": "The bus address, when the part has one." }
               }),
               &["name"]),
+            // Provenance: can each spec be followed back to the part it describes?
+            t("idf_component_audit", "Audit a component library's provenance: for every component — or the one `name` names — read the spec the graph holds (or the SPIRE.component.yaml beside it) and report every way it cannot be followed. A record is followable when its kind is the kind its own CMakeLists.txt states, a device is named by a driver and by nothing else, and every `device-facts` fact is that part's own document and one this build ships. Reads only: nothing is written, and a component nobody has described is reported as `implied` rather than as a finding. The three shipped framework components are reported as `shipped` — they arrive complete, so there is nothing of this library's to check, and a spec for one is reported as the leftover it is. The same rules the shipped-spec test runs, so a library that passes here passes there.",
+              serde_json::json!({
+                  "root": { "type": "string", "description": "The component library directory. Omitted, the vendored component library." },
+                  "name": { "type": "string", "description": "Audit just this component, by directory name. Omitted, every component in the library." }
+              }),
+              &[]),
+            t("idf_component_repair", "Correct a component's provenance where the correction is computable — the part's own `device-facts` document, `ident_of(part).md`, and nothing beside it. Prose, invariants, roles and the device are left exactly as they are, and the door the record came through (`stated`, `filled`, `stub`) is preserved: a repair corrects a record, it does not decide a new one. Refuses rather than half-fixing — no device, no shipped document of that part's own, or any other problem with the spec is reported as `refused` with the reason, and nothing is written. A component with neither a stored spec nor a rendered copy is refused, not created: filling a library's blanks is `idf_add_component`'s job. The three shipped framework components are never corrected — a repair corrects this library's record, and the framework's is the template's — so a walk leaves them out and naming one is refused with the reason. Use `idf_component_spec` to change prose, and `idf_component_audit` to see what a repair would report.",
+              serde_json::json!({
+                  "root": { "type": "string", "description": "The component library directory. Omitted, the vendored component library." },
+                  "name": { "type": "string", "description": "Repair just this component, by directory name. Omitted, every component in the library." }
+              }),
+              &[]),
+            t("idf_component_backfill", "Give the components that predate this graph the spec their own tree implies — a retrospective spec per component, written from `component_rows`, the one shared table of what each component's own headers already say (its kind, bus, capability paths, module-doc description, and the `device-facts` document it stands on), with the kind re-checked against the component's `CMakeLists.txt`. Deterministic: no model, no invented prose. It reads a row only where nothing says anything yet — a stored spec, or a SPIRE.component.yaml already beside the component, is left exactly as it is (changing a record is `idf_component_spec`'s job) — and a row naming a component this project does not have is skipped rather than written, since minting a spec for absent code would put a contract in the graph for nothing. Each component is reported as `written`, `kept`, `absent` or `refused` (a row that disagrees with the component's manifest), with the check's own words as the reason where it did not write, and a count of each. The three shipped framework components are `kept` with that reason: the table carries them, and they arrive complete with the template, so nothing is ever written into one.",
+              serde_json::json!({
+                  "root": { "type": "string", "description": "The project root to backfill — a component library or an application. Omitted, the vendored component library." }
+              }),
+              &[]),
             t("idf_remove_component", "Remove a component from an ESP-IDF component library: its directory, and nothing else. Refuses when another component REQUIRES it, so a shared component is never deleted out from under its users.",
               serde_json::json!({
                   "root": { "type": "string", "description": "The component library directory" },

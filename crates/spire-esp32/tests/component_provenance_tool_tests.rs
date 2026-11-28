@@ -1,0 +1,823 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 NatureSense
+
+//! `idf_component_audit` and `idf_component_repair`: whether a component's record can be followed,
+//! and the correction where one is computable — through the real `BuildManagerActor` and a real
+//! memory graph, the actors the app runs.
+//!
+//! A spec is a provenance record: the part its protocol is and the corpus documents it stood on.
+//! `sen66` shipped citing a neighbour's `device-facts` document, so a fill that read the spec would
+//! have written another device's protocol into a driver that compiled and passed its gate — nothing in
+//! the build could notice, because the code agreed with the record and the *record* was wrong.
+//!
+//! The check is `component_provenance::provenance_problems`, which the shipped-spec test also runs, so
+//! these tests are about the two ends being **wired** to it: an audit that reads what an installation
+//! actually holds, and a repair that writes only what the tree and the corpus already decide.
+
+use std::path::Path;
+
+use spire_core::actors::{Actor, MemoryGraphMessage};
+use spire_core::subsystems::graph::memory_graph::MemoryGraphActor;
+use spire_esp32::actors::{BuildManagerActor, BuildManagerMessage};
+use spire_esp32::build::edit_history;
+use spire_esp32::build::idf_projects::{component_kind_line, ComponentKind};
+use spire_esp32::subsystems::project::component_persist;
+use spire_esp32::subsystems::project::component_provenance::{
+    drop_unfollowable_facts, provenance_problems,
+};
+use spire_esp32::subsystems::project::component_spec::{
+    self, ComponentDevice, ComponentSource, ComponentSpec, FactRef,
+};
+use tokio::sync::{mpsc, oneshot};
+
+/// A real `MemoryGraphActor` over a fresh in-memory store, initialized like the app's.
+async fn fresh_graph(dir: &Path) -> mpsc::Sender<MemoryGraphMessage> {
+    let (tx, rx) = mpsc::channel(64);
+    let _join = MemoryGraphActor::new().spawn(rx);
+    let (reply, ready) = oneshot::channel();
+    tx.send(MemoryGraphMessage::InitializeInMemory {
+        data_dir: dir.to_path_buf(),
+        reply_to: reply,
+    })
+    .await
+    .expect("send InitializeInMemory");
+    ready.await.expect("init reply").expect("init");
+    tx
+}
+
+/// A library the add accepts: its `CMakeLists.txt` carries the marker, which is the add's first
+/// check.
+fn scratch_library() -> tempfile::TempDir {
+    let library = tempfile::tempdir().expect("a temp dir");
+    std::fs::write(
+        library.path().join("CMakeLists.txt"),
+        format!(
+            "{}\nproject(sensors)\n",
+            spire_esp32::build::idf_projects::LIBRARY_MARKER
+        ),
+    )
+    .unwrap();
+    library
+}
+
+/// One `BuildManagerMessage::CallTool` round trip.
+async fn call(
+    bm: &mpsc::Sender<BuildManagerMessage>,
+    tool: &str,
+    args: serde_json::Value,
+) -> serde_json::Value {
+    let (reply, rx) = oneshot::channel();
+    bm.send(BuildManagerMessage::CallTool {
+        tool_name: tool.to_string(),
+        args,
+        reply_to: reply,
+    })
+    .await
+    .expect("send CallTool");
+    rx.await.expect("CallTool reply")
+}
+
+/// The add that starts every test: a VEML7700 driver, the part whose own document this build ships.
+fn add_args(root: &str) -> serde_json::Value {
+    serde_json::json!({
+        "root": root,
+        "name": "veml7700",
+        "kind": "driver",
+        "bus": "i2c",
+        "part": "veml7700",
+        "address": "0x10",
+        "roles": ["sensing.light"],
+        "description": "Read ambient light from the VEML7700.",
+        "invariants": ["Returns a 16-bit raw count."]
+    })
+}
+
+/// The problems an audit reported for `name`, as the sentences the check wrote.
+fn problems_of(audited: &serde_json::Value, name: &str) -> Vec<String> {
+    let components = audited["components"].as_array().expect("a components list");
+    let found = components
+        .iter()
+        .find(|c| c["component"] == name)
+        .unwrap_or_else(|| panic!("{name} is not in the report: {audited}"));
+    found["problems"]
+        .as_array()
+        .expect("a problems list")
+        .iter()
+        .map(|p| p.as_str().expect("a sentence").to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_fresh_add_audits_as_a_driver_with_no_document_of_its_own() {
+    let library_dir = scratch_library();
+    let root = library_dir.path().to_string_lossy().to_string();
+    let graph = fresh_graph(library_dir.path()).await;
+    let (bm, bm_rx) = mpsc::channel(64);
+    let _bm = BuildManagerActor::new(graph.clone()).spawn(bm_rx);
+    let added = call(&bm, "idf_add_component", add_args(&root)).await;
+    assert!(added.get("error").is_none(), "the add succeeds: {added}");
+
+    let audited = call(
+        &bm,
+        "idf_component_audit",
+        serde_json::json!({ "root": root, "name": "veml7700" }),
+    )
+    .await;
+    assert!(audited.get("error").is_none(), "the audit runs: {audited}");
+    assert_eq!(audited["audited"], 1, "one component was named: {audited}");
+
+    // The add states the device and the prose but no facts, so the record names nothing the protocol
+    // could have come from. That is the audit's finding, not a missing component: the spec was read
+    // from the graph, which is where the add stored it.
+    let components = audited["components"].as_array().unwrap();
+    assert_eq!(components[0]["origin"], "graph");
+    let problems = problems_of(&audited, "veml7700");
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("records no device-facts document of its own"),
+        "{problems:?}"
+    );
+
+    // Reading is all it did: nothing was written back.
+    let library = edit_history::library_name(&root);
+    let spec = component_persist::load_component_spec(&graph, &library, "veml7700")
+        .await
+        .unwrap()
+        .expect("stored");
+    assert!(
+        spec.facts.is_empty(),
+        "an audit must not repair what it reports"
+    );
+}
+
+#[tokio::test]
+async fn an_audit_reads_a_copy_the_graph_does_not_hold_and_reports_the_neighbours_document() {
+    let library_dir = scratch_library();
+    let root = library_dir.path().to_string_lossy().to_string();
+
+    // The historical bug, planted where only the file can answer: the spec beside the component stands
+    // on `sht20.md`, another part's document, and the graph holds nothing for this library.
+    std::fs::create_dir_all(library_dir.path().join("components/veml7700")).unwrap();
+    std::fs::write(
+        library_dir
+            .path()
+            .join("components/veml7700/CMakeLists.txt"),
+        format!("{}\n", component_kind_line(ComponentKind::Driver)),
+    )
+    .unwrap();
+    std::fs::write(
+        library_dir
+            .path()
+            .join("components/veml7700/SPIRE.component.yaml"),
+        "\
+name: veml7700
+kind: driver
+device:
+  part: veml7700
+  bus: i2c
+facts:
+- corpus: device-facts
+  source: sht20.md
+",
+    )
+    .unwrap();
+
+    let graph = fresh_graph(library_dir.path()).await;
+    let (bm, bm_rx) = mpsc::channel(64);
+    let _bm = BuildManagerActor::new(graph).spawn(bm_rx);
+
+    let audited = call(
+        &bm,
+        "idf_component_audit",
+        serde_json::json!({ "root": root, "name": "veml7700" }),
+    )
+    .await;
+    let components = audited["components"].as_array().unwrap();
+    assert_eq!(
+        components[0]["origin"], "file",
+        "the copy is believed only when the graph has nothing: {audited}"
+    );
+    let problems = problems_of(&audited, "veml7700");
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("'sht20.md'") && p.contains("another part's document")),
+        "{problems:?}"
+    );
+    // The driver's own document is what it should record, and it records none.
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("records no device-facts document of its own")),
+        "{problems:?}"
+    );
+
+    // The whole-library walk names it too, and answers in directory order so a report reads as a diff.
+    let all = call(
+        &bm,
+        "idf_component_audit",
+        serde_json::json!({ "root": root }),
+    )
+    .await;
+    let names: Vec<&str> = all["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["component"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["veml7700"], "{all}");
+    assert_eq!(
+        all["problems"],
+        problems.len(),
+        "every finding is counted once: {all}"
+    );
+}
+
+#[tokio::test]
+async fn a_repair_records_the_parts_own_document_and_keeps_the_door() {
+    let library_dir = scratch_library();
+    let root = library_dir.path().to_string_lossy().to_string();
+    let graph = fresh_graph(library_dir.path()).await;
+    let (bm, bm_rx) = mpsc::channel(64);
+    let _bm = BuildManagerActor::new(graph.clone()).spawn(bm_rx);
+    let added = call(&bm, "idf_add_component", add_args(&root)).await;
+    assert!(added.get("error").is_none(), "the add succeeds: {added}");
+    let library = edit_history::library_name(&root);
+
+    // A fill that kept the record and left it with nothing the protocol could have come from, through
+    // the `filled` door — which a correction must not re-decide.
+    let mut spec = component_persist::load_component_spec(&graph, &library, "veml7700")
+        .await
+        .unwrap()
+        .expect("stored");
+    assert!(spec.facts.is_empty(), "the add states no facts");
+    // What the fill said, which is what the door is recorded against: an unchanged spec is ratified
+    // rather than re-decided, so the door only moves when the record does.
+    spec.description = "Read ambient light from the VEML7700 as a raw 16-bit count.".to_string();
+    component_persist::store_component_spec(&graph, &library, &spec)
+        .await
+        .unwrap();
+    component_persist::decide_component_spec(&graph, &library, &spec, ComponentSource::Filled)
+        .await
+        .unwrap();
+
+    let audited = call(
+        &bm,
+        "idf_component_audit",
+        serde_json::json!({ "root": root, "name": "veml7700" }),
+    )
+    .await;
+    let problems = problems_of(&audited, "veml7700");
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("records no device-facts document of its own"),
+        "{problems:?}"
+    );
+
+    let repaired = call(
+        &bm,
+        "idf_component_repair",
+        serde_json::json!({ "root": root, "name": "veml7700" }),
+    )
+    .await;
+    assert!(
+        repaired.get("error").is_none(),
+        "the repair runs: {repaired}"
+    );
+    assert_eq!(repaired["repaired"], 1, "{repaired}");
+    assert_eq!(repaired["refused"], 0, "{repaired}");
+    assert_eq!(repaired["clean"], 0, "{repaired}");
+    let outcome = &repaired["components"][0];
+    assert_eq!(outcome["component"], "veml7700");
+    assert_eq!(outcome["outcome"], "repaired");
+    assert_eq!(
+        outcome["source"], "filled",
+        "a repair corrects a record; it does not decide a new one"
+    );
+    assert_eq!(outcome["facts"][0]["corpus"], "device-facts");
+    assert_eq!(outcome["facts"][0]["source"], "veml7700.md");
+    assert_eq!(
+        outcome["problems"][0], problems[0],
+        "the repair reports what the audit found, in the same words"
+    );
+
+    // The store, the rendered copy and the door all agree afterwards.
+    let spec = component_persist::load_component_spec(&graph, &library, "veml7700")
+        .await
+        .unwrap()
+        .expect("stored");
+    assert_eq!(spec.facts.len(), 1);
+    assert_eq!(spec.facts[0].source, "veml7700.md");
+    let record = component_persist::load_component_record(&graph, &library, "veml7700")
+        .await
+        .unwrap()
+        .expect("recorded");
+    assert_eq!(record.decision.source, ComponentSource::Filled);
+    let yaml = std::fs::read_to_string(
+        library_dir
+            .path()
+            .join("components/veml7700/SPIRE.component.yaml"),
+    )
+    .unwrap();
+    assert!(yaml.contains("source: veml7700.md"), "{yaml}");
+    // Prose the author wrote is left exactly as it was.
+    assert!(
+        yaml.contains("Read ambient light from the VEML7700 as a raw 16-bit count."),
+        "a repair is not a revision: {yaml}"
+    );
+
+    // A second run has nothing to correct — which is what makes the repair safe to repeat.
+    let again = call(
+        &bm,
+        "idf_component_repair",
+        serde_json::json!({ "root": root, "name": "veml7700" }),
+    )
+    .await;
+    assert_eq!(again["clean"], 1, "{again}");
+    assert_eq!(again["repaired"], 0, "{again}");
+    let audited = call(
+        &bm,
+        "idf_component_audit",
+        serde_json::json!({ "root": root, "name": "veml7700" }),
+    )
+    .await;
+    assert_eq!(audited["problems"], 0, "{audited}");
+}
+
+#[tokio::test]
+async fn a_repair_of_a_copy_citing_a_neighbours_document_rewrites_it_to_the_parts_own() {
+    let library_dir = scratch_library();
+    let root = library_dir.path().to_string_lossy().to_string();
+
+    // The motivating bug, exactly as it shipped: a driver whose record stands on the neighbour's
+    // document, in the copy beside it, with no store to read (an installation carried forward from an
+    // older version). The copy is the only record there is, and it is wrong.
+    let component = library_dir.path().join("components/veml7700");
+    std::fs::create_dir_all(&component).unwrap();
+    std::fs::write(
+        component.join("CMakeLists.txt"),
+        format!("{}\n", component_kind_line(ComponentKind::Driver)),
+    )
+    .unwrap();
+    std::fs::write(
+        component.join("SPIRE.component.yaml"),
+        "\
+name: veml7700
+kind: driver
+description: 'Read ambient light from the VEML7700.'
+device:
+  part: veml7700
+  bus: i2c
+facts:
+- corpus: device-facts
+  source: sht20.md
+",
+    )
+    .unwrap();
+
+    let graph = fresh_graph(library_dir.path()).await;
+    let (bm, bm_rx) = mpsc::channel(64);
+    let _bm = BuildManagerActor::new(graph.clone()).spawn(bm_rx);
+
+    let repaired = call(
+        &bm,
+        "idf_component_repair",
+        serde_json::json!({ "root": root, "name": "veml7700" }),
+    )
+    .await;
+    assert!(repaired.get("error").is_none(), "{repaired}");
+    assert_eq!(repaired["repaired"], 1, "{repaired}");
+    assert_eq!(
+        repaired["components"][0]["source"], "stated",
+        "there was no record, so the copy's door is the one recorded: {repaired}"
+    );
+
+    // The neighbour is gone from the copy and the part's own document is what it now says.
+    let yaml = std::fs::read_to_string(component.join("SPIRE.component.yaml")).unwrap();
+    assert!(yaml.contains("source: veml7700.md"), "{yaml}");
+    assert!(!yaml.contains("sht20.md"), "{yaml}");
+    assert!(
+        yaml.contains("Read ambient light from the VEML7700."),
+        "the prose is not the repair's to change: {yaml}"
+    );
+
+    // The corrected copy is now the library's record, so the walk finds nothing left to do.
+    let again = call(
+        &bm,
+        "idf_component_repair",
+        serde_json::json!({ "root": root, "name": "veml7700" }),
+    )
+    .await;
+    assert_eq!(again["clean"], 1, "{again}");
+    let audited = call(
+        &bm,
+        "idf_component_audit",
+        serde_json::json!({ "root": root, "name": "veml7700" }),
+    )
+    .await;
+    assert_eq!(audited["problems"], 0, "{audited}");
+    assert_eq!(
+        audited["components"][0]["origin"], "graph",
+        "the repair stored what it wrote: {audited}"
+    );
+}
+
+#[tokio::test]
+async fn a_repair_of_a_part_the_corpus_does_not_document_refuses_and_writes_nothing() {
+    let library_dir = scratch_library();
+    let root = library_dir.path().to_string_lossy().to_string();
+    let graph = fresh_graph(library_dir.path()).await;
+    let (bm, bm_rx) = mpsc::channel(64);
+    let _bm = BuildManagerActor::new(graph.clone()).spawn(bm_rx);
+    let added = call(&bm, "idf_add_component", add_args(&root)).await;
+    assert!(added.get("error").is_none(), "the add succeeds: {added}");
+    let library = edit_history::library_name(&root);
+
+    // A part with no shipped page: there is nothing of its own to record, and inventing one would be
+    // the very record the repair exists to keep honest.
+    let mut spec = component_persist::load_component_spec(&graph, &library, "veml7700")
+        .await
+        .unwrap()
+        .expect("stored");
+    spec.device.as_mut().unwrap().part = "acme1".to_string();
+    component_persist::store_component_spec(&graph, &library, &spec)
+        .await
+        .unwrap();
+
+    let refused = call(
+        &bm,
+        "idf_component_repair",
+        serde_json::json!({ "root": root, "name": "veml7700" }),
+    )
+    .await;
+    assert_eq!(refused["repaired"], 0, "{refused}");
+    assert_eq!(refused["refused"], 1, "{refused}");
+    let outcome = &refused["components"][0];
+    assert_eq!(outcome["outcome"], "refused");
+    let reason = outcome["reason"].as_str().expect("a reason");
+    assert!(
+        reason.contains("ships no 'acme1.md'"),
+        "the refusal names the missing page: {reason}"
+    );
+    assert_eq!(
+        outcome["facts"].as_array().map(Vec::len),
+        Some(0),
+        "a refusal records nothing"
+    );
+
+    // Nothing moved: the stored spec is still the one that was refused.
+    let spec = component_persist::load_component_spec(&graph, &library, "veml7700")
+        .await
+        .unwrap()
+        .expect("stored");
+    assert_eq!(spec.device.as_ref().unwrap().part, "acme1");
+    assert!(spec.facts.is_empty());
+}
+
+/// The record a kept fill reads, and the documents a fill merges into it: `sen66` cited a neighbour's
+/// `device-facts` page, and the part's own page is what retrieval supplies — keyed by part.
+fn veml7700_spec(facts: Vec<(&str, &str)>) -> ComponentSpec {
+    ComponentSpec {
+        name: "veml7700".to_string(),
+        kind: ComponentKind::Driver,
+        description: "Read ambient light from the VEML7700.".to_string(),
+        invariants: vec!["Returns a 16-bit raw count.".to_string()],
+        device: Some(ComponentDevice {
+            part: "veml7700".to_string(),
+            bus: "i2c".to_string(),
+            address: Some("0x10".to_string()),
+        }),
+        provides: vec!["sensing.light".to_string()],
+        facts: facts
+            .into_iter()
+            .map(|(corpus, source)| FactRef {
+                corpus: corpus.to_string(),
+                source: source.to_string(),
+            })
+            .collect(),
+    }
+}
+
+/// **A kept fill drops the fact it cannot follow, and keeps everything else.**
+///
+/// The record a fill reads is the one thing in the app that can be wrong, and the store refuses a
+/// `device-facts` fact that is another part's document. Merging one in and handing the spec to the
+/// store made the decision vanish: `success: true`, the old record still in place, and the next fill
+/// reading the same lie. The fill is a write, so it drops what it cannot follow — and only that.
+#[test]
+fn a_kept_fill_drops_the_fact_it_cannot_follow_and_keeps_the_rest() {
+    let mut spec = veml7700_spec(vec![("device-facts", "sht20.md")]);
+    assert!(
+        spec.validate().is_err(),
+        "the fixture is the bug: the store refuses a neighbour's page"
+    );
+
+    // Exactly what the kept path does: the documents the fill was written from, merged in.
+    component_spec::merge_facts(
+        &mut spec.facts,
+        &[FactRef {
+            corpus: "device-facts".to_string(),
+            source: "veml7700.md".to_string(),
+        }],
+    );
+
+    let dropped = drop_unfollowable_facts(&mut spec);
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert!(dropped[0].contains("'sht20.md'"), "{dropped:?}");
+    assert!(
+        dropped[0].contains("another part's document"),
+        "the sentence a person reads is the reason the fact went: {dropped:?}"
+    );
+    assert_eq!(spec.facts.len(), 1);
+    assert_eq!(spec.facts[0].source, "veml7700.md");
+    assert!(
+        spec.validate().is_ok(),
+        "dropping is what makes the fill's own decision storable"
+    );
+
+    // Nothing else moved: the prose, the invariant, the role, the device and the address are the
+    // author's, and a fill that corrected those would be deciding a contract nobody asked for.
+    assert_eq!(spec.description, "Read ambient light from the VEML7700.");
+    assert_eq!(
+        spec.invariants,
+        vec!["Returns a 16-bit raw count.".to_string()]
+    );
+    assert_eq!(spec.provides, vec!["sensing.light".to_string()]);
+    assert_eq!(
+        spec.device.as_ref().unwrap().address.as_deref(),
+        Some("0x10")
+    );
+}
+
+/// **A second corpus beside the part's own page goes too** — `device-facts` is keyed by part, so a
+/// precedent riding beside the driver's own page is another device's page as far as the record goes.
+#[test]
+fn a_kept_fill_drops_a_precedent_that_rides_beside_the_parts_own_page() {
+    let mut spec = veml7700_spec(vec![
+        ("device-facts", "veml7700.md"),
+        ("esp-idf-lib", "examples/veml7700/README.md"),
+    ]);
+    let dropped = drop_unfollowable_facts(&mut spec);
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert!(dropped[0].contains("beside 'veml7700.md'"), "{dropped:?}");
+    assert_eq!(spec.facts.len(), 1);
+    assert_eq!(spec.facts[0].source, "veml7700.md");
+}
+
+/// **Dropping is not inventing.** A driver with no document of its own stays unfollowable after the
+/// correction, and that absence is the audit's finding and the repair's to fix — a fill that wrote a
+/// page it was never given would be making up the record rather than following it.
+#[test]
+fn a_fill_does_not_invent_the_document_a_driver_is_missing() {
+    let library_dir = scratch_library();
+    let component = library_dir.path().join("components/veml7700");
+    std::fs::create_dir_all(&component).unwrap();
+    std::fs::write(
+        component.join("CMakeLists.txt"),
+        format!("{}\n", component_kind_line(ComponentKind::Driver)),
+    )
+    .unwrap();
+
+    let mut spec = veml7700_spec(vec![("esp-idf-lib", "examples/veml7700/README.md")]);
+    let dropped = drop_unfollowable_facts(&mut spec);
+    assert!(
+        dropped.is_empty(),
+        "a precedent is not a device-facts fact to drop: {dropped:?}"
+    );
+    assert_eq!(spec.facts.len(), 1);
+
+    let problems = provenance_problems(library_dir.path(), &spec);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("records no device-facts document of its own")),
+        "the record is still unfollowable, and saying so is the audit's job: {problems:?}"
+    );
+}
+
+/// **A shipped component is not this library's record.** The three framework components are part of the
+/// tree and of the table, so they reach every walk — and every one of those walks could write into them:
+/// a repair would rewrite the template's spec, and a backfill would mint one plus a copy beside it. The
+/// audit names them as `shipped` (a spec that exists anyway is the finding), the walk leaves them out of
+/// its population, and asking for one by name is refused in the framework's own words.
+#[tokio::test]
+async fn a_shipped_component_is_named_as_shipped_and_never_written() {
+    let library_dir = scratch_library();
+    let root = library_dir.path().to_string_lossy().to_string();
+    for (name, kind) in [
+        ("actors", ComponentKind::Actor),
+        ("ramen", ComponentKind::Stage),
+        ("toolkit", ComponentKind::Library),
+    ] {
+        let dir = library_dir.path().join("components").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("CMakeLists.txt"),
+            format!("{}\n", component_kind_line(kind)),
+        )
+        .unwrap();
+    }
+    let graph = fresh_graph(library_dir.path()).await;
+    let (bm, bm_rx) = mpsc::channel(64);
+    let _bm = BuildManagerActor::new(graph.clone()).spawn(bm_rx);
+    let library = edit_history::library_name(&root);
+
+    // The walk names them rather than skipping them — they are part of what it looked at — and finds
+    // nothing: a shipped component arrives complete.
+    let audited = call(
+        &bm,
+        "idf_component_audit",
+        serde_json::json!({ "root": root }),
+    )
+    .await;
+    assert!(audited.get("error").is_none(), "{audited}");
+    assert_eq!(audited["audited"], 3, "{audited}");
+    assert_eq!(audited["problems"], 0, "{audited}");
+    for component in audited["components"].as_array().unwrap() {
+        assert_eq!(component["origin"], "shipped", "{audited}");
+    }
+
+    // A spec beside one anyway is a write that should not have happened, and the audit says so even
+    // though nothing could read it: the finding is that it is there at all.
+    let copy = library_dir
+        .path()
+        .join("components/toolkit/SPIRE.component.yaml");
+    std::fs::write(&copy, "not even a spec\n").unwrap();
+    let leftover = call(
+        &bm,
+        "idf_component_audit",
+        serde_json::json!({ "root": root, "name": "toolkit" }),
+    )
+    .await;
+    let problems = problems_of(&leftover, "toolkit");
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("framework"), "{problems:?}");
+    std::fs::remove_file(&copy).unwrap();
+
+    // The walk's population is the library's own components, so a clean library reports no refusal it
+    // does not have — and asking for one by name is answered rather than ignored.
+    let walk = call(
+        &bm,
+        "idf_component_repair",
+        serde_json::json!({ "root": root }),
+    )
+    .await;
+    assert!(walk.get("error").is_none(), "{walk}");
+    assert_eq!(walk["refused"], 0, "{walk}");
+    assert_eq!(
+        walk["components"].as_array().map(Vec::len),
+        Some(0),
+        "the framework is not in the walk: {walk}"
+    );
+
+    let named = call(
+        &bm,
+        "idf_component_repair",
+        serde_json::json!({ "root": root, "name": "toolkit" }),
+    )
+    .await;
+    assert_eq!(named["refused"], 1, "{named}");
+    let outcome = &named["components"][0];
+    assert_eq!(outcome["outcome"], "refused");
+    assert_eq!(
+        outcome["problems"].as_array().map(Vec::len),
+        Some(0),
+        "nothing is wrong with the framework; it is simply not this library's record: {named}"
+    );
+    let reason = outcome["reason"].as_str().expect("a reason");
+    assert!(reason.contains("components/toolkit"), "{reason}");
+    assert!(reason.contains("framework"), "{reason}");
+
+    // Refused before anything was read or written: no copy, no store.
+    assert!(!copy.exists(), "a refusal writes nothing");
+    assert!(
+        component_persist::load_component_spec(&graph, &library, "toolkit")
+            .await
+            .unwrap()
+            .is_none(),
+        "a refusal stores nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_repair_of_a_component_with_no_record_is_refused_and_mints_nothing() {
+    let library_dir = scratch_library();
+    let root = library_dir.path().to_string_lossy().to_string();
+    let graph = fresh_graph(library_dir.path()).await;
+    let (bm, bm_rx) = mpsc::channel(64);
+    let _bm = BuildManagerActor::new(graph.clone()).spawn(bm_rx);
+
+    // A component written by hand: a manifest that states its kind, and no spec at all.
+    let ghost = library_dir.path().join("components/ghost");
+    std::fs::create_dir_all(&ghost).unwrap();
+    std::fs::write(
+        ghost.join("CMakeLists.txt"),
+        format!("{}\n", component_kind_line(ComponentKind::Driver)),
+    )
+    .unwrap();
+
+    let refused = call(
+        &bm,
+        "idf_component_repair",
+        serde_json::json!({ "root": root, "name": "ghost" }),
+    )
+    .await;
+    assert!(
+        refused.get("error").is_none(),
+        "a refusal is a verdict, not a failure: {refused}"
+    );
+    assert_eq!(refused["refused"], 1, "{refused}");
+    let outcome = &refused["components"][0];
+    assert_eq!(outcome["outcome"], "refused");
+    assert!(
+        outcome["reason"]
+            .as_str()
+            .unwrap()
+            .contains("has no stored spec"),
+        "{outcome}"
+    );
+
+    // Filling a library's blanks is the add's business, so no spec was written — in the tree or the
+    // store.
+    assert!(
+        !ghost.join("SPIRE.component.yaml").is_file(),
+        "a repair must not mint a record"
+    );
+    let library = edit_history::library_name(&root);
+    assert!(
+        component_persist::load_component_spec(&graph, &library, "ghost")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // An audit of the same tree is a different answer: nobody has described it, which is `implied`
+    // rather than a finding.
+    let audited = call(
+        &bm,
+        "idf_component_audit",
+        serde_json::json!({ "root": root, "name": "ghost" }),
+    )
+    .await;
+    assert_eq!(audited["components"][0]["origin"], "implied", "{audited}");
+    assert_eq!(audited["problems"], 0, "{audited}");
+}
+
+#[tokio::test]
+async fn the_shipped_library_audits_clean() {
+    let library_dir = scratch_library();
+    let graph = fresh_graph(library_dir.path()).await;
+    let (bm, bm_rx) = mpsc::channel(64);
+    let _bm = BuildManagerActor::new(graph).spawn(bm_rx);
+
+    // The vendored `idf/`, which the example and the rows table also describe: an audit of what this
+    // crate ships has to come back empty, or the tree the app starts from is one a fill cannot follow.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../idf")
+        .canonicalize()
+        .expect("the vendored library");
+    let audited = call(
+        &bm,
+        "idf_component_audit",
+        serde_json::json!({ "root": root.to_string_lossy() }),
+    )
+    .await;
+    assert!(audited.get("error").is_none(), "{audited}");
+    let components = audited["components"].as_array().expect("a components list");
+    // Every directory the library holds a manifest for, and no more: a walk that stopped at the first
+    // finding would report a clean library while the rest went unread.
+    let expected = spire_esp32::subsystems::project::component_status::components_of(&root);
+    assert_eq!(
+        components.len(),
+        expected.len(),
+        "the walk read the whole library: {components:#?}"
+    );
+    assert!(
+        expected.len() >= 15,
+        "this is the shipped library, not a fixture: {} components",
+        expected.len()
+    );
+    let findings: Vec<serde_json::Value> = components
+        .iter()
+        .filter(|c| !c["problems"].as_array().map(Vec::is_empty).unwrap_or(true))
+        .cloned()
+        .collect();
+    assert!(
+        findings.is_empty(),
+        "the shipped library cannot be followed: {findings:#?}"
+    );
+    assert_eq!(audited["problems"], 0, "{audited}");
+
+    // And nothing to repair, which is the same statement from the other end.
+    let repaired = call(
+        &bm,
+        "idf_component_repair",
+        serde_json::json!({ "root": root.to_string_lossy() }),
+    )
+    .await;
+    assert!(repaired.get("error").is_none(), "{repaired}");
+    assert_eq!(
+        repaired["repaired"], 0,
+        "a clean library must not be rewritten: {repaired}"
+    );
+}

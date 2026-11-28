@@ -367,6 +367,22 @@ pub(crate) fn framework_edit_refusal(name: &str) -> String {
     )
 }
 
+/// The refusal a **record-level** leg gets for a shipped component: `idf_component_audit` reports it
+/// as the finding, and `idf_component_repair` / `idf_component_backfill` answer with it.
+///
+/// One sentence, because it is one rule: the framework is the template's code, shipped complete, so
+/// there is no provenance of this library's to check and none to write. Beside
+/// [`framework_edit_refusal`] on purpose — both are what the framework says no to, and both quote
+/// `FRAMEWORK_COMPONENTS` rather than carrying a second list that could drift.
+pub(crate) fn framework_record_refusal(name: &str) -> String {
+    let ident = ident_of(name);
+    format!(
+        "components/{ident} is this library's **framework** — shipped complete with the template, \
+         not a record this library decided. There is nothing here to check or correct, and a spec \
+         beside it would describe this one project and nowhere else."
+    )
+}
+
 /// The **component library** skeleton: `components/*`, and a build harness so they compile.
 pub fn library_scaffold(
     project_name: &str,
