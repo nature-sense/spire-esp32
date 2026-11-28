@@ -907,3 +907,65 @@ Gates at Phase 14:
 | `a_composition_that_is_the_tools_own_render_is_corrected_in_place` | the write itself: the corrected design is written over a canonical composition, the file parses back to it, and it stays locked for the fill phase |
 | `the_sen66_reader_composition_scaffolds_into_the_tree_it_states` | resolves the real design against the real library, so it now fails if the **rule** regresses rather than if a file's word drifts |
 | `cargo fmt --check` | clean |
+
+## Phase 15 — the crate owns its state; nothing is shared or global
+
+The design prompt says the framework is "isolated actors that own their state and exchange typed
+messages over channels (no shared mutable state)" (`spec_design.rs:521`). That sentence was true of
+the C++ the crate writes and not of the crate itself: `ffi.rs` kept the whole actor system in a
+`static Lazy<Mutex<Option<AppState>>>` behind an `AtomicBool`, the platform catalogue was a
+`static REGISTRY: OnceLock<RwLock<Vec<Platform>>>` a startup phase had to seed, and the build list
+gave every spawned task a slot in an `Arc<Mutex<Vec<Option<Value>>>>`.
+
+The first move was the `Arc`s that only existed because a field is written through `&self`
+(`c8266c8`). `CoordinatorMessage::SetFfiDeps` now hands the coordinator a `Box<FfiSharedState>`
+(sole owner from then on), `spec_design_sessions` is a `Mutex<HashMap<..>>` on the coordinator
+rather than an `Arc` around one, and `component_flow` is a plain `Option<ComponentFlow>` — the
+`Mutex` there had guarded a value no other task could reach.
+
+Then the code nothing ran was deleted, rather than kept behind a lock:
+
+| Removed | Commit | Why it could go |
+| --- | --- | --- |
+| the AST printer's measurement harness (900 lines) | `ed424a9` | it scored the printer; no caller, no test, no tool |
+| `build/build_orchestrator.rs` (702) and `planning/error_analyzer.rs` (441) | `4044a18` | build-fix actors nothing spawned; `tests/actor_tests.rs` lost the 542 lines that only exercised them |
+| `platform::REGISTRY`, `set_registry`, `graph_registry` | `7d67501` | the catalogue is read, not cached: `Platform::from_registry` (`platform.rs:490`) loads the stores on each call, and `from_catalogue` (`:502`) is the pure half the tests drive — there is no second copy to drift |
+
+`ffi.rs` was the last interior mutability (`7dc0397`). `INITIALIZED: AtomicBool` and
+`STATE: Lazy<Mutex<Option<AppState>>>` are one `static STATE: OnceLock<AppState>` (`ffi.rs:106`), so
+`init_actor_system` is `STATE.get_or_init(build_app_state)` (`ffi.rs:238`) and the four entry points
+read it without taking anything; nothing shuts the system down, so the `Option` and the poison
+recovery modelled a state that never occurred. The UI event stream moved into an `EventStreamActor`
+(`ffi.rs:125`) of the same shape as `BuildEventLogActor`: `AppState` holds a
+`Sender<EventStreamMessage>` and the `broadcast::Receiver` is a cursor the actor owns, which is how
+it is `Send` without a `Mutex`. `spire_wait_for_event`'s contract is unchanged, and `once_cell` left
+the dependency list.
+
+The build list (`a7b6d8c`) was the one shared vector the sweep still had: `project_build.rs` gave
+every spawned build task a slot of an `Arc<Mutex<Vec<Option<Value>>>>`, so each task could re-emit
+the full widget — locking, and awaiting the emit while holding the lock, twice per build — and the
+vector was never read after the join. Each task now sends its `(index, item)` transition over an mpsc
+channel; a single owner task (`project_build.rs:426`) holds the vector and emits the snapshot, and
+`handle_build` drops its sender (`:604`) and awaits the owner after joining the workers. The ordering
+is what it was: a build's two sends stay FIFO on one sender, and the snapshots are serialized by the
+one task that emits them.
+
+What is left, and why it stays:
+
+- `ffi.rs` `STATE: OnceLock<AppState>` — written once and immutable after; the alternative is a state
+  handle threaded through a C ABI that has nowhere to thread it.
+- `lib.rs` `PLATFORM_DIR_TEST_LOCK` — `#[cfg(test)]`, serializing the tests that set a process env var.
+- the `Mutex`es on a struct's own fields written through `&self` — `FfiSharedState`, the
+  coordinator's `spec_design_sessions`, `CoordinatorAutofix`, `CoordinatorComponentModify`,
+  `CodeDriver`, `AutofixAdapter` — and the `#[cfg(test)]` mock-LLM fixtures. Each is created, used
+  and dropped by one task; none is reachable from another.
+
+Gates at Phase 15:
+
+| Gate | Result |
+| --- | --- |
+| `cargo test -p spire-esp32` | 913 passed, 0 failed, 20 ignored |
+| `cargo check -p spire-esp32 --all-targets` | clean |
+| `cargo clippy -p spire-esp32 --all-targets` | lib 17 warnings, the pre-existing baseline; 0 in `ffi.rs`, `platform.rs`, `project_build.rs` |
+| `cargo fmt --all -- --check` | clean |
+

@@ -7,7 +7,7 @@
 //! application/composition spec (`application_spec`), the ESP-IDF environment
 //! doctor (`idf_env`), C++ AST parsing, the platform registry
 //! types, the build/project/planning subsystems, the coding actors
-//! (coordinator, system, build orchestrator, plan orchestrator, ...), the
+//! (coordinator, system, build manager, plan orchestrator, ...), the
 //! composition root / standalone binary, and the C ABI (`ffi`) exported as
 //! `libspire_esp32.dylib` for the Swift UI.
 //! The generic actor runtime + in-process tools live in `spire-actor` and

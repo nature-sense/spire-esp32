@@ -161,7 +161,7 @@ pub enum ComponentFlow {
     Filling { name: String, kind: String, root: String },
 }
 
-component_flow: std::sync::Mutex<Option<ComponentFlow>>,
+component_flow: Option<ComponentFlow>,
 ```
 
 `component_turn` keeps its shape — `chat_intent == "component/create" || component_flow.is_some()`.
