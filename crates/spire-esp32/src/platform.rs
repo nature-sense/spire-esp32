@@ -10,11 +10,11 @@
 //! - YAML seed loading (`~/.spire/platforms/*.yaml`, `$SPIRE_PLATFORM_DIR` override)
 //! - The MCP config for a platform's board (`device.mcp`)
 //!
-//! The **graph is the canonical store** for platforms (each field stored as an
-//! individual typed property on a Platform node); the YAML files are only the
-//! seed used on startup. The startup phase reads the graph back into
-//! [`set_registry`], and [`Platform::from_registry`] — the build path's lookup —
-//! resolves from that view, so a build cannot disagree with what the graph holds.
+//! The **catalogue on disk** is the store: the union of `boards/`, `platforms/` and
+//! `chips/` under the application directory. The graph is seeded from that same union,
+//! so its nodes can carry the capability trees a build does not need, and
+//! [`Platform::from_registry`] — the build path's lookup — resolves an id straight out of
+//! the stores. One source, so a build cannot disagree with what an authoring tool wrote.
 //! The generic MCP client stays in `spire-core` — this module just builds a
 //! [`spire_core::mcp::client::McpServerConfig`] from it.
 //!
@@ -22,39 +22,10 @@
 //! concept is Spire's own: cross-compilation targets, their registry and their
 //! boards have no consumer outside this crate.
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
-
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-
-/// The in-process view of the registry, populated **from the graph** at startup.
-///
-/// [`Platform::from_registry`] is synchronous and is called from deep inside the
-/// build modules — a board's MCP endpoint — so it cannot query the graph per call. The startup phase seeds this
-/// once per process from the graph's own `Platform` nodes, and the graph is the
-/// source of truth from then on. A process that never seeded it (a test, a bare
-/// tool) falls back to reading the YAML seed directly.
-static REGISTRY: OnceLock<RwLock<Vec<Platform>>> = OnceLock::new();
-
-/// Replace the in-process registry with the platforms read back from the graph.
-pub fn set_registry(platforms: Vec<Platform>) {
-    let lock = REGISTRY.get_or_init(|| RwLock::new(Vec::new()));
-    *lock
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = platforms;
-}
-
-/// The platforms the graph holds, when it has been seeded with any.
-fn graph_registry() -> Option<Vec<Platform>> {
-    let lock = REGISTRY.get()?;
-    let platforms = lock
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    (!platforms.is_empty()).then_some(platforms)
-}
+use std::fs;
+use std::path::{Path, PathBuf};
 
 // ============================================================================
 // Platform definitions — cross-compilation targets (rpi5, rock3c, …)
@@ -510,39 +481,29 @@ impl Platform {
         spire_core::config::config_dir().join("platforms")
     }
 
-    /// Load a single platform by id.
+    /// Load a single platform by id from the catalogue stores.
     ///
-    /// The **graph** is the registry: the startup phase seeds this process from
-    /// the graph's `Platform` nodes and that view wins. The YAML seed
-    /// (`$SPIRE_PLATFORM_DIR` or `~/.spire/<app>/platforms/*.yaml`) is only the
-    /// fallback for a process that has not seeded a graph.
+    /// The catalogue is the union of `boards/`, `platforms/` and `chips/` (see
+    /// [`Self::load_registry`]) — the same union the graph is seeded from — so this
+    /// answers out of the files an authoring tool wrote. There is no second copy to keep
+    /// in sync, which is what removes the drift a cache reintroduces.
     pub fn from_registry(id: &str) -> Option<Platform> {
-        Self::resolve(id, graph_registry().as_deref())
+        Self::from_catalogue(id, &Self::load_registry().ok()?)
     }
 
-    /// [`Self::from_registry`] with the graph-derived view passed in, so the
-    /// selection is testable without a process-global.
+    /// Resolve `id` against a catalogue passed in — the pure half of
+    /// [`Self::from_registry`], and what makes the selection testable without touching a
+    /// process-global or the filesystem.
     ///
-    /// An id the graph does *not* hold resolves to `None` rather than being
-    /// looked for in the seed: once the graph exists it is authoritative, and
-    /// silently falling through would hide a platform the graph dropped.
-    fn resolve(id: &str, from_graph: Option<&[Platform]>) -> Option<Platform> {
-        // Returned **resolved**: whoever asked for an id wants to build with it, and a board's
-        // build facts are its chip's. The listing reads the catalogue raw — that is a different
-        // question ("what is there") from this one ("what do I compile this with").
-        if let Some(platforms) = from_graph {
-            return platforms
-                .iter()
-                .find(|p| p.id == id)
-                .map(Platform::build_facts);
-        }
-        Some(
-            Self::load_registry()
-                .ok()?
-                .into_iter()
-                .find(|p| p.id == id)?
-                .build_facts(),
-        )
+    /// Returned **resolved**: whoever asked for an id wants to build with it, and a
+    /// board's build facts are its chip's. The listing reads the catalogue raw — that is
+    /// a different question ("what is there") from this one ("what do I compile this
+    /// with"). An id the catalogue does not hold is `None`, never a guess.
+    pub fn from_catalogue(id: &str, catalogue: &[Platform]) -> Option<Platform> {
+        catalogue
+            .iter()
+            .find(|p| p.id == id)
+            .map(Platform::build_facts)
     }
 
     /// The three stores, in resolution order — the most specific thing an id can name first.
@@ -907,7 +868,7 @@ mod tests {
         let rpi5 = registry.iter().find(|p| p.id == "rpi5").expect("rpi5");
         assert_eq!(rpi5.name, "Raspberry Pi 5", "the earlier store's copy wins");
 
-        let board = Platform::resolve("m5stack-core-s3", None).expect("the board resolves");
+        let board = Platform::from_registry("m5stack-core-s3").expect("the board resolves");
         assert_eq!(
             board.chip_id(),
             "esp32s3",
@@ -987,36 +948,35 @@ mod tests {
         );
     }
 
-    /// The graph-held view wins, and an id it does not hold is *not* looked for in
-    /// the seed — once the graph exists it is authoritative.
+    /// `from_catalogue` resolves against the slice it is given and nothing else: an id the
+    /// catalogue does not hold is `None`, never a fallback to another source.
     ///
-    /// `resolve` takes the view as an argument rather than reading the
-    /// process-global on purpose: a test that called `set_registry` would leak into
-    /// every other test's `from_registry`, and the runner is parallel.
+    /// The catalogue is a parameter rather than a process-global on purpose — a test could
+    /// not otherwise exercise the lookup without racing the filesystem.
     #[test]
-    fn resolve_prefers_the_graph_view_over_the_yaml_seed() {
+    fn from_catalogue_resolves_against_the_given_slice_only() {
         let tmp = tempfile::tempdir().unwrap();
         write_yaml(
             tmp.path(),
             "graph-only.yaml",
             &platform_yaml("graph-only", "From the graph"),
         );
-        let graph = Platform::load_directory(tmp.path()).unwrap();
-        assert_eq!(graph.len(), 1, "the fixture must load as one platform");
+        let catalogue = Platform::load_directory(tmp.path()).unwrap();
+        assert_eq!(catalogue.len(), 1, "the fixture must load as one platform");
 
         assert_eq!(
-            Platform::resolve("graph-only", Some(&graph)).map(|p| p.name),
+            Platform::from_catalogue("graph-only", &catalogue).map(|p| p.name),
             Some("From the graph".to_string())
         );
         assert!(
-            Platform::resolve("rpi5", Some(&graph)).is_none(),
-            "a graph that exists is authoritative, not a fallback to the seed"
+            Platform::from_catalogue("rpi5", &catalogue).is_none(),
+            "a catalogue resolves only what it holds"
         );
     }
 
-    /// Without a graph, the YAML seed is the registry — a bare tool, or a test.
+    /// `from_registry` reads the catalogue stores — the one source there is.
     #[test]
-    fn resolve_falls_back_to_the_yaml_seed_without_a_graph() {
+    fn from_registry_reads_the_catalogue_stores() {
         let _lock = crate::PLATFORM_DIR_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1025,7 +985,7 @@ mod tests {
         let _guard = crate::platform::PlatformDirGuard::set(tmp.path());
 
         assert_eq!(
-            Platform::resolve("rpi5", None).map(|p| p.name),
+            Platform::from_registry("rpi5").map(|p| p.name),
             Some("Rasp Pi".to_string())
         );
     }

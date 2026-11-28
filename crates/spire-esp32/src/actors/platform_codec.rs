@@ -138,8 +138,8 @@ pub fn platform_seed_payload(p: &Platform) -> serde_json::Value {
     node
 }
 
-/// Re-seed the platform catalogue into `graph` from the YAML stores, and refresh the in-process
-/// registry from what the graph now holds. Returns the number of platform nodes read back.
+/// Re-seed the platform catalogue into `graph` from the YAML stores. Returns the number of
+/// entries seeded.
 ///
 /// The **same** graph the startup phase seeded must be passed: the app seeds its shared knowledge
 /// store, the CLI its project graph. `BootstrapPlatforms` deletes the platform, capability, pin and
@@ -149,6 +149,7 @@ pub async fn seed_platforms(graph: &mpsc::Sender<MemoryGraphMessage>) -> Result<
     let platforms = crate::platform::Platform::load_registry()
         .map_err(|e| format!("cannot read the platform stores: {e}"))?;
     let payload: Vec<serde_json::Value> = platforms.iter().map(platform_seed_payload).collect();
+    let count = payload.len();
 
     let (tx, rx) = oneshot::channel();
     graph
@@ -163,20 +164,6 @@ pub async fn seed_platforms(graph: &mpsc::Sender<MemoryGraphMessage>) -> Result<
         Ok(Err(e)) => return Err(format!("platform bootstrap failed: {e}")),
         Err(e) => return Err(format!("platform bootstrap response error: {e}")),
     }
-
-    let (tx, rx) = oneshot::channel();
-    graph
-        .send(MemoryGraphMessage::GetPlatforms { reply_to: tx })
-        .await
-        .map_err(|_| "memory graph unavailable".to_string())?;
-    let nodes = match rx.await {
-        Ok(Ok(nodes)) => nodes,
-        Ok(Err(e)) => return Err(format!("platform read-back failed: {e}")),
-        Err(e) => return Err(format!("platform read-back response error: {e}")),
-    };
-    let cached: Vec<Platform> = nodes.iter().filter_map(platform_json_to_spire).collect();
-    let count = cached.len();
-    crate::platform::set_registry(cached);
     Ok(count)
 }
 

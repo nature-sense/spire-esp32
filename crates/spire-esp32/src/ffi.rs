@@ -344,28 +344,6 @@ fn init_actor_system() {
                 Ok(Err(e)) => tracing::warn!("KnowledgeStore: platform seed failed: {e}"),
                 Err(e) => tracing::warn!("KnowledgeStore: platform seed response error: {e}"),
             }
-
-            // Read it back and cache it in-process, the way `PlatformBootstrapPhase` does: the graph
-            // is the registry for the rest of the process, and reading it back is what proves the
-            // nodes the writer stored are legible to the reader.
-            let (t, r) = tokio::sync::oneshot::channel();
-            if knowledge_graph_tx
-                .send(MgMsg::GetPlatforms { reply_to: t })
-                .await
-                .is_ok()
-            {
-                if let Ok(Ok(nodes)) = r.await {
-                    let cached: Vec<crate::platform::Platform> = nodes
-                        .iter()
-                        .filter_map(crate::actors::platform_codec::platform_json_to_spire)
-                        .collect();
-                    let cached_count = cached.len();
-                    crate::platform::set_registry(cached);
-                    tracing::info!(
-                        "KnowledgeStore: platform registry cached from graph ({cached_count})"
-                    );
-                }
-            }
         }
 
         // ── Seed the foundation intents ──
