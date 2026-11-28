@@ -412,11 +412,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (intent_router_tx, _intent_router_handle) =
         system.spawn(IntentRouterActor::new(memory_graph_tx.clone()));
 
-    // ── Build-fix loop actors ──
-    // The ErrorAnalyzer / BuildOrchestrator / PromptHandlerActor build-fix loop is NOT
-    // spawned in this binary: it was only reachable through coordinator fields that were
-    // never read. The actor implementations remain (covered by actor_tests.rs) in case the
-    // loop is wired back up later.
+    // ── Tool orchestration ──
     // NOTE: ToolOrchestrator is spawned later (after Transport + ToolRouter).
 
     // ── Spawn the TransportActor (replaces old Arc<Mutex<Transport>>) ──

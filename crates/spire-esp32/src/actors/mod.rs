@@ -31,10 +31,6 @@ pub use vscode_tools::vscode_tool_definitions;
 // `crate::subsystems::{build,project,planning}` — each subsystem dir owns its
 // actor implementations. Re-export their public types at the legacy flat paths.
 pub use crate::subsystems::build::build_manager::{BuildManagerActor, BuildManagerMessage};
-pub use crate::subsystems::build::build_orchestrator::{
-    BuildOrchestrator, BuildOrchestratorMessage,
-};
-pub use crate::subsystems::planning::error_analyzer::{ErrorAnalyzer, ErrorAnalyzerMessage};
 pub use crate::subsystems::planning::intent_router::{
     IntentRouterActor, IntentRouterMessage, RouteResult,
 };
