@@ -4,7 +4,7 @@
 //! IntentRouterActor — routes user queries to the correct handler based on intent.
 //!
 //! This actor sits between the CoordinatorActor (which receives user messages)
-//! and the various handler actors (LLM, BuildOrchestrator, ErrorAnalyzer, etc.).
+//! and the various handler actors it can route to (LLM, the build manager, etc.).
 //!
 //! Flow:
 //!   1. CoordinatorActor receives a user message

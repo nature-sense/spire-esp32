@@ -2049,8 +2049,7 @@ async fn test_memory_graph_custom_properties_preserved_after_update() {
 
     // Update with new properties (merge semantics: UpdateNode applies a
     // partial property patch, preserving properties the caller didn't touch —
-    // see `apply_updates`; build_orchestrator relies on this for its
-    // `active` flag).
+    // see `apply_updates`).
     let mut new_props = HashMap::new();
     new_props.insert(
         "updated_key".to_string(),
