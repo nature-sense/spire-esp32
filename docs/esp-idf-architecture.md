@@ -617,6 +617,84 @@ the reference corpora that answered and whether the chip build ran — because "
 answered and the precedents did not is a different situation from one where neither did, and only the
 names say which happened" (`:996`).
 
+### 5d. The record is a provenance claim, and it is checkable
+
+A spec is not prose about a component: it is the record of **what part the code is a protocol for, and
+which document that protocol came from**. `sen66` shipped citing a neighbour's `device-facts` page, so a
+fill that read the spec would have written another sensor's protocol into a driver that compiled and
+passed its own host test — nothing in the build could notice, because the code agreed with the record and
+the *record* was wrong.
+
+`provenance_problems` (`src/subsystems/project/component_provenance.rs`) is that one rule, and it is run
+from three doors so there is one answer rather than three that agree until they do not: the kind is the
+kind the component's own `CMakeLists.txt` states, a device is named by a driver and by nothing else, and
+every `device-facts` fact is **that part's own** document and one this build ships.
+
+| Door | What it covers | Writes |
+|---|---|---|
+| `every_shipped_component_spec_resolves_to_its_own_part` (`tests/component_spec_tests.rs`) | the shipped `idf/` contracts, on every test run | nothing |
+| `idf_component_audit` | every component of a library, or the one `name` names; each reads as origin `graph`, `file` or `implied` | nothing |
+| `idf_component_repair` | the correction where it is computable: `ident_of(part).md`, and nothing beside it | a record that was already stored or already beside the component |
+
+The finding rides **beside** the two reads the Components sheet already makes, rather than only in the
+audit's answer: `project/componentStatus` puts the check's sentences on the row
+(`problems`, plus `hasProvenanceProblems`/`provenanceSummary` in the UI model) and
+`project/componentSpec` puts them in the pane's overview, so a record that cannot be followed is visible
+where it is listed and where it is read — a driver naming no device says so in the row, in the check's own
+words, without a second call. A shipped component's row and a component nobody has described carry none:
+there is no record of this library's to check.
+
+Which **graph** these answer from is chosen by the coordinator, not by the build manager. The record lives
+in the library's own store (`<libraryRoot>/.spire/data`), so **every door to it — read and write — goes
+through `component_graph_for`**: the history and the audit/repair/backfill reads, and the writes (the fill's
+edit history and spec, and a revision through `idf_component_spec`). The store is therefore chosen once, by
+the root, rather than by whichever actor answers the call. A record written through one graph and read
+through another is a record nobody sees, which is what a chat fill did whenever the library was not also the
+open project: the fill landed in the project graph, the audit read the empty library one, and the stage
+reported a clean record for a component it had just filled. Both spellings are routed — the dashed names the
+sheet sends (`idf-component/audit`, `.../repair`, `.../backfill`, `.../spec`) and the tool names a model asks
+for — because the button and the `tools/call` must use one store. The component pane's **Contract** card is one
+of those buttons: a person correcting the prose, the invariants, the roles or the device posts `.../spec` and
+lands in the library's own store, the same one the card reads, with no model turn in between. They used to be
+forwarded to the build manager, which holds only the project graph: with no project open each answered
+`GraphDb not initialized` and the buttons did nothing on a library that had simply never been opened.
+
+One record write is not on that list, and it is the one that **mints** a component rather than describing an
+existing one: `idf_add_component` seeds the spec from its own arguments while it writes the skeleton, through
+the project graph. That seed is harmless wherever it lands. An add whose root is the open project writes to the
+store the reads use anyway; an add made while a *different* project is open loses the note, not the contract,
+because the same call renders that spec beside the component (`SPIRE.component.yaml`) — which is exactly what
+`implied_component_spec` reads — so the next read or edit in the library's own store backfills the stated
+prose, roles and device in full. Leaving it there is deliberate: the `Stated` decision it records is what makes
+a fresh component read `stub` rather than `implied`, and routing the write would mean the coordinator owning the
+whole add — the skeleton, the manifest line, and the validation that has to refuse before either.
+`an_add_seeded_into_another_graph_costs_a_backfill_and_not_the_prose` is that claim checked: an add into a
+library whose record reads use a different graph, then the first read in that store, and the stated prose,
+roles and device come back in full from the copy.
+
+The root those calls resolve to also has to be **one** path. A model omits `root` (it is never told a machine
+path) and the coordinator then resolves `library_root()`, which canonicalises; a UI read passes the string
+`SPIRE_LIBRARY_ROOT` holds, which on macOS may be spelled through `/var` while the real directory is under
+`/private/var`. A graph actor keys a store by the path it was handed, so the second spelling's `Initialize`
+met the first's one-writer lock, fell back to the project graph, and the read answered `GraphDb not
+initialized` about a record the library holds. `component_graph_for` therefore canonicalises once at its door
+and takes every comparison and `data_dir` from that result.
+
+Three properties of the repair are the design, not the implementation. It **corrects a record; it does
+not mint one** — a component with neither a stored spec nor a rendered copy is `refused`, and the walk
+reports that nothing was written, because a "fix the drift" verb behind the smallest word must not be the
+largest write in the app. It **refuses rather than half-fixing**: the corrected spec is checked again and
+a remaining problem is the refusal, so a `repaired` outcome never means "better, still unfollowable". And
+it **preserves the door** the record came through — a `filled` component stays `filled`, a `stub` stays a
+`stub` — since a repair is not a new decision.
+
+Filling a library's blanks is a different verb: `idf_component_backfill` writes each component's
+retrospective spec from `component_rows`, the one table of what each component's own headers already say
+(the same table the `backfill_component_specs` example reads), and only where **neither** the graph nor
+the copy beside the component says anything yet. A row whose `components/<name>` directory is absent is
+another project's and is skipped; a row that disagrees with the component's own `CMakeLists.txt` is
+`refused`, because the manifest decided the skeleton and the table never did.
+
 ## 6. Building, flashing, and the loops that repair
 
 ### 6a. `idf.py` owns the chip build

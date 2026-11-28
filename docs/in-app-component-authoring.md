@@ -3,10 +3,12 @@
 How "add a driver for the SHT20" becomes a component in the library without Cline writing the
 files — and how the sentence that follows it, "now write the code", becomes the *fill*.
 
-The flow has two phases and one shape. **Phase 1 (landed)** is the *create*: the conversation
+The flow has three stages and one shape. **Phase 1 (landed)** is the *create*: the conversation
 reaches the component discipline, the model researches and calls `idf_add_component`, and a
-skeleton appears in the library. **Phase 2 (built here)** is the *fill*: the same conversation
-continues into `idf_component_edit` and ends when the component's own host test passes.
+skeleton appears in the library. **Phase 2 (landed)** is the *fill*: the same conversation
+continues into `idf_component_edit` and ends when the component's own host test passes. **Phase 3
+(landed)** is the *audit*: the gate proved the code, and `idf_component_audit` answers the other
+question — whether the record the fill left can be followed.
 
 Its twins are `docs/in-app-board-authoring.md` and `docs/in-app-application-authoring.md`. A
 board captures facts into the platform catalogue, an application design becomes a composition,
@@ -32,7 +34,7 @@ started again.
 |---|---|---|
 | `component/create` intent | `actors/platform_tools.rs` (`component_create_intent`) | Opens the flow on the words a person uses: "create/add/make" × "a component", "a driver", "a library", with and without the article. Empty `handler`, so the router answers `RouteResult::Chat` *and names the intent*. |
 | `COMPONENT_CREATE_GUIDANCE` | same file | The discipline: ask before guessing, decide the kind and say why, research the part (device-facts → vendor → registry; one source is a candidate, two a fact), absence is omission, then `idf_add_component` with the fill prose as `description`. |
-| `COMPONENT_CREATE_TOOLS` | same file | The narrowed surface: the add, the contract revision, the fill, the research tools. Not `platform/write` — a component turn must not author the platform catalogue. |
+| `COMPONENT_CREATE_TOOLS` | same file | The narrowed surface: the add, the contract revision, the fill, the record's audit and repair, and the research tools. Not `platform/write` — a component turn must not author the platform catalogue. |
 | `component_turn` | `actors/coordinator.rs` | `chat_intent == "component/create"` **or** the flow is remembered, which is what keeps the guidance in front of the model for the turns that answer the model's own question. |
 | Completion | same file | The flow ends when the add returned its `files` — the artifact, not the prose. |
 
@@ -169,20 +171,27 @@ component to name yet: a struct would carry three empty strings and invite a rea
 
 ### When it opens, moves and closes
 
-| Event | `Adding` | `Filling` |
-|---|---|---|
-| `component/create` matched | opens (or re-opens, discarding an older flow's identity) | — |
-| `idf_add_component` returned `files` | → `Filling` (name, kind, root from the result) | stays |
-| add refused (the component already exists, or anything else) | stays — the create guidance already answers a refusal, and a fill of that component closes the flow instead | stays |
-| `idf_component_edit` for this component, `success: true` (`up_to_date` counts) | **closes** (the already-exists path) | **closes** |
-| `idf_component_edit` for another component, or a refusal | stays | stays — a refused round is rolled back, so the natural next sentence is a retry |
-| another named intent claims the turn | closes | closes |
-| the person cancels ("cancel", "never mind", "forget it") | closes | closes |
+| Event | `Adding` | `Filling` | `Auditing` |
+|---|---|---|---|
+| `component/create` matched | opens (or re-opens, discarding an older flow's identity) | — | — |
+| `idf_add_component` returned `files` | → `Filling` (name, kind, root from the result) | stays | stays |
+| add refused (the component already exists, or anything else) | stays — the create guidance already answers a refusal, and a fill of that component closes the flow instead | stays | stays |
+| `idf_component_edit` for this component, `success: true` (`up_to_date` counts) | **closes** (the already-exists path: the edit names no library to audit) | → `Auditing` (the identity the add reported is carried over) | stays |
+| `idf_component_edit` for another component, or a refusal | stays | stays — a refused round is rolled back, so the natural next sentence is a retry | stays |
+| `idf_component_audit` for this component, `problems: []` | — | — | **closes** (a followable record is the end) |
+| `idf_component_audit` for this component, one or more `problems` | — | — | stays — the correction is reachable only from here |
+| `idf_component_audit` that does not name this component, or an `error` | — | — | stays — not evidence |
+| `idf_component_repair` for this component, `outcome: "repaired"` / `"clean"` | — | — | **closes** |
+| `idf_component_repair` for this component, `outcome: "refused"` | — | — | stays — the reason is what the next sentence answers |
+| another named intent claims the turn | closes | closes | closes |
+| the person cancels ("cancel", "never mind", "forget it") | closes | closes | closes |
 
 The transition is one pure function, `component_flow_after(flow, round_results) -> (flow, kept_fill)`,
 called **per tool round** — so an add in round one and a kept fill in round two both land inside one
 turn, which is the same-turn case that already worked and must keep working. `kept_fill` is what the
-reply reports as `components_changed`, for the same reason a create does.
+reply reports as `components_changed`, for the same reason a create does; a repair that actually
+wrote (`repaired > 0`) is reported the same way, because it rewrites what a row's `problems` are read
+from. A **clean** audit writes nothing and deliberately does not set the flag.
 
 Two details the table hides:
 
@@ -195,6 +204,11 @@ Two details the table hides:
   `component` its verdict is about, so a kept fill of *this* component closes the flow and a kept
   fill of another component does not. The turn's answer is appended after the results, so a claim the
   result contradicts is visible in the same transcript.
+- **An audit answer is read per component, not in aggregate.** `audit_answer`'s top-level `problems`
+  is a **count** across everything it looked at, so closing on `problems == 0` would end this flow on
+  somebody else's finding and keep it open on a total that says nothing about this component. The
+  transition finds the entry under `components` that names this component — by **ident**, because
+  that is how the provenance answers name one (`SHT-20` → `sht_20`) — and reads *its* `problems`.
 
 ### What phase 2 does not change
 
@@ -203,8 +217,9 @@ Two details the table hides:
   revises those fields (never the kind or the name, which the tree owns), and the fill resumes
   against the corrected contract. The edit still writes the code only.
 - **No new intent pattern.** The state is the door (gap 2).
-- **No wider surface.** `COMPONENT_CREATE_TOOLS` lists `idf_add_component`, `idf_component_spec` and
-  `idf_component_edit` for both stages; `Filling` narrows nothing further.
+- **No wider surface.** `COMPONENT_CREATE_TOOLS` lists the add, the spec revision and the fill for
+  both stages. Phase 3 widens it by `idf_component_audit` and `idf_component_repair` — the flow's own
+  end — and by nothing else; `Filling` narrows nothing further.
 - **No bigger budget.** `COMPONENT_CREATE_TOOL_ROUNDS` (32) counts rounds of the agent loop, and
   a fill is **one** round — its retries happen inside the tool.
 - **No `src/flows` module.** The flow is two stages and one transition function inside the chat
@@ -253,6 +268,88 @@ The rules, and why each one is not optional:
    the add can claim a turn the person meant as something else; this rule is the mitigation for
    that risk, and the cancel words and named intents in the table above are the mechanical half.
 
+## The audit stage (phase 3)
+
+A kept fill is the **gate's** answer, and the gate is the host test: the files compile and the
+component's own test passes. It says nothing about the **record** — the spec the graph holds, the kind
+the manifest states, the device, the documents its facts stand on. That second question already has
+one answer, `component_provenance::provenance_problems`, and three doors read it: the navigator row,
+the component pane, and `idf_component_audit`.
+
+So the stage exists and the rule does not move into the chat. The guidance
+(`COMPONENT_AUDIT_GUIDANCE`, appended in place of the fill section by `component_audit_guidance`)
+tells the model to call the audit with the component's name and to **quote** the `problems` it
+returns — no added findings, no softened ones, no verdict of its own — then to offer
+`idf_component_repair` for the one correction that is computable (the part's own `device-facts`
+document) and to quote a refusal's `reason` rather than inventing a document. That is the same
+arrangement the fill has: the tool decides, the chat reports, and the row the person is looking at
+cannot disagree with the sentence in the transcript.
+
+What the audit cannot do is **write the record**, and two of its findings are questions only the
+person can answer: prose that cannot be followed, and a device the component states but does not
+match. Neither is a model's to invent — so the component pane carries a **Contract** card that posts
+`idf-component/spec` directly: the same fields the tool takes, seeded from the record, validated by
+the same code, and landing in the library's own store. It spends no turn, and it is the one path by
+which a finding can be fixed without a conversation about it.
+
+Two mechanics make it a *sequence* rather than a hope:
+
+- **The step is stated when it becomes due.** A turn's guidance is chosen before its first model call,
+  so the turn that fills carries the fill section and cannot carry the audit's. When a round's results
+  move the flow to `Auditing`, the coordinator appends one user-role line to the transcript — "the
+  fill of `X` was kept; call `idf_component_audit` with `name` `X` and report what it answers" —
+  beside the tool result that caused it. It says which call comes next; it does not say what the
+  answer will be.
+- **An answer that skips it is asked once more.** If the model answers without calling the audit, the
+  loop does not accept that as the end of the turn: it clears the flag and continues, once. A second
+  answer is accepted, so a model that will not call the audit cannot hold the turn open — and the
+  flow stays in `Auditing`, with the guidance in front of the next turn.
+
+`idf_component_audit`, `idf_component_repair` and `idf_component_spec` are also **coordinator** tools
+(`is_coordinator_tool`), not registry ones: which store a record lives in depends on the root (the
+library's own store for a library, the project graph for an application's components), and the
+registry's build-manager handler holds only the latter. Routed the other way, an audit of the library
+component the flow just filled would answer `GraphDb not initialized` with no project open — the same
+bug the Components sheet's buttons had, reached from the chat side.
+
+The revision is in that list although it is not a *check*: it **writes** the record the stage reads, and
+a revision written to one store that the audit reads from another is a revision nobody sees. The fill's
+own writes take the same door — `idf_component_edit` resolves `component_graph_for` once and records its
+history and its spec through it — so the fill the stage audits is the fill the library holds. That is the
+fix this stage needed rather than a new rule: the fill used to write through the project graph while the
+audit read the library one, so a turn could fill a component, audit it, and be told the record was clean
+because the audit was reading an empty store. `the_components_library_reads_its_own_store_before_any_project_is_opened`
+revises `sps30` by tool name with no `root` and reads the change back through `project/componentSpec` and
+`idf_component_audit`.
+
+The add's own seed is the one record write outside that door, and it stays there on purpose:
+`idf_add_component` renders the spec it was given beside the skeleton in the same call, and
+`implied_component_spec` reads that copy, so a seed stored in the wrong graph costs one backfill and not the
+prose. Its record is not decoration either — the `Stated` decision is what makes a just-added component read
+`stub` rather than implied from nothing.
+
+That route has one trap of its own, which the flow found: the model sends **no `root`** (it is never
+told a machine path), so the audit resolves the library's path itself, while a read from the UI passes
+the one it was configured with — two spellings of the same directory on a machine where the temporary
+or library root is behind a symlink. `component_graph_for` keys a store by the path it is handed, so
+the second spelling's `Initialize` met the one-writer lock, fell back to the project graph, and the
+audit answered `GraphDb not initialized` about a record the library does hold. It now canonicalises
+once, at its door, and every comparison and path below comes from that result;
+`the_components_library_reads_its_own_store_before_any_project_is_opened` asks for the audit under
+its tool name with no `root` to keep it that way.
+
+### What the stage deliberately does not do
+
+- **It does not re-check the code.** The gate already did, on every round of the fill.
+- **It does not write prose.** A record whose *description* is wrong is `idf_component_spec`'s
+  business, and the person's: the audit says what cannot be followed, and the repair fixes only what
+  the corpus can compute. The person's door is the component pane's **Contract** card, which posts the
+  same `idf-component/spec` the tool does — the audit's sentence can be answered by someone who can
+  read it, without a turn spent asking a model to change a contract a fill only reads.
+- **It does not run on a component the flow did not fill.** The already-exists path (`Adding` + a kept
+  edit) closes: the edit's result names the component but not the library it resolved, and an audit
+  asked about a guessed root reads the wrong store.
+
 ## Where the instruction comes from
 
 The prose is written once and used three times, which is why phase 2 needs no new place to keep
@@ -289,7 +386,43 @@ Deterministic first, because the state machine is what phase 2 adds and it needs
 - `component_spec_tool_tests.rs` — `idf_component_spec` against the real `BuildManagerActor` and a
   real graph: a revision replaces the stated fields and keeps the device, the rendered
   `SPIRE.component.yaml` changes with it; a revision of a `Filled` component stays `Filled` (revising
-  the prose is not un-filling it); an unknown role is refused and the stored spec is untouched.
+  the prose is not un-filling it); an unknown role is refused and the stored spec is untouched; and the
+  add's own seed, landing in a graph the library's reads do not use, costs one backfill and not the
+  prose — the sentence the stage's rule leaves out of scope, checked.
+
+Phase 3 adds the audit's own table, one case per row of it:
+
+- `a_kept_fill_moves_the_flow_to_auditing_and_a_refused_one_does_not` — the fill hands the flow to the
+  audit instead of closing it, `up_to_date` counts, and a refusal changes nothing.
+- `a_clean_audit_ends_the_flow_and_a_finding_keeps_it` — the two audit endings, read from the entry
+  that names the component.
+- `an_audit_is_only_evidence_for_the_component_it_names` — an audit of the whole library, an answer
+  that never mentions this component, and an `error` all leave the flow where it was: the top-level
+  `problems` is a count and never the evidence.
+- `the_audits_identity_is_the_ident_the_tree_uses` — `SHT-20` and `sht_20` are one component.
+- `a_repair_ends_the_flow_unless_it_refuses` — `repaired` and `clean` close, `refused` does not.
+- `the_audit_guidance_names_the_component_and_leaves_the_verdict_to_the_tool` — the section names the
+  component and points at the tool for the findings, which is the invariant this stage exists to keep.
+- `the_components_library_reads_its_own_store_before_any_project_is_opened` — the routing half: the
+  audit and the repair are asked for under their **tool names** with no `root` and no project open, and
+  the library's own finding comes back. It also holds the single-store rule: the path a model's call
+  resolves and the path a UI read passes are one directory spelled two ways, and the door canonicalises
+  once so the second `Initialize` cannot fall back to the project graph.
+- `ComponentSpecRevisionTests.swift` (Swift) — the pane's card against a scripted backend: the call is
+  the `.../spec` door and carries **none** of `part`/`bus`/`address` when no device was stated (a key
+  sent as null would clear one); a driver's device is sent as all three, empty part included, so "no
+  device" survives the trip; the card's text splits one-per-line and one-per-comma with the empty
+  entries dropped; and a refusal surfaces the core's sentence while still moving `componentStatusTick`,
+  because a refused revision can have backfilled the record it began by reading. A fifth pins the
+  bus: the segments are the three names plus the record's own word, since the core accepts any
+  non-empty bus word and the shipped `sd_card` is a driver on `sdmmc` — a selection matching no tag
+  would draw no segment at all, hiding the bus the record states.
+
+The audit stage has no live turn of its own, and that is deliberate: reaching `Auditing` needs a
+**kept** fill, and a scripted model cannot produce one — the script would have to be a solved
+exercise that compiles and passes the component's own test. So the stage is asserted where it is
+decided (the transition table above) and where it is routed (the routing test), which are the two
+halves a live run would exercise, each against the real thing rather than a fixture's idea of it.
 
 Then the live counterpart, as a **second turn** on the existing one:
 `a_real_model_adds_a_component_to_the_scratch_library` already asserts the add's artifact; the
@@ -351,8 +484,25 @@ the scratch library with nothing else configured.
    no longer the template, and that `idf_component_history` holds the record. Against
    `deepseek-chat` the whole run is about half a minute: the add in turn one, a filled
    `RollingAverage` with its host test passing in turn two.
+5. **The audit stage.** *(landed)* `ComponentFlow::Auditing`, the three transitions that enter and
+   leave it, `idf_component_audit` / `idf_component_repair` / `idf_component_spec` on
+   `COMPONENT_CREATE_TOOLS` **and** on the coordinator's own dispatch (`is_coordinator_tool`, so the
+   record is read **and written** in the library's store rather than the project graph),
+   `COMPONENT_AUDIT_GUIDANCE` with its naming first line, the step stated in the transcript when a fill
+   lands, and one re-ask if the model answers without it.
 
 Nothing here needs a new intent or a bigger tool budget, and the one tool it does need — revising the
 contract after the add — is `idf_component_spec`, beside the fill rather than instead of it: the fill
 was built before the conversation that reaches it, which is exactly why the work left is
-conversation-shaped.
+conversation-shaped. The pane's **Contract** card is that tool with no conversation in front of it
+(`SpireBridge.reviseComponentSpec`), which is what keeps a wrong word in a spec from costing a turn —
+and from being a model's to guess at: the card opens on what the record says, so the words being
+revised are the words being read. It sends **every field it shows** rather than a diff, because a
+re-statement is itself an action — it is what turns a spec the tree merely implies into one stated
+here — so the answer says the contract was *recorded*, not that it changed. A driver's device is the
+same shape one field down: the bus segments are the three names plus the record's own word, because
+the core takes any non-empty bus word and the shipped `sd_card` sits on `sdmmc` — a picker with no
+segment selected would hide the bus the record states and invite a click that rewrites it. Emptying
+is the inverse of stating: the decision is not rewritten, but a spec with no words in any of the five
+fields is `has_contract` false, and `component_status` reads that as `Implied` whatever the record's
+`Fill` still says — which is what the prose box's own note tells the person before they save.
