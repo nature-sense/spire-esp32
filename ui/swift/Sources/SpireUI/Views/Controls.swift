@@ -241,6 +241,56 @@ extension View {
     }
 }
 
+// MARK: - Row glyph legend
+
+/// **The key to the dots at the end of a component row, in the order the work happens.**
+///
+/// A component is **added**, then **filled**, the fill is checked by its own gate, and the record it
+/// leaves is audited against its sources — and a row's glyphs are that sequence made into three slots:
+/// the **spec** dot (`spec` in the label, the add → fill progress), the last **edit**'s verdict, and a
+/// warning when the spec's **sources** cite the wrong document. Each one's meaning lived only in its
+/// tooltip, which is a thing you have to know to hover for; this spells the slots out once above the
+/// list, in their left-to-right order, so the shorthand is readable before the first hover.
+///
+/// The `spec` dot is a **progress**, which is what makes "I ran a fill and it is still a stub" a thing
+/// the row can say rather than a puzzle: hollow, nothing has been written; lower half, a spec was added
+/// and no fill has been kept; filled, a fill was kept — and a fill only fills it when it passes the
+/// component's own test, which the help text states. It names the *slots*, not a state: the real glyphs
+/// are coloured per row, so the legend draws the plain symbol in tertiary text and leaves the colour to
+/// the row it describes. The `sources` glyph appears on a row only when something is wrong, but it is
+/// listed here always — the one time it shows up is exactly when the meaning needs to already be known.
+struct ComponentStatusLegend: View {
+    @Environment(AppTheme.self) private var theme
+
+    var body: some View {
+        HStack(spacing: 12) {
+            item("circle", "spec",
+                 "① add → ② fill — SPIRE.component.yaml. Hollow: nothing written yet. Lower half: a "
+                 + "spec was added and no fill has been kept (the fill has not run, or its gate refused "
+                 + "it). Filled: a fill was kept. A fill only fills it when it passes the component's "
+                 + "own test.")
+            item("checkmark.circle", "last edit",
+                 "③ verify — the newest change to the component's code (src/, include/): kept, already "
+                 + "true, or refused and reverted. Orange means the code was kept but the record of it "
+                 + "was not written.")
+            item("exclamationmark.triangle.fill", "sources",
+                 "④ audit — the device-facts page the spec's facts cite: does every fact point at this "
+                 + "part's own document?")
+        }
+        .font(.appMicro)
+        .foregroundStyle(theme.textTertiary)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func item(_ systemImage: String, _ name: String, _ help: String) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: systemImage)
+            Text(name)
+        }
+        .help(help)
+    }
+}
+
 // MARK: - Button styles
 
 /// The primary action: the accent at full strength, white label.

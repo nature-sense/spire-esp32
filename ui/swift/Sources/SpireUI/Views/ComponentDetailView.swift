@@ -10,6 +10,10 @@ import SwiftUI
 ///
 /// What hangs off the box follows from what the component is:
 ///
+///   • **Contract** sits above the box: the record's own words — the fill prose a Write starts
+///     from, the invariants, the capabilities it provides, the device its facts come from —
+///     readable, and revisable by the person who can see they are wrong. A fill only *reads* the
+///     contract, so without this card the only door to it was a model's tool call.
 ///   • **Write** always runs the component's host test as its gate; naming a chip adds that
 ///     chip's build as a second gate. The result says what was checked.
 ///   • **History** is the recorded runs for this component — what was asked and what the gate did.
@@ -79,6 +83,12 @@ struct ComponentDetailView: View {
         VStack(alignment: .leading, spacing: 12) {
             header
             details
+            // The record's own finding, beside the facts it describes: a pane that showed a device and
+            // the documents it stands on without saying the record cannot be followed would be
+            // describing a contract it has not checked.
+            if !provenanceProblems.isEmpty {
+                provenanceNote
+            }
 
             if isFramework {
                 shippedNote
@@ -89,6 +99,7 @@ struct ComponentDetailView: View {
                 statusLines
                 removeOnly
             } else {
+                contractEditor
                 editor
                 statusLines
                 actions
@@ -197,6 +208,51 @@ struct ComponentDetailView: View {
         if let file = reading.file { text += " · \(file)" }
         return text
     }
+
+    /// **Why this component's record cannot be followed, and the one action that can correct it.**
+    ///
+    /// The sentences are the check's own — the same ones `idf_component_audit` reports and a repair
+    /// answers with — so the pane, the row's tooltip and the tool cannot describe one record three ways.
+    /// The button is offered rather than a refusal being predicted: whether a correction is computable
+    /// is the core's answer (the part's `device-facts` page either ships or it does not), not this
+    /// view's guess.
+    private var provenanceNote: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Sources", systemImage: "exclamationmark.triangle")
+                .font(.appBody.weight(.semibold))
+            ForEach(provenanceProblems, id: \.self) { problem in
+                Text("· \(problem)")
+                    .font(.appSmall)
+                    .foregroundStyle(theme.textSecondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text("A repair records the part's own `device-facts` document and nothing beside it. "
+                 + "The prose, the invariants, the roles and the device are left exactly as they "
+                 + "are, and a component with no record at all is refused rather than created.")
+                .font(.appMicro)
+                .foregroundStyle(theme.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                Button {
+                    repair()
+                } label: {
+                    Label("Repair record", systemImage: "wrench.and.screwdriver")
+                }
+                .buttonStyle(QuietButtonStyle())
+                .disabled(running)
+                .help("Record the part's own device-facts document, and nothing beside it — "
+                      + "refused when the corpus ships no page of its own")
+            }
+            .font(.appSmall)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cardStyle(theme: theme)
+    }
+
+    /// The findings the reading carries, empty until it answers — and empty for a record that follows.
+    private var provenanceProblems: [String] { reading?.problems ?? [] }
 
     private func detailRow(_ label: String, _ value: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -352,6 +408,31 @@ struct ComponentDetailView: View {
     /// The components its manifest requires, in the order it names them.
     private var heldRequirements: [String] {
         (component.dependencies ?? []).map(\.name).filter { !$0.isEmpty }
+    }
+
+    // MARK: - The record's own words
+
+    /// **The contract**, above the box that changes the code: what the component should become, what
+    /// it must always hold, the capabilities it provides and the device its facts come from.
+    ///
+    /// It sits above the box because it is what the box starts from — the prose here is the fill
+    /// instruction's first draft — and because a person who finds it wrong should be able to correct
+    /// it without asking a model to change a contract a fill only reads. A held component gets no card:
+    /// a shipped one's record is the template's, and one that states no kind has no contract to state.
+    private var contractEditor: some View {
+        ComponentContractEditor(
+            root: project.root,
+            component: component.name,
+            kind: kind,
+            reading: reading
+        ) { line in
+            // The answer is the pane's status line, and the record it describes has moved: re-read it
+            // rather than patching the fields by hand, so the details above and the graph agree.
+            outcome = line
+            Task { @MainActor in await loadSpec() }
+        }
+        // A different component is a different record: the open fields and their words go with it.
+        .id(component.id)
     }
 
     // MARK: - The box
@@ -603,7 +684,19 @@ struct ComponentDetailView: View {
                 let chipBuild = (result?["chip_build"] as? String) ?? ""
                 if kept {
                     let asked = described.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let wrote = "Wrote \(component.name).\n\(summary)\n\(chipBuild)"
+                    var wrote = "Wrote \(component.name).\n\(summary)\n\(chipBuild)"
+                    // What the fill had to **drop** to record its own decision, and whether it managed
+                    // to. Both are the record's facts rather than the code's, and neither used to be
+                    // visible here: a run could keep its code, lose its spec, and read as a success.
+                    let dropped = (result?["spec_dropped_facts"] as? [String]) ?? []
+                    if !dropped.isEmpty {
+                        wrote += "\n\nThe record cited documents this component cannot follow; they "
+                            + "were dropped:\n" + dropped.joined(separator: "\n")
+                    }
+                    if let recorded = result?["spec_recorded"] as? Bool, !recorded {
+                        let reason = (result?["spec_error"] as? String) ?? "the store did not answer"
+                        wrote += "\n\nThe code was kept, but its record was not written: \(reason)"
+                    }
                     outcome = asked.isEmpty ? wrote : "You asked:\n\(asked)\n\n\(wrote)"
                     Task { await bridge.fetchProjectAnalysis() }
                     // The spec is now the run's: what was asked is its prose, and the documents it
@@ -613,6 +706,52 @@ struct ComponentDetailView: View {
                 } else {
                     failure = "The change was not kept.\n\(summary)\n\(chipBuild)"
                 }
+            }
+        }
+    }
+
+    /// **Correct the record**, deterministically: the part's own `device-facts` document and nothing
+    /// beside it. A repair never mints a spec for a component that has none, so a refusal here is an
+    /// *answer* — the corpus ships no page of that part's own — rather than a failure of the pane.
+    private func repair() {
+        running = true
+        failure = nil
+        outcome = nil
+        step = "Correcting \(component.name)'s record…"
+        Task {
+            let (result, error) = await bridge.idfComponentRepair(
+                root: project.root, name: component.name
+            )
+            await MainActor.run {
+                running = false
+                step = ""
+                if let error {
+                    failure = error
+                    return
+                }
+                let repaired = (result?["repaired"] as? Int) ?? 0
+                let refused = (result?["refused"] as? Int) ?? 0
+                let clean = (result?["clean"] as? Int) ?? 0
+                let answer = (result?["components"] as? [[String: Any]])?.first
+                if repaired > 0 {
+                    let facts = (answer?["facts"] as? [[String: Any]])?
+                        .compactMap { $0["source"] as? String } ?? []
+                    outcome = "Corrected \(component.name): "
+                        + (facts.isEmpty ? "the record now follows" : facts.joined(separator: ", "))
+                } else if refused > 0 {
+                    let reason = (answer?["reason"] as? String)
+                        ?? "it cannot be corrected from what the tree and the corpus hold"
+                    outcome = "Left exactly as it was: \(reason)"
+                } else if clean > 0 {
+                    outcome = "Nothing to correct: the record already follows."
+                } else {
+                    outcome = (result?["output"] as? String) ?? "The repair answered nothing."
+                }
+                // The record moved (or was refused), so the pane re-reads it: the findings, the
+                // freshness and the copy beside the component are one answer, and patching two of the
+                // three by hand is how a pane and a graph start disagreeing.
+                Task { @MainActor in await loadSpec() }
+                Task { await bridge.fetchProjectAnalysis() }
             }
         }
     }

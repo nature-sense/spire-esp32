@@ -123,6 +123,10 @@ struct ComponentSpec: Codable, Equatable {
 ///
 /// `spec` is **null** for a component whose manifest states no kind: there is no contract to imply,
 /// and the pane already says "states no kind" from the tree. That is an answer, not an error.
+///
+/// `problems` is the third thing the answer carries: why the record cannot be followed, in the check's
+/// own words — the same sentences `idf_component_audit` reports. It is about the *record*, not the
+/// code, so it sits beside `record`/`freshness` rather than inside the spec.
 struct ComponentSpecReading: Decodable, Equatable {
     var spec: ComponentSpec?
     var yaml: String?
@@ -130,9 +134,10 @@ struct ComponentSpecReading: Decodable, Equatable {
     var stored: Bool
     var record: ComponentSpec.Record?
     var freshness: ComponentSpec.Freshness
+    var problems: [String]
 
     enum CodingKeys: String, CodingKey {
-        case spec, yaml, file, stored, record, freshness
+        case spec, yaml, file, stored, record, freshness, problems
     }
 
     init(from decoder: Decoder) throws {
@@ -143,5 +148,6 @@ struct ComponentSpecReading: Decodable, Equatable {
         stored = (try? c.decode(Bool.self, forKey: .stored)) ?? false
         record = try? c.decode(ComponentSpec.Record.self, forKey: .record)
         freshness = (try? c.decode(ComponentSpec.Freshness.self, forKey: .freshness)) ?? .absent
+        problems = (try? c.decode([String].self, forKey: .problems)) ?? []
     }
 }

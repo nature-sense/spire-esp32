@@ -136,7 +136,13 @@ struct LibraryViewer: View {
     private var componentList: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: ControlMetrics.spacing) {
-                heading("Components", count: ownStatuses.count)
+                VStack(alignment: .leading, spacing: 2) {
+                    heading("Components", count: ownStatuses.count)
+                    if !ownStatuses.isEmpty {
+                        ComponentStatusLegend()
+                            .padding(.horizontal, ControlMetrics.rowHorizontalPadding)
+                    }
+                }
                 ForEach(ownStatuses) { status in
                     row(status)
                 }
@@ -213,10 +219,15 @@ struct LibraryViewer: View {
                     Image(systemName: status.gateSymbol)
                         .foregroundStyle(status.gateColor(theme))
                         .help(status.gateSummary)
+                    if let provenance = status.provenanceSymbol {
+                        Image(systemName: provenance)
+                            .foregroundStyle(.orange)
+                            .help(status.provenanceSummary)
+                    }
                 }
                 .font(.appSize(8))
                 .accessibilityElement(children: .combine)
-                .accessibilityLabel("\(status.specRowSummary) \(status.gateSummary)")
+                .accessibilityLabel(status.rowAccessibilityLabel)
             }
             .padding(.horizontal, ControlMetrics.rowHorizontalPadding)
             .padding(.vertical, ControlMetrics.rowVerticalPadding)
@@ -262,7 +273,7 @@ struct LibraryViewer: View {
 
                     overview
 
-                    // A component the library owns is measured by its contract and its last run. One
+                    // A component the library owns is measured by its spec and its last run. One
                     // the tree merely holds has neither to report: a shipped component was never
                     // written here, and one that states no kind has nothing to imply a spec from — so
                     // the pane says what it is instead of drawing two dots with no answer behind them.
@@ -275,7 +286,7 @@ struct LibraryViewer: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .cardStyle(theme: theme)
                     } else {
-                        fact("Contract",
+                        fact("Spec",
                              selected.specSummary,
                              symbol: selected.specSymbol,
                              color: selected.specColor(theme))

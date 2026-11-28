@@ -230,12 +230,17 @@ struct ProjectNavigator: View {
     /// and it would stop meaning that if the framework's arrived in it.
     private var componentsSection: some View {
         VStack(alignment: .leading, spacing: ControlMetrics.spacing) {
-            HStack(spacing: 8) {
-                Text("Components").font(.appHeading)
-                Spacer(minLength: 0)
-                Text("\(project.ownComponents.count)")
-                    .font(.appSmall)
-                    .foregroundStyle(theme.textTertiary)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    Text("Components").font(.appHeading)
+                    Spacer(minLength: 0)
+                    Text("\(project.ownComponents.count)")
+                        .font(.appSmall)
+                        .foregroundStyle(theme.textTertiary)
+                }
+                if !project.ownComponents.isEmpty {
+                    ComponentStatusLegend()
+                }
             }
 
             if project.ownComponents.isEmpty {
@@ -443,7 +448,8 @@ struct ComponentRow: View {
             if let status {
                 // Two facts, two glyphs: how much of the contract exists, and what the last write's
                 // gate decided. Each one's sentence is in its tooltip — a row is a place to glance at,
-                // and a glyph with a sentence behind it is what stays readable at this size.
+                // and a glyph with a sentence behind it is what stays readable at this size. A third
+                // appears only when there is something to say: the record cannot be followed.
                 HStack(spacing: 3) {
                     Image(systemName: status.specSymbol)
                         .foregroundStyle(status.specColor(theme))
@@ -451,10 +457,15 @@ struct ComponentRow: View {
                     Image(systemName: status.gateSymbol)
                         .foregroundStyle(status.gateColor(theme))
                         .help(status.gateSummary)
+                    if let provenance = status.provenanceSymbol {
+                        Image(systemName: provenance)
+                            .foregroundStyle(.orange)
+                            .help(status.provenanceSummary)
+                    }
                 }
                 .font(.appSize(8))
                 .accessibilityElement(children: .combine)
-                .accessibilityLabel("\(status.specRowSummary) \(status.gateSummary)")
+                .accessibilityLabel(status.rowAccessibilityLabel)
             }
             if component.componentFramework != nil {
                 Label("shipped", systemImage: "lock")
@@ -540,7 +551,9 @@ extension ComponentStatus {
     }
 
     /// The gate dot: nothing yet, kept, or refused — the last two in the same colours the edit history
-    /// uses, so the row and the history sheet cannot describe one run two ways.
+    /// uses, so the row and the history sheet cannot describe one run two ways. Orange is the one
+    /// exception: a kept run whose record did not follow (`recordUndecided`) is kept in fact but owes
+    /// an explanation, and green would say the row has nothing left to reconcile.
     var gateSymbol: String {
         guard let gate else { return "minus.circle" }
         return gate.success ? "checkmark.circle.fill" : "xmark.circle.fill"
@@ -548,6 +561,7 @@ extension ComponentStatus {
 
     func gateColor(_ theme: AppTheme) -> Color {
         guard let gate else { return theme.textTertiary }
+        if recordUndecided { return .orange }
         return gate.success ? .green : .red
     }
 }

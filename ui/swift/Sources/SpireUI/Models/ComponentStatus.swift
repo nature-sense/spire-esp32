@@ -87,13 +87,30 @@ struct ComponentStatus: Decodable, Equatable, Identifiable {
     var fill: Fill
     var freshness: ComponentSpec.Freshness
     var gate: Gate?
+    /// Whether the newest **kept** run left the record undecided: the code was written and its gate
+    /// accepted it, but the decision that would mark the spec filled never landed. The row's two dots
+    /// would otherwise disagree — a kept gate beside a half-shaded stub — with nothing to say why.
+    ///
+    /// The core computes it from the same two facts this row already holds (a stub spec and a kept
+    /// gate), so the row reads that answer rather than deriving a second one that could drift.
+    var recordUndecided: Bool
+    /// **Why the record cannot be followed**, in the check's own words: the part's own `device-facts`
+    /// document, a kind the manifest agrees with, a device a driver has.
+    ///
+    /// The same sentences `idf_component_audit` reports and the shipped-spec test runs, asked of the
+    /// spec the core already read: one answer, so a row's dot, a pane's section and a repair's reason
+    /// cannot describe one record three ways. Empty for a component nobody has described — there is no
+    /// record to follow, which is not a record that cannot be — and for a shipped one, whose record is
+    /// the template's.
+    var problems: [String]
 
     /// The row identity: a component's name is unique within its library, which is the scope this
     /// read is made in.
     var id: String { name }
 
     enum CodingKeys: String, CodingKey {
-        case name, kind, framework, fill, freshness, gate
+        case name, kind, framework, fill, freshness, gate, problems
+        case recordUndecided = "record_undecided"
     }
 
     init(from decoder: Decoder) throws {
@@ -104,6 +121,10 @@ struct ComponentStatus: Decodable, Equatable, Identifiable {
         fill = (try? c.decode(Fill.self, forKey: .fill)) ?? .implied
         freshness = (try? c.decode(ComponentSpec.Freshness.self, forKey: .freshness)) ?? .absent
         gate = try? c.decode(Gate.self, forKey: .gate)
+        // A core that predates the key sends none: the conservative reading is "not undecided", which
+        // leaves the dots exactly as they were rather than inventing a disagreement.
+        recordUndecided = (try? c.decode(Bool.self, forKey: .recordUndecided)) ?? false
+        problems = (try? c.decode([String].self, forKey: .problems)) ?? []
     }
 }
 
@@ -139,6 +160,28 @@ extension ComponentStatus {
     /// edit (a shipped one) — and, for a kind-less one, the held paragraph is the same sentence anyway.
     var specRowSummary: String { heldSummary ?? specSummary }
 
+    /// Whether the record can be **followed** — the one fact about a component that is not about its
+    /// contract or its last run: a component can be filled, current and kept by its gate and still stand
+    /// on another device's document.
+    var hasProvenanceProblems: Bool { !problems.isEmpty }
+
+    /// The provenance mark's glyph, or `nil` when there is nothing to mark. A row whose record follows
+    /// says nothing here: a green tick beside a contract nobody has decided would be a claim the row has
+    /// not earned.
+    var provenanceSymbol: String? { hasProvenanceProblems ? "exclamationmark.triangle.fill" : nil }
+
+    /// The sentence the mark carries: every finding, one per line, in the check's own words — the same
+    /// sentences the pane lists and a repair answers with.
+    var provenanceSummary: String { problems.joined(separator: "\n") }
+
+    /// The whole row for a screen reader, in one string: the contract, the gate, and — only when there
+    /// is one — the finding that the record cannot be followed.
+    var rowAccessibilityLabel: String {
+        hasProvenanceProblems
+            ? "\(specRowSummary) \(gateSummary) \(provenanceSummary)"
+            : "\(specRowSummary) \(gateSummary)"
+    }
+
     /// The contract dot in one sentence — what exists, and whether the record still ratifies it.
     ///
     /// A `stale` spec is *filled* and not current: both are true, and saying only one of them would be
@@ -154,6 +197,17 @@ extension ComponentStatus {
             return "\(name) is implied from its own CMakeLists.txt: no spec has been decided for it, "
                  + "and its first edit is what decides one."
         case .stub:
+            // Described and not written — but *why* it is still a stub is what a reader needs, and it
+            // is one of three states: no fill has run, the fill was refused and reverted, or the fill
+            // was kept and the record of it was not written.
+            if recordUndecided {
+                return "\(name)'s fill was kept — the code moved — but the record of it was not "
+                     + "written, so the spec still reads as a stub."
+            }
+            if gate?.success == false {
+                return "\(name) is still a stub: its last fill was refused and reverted, so its code "
+                     + "is still the skeleton."
+            }
             // Described and not written: the same shape as `filled`, with the other half missing —
             // the prose is there, the code is the template, and neither state may imply the other.
             switch freshness {
@@ -170,12 +224,13 @@ extension ComponentStatus {
         case .filled:
             switch freshness {
             case .current:
-                return "\(name) is filled: a spec was decided for it, and the record still ratifies it."
+                return "\(name) is filled: SPIRE.component.yaml records a decided spec, and the "
+                     + "record still ratifies it."
             case .stale:
-                return "\(name) is filled, but the decision is stale: the spec has changed since it "
-                     + "was decided."
+                return "\(name) is filled, but the decision is stale: the spec in "
+                     + "SPIRE.component.yaml has changed since it was decided."
             case .absent:
-                return "\(name) has a stored spec, but no record decided it."
+                return "\(name) has a stored SPIRE.component.yaml, but no record decided it."
             }
         }
     }
@@ -197,6 +252,10 @@ extension ComponentStatus {
         let when = gate.at.isEmpty ? "" : " · \(gate.at)"
         if !gate.success {
             return "\(name)'s last run was refused and reverted — \(checked)\(when)."
+        }
+        if recordUndecided {
+            return "\(name)'s last run was kept — \(checked)\(when) — but the record of it was not "
+                 + "written, so the spec still reads as a stub."
         }
         if gate.upToDate {
             return "\(name)'s last run was already true: the files said what was asked — \(checked)\(when)."

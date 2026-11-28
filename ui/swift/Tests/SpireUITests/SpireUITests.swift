@@ -1523,6 +1523,65 @@ func componentStatusReadsStaleAndUnknown() throws {
     #expect(!half.isHeldByTheTree)
 }
 
+/// **A kept run beside a stub spec is worded as what it is** — the code moved and the gate accepted
+/// it, but the record did not follow — and its gate dot goes orange, so the row does not read as
+/// finished work. This is the one state that used to be a green gate beside a half-shaded stub with
+/// nothing saying why. A refused fill is the other sentence: the files were put back, still the
+/// skeleton; and a component no fill has run for says neither.
+@Test("A kept run whose record did not land is called out, not read as still a skeleton")
+func componentStatusCallsOutARecordThatDidNotLand() throws {
+    let json = """
+    [
+      {
+        "name": "sps30",
+        "kind": "driver",
+        "fill": "stub",
+        "freshness": { "state": "current" },
+        "gate": { "success": true, "up_to_date": false, "verified": "HostOnly", "chip_build": "", "at": "" },
+        "record_undecided": true
+      },
+      {
+        "name": "sps30_refused",
+        "kind": "driver",
+        "fill": "stub",
+        "freshness": { "state": "current" },
+        "gate": { "success": false, "up_to_date": false, "verified": "HostOnly", "chip_build": "", "at": "" }
+      },
+      {
+        "name": "sps30_added",
+        "kind": "driver",
+        "fill": "stub",
+        "freshness": { "state": "current" },
+        "gate": null
+      }
+    ]
+    """
+
+    let statuses = try JSONDecoder().decode([ComponentStatus].self, from: Data(json.utf8))
+    let theme = AppTheme()
+
+    let undecided = statuses[0]
+    #expect(undecided.recordUndecided)
+    #expect(undecided.fill == .stub)
+    #expect(undecided.gateSymbol == "checkmark.circle.fill", "the code was kept")
+    #expect(undecided.gateColor(theme) == Color.orange, "kept in fact, but the record is owed")
+    #expect(undecided.specSummary.contains("record of it was not written"), "\(undecided.specSummary)")
+    #expect(undecided.gateSummary.contains("record of it was not written"), "\(undecided.gateSummary)")
+
+    // A refusal is a different sentence: the files were put back, so it is not a kept fill.
+    let refused = statuses[1]
+    #expect(!refused.recordUndecided, "a refusal is not a kept-but-unrecorded fill")
+    #expect(refused.gateSymbol == "xmark.circle.fill")
+    #expect(refused.gateColor(theme) == Color.red)
+    #expect(refused.specSummary.contains("refused and reverted"), "\(refused.specSummary)")
+
+    // Nothing has run: still a stub, and silent about a record that was never owed.
+    let added = statuses[2]
+    #expect(!added.recordUndecided)
+    #expect(added.gateSymbol == "minus.circle")
+    #expect(added.specSummary.contains("is a stub"), "\(added.specSummary)")
+}
+
 /// **The reading the Foundation pane's overview is drawn from**, as `project/componentSpec` answers
 /// it.
 ///
@@ -1576,6 +1635,24 @@ func componentSpecReadingDecodes() throws {
     #expect(reading.freshness == .current)
     #expect(reading.yaml?.isEmpty == false, "the rendered file rides along, and the pane never reads it")
 
+    // The record's own finding rides **beside** the spec, not inside it: a pane opened on a component
+    // that cites a document it cannot follow says so from this one answer.
+    #expect(reading.problems.isEmpty, "this record follows its own page")
+
+    // …and the same answer on a record that cannot, with the sentences listed exactly as the core
+    // sends them — one per finding, in the check's own words.
+    let brokenJSON = """
+    {
+      "spec": { "name": "sen66", "kind": "driver" },
+      "yaml": "name: sen66", "file": null, "stored": true, "record": null,
+      "freshness": { "state": "absent" },
+      "problems": ["is a driver but names no device"]
+    }
+    """
+    let broken = try JSONDecoder().decode(ComponentSpecReading.self, from: Data(brokenJSON.utf8))
+    #expect(broken.problems == ["is a driver but names no device"])
+    #expect(broken.spec?.hasContract == false, "the finding is about the record, not the spec's prose")
+
     // The component that predates the graph: name and kind are all the tree states, so there is
     // nothing to overview — the Contract fact below the header says why.
     let impliedJSON = """
@@ -1603,6 +1680,59 @@ func componentSpecReadingDecodes() throws {
     let silent = try JSONDecoder().decode(ComponentSpecReading.self, from: Data(silentJSON.utf8))
     #expect(silent.spec == nil)
     #expect(silent.yaml == nil)
+    #expect(silent.problems.isEmpty, "a core that sends no findings is a record with nothing to say")
+}
+
+/// **A row's third mark: the record cannot be followed.**
+///
+/// The sentence is the core's — `provenance_problems`, the same one `idf_component_audit` reports and
+/// `idf_component_repair` answers with — so a row's tooltip, a pane's section and a repair's reason are
+/// one answer rather than three that agree until they do not.
+///
+/// Two properties are pinned here. A row that *has* a finding names it in the row's own sentence, and
+/// takes the third glyph. A row that does not — including one from a core that predates the key, which
+/// sends none — has no glyph at all: a mark for "nothing wrong" would be five dots in a column of rows
+/// saying nothing, and the conservative reading of an absent key is silence, not a finding.
+@Test("A component row marks a record that cannot be followed, in the check's own words")
+func componentStatusMarksAProvenanceFinding() throws {
+    let json = """
+    [{
+      "name": "sen66",
+      "kind": "driver",
+      "fill": "filled",
+      "freshness": { "state": "current" },
+      "gate": { "success": true, "up_to_date": true, "verified": "WithTarget",
+                "chip_build": "", "at": "2026-09-01T08:00:00+00:00" },
+      "problems": ["records 'device-facts/sps30.md', which is not this part's own document"]
+    }, {
+      "name": "rolling_average",
+      "kind": "library",
+      "fill": "filled",
+      "freshness": { "state": "current" },
+      "gate": null
+    }]
+    """
+
+    let statuses = try JSONDecoder().decode([ComponentStatus].self, from: Data(json.utf8))
+
+    // A component can be filled, current, and kept by its gate and still stand on another device's
+    // document: this is the fact the third mark exists for.
+    let reported = statuses[0]
+    #expect(reported.fill == .filled)
+    #expect(reported.freshness == .current)
+    #expect(reported.gate?.success == true)
+    #expect(reported.hasProvenanceProblems)
+    #expect(reported.provenanceSymbol == "exclamationmark.triangle.fill")
+    #expect(reported.provenanceSummary == reported.problems.joined(separator: "\n"))
+    #expect(reported.rowAccessibilityLabel.contains("not this part's own document"),
+            "the row is read out whole: \(reported.rowAccessibilityLabel)")
+
+    // A record that follows says nothing: no glyph, and the row reads exactly as it did before.
+    let quiet = statuses[1]
+    #expect(quiet.problems.isEmpty)
+    #expect(!quiet.hasProvenanceProblems)
+    #expect(quiet.provenanceSymbol == nil, "no finding is no glyph, not a reassuring one")
+    #expect(quiet.rowAccessibilityLabel == "\(quiet.specRowSummary) \(quiet.gateSummary)")
 }
 
 /// A component **edit** refreshes the rows' dots; only a component **directory boundary** re-runs the

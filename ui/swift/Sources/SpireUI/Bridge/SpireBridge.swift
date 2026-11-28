@@ -1479,6 +1479,83 @@ final class SpireBridge {
         return (json, nil)
     }
 
+    /// **Correct a component's record** where the correction is computable: the part's own
+    /// `device-facts` document, and nothing beside it.
+    ///
+    /// Nothing is asked of a model and nothing is invented — prose, invariants, roles and the device
+    /// stay the author's, and a repair never mints a spec for a component that has none (filling blanks
+    /// is the add's and the backfill's). A record the tree and the corpus cannot follow comes back
+    /// `refused` with the reason, which is an answer rather than a failure.
+    ///
+    /// The tick moves **before** the answer is read, like `idfComponentEdit`'s: a refusal is a new state
+    /// for the row to show, and a refresh that only ran on success would show the record before it.
+    func idfComponentRepair(
+        root: String,
+        name: String
+    ) async -> (result: [String: Any]?, error: String?) {
+        guard let json = await callBuildTool(
+            "idf_component_repair",
+            args: ["root": root, "name": name]
+        ) else {
+            return (nil, "core unavailable")
+        }
+        componentStatusTick &+= 1
+        if let err = json["error"] as? String {
+            return (nil, err)
+        }
+        return (json, nil)
+    }
+
+    /// **Revise a component's contract** — the record's own words, not its code.
+    ///
+    /// A fill writes the code and *reads* the contract; this is the door that changes what the record
+    /// says: the fill prose a later edit starts from, the invariants it must always hold, the
+    /// capabilities it provides, and the device a driver drives. The kind and the component's name
+    /// cannot move here — they decide the skeleton and the directory — and a parameter left `nil` is
+    /// kept rather than cleared.
+    ///
+    /// It is sent as the **dashed** name because that is the door the sheet uses: a record lives in
+    /// the library's own store (`<root>/.spire/data`), and which graph that is, is the coordinator's
+    /// answer (`component_graph_for`) rather than the build manager's — so this writes where this pane
+    /// reads, with no project open. `tools/call` reaches the same handler; both spellings are one store.
+    ///
+    /// The device is **three keys the core reads as one statement**: any of `part`, `bus` or `address`
+    /// being present means the device is being stated, and `part` alone decides it. Building the
+    /// dictionary by hand is what keeps an unstated part out of it — a `part` sent as null would clear
+    /// a device nobody asked to clear.
+    func reviseComponentSpec(
+        root: String,
+        name: String,
+        description: String? = nil,
+        invariants: [String]? = nil,
+        roles: [String]? = nil,
+        part: String? = nil,
+        bus: String? = nil,
+        address: String? = nil
+    ) async -> (result: [String: Any]?, error: String?) {
+        var args: [String: Any] = ["root": root, "name": name]
+        if let description { args["description"] = description }
+        if let invariants { args["invariants"] = invariants }
+        if let roles { args["roles"] = roles }
+        if let part {
+            args["part"] = part
+            args["bus"] = bus ?? ""
+            args["address"] = address ?? ""
+        }
+        guard let json = await callRawMethod("idf-component/spec", args: args) else {
+            return (nil, "core unavailable")
+        }
+        // The tick moves **before** the answer is read, like a repair's: a refused revision writes
+        // nothing of its own, but the read it begins with backfills a component that predates the
+        // graph — so the record can have moved even when the revision was refused, and a refresh that
+        // only ran on success would describe the store before that backfill.
+        componentStatusTick &+= 1
+        if let err = json["error"] as? String {
+            return (nil, err)
+        }
+        return (json, nil)
+    }
+
     /// **A component's recorded edits**, newest first — the `idf_component_edit` runs for one
     /// component of a library. Read-only: the same records the edit tool echoes in its response, but
     /// fetched on demand (and beyond the inline window) for a history pane.
