@@ -4,7 +4,8 @@ import SwiftUI
 ///
 /// One implementation, three homes: floated over the window when **Toggle Chat** (⌘⇧C) is chosen,
 /// embedded (`compact: true`) in the project's Actions pane, and filling an **Add board** /
-/// **Add chip** / **Add component** sheet. All three read the same `bridge.messages` and send
+/// **Add chip** / **Add component** / **New application** sheet. All four read the same
+/// `bridge.messages` and send
 /// through the same `sendChatMessage` — and that method is the one that reaches the
 /// `IntentRouterActor`, so "Add board…" here is exactly what typing the prompt does.
 struct ChatPanelView: View {
@@ -109,6 +110,13 @@ struct ChatPanelView: View {
                     help: "Create a driver or a library component in the component library, with the assistant"
                 ) {
                     Task { await bridge.startComponentCreate() }
+                }
+                authoringButton(
+                    "New application…",
+                    systemImage: "wand.and.stars",
+                    help: "Compose an application — its board, units and wiring — with the assistant"
+                ) {
+                    Task { await bridge.startApplicationCreate() }
                 }
             }
 

@@ -633,6 +633,21 @@ final class SpireBridge {
         await sendChatMessage("create a component")
     }
 
+    /// Start an application create in the **New application** sheet.
+    ///
+    /// The fourth authoring flow, and the one that writes a **composition** rather than a platform
+    /// entry or a library component: same sheet and conversation as a capture, a prompt the router
+    /// matches to `application/create`. That intent narrows the tools to the compose doors
+    /// (`createProject/BriefApplication`, `createProject/ComposeApplication`) and the tree doors, so a
+    /// model in this flow cannot write a board or a component. The composition it returns is the
+    /// artifact — a person who wants the tree created says so next, and the same flow takes it.
+    func startApplicationCreate() async {
+        captureDialogTitle = "New application"
+        showCaptureDialog = true
+        guard !isProcessing else { return }
+        await sendChatMessage("create an application")
+    }
+
     /// Send a prompt to the assistant through the **intent-routed** chat path.
     ///
     /// The composer used to call `chat/append`, which only stores the message in the dialog — the
@@ -1778,6 +1793,142 @@ final class SpireBridge {
         } catch {
             Self.logScaffold("createProject/ParseComposition DECODE FAILED: \(error)")
             return (nil, spec, source, "the composition did not decode: \(error)")
+        }
+    }
+
+    /// **Compose a design from a description** — `createProject/ComposeApplication`: the brief read out
+    /// of the description, the board's real facts in front of the model, and a composition held to the
+    /// same parser and the same six rules a project's own file is.
+    ///
+    /// This is the door that turns prose into the file the scaffold and the fill already consume, and
+    /// it exists because the two halves of that loop were already proven (`briefApplication` is "LLM →
+    /// parse → validate → repair, bounded", `ParseComposition` is the rule list) but nothing joined
+    /// them. It joins them in the **core**, deliberately: a Swift compose would be a second prompt and
+    /// a second set of rules, drifting from the ones a file on a tree is read with.
+    ///
+    /// `board` is `{board, chip, bsp}` — the shape the catalogue and `Platform` already speak. Required,
+    /// because the design is checked against *that* board's wiring (`board_compat::check`) and the door
+    /// stamps it onto the result; a composition held against no board is a design no build can target.
+    ///
+    /// `rootDir` writes the composition into that tree, by the one rule a composition is ever replaced
+    /// by: a file holding nothing but the design is replaced, a file with a comment or a hand edit is
+    /// kept byte for byte and the note names the file to edit. `file` in the answer says which happened,
+    /// and a tree that cannot take the file is reported there rather than raised — a mistyped root must
+    /// not lose the design this door just produced.
+    func composeApplication(
+        description: String,
+        board: [String: Any],
+        name: String? = nil,
+        libraryRoot: String? = nil,
+        rootDir: String? = nil
+    ) async -> (composed: ComposedComposition?, error: String?) {
+        var params: [String: Any] = ["description": description, "board": board]
+        if let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            params["name"] = name
+        }
+        if let libraryRoot, !libraryRoot.trimmingCharacters(in: .whitespaces).isEmpty {
+            params["libraryRoot"] = libraryRoot
+        }
+        if let rootDir, !rootDir.trimmingCharacters(in: .whitespaces).isEmpty {
+            params["rootDir"] = rootDir
+        }
+        guard let json = await callRawMethod("createProject/ComposeApplication", args: params) else {
+            return (nil, "core unavailable")
+        }
+        if let error = json["error"] as? String { return (nil, error) }
+        guard let spec = json["spec"] as? [String: Any] else {
+            return (nil, "the composition came back without a spec")
+        }
+        do {
+            var design = try MessageSerializer.decode(Data(
+                try JSONSerialization.data(withJSONObject: spec)
+            )) as ApplicationDesign
+            // **The board's answer, beside the spec** — attached for reading exactly as
+            // `ParseComposition` does it, and never travelled back with the design.
+            if let wiring = json["wiring"] as? [[String: Any]],
+               let data = try? JSONSerialization.data(withJSONObject: wiring),
+               let resolved: [ApplicationDesign.ProposedWiring] = try? MessageSerializer.decode(data) {
+                design.proposedWiring = resolved
+            }
+            let file = (json["file"] as? [String: Any]).map {
+                CompositionFile(
+                    path: $0["path"] as? String ?? "",
+                    written: $0["written"] as? Bool ?? false,
+                    note: $0["note"] as? String
+                )
+            }
+            Self.logScaffold(
+                "createProject/ComposeApplication OK: framework=\(design.framework), "
+                    + "\(design.units.count) unit(s), \(design.componentsToWrite.count) to write, "
+                    + "file=\(file.map { "\($0.path) written=\($0.written)" } ?? "none")"
+            )
+            return (
+                ComposedComposition(
+                    design: design,
+                    spec: spec,
+                    composition: json["composition"] as? String ?? "",
+                    source: json["source"] as? String,
+                    file: file,
+                    note: json["note"] as? String
+                ),
+                nil
+            )
+        } catch {
+            Self.logScaffold("createProject/ComposeApplication DECODE FAILED: \(error)")
+            return (nil, "the composition did not decode: \(error)")
+        }
+    }
+
+    /// **A composition edited in place** — `createProject/SaveComposition`.
+    ///
+    /// The design panel's save, and the only door that writes a person's own text: the composition they
+    /// just edited goes into `composition.spire` **as typed**, and the record beside it follows the
+    /// file. The check is not skipped for a save — the core parses the text and holds it to the six
+    /// rules *before* it writes, so a text this panel has already refused can never land, and the
+    /// refusal a person reads under the editor is the same one the tree is held to.
+    ///
+    /// The answer is `parseComposition`'s plus `file` (the path, and whether it was written), so a
+    /// caller gets the design it just saved — the review beside the editor and the file it landed in
+    /// come from one answer rather than two that could disagree.
+    func saveComposition(
+        root: String,
+        text: String,
+        name: String? = nil
+    ) async -> (design: ApplicationDesign?, spec: [String: Any]?, file: CompositionFile?, error: String?) {
+        var params: [String: Any] = ["rootDir": root, "text": text]
+        if let name, !name.trimmingCharacters(in: .whitespaces).isEmpty { params["name"] = name }
+        guard let json = await callRawMethod("createProject/SaveComposition", args: params) else {
+            return (nil, nil, nil, "core unavailable")
+        }
+        if let error = json["error"] as? String { return (nil, nil, nil, error) }
+        let file = (json["file"] as? [String: Any]).map {
+            CompositionFile(
+                path: $0["path"] as? String ?? "",
+                written: $0["written"] as? Bool ?? false,
+                note: $0["note"] as? String
+            )
+        }
+        guard let spec = json["spec"] as? [String: Any] else {
+            return (nil, nil, file, "the composition came back without a spec")
+        }
+        do {
+            var design = try MessageSerializer.decode(Data(
+                try JSONSerialization.data(withJSONObject: spec)
+            )) as ApplicationDesign
+            if let wiring = json["wiring"] as? [[String: Any]],
+               let data = try? JSONSerialization.data(withJSONObject: wiring),
+               let resolved: [ApplicationDesign.ProposedWiring] = try? MessageSerializer.decode(data) {
+                design.proposedWiring = resolved
+            }
+            Self.logScaffold(
+                "createProject/SaveComposition OK: framework=\(design.framework), "
+                    + "\(design.units.count) unit(s), "
+                    + "file=\(file.map { "\($0.path) written=\($0.written)" } ?? "none")"
+            )
+            return (design, spec, file, nil)
+        } catch {
+            Self.logScaffold("createProject/SaveComposition DECODE FAILED: \(error)")
+            return (nil, spec, file, "the composition did not decode: \(error)")
         }
     }
 

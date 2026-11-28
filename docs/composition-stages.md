@@ -1,16 +1,16 @@
 # The stages of a composition
 
 <!--
-  A design note, and deliberately a **proposal**: of what is below, the contracts block itself has since
-  been implemented — a `messages:` entry may declare a message **type** and its `fields`, and the parser,
-  `validate` and the scaffold are real — while the promotion of the brief's `decided` shape into that
-  block is still to come. Where this note and `docs/composition-format.md` disagree, that file is the
-  reference.
+  A design note, and originally a **proposal**. Both halves of it have since been implemented: a
+  `messages:` entry may declare a message **type** and its `fields`, and the brief states a message's
+  shape in `contracts`, which the compose leg carries into that block (`promote_contracts`) — so the
+  shape a brief decides is not retyped in the fill. Where this note and `docs/composition-format.md`
+  disagree, that file is the reference.
 
   It lays out the stages a composition already passes through — the brief
   (`application_spec::brief_request`), the decomposition (`docs/composition-format.md`) and the fill —
-  the contract-shaped gap between the first and the last, and one way to close it with a stage in
-  between. The three decisions taken are collected at the end.
+  the contract-shaped gap between the first and the last, and how that gap was closed. The three
+  decisions the note opened with are collected at the end, with the fourth the promotion added.
 
   Every claim about the stages as they are today resolves under `crates/spire-esp32/`, so the note can be
   checked against the tree and corrected in the same commit as the code it describes.
@@ -22,7 +22,7 @@ A composition already moves through three stages, each one narrowing the last:
 
 | stage | artifact | what it holds | held to |
 | --- | --- | --- | --- |
-| 0 · the **brief** | `DesignBrief` (JSON) | the `description` read against six fixed points — `purpose`, `senses`, `acts_on`, `reacts_to`, `timing`, `missing` — each with a `said` (what the description says) and a `decided` (the reading where it is open) | structure only; the prose is not checked |
+| 0 · the **brief** | `DesignBrief` (JSON) | the `description` read against six fixed points — `purpose`, `senses`, `acts_on`, `reacts_to`, `timing`, `missing` — each with a `said` (what the description says) and a `decided` (the reading where it is open), plus the **`contracts`** it decided: a message's name and the `fields` that cross the edge | structure only — the `requires` paths and the contracts' names; the prose is not checked |
 | 1 · the **decomposition** | `composition.spire` (YAML) | names: units, mailboxes, edges, the kinds of a set, the fields of a declared type, resources, facets — plus prose `description`s carried verbatim | fully, by `validate` |
 | 2 · the **fill** | generated `struct`s and `on_message` | the actual shape and behaviour, written by hand over stubs | by the C++ compile |
 
@@ -50,14 +50,21 @@ struct Reading {};
 ```
 
 The same decision is made twice — once in prose that disappears, once in code — and the hand-off between
-them keeps nothing but the noun. That is the gap this note proposes to close.
+them keeps nothing but the noun. That is the gap this note proposed to close.
+
+*(Closed, and not from the code side alone: the brief now states the shape itself, in `contracts`, and
+the compose leg carries it into `messages:` before the design is validated. See "How the shape is
+carried" below.)*
 
 ## The proposal: four stages
 
 Insert one stage between the decomposition and the fill, and nothing else changes:
 
-- **0 · the brief** — unchanged. Six points, `decided` prose. Its job is to *surface* decisions in English
-  for a person to approve, not to hold structure.
+- **0 · the brief** — *as proposed*, unchanged: six points, `decided` prose, whose job is to *surface*
+  decisions in English for a person to approve rather than to hold a design. **As built**, it goes one
+  step further and holds the shape of a message (`contracts`) — because that is the one decision it was
+  already making in prose, and the alternative is the fill making it again. See "How the shape is
+  carried": the exception is narrow, and it is a *shape*, not a decomposition.
 - **1 · the decomposition** — unchanged. The clean, deterministic YAML: *what exists and what talks to
   what*. Names, edges, kinds-as-names, resources, facets.
 - **2 · the contracts** — new. The **shape** of every message, declared structurally in the same file,
@@ -67,7 +74,9 @@ Insert one stage between the decomposition and the fill, and nothing else change
 
 The invariant across all four: a later stage **refines** a name the earlier stage introduced, and never
 re-decides it. That is checkable rather than aspirational — `validate` already enforces the one-namespace
-rule over every declared name, and it would simply extend to the new field names.
+rule over every declared name, and it would simply extend to the new field names. Where stages 0 and 2
+both state a field's `type` and disagree, that is the invariant being broken out loud: the compose leg
+refuses it and the repair turn settles it, rather than one of the two winning silently.
 
 ## The contracts stage
 
@@ -103,6 +112,41 @@ The scaffold then writes `struct Reading { … }` with **real fields and their `
 did not name, and the bodies the person must write. The brief's prose decision finally has a structural
 home, so the fill is not re-deciding it.
 
+## How the shape is carried
+
+The block above is the *destination*. The way a brief's decision reaches it is `DesignBrief.contracts`:
+
+```json
+"contracts": [
+  { "message": "Reading", "description": "one particulate sample, as a plain value.",
+    "fields": [
+      { "name": "pm_2_5", "type": "uint16", "description": "PM2.5 as a raw count, µg/m³" },
+      { "name": "pm_10",  "type": "uint16", "description": "PM10 as a raw count, µg/m³" }
+    ] }
+]
+```
+
+A contract **is** a declaration — the same `MessageField` schema, the same optionals — so carrying it is a
+move rather than a translation, and the two cannot drift into two spellings of one field. `validate_brief`
+holds it to the rule a declaration is held to (a message name, field names that are identifiers, each
+stated once), and `promote_contracts` runs on each parsed answer inside `compose_application`, **before**
+`validate`:
+
+- a message the composition **names but does not declare** gets the brief's declaration — fields in the
+  brief's order, and the sentence that leads the generated type's doc comment;
+- a message the composition **declares** is *refined*: a field only the brief names is added, an empty
+  `type` or `description` is filled from the brief, and a field only the design names stays, because the
+  decomposition is where the design refines;
+- a message the composition **never names** is not declared: `validate` refuses a declaration nothing
+  receives, carries or ports, so the brief's unused proposal stays in the brief rather than failing the
+  design;
+- a field whose `type` the two stages state **differently** is a **problem** for the repair turn, never an
+  overwrite — a design that contradicts its own brief is a thing a person should see refused.
+
+A contract is a **type, never a mailbox**: it names no unit, no edge and no board, and says nothing about
+how many messages an inbox takes — a set's kinds are still the decomposition's to choose, so a contract
+naming a set's id is refused with the kinds to choose between.
+
 ## Why this stays deterministic
 
 The discipline that keeps `composition.spire` clean carries straight through, because the new stage is a
@@ -110,7 +154,8 @@ strict schema, not pseudo-code:
 
 - **Structure is a schema at every stage.** `fields` is a list of `{ name, type?, description? }`; `name`
   is validated as an identifier, unique within its type; the type's own name stays unique across the
-  design. There is no free pseudo-code anywhere.
+  design. The brief's `contracts` reuse that very list, so stage 0 and stage 1 cannot spell one field two
+  ways. There is no free pseudo-code anywhere.
 - **Prose is the only free region, and it is carried, not interpreted.** The brief's `decided` → the
   message's `description` → the field's `///`, verbatim, exactly as `description` travels today.
 - **The record ties the stages.** `SPIRE.application.json` is already the generated record the fill reads
@@ -118,9 +163,9 @@ strict schema, not pseudo-code:
   and the existing rule — a `composition.spire` that is there and does not parse is an error, never a
   fall-through — catches drift.
 
-## The three decisions
+## The four decisions
 
-Three decisions, now all taken:
+Three decisions opened this note, and all three are taken; the promotion added a fourth.
 
 1. **One file or two — decided: one.** The contract grows out of the `messages:` block in
    `composition.spire`, so a single diff shows the whole design and structure and prose cannot drift apart
@@ -133,11 +178,16 @@ Three decisions, now all taken:
    the way `units` holds components, actors and stages in one list. A set *names* its kinds, so a kind that
    is also some actor's bare message is declared once and referenced twice — the sharing a set exists for.
    A kind named but not declared stays a stub, exactly as an undeclared bare message does.
+4. **Where the shape is decided — decided: in the brief, structurally.** The note originally left the
+   brief untouched, and that was the half that did not close: a shape decided only in `decided` prose is
+   retyped by hand in `messages:`. The brief therefore states it in `contracts`, in the declaration
+   schema, and the compose leg carries it (`promote_contracts`) before the design is validated — one
+   decision, one schema, one home per stage. What the brief still does **not** hold is anything that would
+   make it a decomposition: no unit, no resource, no board, no edge, and no mailbox.
 
-Two halves of this note stand differently now. The contracts block **has landed**: a `messages:` entry may
-declare a type and its `fields`, `validate` holds the `id` and each field's `name`, and the scaffold
-writes the members and their `///` comments into the stub — so the shape a design decided survives into
-the code instead of being re-decided in the fill. What is still a proposal is the other half: `DesignBrief`
-remains prose (`said`/`decided`), and nothing yet promotes a `decided` shape into the block, so a brief's
-contract is still retyped by hand into `messages:`. The gap this note opened with is closing from the code
-side rather than from the brief's.
+Both halves have landed, and they meet in the middle. The contracts block **has** the shape: a `messages:`
+entry declares a type and its `fields`, `validate` holds the `id` and each field's `name`, and the scaffold
+writes the members and their `///` comments into the stub. And the brief **states** it: `DesignBrief`
+carries `contracts` beside its `said`/`decided` readings, and `compose_application` promotes them into the
+block, so the shape a person reviewed is the shape that reaches the code. The gap this note opened with is
+closed from both ends, and the fill no longer makes the decision a third time.

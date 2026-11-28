@@ -146,8 +146,10 @@ downstream starts until Phase 0 is producing entries.
 
 - **D1** — the brief screen + compose door + validate/repair loop (the "one
   loop"; Gap 0 of `docs/in-app-application-authoring.md`).
-- **D2** — `decided` → `messages:` promotion (Gap 4), so contracts stop being
-  re-decided in the fill.
+- **D2** — `decided` → `messages:` promotion (Gap 4). **Done**: the brief states a
+  message's shape in `contracts` and `compose_application` carries it into
+  `messages:` before the design is validated, so contracts stop being re-decided
+  in the fill (`docs/composition-stages.md`, "How the shape is carried").
 - **D3** — these stages inherit the same adapter as a side benefit, not a focus.
 
 ### Track E — the loop (ties it together)

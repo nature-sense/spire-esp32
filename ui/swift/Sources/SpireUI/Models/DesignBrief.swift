@@ -12,6 +12,12 @@ import Foundation
 /// uncovered warning, and the framework is a suggestion the person confirms when they choose a board.
 /// Nothing here disables Continue.
 ///
+/// It does **not** mirror the brief's `contracts` — the message shapes the brief decided. They are the one
+/// structure a brief holds, they travel through this decode untouched (unknown keys are ignored), and the
+/// core is their only reader: `promote_contracts` carries them into the composition's `messages:` block
+/// before the design is validated, so the shape is reviewed *where it lands*, in the design panel. A field
+/// here with no view drawing it would be a second copy of a decision, in a language that cannot check it.
+///
 /// **The model drafts; the person edits.** Where a point is left open the brief does not ask — it
 /// decides, and says so in `decided` — and the one thing it does hand back as a question is a `forks`
 /// entry: a *pick* between named alternatives that carry the capabilities each would add. So answering

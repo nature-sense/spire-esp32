@@ -280,6 +280,12 @@ messages:
 Both live in **one list**, the way `units` holds components, actors and stages: a declaration is either a
 **type** (an `id` and its `fields`) or a **set** (an `id` and its `kinds`), never both.
 
+This block is also where a **brief's decided shape** lands, without anyone retyping it: a brief states its
+message contracts in the same field schema, and `compose_application` promotes them into `messages:` before
+the design is validated — the rule list for that is in
+[`docs/composition-stages.md`](composition-stages.md#how-the-shape-is-carried). What a brief cannot state is
+a **set**: how many messages an inbox takes is this file's decision, not the brief's.
+
 | key | required | notes |
 | --- | --- | --- |
 | `id` | **yes** | the declaration's name — what an actor's `message`, a stage's port or a set's `kinds` refers to it by |

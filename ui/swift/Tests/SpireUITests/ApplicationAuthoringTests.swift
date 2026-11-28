@@ -41,9 +41,9 @@ private let emptyScaffoldReply = """
  "build_system":"cmake","structure":"idf_application","embedded":true}
 """
 
-/// A reviewed design as the core hands one back: the decoded spec for reading, the JSON for scaffolding.
-private func reviewedFixture() throws -> ApplicationAuthoring.Reviewed {
-    let spec: [String: Any] = [
+/// A design as the core hands one back — a spec for reading, and the JSON that is scaffolded.
+private func designSpecFixture() -> [String: Any] {
+    [
         "framework": "actors",
         "justification": "Because the sensor is read while the screen and the radio go on.",
         "board": ["chip": "esp32s3", "bsp": "espressif/m5stack_core_s3", "hal": "bsp"],
@@ -58,6 +58,11 @@ private func reviewedFixture() throws -> ApplicationAuthoring.Reviewed {
         "messages": [["id": "reading-set", "kinds": ["Reading"]]],
         "resources": [["name": "device0", "via": "i2c", "bus": "i2c0", "address": "0x69"]],
     ]
+}
+
+/// A reviewed design as the core hands one back: the decoded spec for reading, the JSON for scaffolding.
+private func reviewedFixture() throws -> ApplicationAuthoring.Reviewed {
+    let spec = designSpecFixture()
     let design = try JSONDecoder().decode(
         ApplicationDesign.self,
         from: JSONSerialization.data(withJSONObject: spec)
@@ -69,6 +74,34 @@ private func reviewedFixture() throws -> ApplicationAuthoring.Reviewed {
         composition: "composition.spire",
         goal: design.justification
     )
+}
+
+/// **A compose answer, as `createProject/ComposeApplication` gives one** — the spec, the composition it
+/// rendered, the door the core named, and what became of the file the caller's `rootDir` named.
+///
+/// `written: false` is the kept-a-person's-file case, which is the one an answer has to be able to say
+/// without being a failure.
+private func composeReply(
+    written: Bool,
+    note: String? = nil,
+    boardNote: String? = nil
+) throws -> String {
+    var answer: [String: Any] = [
+        "spec": designSpecFixture(),
+        "composition": "framework: actors\nunits: []\n",
+        "marker": "// spire:actors",
+        "source": "model",
+        "file": [
+            "path": "/tmp/meter/composition.spire",
+            "written": written,
+            "note": note ?? (written ? "written" : "kept"),
+        ],
+    ]
+    if let boardNote { answer["note"] = boardNote }
+    return String(
+        data: try JSONSerialization.data(withJSONObject: answer),
+        encoding: .utf8
+    ) ?? "{}"
 }
 
 /// **A creation with no design writes the skeleton and stops there.**
@@ -182,6 +215,141 @@ func aRefusedCompositionLeavesNothingToReview() async {
     #expect(authoring.creationLog.last?.kind == .failed)
 }
 
+/// **A description becomes a design, and the design lands in the tree.** The compose door is the one
+/// that turns prose into the file the scaffold and the fill consume, so what it must *send* is the
+/// description, the catalogue's own board (chip and BSP with it) and the tree the design belongs in —
+/// and what it must leave behind is a review holding the core's own JSON plus the note saying the file
+/// was written.
+///
+/// The spec is asserted by its content, not by a decode: what is reviewed is what gets scaffolded, and
+/// it is the core's JSON in both places.
+@Test("A composed design is held for review and written into the tree it names")
+@MainActor
+func aComposedDesignIsHeldForReview() async throws {
+    let backend = ScriptedBackend()
+    backend.replies["createProject/ComposeApplication"] = try composeReply(written: true)
+    let bridge = SpireBridge(backend: backend)
+    let authoring = ApplicationAuthoring()
+
+    let composed = await authoring.compose(
+        bridge: bridge,
+        description: "a PM2.5 meter on a small screen",
+        board: ApplicationAuthoring.boardPayload(
+            board: "m5stack-core-s3",
+            chip: "esp32s3",
+            bsp: "espressif/m5stack_core_s3"
+        ),
+        name: "meter",
+        libraryRoot: "/tmp/library",
+        rootDir: "/tmp/meter"
+    )
+
+    #expect(composed)
+    #expect(authoring.reviewed?.source == "model",
+            "the door the core named travels with the design: \(String(describing: authoring.reviewed?.source))")
+    #expect(authoring.reviewed?.composition == "/tmp/meter/composition.spire",
+            "the review names the file the design is in, which is the file to edit")
+    #expect(authoring.reviewed?.spec["framework"] as? String == "actors",
+            "the spec scaffolded is the core's own JSON, untouched")
+    #expect(authoring.reviewed?.goal?.contains("the sensor is read") == true,
+            "the composition's justification is the goal the fill is handed")
+    #expect(authoring.compositionNote == "Written to /tmp/meter/composition.spire")
+    #expect(authoring.creationLog.map(\.text).contains { $0.hasPrefix("Composed:") },
+            "the log opens with what was composed: \(authoring.creationLog.map(\.text))")
+
+    let params = backend.params(of: "createProject/ComposeApplication") ?? [:]
+    #expect(params["description"] as? String == "a PM2.5 meter on a small screen")
+    #expect(params["rootDir"] as? String == "/tmp/meter",
+            "a design that lives only in an answer is a design no tree has")
+    #expect(params["libraryRoot"] as? String == "/tmp/library",
+            "the design's existing/stub claims are checked against the library it will compose")
+    #expect(params["name"] as? String == "meter")
+    let board = params["board"] as? [String: Any]
+    #expect(board?["board"] as? String == "m5stack-core-s3")
+    #expect(board?["chip"] as? String == "esp32s3")
+    #expect(board?["bsp"] as? String == "espressif/m5stack_core_s3")
+}
+
+/// **A file a person has edited is kept, and the note names it.** Not a failure — it is the rule that a
+/// file with a hand edit belongs to its author — but the design is then *not* the tree's, which is the
+/// one thing the pane has to say before a scaffold reads the tree.
+@Test("A composition file a person edited is named rather than replaced")
+@MainActor
+func aKeptCompositionFileIsNamed() async throws {
+    let backend = ScriptedBackend()
+    backend.replies["createProject/ComposeApplication"] = try composeReply(
+        written: false,
+        note: "/tmp/meter/composition.spire holds your edits, so it was left alone"
+    )
+    let bridge = SpireBridge(backend: backend)
+    let authoring = ApplicationAuthoring()
+
+    let composed = await authoring.compose(
+        bridge: bridge,
+        description: "a PM2.5 meter",
+        board: ApplicationAuthoring.boardPayload(board: "m5stack-core-s3", chip: "esp32s3"),
+        name: "meter",
+        libraryRoot: nil,
+        rootDir: "/tmp/meter"
+    )
+
+    #expect(composed, "the design is still reviewable — it is just not the file's")
+    #expect(authoring.reviewed != nil)
+    #expect(authoring.compositionNote?.contains("left alone") == true,
+            "the core's own note, shown rather than paraphrased: \(String(describing: authoring.compositionNote))")
+    #expect(authoring.creationLog.allSatisfy { $0.kind != .failed },
+            "a kept file is the rule working, not a failure")
+    #expect(!(backend.params(of: "createProject/ComposeApplication")?["libraryRoot"] is String),
+            "no library named, so none is sent: an empty one would claim a library nobody has")
+}
+
+/// **A compose the core refuses leaves nothing to review and names why** — the same contract
+/// `openComposition` keeps, so a caller's two doors behave the same way when they fail.
+@Test("A refused compose leaves nothing to review and names the reason")
+@MainActor
+func aRefusedComposeLeavesNothingToReview() async {
+    let backend = ScriptedBackend()
+    backend.replies["createProject/ComposeApplication"] =
+        #"{"error":"board `nope` is not in the catalogue, so nothing can be resolved against it"}"#
+    let bridge = SpireBridge(backend: backend)
+    let authoring = ApplicationAuthoring()
+
+    let composed = await authoring.compose(
+        bridge: bridge,
+        description: "a PM2.5 meter",
+        board: ApplicationAuthoring.boardPayload(board: "nope", chip: "esp32s3"),
+        name: "meter",
+        libraryRoot: nil,
+        rootDir: "/tmp/meter"
+    )
+
+    #expect(!composed)
+    #expect(authoring.reviewed == nil)
+    #expect(authoring.failure?.contains("not in the catalogue") == true,
+            "the core's own reason: \(String(describing: authoring.failure))")
+    #expect(authoring.creationLog.last?.kind == .failed)
+    #expect(authoring.compositionNote == nil, "nothing was written, so there is no file to report")
+}
+
+/// **The board payload is the catalogue entry**, not a paraphrase of it: the two derived names travel
+/// only when they exist, because a `bsp` of `""` is a dependency key nobody validated, while the chip is
+/// not optional at all — it decides the build target.
+@Test("The board payload omits a BSP a board does not have")
+func boardPayloadOmitsAnAbsentBsp() {
+    let withBsp = ApplicationAuthoring.boardPayload(
+        board: "m5stack-core-s3",
+        chip: "esp32s3",
+        bsp: "espressif/m5stack_core_s3"
+    )
+    #expect(withBsp["board"] as? String == "m5stack-core-s3")
+    #expect(withBsp["chip"] as? String == "esp32s3")
+    #expect(withBsp["bsp"] as? String == "espressif/m5stack_core_s3")
+
+    let without = ApplicationAuthoring.boardPayload(board: "esp32-devkit", chip: "esp32", bsp: "")
+    #expect(without["bsp"] == nil, "no BSP is Spire's own backend, not an empty dependency")
+    #expect(without["chip"] as? String == "esp32", "the chip is not optional: it decides the target")
+}
+
 /// **No composition is an answer, not a failure** — which is what lets a pane tell an application that
 /// has not been designed from one whose design could not be read.
 @Test("An application with no composition is answered as undesigned, not as a failure")
@@ -196,5 +364,69 @@ func anUndesignedApplicationIsAnAnswer() async {
     #expect(found.design == nil)
     #expect(found.error == nil,
             "a project nobody has designed states nothing: \(String(describing: found.error))")
+}
+
+/// **A save answers the design it landed** — `createProject/SaveComposition` is `ParseComposition`'s
+/// answer plus `file`, so the panel that saves an edit gets the review and the path to it from one call.
+///
+/// What the test pins is that shape: the text and the tree travel (a save with no `rootDir` would be a
+/// reading that pretended to be a write), the design decodes from the spec the core sent, and the file
+/// says where it landed. A door that answered a design with no file would leave the panel unable to say
+/// what it had changed.
+@Test("A saved composition is answered with the design and the file it landed in")
+@MainActor
+func aSaveAnswersTheDesignItLanded() async throws {
+    let backend = ScriptedBackend()
+    let answer: [String: Any] = [
+        "spec": designSpecFixture(),
+        "marker": "// spire:actors",
+        "source": "composition_file",
+        "file": [
+            "path": "/tmp/meter/composition.spire",
+            "written": true,
+            "note": NSNull(),
+        ],
+    ]
+    let json = try JSONSerialization.data(withJSONObject: answer)
+    backend.replies["createProject/SaveComposition"] = String(data: json, encoding: .utf8) ?? "{}"
+    let bridge = SpireBridge(backend: backend)
+
+    let saved = await bridge.saveComposition(
+        root: "/tmp/meter",
+        text: "# edited in the design panel\nframework: actors\n"
+    )
+
+    #expect(saved.error == nil, "a save the core accepted is not a failure: \(String(describing: saved.error))")
+    #expect(saved.design?.framework == "actors",
+            "the design is the saved text's, so the review beside the editor follows what landed")
+    #expect(saved.spec?["framework"] as? String == "actors")
+    #expect(saved.file?.path == "/tmp/meter/composition.spire")
+    #expect(saved.file?.written == true)
+    #expect(saved.file?.note == nil, "a write that landed has nothing to explain")
+
+    let params = backend.params(of: "createProject/SaveComposition") ?? [:]
+    #expect(params["rootDir"] as? String == "/tmp/meter",
+            "a composition is written into a tree's own root")
+    #expect((params["text"] as? String)?.hasPrefix("# edited in the design panel") == true,
+            "the text as typed is what travels — a comment is the file's own")
+}
+
+/// **A refused save lands nothing**, and the answer is the core's own words rather than a bare nil: a
+/// refusal a panel could only render as "failed" is one a person cannot act on.
+@Test("A refused save answers the core's reason and no file")
+@MainActor
+func aRefusedSaveAnswersTheReason() async {
+    let backend = ScriptedBackend()
+    backend.replies["createProject/SaveComposition"] = #"""
+    {"error":"composition.spire states a design that does not hold together: actor `sensor` has no message kind\n\nNothing was written: a save lands only a design that holds together."}
+    """#
+    let bridge = SpireBridge(backend: backend)
+
+    let saved = await bridge.saveComposition(root: "/tmp/meter", text: "framework: actors\n")
+
+    #expect(saved.design == nil)
+    #expect(saved.file == nil, "nothing was written, so there is no file to name")
+    #expect(saved.error?.contains("Nothing was written") == true,
+            "the refusal says the tree is unchanged: \(String(describing: saved.error))")
 }
 

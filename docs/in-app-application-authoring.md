@@ -40,6 +40,10 @@ step 4 — it *consumes* a design and cannot yet *make* one.
 
 **Mostly present; the generative middle is missing.**
 
+*(As written — the middle has since been built: see "What is built now" below. There is no gap still
+open in it, and Gap 4, the brief's `decided` shape promoted into `messages:`, is closed: a brief now
+states a message's fields in `contracts`, and the compose leg carries them into the decomposition.)*
+
 Everything deterministic already exists and is in use: the brief (a validated, six-point LLM pass), the
 board catalogue and capability vocabulary, `parse_composition` + `design_that_holds_together`, and the
 scaffold/fill/verify chain. What is absent is narrow and specific — **one prompt** (the board's facts)
@@ -55,19 +59,22 @@ a composition.
 
 | Cline step (today) | Spire equivalent | Status |
 |---|---|---|
-| "here is what it should do" → structured reading | `createProject/BriefApplication` → `brief_application`: six fixed points, `said`/`decided`, repair ×3 | Exists — **Gap 0: no screen calls it** |
+| "here is what it should do" → structured reading | `createProject/BriefApplication` → `brief_application`: six fixed points, `said`/`decided`, repair ×3 | Exists — `ApplicationDesignCard`'s describe door calls it (through `ComposeApplication`) |
 | "what does it need" → capability paths | `capability_vocabulary::is_known_path`, `unknown_names` (a misspelling is refused, not accepted) | Exists |
 | "which board" → the catalogue and what it can really do | `~/.spire/spire-esp32/{boards,chips}/*.yaml`, `capabilities::resolved_profile` | Exists; no `brief.requires` → board ranking |
 | "is the design legal" | `createProject/ParseComposition` → `parse_composition` + `idf_projects::design_that_holds_together` | Exists |
 | "write it, then fix what it refuses" | `spec_gen::emit_valid_spec` + `build_repair_prompt` | Pattern exists, aimed at `AppSpec` only |
-| describe → `composition.spire` | nothing | **Gap 1** |
-| the board's real devices/pins/companions in front of the designer | nothing | **Gap 2** |
-| edit → validate → edit, in one place | `CompositionViewer` (read-only) + `ParseComposition` | **Gap 3** |
+| describe → `composition.spire` | `createProject/ComposeApplication` → `compose_application` (brief + board's facts → `parse_spec` → `validate` → repair) | Exists — reachable from chat and from the design card |
+| the board's real devices/pins/companions in front of the designer | `board_compat::BoardFacts::design_block` in the compose prompt | Exists |
+| the shape of a message, decided once | `DesignBrief.contracts` (a `message` + `MessageField`s) → `promote_contracts` → `messages[].fields` | Exists — the brief's decision is carried into the file, not retyped in the fill |
+| edit → validate → edit, in one place | `CompositionViewer` (editor) → `createProject/ParseComposition` after every pause, `createProject/SaveComposition` to write | Exists — the panel edits, refuses beside the box, and saves only what holds |
 | generate the tree from the reviewed design | `createProject/Scaffold`/`Fill`/`VerifyApplication`, `design_for_scaffold` | Exists |
 
-The reason the loop is external is **not** missing tools. It is that no door takes *a brief and a
-board* and returns *a composition*, and the one door that would start that conversation — the brief —
-has no room behind it.
+The reason the loop was external is **not** missing tools. It was that no door took *a brief and a
+board* and returned *a composition*, and the one door that would start that conversation — the brief —
+had no room behind it. Both halves now exist, and the one place that drives them without a person
+typing tool names is `ApplicationDesignCard`.
+
 
 ## What already exists
 
@@ -103,8 +110,13 @@ has no room behind it.
   `createProject/GenerateSpec` door runs this path (`ProjectCreationMessage::GenerateAppSpec`), aimed at
   the SwiftUI/Rust `AppSpec` — a different artifact from `composition.spire`, but the same shape of
   loop this workflow needs.
-- **A read-only design view** — `project/applicationDesign` → `CompositionViewer`, which shows the
-  design and the composition file beneath it and writes nothing.
+- **The design panel, and the write it saves with** — `project/applicationDesign` → `CompositionViewer`,
+  which shows the design and the composition as **the file holds it** (its own bytes, comments and all;
+  a re-render only for a tree that keeps its design in `SPIRE.application.json`). `ParseComposition` is
+  the check it re-runs as a person types, and `createProject/SaveComposition` →
+  `idf_projects::save_composition` is the write: the same parser and the same six rules, **before** the
+  file is touched, then the record follows the file. A save therefore lands either a design that holds
+  together or nothing at all.
 
 ## What needs building (effort order)
 
@@ -113,12 +125,25 @@ has no room behind it.
 field in `CreateProjectSheet` that calls the door and renders the six points and the capability badges.
 The door is already correct; the screen is missing.
 
+**Built, and in the other pane.** The description field is *not* in `CreateProjectSheet`, and the
+reason is the skeleton decision: a design written before the tree existed belonged to no project, no
+library and no board — and the brief is deliberately board-agnostic while a composition is not. So the
+field lives in `ApplicationDesignCard`, where the tree, the library and the catalogue are all in hand:
+one sentence, one board off the catalogue, and `createProject/ComposeApplication` reads the brief and
+composes the design in one call (`SpireBridge.composeApplication` → `ApplicationAuthoring.compose`).
+What the brief *says* is not rendered separately there — the composition it produces is the reading, and
+the brief's own six points are still available to chat (`BriefApplication` stays a door of its own).
+
 **Gap 1 — a `compose` emitter with a validated repair loop (the core of the workflow).** A door that
 takes `{brief, board}` and returns a `composition.spire` held to `parse_composition` +
 `design_that_holds_together`, repairing with the concrete refusals exactly as `emit_valid_spec` and
 `brief_application` do: a self-contained whole-file repair prompt (no chat state), bounded attempts, and
 a failure that names the last refusal rather than falling through. This is the step that turns prose
 into the file the scaffold and the fill already consume.
+
+**Built.** See *What is built now* below — `createProject/ComposeApplication` is this door: brief and board
+in, `compose_application` repairing against `parse_composition` + `design_that_holds_together` until it
+holds, and the composition out.
 
 **Gap 2 — a `board_facts` prompt block (highest leverage per line).** Render the chosen board's
 `realized`, `devices`, `pins`, `companions` and `library_hints` into prose for the compose prompt, the
@@ -128,17 +153,46 @@ the library that actually ships — and `design_that_holds_together` refuses the
 The block is small, reusable, and would have removed most of the manual session that produced
 `sen66-reader.composition.spire`.
 
-**Gap 3 — an editor with live validation.** `CompositionViewer` is read-only and says so. Iteration
-today is "edit the YAML, call `ParseComposition`, read the error". A pane that edits the text and re-runs
-the same validator on every change — showing the refusals beside the line — makes the loop a gesture
-instead of a round trip, and keeps the rule list in one place (the core's) rather than growing a second
-answer in Swift.
+**Built.** See *What is built now* below — `board_compat::BoardFacts::design_block` is that block, rendered
+into the compose prompt beside the brief, from the catalogue entry the caller named.
 
-**Gap 4 — promoting the brief's `decided` prose into `messages:`.** Still the open half of
-`docs/composition-stages.md`: the shape of a message is decided at brief time in prose, named at
-decomposition time, and re-decided by hand in the fill. Nothing yet carries `decided` into a declared
-type's `fields`. This is not required for the workflow to work, but it is required for it to stop
-re-deciding the same thing three times.
+**Built — Gap 3's editor with live validation.** `CompositionViewer` is a `TextEditor` now. Every pause in
+the typing re-runs `createProject/ParseComposition` (450 ms, on the text as it stands, with the check
+before it cancelled by the keystroke that made it stale), and a refusal is drawn **beside the box** in
+the core's own words with every broken rule at once; the design the text states is drawn beneath it by
+the same `DesignReviewView` the wizard approves a design with. *Save* is `createProject/SaveComposition`
+→ `idf_projects::save_composition`, offered only for a text that has just been checked: the core holds
+it to the same parser and the same six rules **before** it writes, so an edit that does not hold
+together cannot become the file the next leg reads — the panel's refusal and the tree's are one answer.
+The text is written **as typed** (this is the one door where a comment in the file is the point, which
+is why it is separate from the compose door's "keep a person's file" rule), and the record beside it
+follows, so the tree's statements of its design cannot disagree. Nothing about YAML, a bus or a unit is
+decided in Swift.
+
+**Gap 4 — the brief's message shape, carried into `messages:`.** This was the open half of
+`docs/composition-stages.md`: the shape of a message was decided at brief time in prose, named at
+decomposition time, and re-decided by hand in the fill. It is **closed**, and closed the way that note's
+discipline asks for — as one schema carried, not as a second validator:
+
+- `DesignBrief.contracts` is the **one structure a brief holds**: a `message` name and its `fields`,
+  each a `MessageField` — the *same* type a `messages:` declaration states — so a contract is not
+  translated into a declaration, it *is* one. `validate_brief` holds it to the rule a declaration's own
+  fields are held to (a name, a bare identifier, once each), because those fields become a `struct`
+  in the generated code, and the brief prompt asks for them next to the `decided` cell they belong to.
+- `compose_application` runs `promote_contracts` on each parsed answer, **before** `validate`: a message
+  the composition names but does not declare gets the brief's declaration (fields in the brief's order,
+  the sentence that leads the generated doc comment), a declared one is *refined* — a field only the
+  brief names is added, an empty `type`/`description` is filled, a field only the design names stays —
+  and a contract for a message the design never names is not declared at all, because a type nothing
+  receives is refused as invented. A field whose `type` the two stages state *differently* is the one
+  thing carried as a **problem**, so the repair turn is where a design that contradicts its own brief is
+  settled — never a silent overwrite.
+- The brief is held to `validate_brief` before the first model call: a contract injects structure, so a
+  brief that does not hold together cannot be repaired by a model answering about a composition.
+
+Nothing about a bus, a unit or a wiring edge came earlier with it: a contract names no mailbox and no
+edge, and says nothing about how many messages an inbox takes — a *set* is still the decomposition's
+question, and a contract naming a set's id is refused with the kinds it has to choose between.
 
 ## The one architectural decision
 
@@ -164,9 +218,9 @@ paraphrased*:
   beside `validate` in `design_that_holds_together`, so an invented bus or a taken address is refused at
   design time rather than discovered on hardware, and it answers with the **proposed wiring** so a
   reviewer reads `sen66 on i2c (sda=GPIO7, scl=GPIO8) at 0x6B`. Rules that need only the spec stay in
-  `validate`; rules that need the board live there and nowhere else. Gap 2 stays a gap for a different
-  reason — a model that cannot *see* the board still invents it, and the refusal is the repair signal,
-  not a substitute for the prompt.
+  `validate`; rules that need the board live there and nowhere else. With the board's own facts in front
+  of the model (`BoardFacts::design_block`, Gap 2) an invented pin is the exception rather than the rule,
+  and where it still happens the refusal is the repair signal rather than the only defence.
 
 The second fork is procedural, not structural: **is `compose` a new door, or `GenerateSpec` widened?**
 `createProject/GenerateSpec` already runs the full emit-and-repair loop, but against the SwiftUI/Rust
@@ -181,9 +235,8 @@ the brief is separate from the spec: they are different answers to different que
 - **MVP:** `board_facts` block + a `compose` door with a bounded repair loop + the brief screen
   (Gap 0) so a person can start from words. That closes the loop from description to a reviewable
   composition, with `ApplicationAuthoring`'s existing apply/scaffold/fill/verify/build path unchanged behind it.
-- **Later:** the live-validating editor (Gap 3); `decided` → `messages:` promotion (Gap 4); and — the
-  same fork as the board note — a runtime-loaded capability vocabulary, so a board that needs a new
-  capability name stops being a Rust recompile.
+- **Later:** a runtime-loaded capability vocabulary, so a board that needs a new capability name stops
+  being a Rust recompile — the same fork as the board note.
 
 ## Risks and mitigations
 
@@ -191,21 +244,24 @@ the brief is separate from the spec: they are different answers to different que
    Mitigate with the `board_facts` block and by letting `design_that_holds_together` be the refusal,
    not the discovery: a composed pin or companion that the board does not have must fail the first
    parse, not the first build.
-2. **The prose decision evaporating between stages** — a brief's `decided` message shape is prose, the
-   composition keeps only the name, and the fill re-decides it. This is Gap 4, and until it is closed
-   the compose prompt must carry the brief's `decided` text verbatim into the message's `description`,
-   the way `description` already travels into a generated doc comment.
+2. **The prose decision evaporating between stages** — a brief's `decided` message shape was prose, the
+   composition kept only the name, and the fill re-decided it. **Closed** by `DesignBrief.contracts` +
+   `promote_contracts`: the shape is stated once, in the schema a `messages:` declaration uses, and
+   carried into the file before the design is validated. The residual risk is the one this cannot
+   remove — a brief that states no contract still leaves its shape to the fill, which is why the brief
+   prompt asks for the shape beside the `decided` cell rather than as a separate question.
 3. **Two authorities for one design** — `composition.spire` and `SPIRE.application.json`. The rule is
    already stated and tested (`design_for_scaffold`: the file decides, the record follows); a compose
    door must write the file and let the record follow it, never the other way round.
-4. **A second validator** — any screen-side re-implementation of the rules (Gap 3) is a drift risk.
-   The editor calls `createProject/ParseComposition`; it never re-implements it, for the reason
-   `ApplicationAuthoring` gives for not reading YAML in Swift.
+4. **A second validator** — any screen-side re-implementation of the rules is a drift risk. The editor
+   calls `createProject/ParseComposition` for the reading and `createProject/SaveComposition` for the
+   write; it never re-implements either, for the reason `ApplicationAuthoring` gives for not reading YAML
+   in Swift. A save that skipped the core's check would be the second validator, one step later.
 
 ## Next time an application is designed
 
-Until this is built, the working manual sequence — what produced `sen66-reader.composition.spire` and
-`sen66-reader-design.md` — is:
+The working manual sequence — what produced `sen66-reader.composition.spire` and
+`sen66-reader-design.md`, and what the built flow below automates — is:
 
 1. **Talk the description through**, and let the brief surface the decisions a person should approve:
    what it senses, what it acts on, what it does over time, and what it does when something is missing.
@@ -217,7 +273,8 @@ Until this is built, the working manual sequence — what produced `sen66-reader
    an omission, not an omission to paper over.
 4. **Write `composition.spire`** — resources, components, actors, message kinds, mailbox sets, wiring,
    facets — then hold it to `createProject/ParseComposition` and fix every refusal before going on.
-   The traps, all hit once and worth hitting never again:
+   (`Open design` in `ApplicationDesignCard` does exactly that as you type, and saves only a design
+   that holds.) The traps, all hit once and worth hitting never again:
    - a resource's kind is `radio.bluetooth`, not `radio.ble`;
    - **an actor id may not collide with a component id** — the actor wrapping component `sen66` is not
      `sen66` (the ones that worked here are `sensor` and `hub`, with `clock` as the actor and `tick` as
@@ -227,3 +284,77 @@ Until this is built, the working manual sequence — what produced `sen66-reader
 5. **Scaffold, fill, verify** — `createProject/Scaffold`, then `Fill`, then `VerifyApplication`, which
    holds the tree against the composition it carries. The composition a person edits stays the
    authority; `SPIRE.application.json` follows it.
+
+## What is built now (2026-11)
+
+The proposal above is implemented as a **chat flow**, the fourth beside **Add board…**, **Add
+chip…** and **Add component…** — and, for the part that needs a tree to design *in*, as a **second
+door in the pane that owns the tree** (`ApplicationDesignCard`). It is additive: the wizard's
+deterministic path (`CreateProjectSheet`, then `ApplicationDesignCard` → `ParseComposition` or
+`ComposeApplication` → `Scaffold` → `Fill`) runs the same handlers the chat reaches, so a design
+composed by a person in the pane and one composed by the chat are composed by one implementation.
+
+- **`application/create`** — a built-in, chat-shaped intent (`platform_tools::application_create_intent`),
+  seeded with the other foundation intents. Its patterns ("create an application", "new application",
+  "create an app", "a firmware app", …) do not overlap a board capture or a component create.
+- **`createProject/BriefApplication`** is now reachable from chat: the intent's tool surface
+  (`APPLICATION_CREATE_TOOLS`) contains it, and every `createProject/*` name is answered by the
+  coordinator (`is_coordinator_tool` → `dispatch_create_project`) rather than the registry. That list
+  is advertised in `build_manager::create_project_tool_definitions`, because a tool has to be offered
+  before a model can call it.
+- **Gap 1 — `createProject/ComposeApplication`.** `application_spec::compose_application` is the
+  compose leg: brief + board → `parse_spec` → `validate` + `board_compat::check` → `repair_request`,
+  bounded by `MAX_DESIGN_ATTEMPTS`. It mirrors `brief_application` exactly (an injected async `call`,
+  a self-contained repair turn, all problems at once), and returns the spec plus
+  `idf_projects::render_composition` of it. The board the caller named is stamped onto the result, so
+  a model that repeated the chip but dropped the id does not produce a file that retargets itself.
+- **Gap 2 — `board_facts`.** `board_compat::BoardFacts::design_block` renders the board's `pins:`
+  (including `grove.a`-style ports), its fitted `devices` (part, bus, address, roles), its `realized`
+  capabilities and its `companions` into the compose prompt — the same facts `check` refuses against,
+  so an invented pin is refused by the check the prompt already had the answer to.
+- **Gap 4.** The brief states the shape of a message in `contracts` — a `message` name and its
+  `fields`, in the same schema a declaration uses — and `compose_application` carries it into the
+  decomposition with `promote_contracts`, before `validate` sees the design. A message the answer named
+  but did not declare arrives with the brief's fields and line; one it declared is refined (a field
+  only the brief names is added, an empty `type`/`description` filled, the design's own fields kept);
+  one the design never names is not declared, because a type nothing receives is refused; and a field
+  the two stages type *differently* is a repair problem rather than an overwrite. The compose request
+  still carries the brief's `decided` cells **verbatim** (`brief_for_prompt`), so the prose a person
+  saw and the structure that came from it cannot disagree.
+- **The flow state.** `ApplicationFlow` (`Describing` → `Briefed` → closed) is remembered across
+  turns by the coordinator, because "a PM2.5 meter with a touch screen" names no intent pattern and
+  "yes, that's right" names nothing at all. The transition is read from **tool results**
+  (`application_flow_after`), never from prose, and the flow closes on a `spec`, not on a brief.
+- **Risk 3, closed on the compose side.** `ComposeApplication` takes an optional `rootDir`: the
+  composition is written into that tree as `composition.spire` (`idf_projects::write_composition`),
+  and the answer carries `file: { path, written, note }`. The write follows the rule the scaffold
+  already heals by (`holds_only_the_design`): a file that holds only the design is replaced, a file
+  with a comment or a hand edit is kept byte for byte and the note says so. `SPIRE.application.json`
+  follows through `read_application_and_sync_record`, but only where a tree already keeps a record —
+  the scaffold is what creates one. A compose without a `rootDir` writes nothing, exactly as before.
+- **The wizard's describe door (Gap 0, in the pane that owns the tree).** `ApplicationDesignCard`
+  offers two ways into a review, and they differ only in where the design comes from:
+  `Open composition.spire…` (`ParseComposition`) and a description plus a **board off the catalogue**
+  (`SpireBridge.composeApplication` → `ApplicationAuthoring.compose`). The board is a picker over
+  `platforms/list` filtered to `kind == "board"`, so the `{board, chip, bsp}` payload is the catalogue's
+  entry rather than three hand-typed facts that have to agree — a composed design is checked against
+  *that* board's wiring. `rootDir` is always the open project, so the design is **written into the
+  tree** at review time (`compositionNote` says whether it was written or a person's file was kept),
+  and `Scaffold in detail` then runs the same pipeline it always did. Nothing is rendered in Swift:
+  both doors call the core, so what is reviewed is always something the core validated. It lives
+  there rather than in `CreateProjectSheet` because a design written before the tree existed belonged
+  to no project, no library and no board.
+- **The editor's save (Gap 3, in the panel that reads the design).** `CompositionViewer` edits
+  `composition.spire` and holds every edit to `createProject/ParseComposition` after a pause, so the
+  refusal a person reads under the box is the one the scaffold would give. The write is
+  `createProject/SaveComposition` → `idf_projects::save_composition`, which checks the text again
+  **before** touching the file (a refused save writes nothing), writes it as typed — a comment in the
+  file is the file's own, and this is the door where that is the point rather than a reason to keep the
+  file from a compose — and lets `SPIRE.application.json` follow. `project/applicationDesign` now answers
+  the composition's **own bytes** rather than a re-render of them, which is what makes an edit that began
+  from the panel lossless.
+
+The tree doors (`Scaffold`, `Fill`, `VerifyApplication`, `FinalizeManifest`, `BuildComposition`) are
+on the surface for the person who asks for the tree, and the guidance says they are a **separate,
+explicit** request — the flow's product is the composition, not a tree nobody asked for.
+

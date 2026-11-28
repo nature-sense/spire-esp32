@@ -140,6 +140,15 @@ final class ApplicationAuthoring {
     /// that outlives it.
     private(set) var designWarning: String?
 
+    /// **What the composition's own file has to say** — that the composed design was written into the
+    /// tree, or the core's note naming the file a person has to edit because *theirs* was kept.
+    ///
+    /// Set by [`compose`] and cleared by every other door, because it is about one write: a design
+    /// opened from a file already lives in one, and a re-compose says what its own write did. Not a
+    /// failure — a kept file is the rule working — which is why it is drawn in the notice's voice
+    /// rather than the failure's.
+    private(set) var compositionNote: String?
+
     /// True from the moment a run starts until it ends. The one thing a caller's controls follow.
     private(set) var isCreating = false
 
@@ -168,6 +177,8 @@ final class ApplicationAuthoring {
     func openComposition(bridge: SpireBridge, text: String, name: String) async -> Bool {
         failure = nil
         designWarning = nil
+        // A design opened from a file is one the file already holds; the note is about a *write*.
+        compositionNote = nil
         creationLog = []
         let started = open("Opening \(name)…")
         let (design, spec, source, error) = await bridge.parseComposition(text: text, name: name)
@@ -203,12 +214,118 @@ final class ApplicationAuthoring {
         appendLogLine(why, kind: .failed)
     }
 
+    // MARK: - Composing one
+
+    /// The file a composition lives in — for a compose asked for a design and given no tree, and for the
+    /// answer to name when the door wrote nothing.
+    nonisolated static let compositionFileName = "composition.spire"
+
+    /// **Compose a design from a description** — the other door into a reviewed design, and the one that
+    /// starts from prose instead of from a file a person already has.
+    ///
+    /// `createProject/ComposeApplication` reads the brief out of the description, puts the board's real
+    /// facts in front of the model and holds the answer to the same parser and the same six rules a
+    /// file on a tree is read with — so what comes back is a composition rather than a sketch of one,
+    /// and the panel's contract is unchanged: what is reviewed is what gets scaffolded.
+    ///
+    /// `rootDir` is the tree the design belongs to, and naming it is what makes the composition
+    /// **durable**: the door writes `composition.spire` where the file holds nothing but a design, and
+    /// keeps a person's own file where they have edited it. Either way it says so, in
+    /// [`compositionNote`] — a design that is *not* in the tree is a thing its owner has to know before
+    /// they scaffold it, because the scaffold reads the tree.
+    ///
+    /// Returns whether there is now something to review — the same answer, in the same shape, as
+    /// [`openComposition`], so a caller's two doors differ only in where the design came from.
+    @discardableResult
+    func compose(
+        bridge: SpireBridge,
+        description: String,
+        board: [String: Any],
+        name: String?,
+        libraryRoot: String?,
+        rootDir: String?
+    ) async -> Bool {
+        failure = nil
+        designWarning = nil
+        compositionNote = nil
+        creationLog = []
+        let started = open("Composing the design…")
+        let (composed, error) = await bridge.composeApplication(
+            description: description,
+            board: board,
+            name: name,
+            libraryRoot: libraryRoot,
+            rootDir: rootDir
+        )
+        guard let composed else {
+            let why = error ?? "the composition came back empty"
+            progress = nil
+            finish("Composing failed: \(why)", since: started, kind: .failed)
+            failure = why
+            return false
+        }
+        finish(
+            "Composed: \(composed.design.framework), \(composed.design.units.count) unit(s), "
+                + "\(composed.design.componentsToWrite.count) to write",
+            since: started
+        )
+        // **Where the design now lives, said out loud either way.** A composition the door wrote is the
+        // one a scaffold — and the next session — reads. One it did not is a design this review holds
+        // alone, and the note names the file a person has to edit for the two to agree.
+        let file = composed.file
+        let compositionName: String
+        if let file, !file.path.trimmingCharacters(in: .whitespaces).isEmpty {
+            compositionName = file.path
+        } else {
+            compositionName = Self.compositionFileName
+        }
+        if let file {
+            compositionNote = file.written
+                ? "Written to \(compositionName)"
+                : (file.note ?? "\(compositionName) was not written — it holds an edit of a person's.")
+            appendLogLine(compositionNote ?? "", kind: file.written ? .ok : .phase)
+        }
+        // The board's own remark about what it resolved — the `wiring` the review draws, in words.
+        if let note = composed.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+            appendLogLine(note, kind: .ok)
+        }
+        let justification = composed.design.justification?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        reviewed = Reviewed(
+            design: composed.design,
+            // The raw spec, untouched: the thing reviewed is the thing scaffolded.
+            spec: composed.spec,
+            source: composed.source,
+            composition: compositionName,
+            goal: (justification?.isEmpty == false) ? justification : nil
+        )
+        return true
+    }
+
+    /// **The board payload** a compose is held against: `{board, chip, bsp}`, with the names a caller
+    /// has none of left out rather than sent as empty strings.
+    ///
+    /// The omission is the point, and it is the core's own rule: a `chip` is required (it decides the
+    /// build target, and a guess at it is a build that fails on hardware), while a board with no BSP is
+    /// a real answer — Spire generates its own backend — rather than a missing one. A `bsp` of `""`
+    /// would travel on to become a dependency key nobody validated.
+    nonisolated static func boardPayload(
+        board: String,
+        chip: String,
+        bsp: String? = nil
+    ) -> [String: Any] {
+        var payload: [String: Any] = ["board": board, "chip": chip]
+        if let bsp, !bsp.trimmingCharacters(in: .whitespaces).isEmpty { payload["bsp"] = bsp }
+        return payload
+    }
+
     /// Send a reviewed design back. A design is a proposal, not a commitment: opening another one is a
     /// first-class action rather than a cancel-and-start-over.
     func clearReview() {
         reviewed = nil
         failure = nil
         designWarning = nil
+        compositionNote = nil
         // A design sent back is not the file that was opened: the next one comes from a file, so what
         // that file carried is cleared with it.
         creationLog = []

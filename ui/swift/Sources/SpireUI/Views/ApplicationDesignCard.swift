@@ -2,16 +2,28 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
-/// **The application's design, in the pane that owns the tree** — and, when it has none, the way to
-/// give it one.
+/// **The application's design, in the pane that owns the tree** — and, when it has none, the two ways
+/// to give it one.
 ///
 /// An ESP-IDF application is created as a **skeleton**: named, placed and built against a library, and
 /// carrying no composition. That is deliberate — the file states what the application *is*, so a
 /// scaffold that wrote an empty one would be a tree claiming a design it does not have, and this card
 /// could no longer tell an undesigned application from a designed one. What the skeleton is missing is
-/// the design, and this is where it is added: open the `composition.spire` that states it, review it,
-/// and *Scaffold in detail* — the pipeline that applies the design to the library, writes the tree
-/// from it, fills it, checks the tree against it, settles its managed dependencies and builds.
+/// the design, and this is where it is added.
+///
+/// There are **two doors**, and they differ only in where the design comes from. A person who already
+/// has a `composition.spire` opens it; a person who has only a sentence *describes* it, and the core
+/// composes one — the brief read out of the description, the board's real facts in front of the model,
+/// and the answer held to the same parser and the same six rules a file on a tree is. Neither door
+/// renders a design in Swift: both call the core, so the thing reviewed is always something the core
+/// validated. Then, and only then, *Scaffold in detail* — the pipeline that applies the design to the
+/// library, writes the tree from it, fills it, checks the tree against it, settles its managed
+/// dependencies and builds.
+///
+/// A composed design is **written into the tree it belongs to** (`rootDir` on the compose door), so the
+/// design outlives this window and the file the scaffold reads is the file a person can edit. Where the
+/// tree already states a design a person has edited, the door keeps theirs and says so — see
+/// `ApplicationAuthoring.compositionNote` — rather than replacing a file that is not the tool's.
 ///
 /// The pipeline is `ApplicationAuthoring`, the same one a creation runs when it is handed a design, so
 /// "designed at creation" and "designed in the project" are one pipeline over one root rather than two
@@ -19,8 +31,10 @@ import UniformTypeIdentifiers
 /// an existing root by the core's own rule (`idf_projects::design_for_scaffold` never renders over a
 /// composition the tree states), which is what makes the second door safe.
 ///
-/// A designed application keeps exactly the surface it had: the design, named in the pane, one click
-/// away, read-only. This card only *becomes* something when there is something to do.
+/// A designed application keeps the surface it had — the design, named in the pane, one click away —
+/// except that the window `Open design` opens **edits** it: the composition is checked against the core
+/// as it is typed (`CompositionViewer`), so a design is changed where it is read rather than in a text
+/// editor and a round trip. This card only *becomes* something when there is something to do.
 struct ApplicationDesignCard: View {
     @Environment(SpireBridge.self) private var bridge
     @Environment(AppTheme.self) private var theme
@@ -34,6 +48,14 @@ struct ApplicationDesignCard: View {
     @State private var hasDesign: Bool?
     @State private var readFailure: String?
     @State private var reading = true
+
+    /// **The sentence a design is composed from**, when the tree has none.
+    @State private var described = ""
+    /// The **boards** a design can be held against — the catalogue's own entries, so the chip and the
+    /// BSP that travel with the design are the board's rather than a person's typing. A composed design
+    /// is checked against that board's wiring, so this is the one thing the compose door cannot guess.
+    @State private var boards: [Platform] = []
+    @State private var boardId: String = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -53,9 +75,11 @@ struct ApplicationDesignCard: View {
                 Button("Try again") { Task { await read() } }
                     .buttonStyle(QuietButtonStyle())
             } else if hasDesign == true {
-                // Nothing to add: the tree states its design, and the design is read-only here.
+                // Nothing to add *here*: the tree states its design, and the way to change it is the file
+                // — opened by `Open design` above, which edits it and saves only a design that holds.
                 Text("This application states its design in `composition.spire`. The units below are "
-                     + "written from it, and it is changed by editing that file.")
+                     + "written from it, and it is changed through `Open design` above or by editing "
+                     + "that file.")
                     .font(.appSmall)
                     .foregroundStyle(theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -77,6 +101,9 @@ struct ApplicationDesignCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .cardStyle(theme: theme)
         .task(id: project.root) { await read() }
+        // The catalogue, and again whenever it moves — a board captured in another pane has to be
+        // choosable here without reopening the project.
+        .task(id: bridge.platformsTick) { await loadBoards() }
     }
 
     // MARK: - Header
@@ -94,16 +121,21 @@ struct ApplicationDesignCard: View {
             Text("Application design")
                 .font(.appHeading)
             Spacer(minLength: 0)
-            // A designed application is read-only here — that is the surface it has always had.
+            // The design itself, in a window of its own — read and **edited** there. A tree that has
+            // been given its composition this way comes back stating it, so the read is re-run when the
+            // panel says a save landed rather than leaving this card claiming there is no design.
             if hasDesign == true {
                 Button {
-                    CompositionViewerPortal.open(bridge: bridge, theme: theme, root: project.root)
+                    CompositionViewerPortal.open(bridge: bridge, theme: theme, root: project.root) {
+                        Task { await read() }
+                    }
                 } label: {
-                    Label("View design", systemImage: "doc.text.magnifyingglass")
+                    Label("Open design", systemImage: "square.and.pencil")
                         .font(.appSmall)
                 }
                 .buttonStyle(QuietButtonStyle())
-                .help("The composition this application is written from — read-only")
+                .help("The composition this application is written from — edit it and it is checked as "
+                      + "you type")
             } else if hasDesign == false, authoring.reviewed != nil {
                 Button("Open another…") { authoring.clearReview(); chooseComposition() }
                     .buttonStyle(QuietButtonStyle())
@@ -118,29 +150,42 @@ struct ApplicationDesignCard: View {
     @ViewBuilder
     private var undesigned: some View {
         if let reviewed = authoring.reviewed {
-            Text("Opened from \(reviewed.composition) — the design below is that file's.")
+            Text(origin(of: reviewed))
                 .font(.appMicro)
                 .foregroundStyle(theme.textTertiary)
                 .lineLimit(2)
                 .truncationMode(.middle)
                 .textSelection(.enabled)
+            // What the compose door did with the file — that it wrote it, or the core's note naming the
+            // file to edit because a person's own was kept. Nothing to say for a design opened from a
+            // file: it came *out* of one.
+            if let note = authoring.compositionNote {
+                Text(note)
+                    .font(.appMicro)
+                    .foregroundStyle(theme.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
             DesignReviewView(design: reviewed.design)
         } else {
             Text("This application has no composition yet: it is a skeleton, and the tree states no "
-                 + "design. Open the `composition.spire` that says what it is — reviewing it is the "
-                 + "check — and “Scaffold in detail” then applies its components to the library, "
-                 + "writes the tree from it, fills it, checks the tree against it and builds it.")
+                 + "design. Describe what it should do and the core composes one against this board's "
+                 + "real facts — or open a `composition.spire` you already have. Either way the design "
+                 + "is reviewed before anything is written, and “Scaffold in detail” then applies its "
+                 + "components to the library, writes the tree from it, fills it, checks the tree "
+                 + "against it and builds it.")
                 .font(.appSmall)
                 .foregroundStyle(theme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.bottom, 2)
+            composeDoor
             Button {
                 chooseComposition()
             } label: {
                 Label("Open composition.spire…", systemImage: "doc.badge.plus")
                     .font(.appSmall)
             }
-            .buttonStyle(PrimaryButtonStyle(theme: theme))
+            .buttonStyle(QuietButtonStyle())
             .disabled(authoring.isCreating)
         }
 
@@ -178,6 +223,121 @@ struct ApplicationDesignCard: View {
             .buttonStyle(PrimaryButtonStyle(theme: theme))
             .help("Apply the design to the library, scaffold this tree from it, fill, check and build")
         }
+    }
+
+    // MARK: - The describe door
+
+    /// **The door that starts from words**: a sentence, the board it is for, and one call.
+    ///
+    /// The two inputs are the two halves `createProject/ComposeApplication` needs, and neither is a
+    /// guess: the description is the person's own, and the board comes off the catalogue so the chip
+    /// and the BSP accompanying the design are the board's — the design is then checked against that
+    /// board's *wiring*, which is exactly the failure a hand-typed chip produces minutes later in a
+    /// build.
+    ///
+    /// A refusal (a description too thin to read, a model that answered nothing usable, a board whose
+    /// entry cannot be loaded) arrives as `authoring.failure` below this row, in the core's own words.
+    private var composeDoor: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            TextField(
+                "A CO₂ meter that shows the reading on a small screen and logs to the console",
+                text: $described,
+                axis: .vertical
+            )
+            .textFieldStyle(.roundedBorder)
+            .lineLimit(3...6)
+            .disabled(authoring.isCreating)
+
+            HStack(spacing: 8) {
+                boardPicker
+                Spacer(minLength: 0)
+                Button {
+                    compose()
+                } label: {
+                    Label("Compose it", systemImage: "wand.and.stars")
+                        .font(.appSmall)
+                }
+                .buttonStyle(PrimaryButtonStyle(theme: theme))
+                .disabled(!canCompose)
+                .help("Read the description into a brief, compose a design for this board, and hold it "
+                      + "to the composition's own rules")
+            }
+
+            Text(composeHint)
+                .font(.appMicro)
+                .foregroundStyle(theme.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// The board the design is composed for — the catalogue's own entries, named by the catalogue.
+    ///
+    /// A picker rather than a text field, because a board is the one input whose *derived* answers
+    /// (`chip`, `bsp`) the design is resolved against: typing one would be typing three facts that have
+    /// to agree, and a disagreement is a build failing on hardware. Empty catalogue = the picker says
+    /// it is empty and Compose stays disabled — the honest answer, rather than a free-text fallback
+    /// that could send a board name nothing can resolve.
+    private var boardPicker: some View {
+        Picker("", selection: $boardId) {
+            if boards.isEmpty {
+                Text("No boards in the catalogue").tag("")
+            } else {
+                // A row for "nothing chosen yet", so the control says what it wants instead of drawing
+                // blank until a board is picked — and so a choice can be taken back.
+                Text("Choose the board…").tag("")
+                ForEach(boards) { board in
+                    Text(board.chip.map { "\(board.name) — \($0)" } ?? board.name).tag(board.id)
+                }
+            }
+        }
+        .labelsHidden()
+        .frame(maxWidth: 320)
+        .disabled(authoring.isCreating || boards.isEmpty)
+        .help("The board this application is built for — the design is checked against its wiring")
+    }
+
+    /// What the row cannot do yet, in one line — the sentence that turns a disabled button into a rule.
+    private var composeHint: String {
+        if boards.isEmpty {
+            return "The board catalogue has no boards yet, so there is nothing to compose against: add "
+                + "one from Foundation, or open a composition.spire."
+        }
+        if described.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "One or two sentences is enough. The design is held to the board's real pins, "
+                + "devices and buses, so anything it invents is refused before you read it."
+        }
+        return "Composing writes `composition.spire` into this project, keeps it if you have edited "
+            + "it, and shows you the design before anything else is written."
+    }
+
+    private var chosenBoard: Platform? {
+        boards.first { $0.id == boardId }
+    }
+
+    private var canCompose: Bool {
+        !authoring.isCreating
+            && chosenBoard != nil
+            && !described.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Where a reviewed design came from — the file it was opened from, or the description it was
+    /// composed from. One line, because the review below it is the interesting part; what the compose
+    /// door did with the *file* is `compositionNote` beside it, and this sentence deliberately does not
+    /// claim the tree's design, because a kept file means the tree states something else.
+    private func origin(of reviewed: ApplicationAuthoring.Reviewed) -> String {
+        guard reviewed.source == "model" else {
+            return "Opened from \(reviewed.composition) — the design below is that file's."
+        }
+        return "Composed from the description for \(chosenBoardName) — the design below is what the "
+            + "core composed."
+    }
+
+    /// The board's name for the compose sentence: the catalogue's name, falling back to the id the
+    /// design itself carries (a compose can outlive a catalogue reload).
+    private var chosenBoardName: String {
+        if let chosenBoard { return chosenBoard.name }
+        if let board = authoring.reviewed?.design.board.board, !board.isEmpty { return board }
+        return "this board"
     }
 
     /// What the run is doing right now.
@@ -240,7 +400,59 @@ struct ApplicationDesignCard: View {
         }
     }
 
-    // MARK: - The two actions
+    // MARK: - The three actions
+
+    /// **Compose a design** from the sentence and the board — `createProject/ComposeApplication`.
+    ///
+    /// The board's own `chip` and `bsp` travel with the id (`ApplicationAuthoring.boardPayload`), so the
+    /// payload is the catalogue entry rather than a paraphrase of it — and the design is checked
+    /// against exactly the wiring that entry states.
+    ///
+    /// `rootDir` is the tree, and passing it is what makes the composition **durable**: the door writes
+    /// `composition.spire` here (keeping a person's own file and saying so), so the design a scaffold
+    /// reads afterwards is the design that was just reviewed rather than an answer that lived in a
+    /// window.
+    private func compose() {
+        guard let board = chosenBoard, let chip = board.chip else { return }
+        let text = described.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task {
+            await authoring.compose(
+                bridge: bridge,
+                description: text,
+                board: ApplicationAuthoring.boardPayload(
+                    board: board.id,
+                    chip: chip,
+                    bsp: board.bsp
+                ),
+                name: (project.root as NSString).lastPathComponent,
+                libraryRoot: libraryRoot,
+                rootDir: project.root
+            )
+        }
+    }
+
+    /// The boards the catalogue knows — the same source, and the same filter, the build leg's target
+    /// list and the component sheet's chip picker read.
+    ///
+    /// Read once per view and again whenever the catalogue moves (`platformsTick`), because a board
+    /// captured in another pane has to be choosable here without reopening the project. A chosen board
+    /// that a reload no longer has is cleared rather than left selected-but-missing.
+    private func loadBoards() async {
+        let found = await bridge.fetchPlatforms()
+            .filter { $0.os == "esp-idf" && $0.kind == "board" }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        await MainActor.run {
+            boards = found
+            if !boards.contains(where: { $0.id == boardId }) { boardId = "" }
+        }
+    }
+
+    /// The library a creation would have defaulted to — the same one `scaffoldInDetail` hands the
+    /// pipeline, so a design is composed against the components it will actually compose, and its
+    /// `source: existing` claims are checked against the library that will supply them.
+    private var libraryRoot: String? {
+        CreateProjectSheet.defaultLibrary(for: ApplicationAuthoring.applicationStructure)
+    }
 
     /// **Open a `composition.spire`.** The panel, the read, and the core's own judgement of the file.
     ///
@@ -298,13 +510,11 @@ struct ApplicationDesignCard: View {
                 root: project.root,
                 projectName: (project.root as NSString).lastPathComponent,
                 structure: ApplicationAuthoring.applicationStructure,
-                // The library a creation would have defaulted to. The tree does not record one, so the
-                // default is the only answer that is not a guess — and it is the same tree the
-                // `spire-idf` corpus names, which is what the fill reads the components' own
-                // `SPIRE.md` from.
-                libraryRoot: CreateProjectSheet.defaultLibrary(
-                    for: ApplicationAuthoring.applicationStructure
-                ),
+                // The library a creation would have defaulted to — see [`libraryRoot`]. The tree does
+                // not record one, so the default is the only answer that is not a guess, and it is the
+                // same tree the `spire-idf` corpus names, which is what the fill reads the components'
+                // own `SPIRE.md` from.
+                libraryRoot: libraryRoot,
                 design: reviewed
             )
             guard outcome == .created else { return }

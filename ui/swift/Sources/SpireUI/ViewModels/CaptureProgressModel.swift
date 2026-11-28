@@ -30,7 +30,9 @@ final class CaptureProgressModel {
 
     /// The activity sources an authoring round is stamped with by the coordinator. One list so the
     /// chat, the tests and the coordinator cannot drift apart on what "a progress line" means.
-    nonisolated static let authoringSources = ["board/capture", "chip/capture", "component/create"]
+    nonisolated static let authoringSources = [
+        "board/capture", "chip/capture", "component/create", "application/create",
+    ]
 
     /// The newest authoring line in a burst, or nil when the burst carries none.
     ///

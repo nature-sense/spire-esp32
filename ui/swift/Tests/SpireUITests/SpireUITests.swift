@@ -2959,6 +2959,32 @@ func boardCaptureReopensARunningConversationWithoutStartingASecond() async throw
     #expect(bridge.messages.isEmpty)
 }
 
+/// **"New application…" opens the sheet and sends the prompt the router matches to
+/// `application/create`.**
+///
+/// The fourth authoring flow: same sheet, same conversation, and a prompt whose words are one of the
+/// intent's patterns — so the compose doors (`createProject/BriefApplication`,
+/// `createProject/ComposeApplication`) are on the surface and the reply lands where the sheet's
+/// transcript reads it.
+@Test("New application opens the sheet and starts the compose flow")
+@MainActor
+func applicationCreateOpensTheDialogAndSendsItsPrompt() async throws {
+    let backend = CaptureBackend()
+    backend.completionReply =
+        #"{"content":"What should the application do, and which board is it for?"}"#
+    let bridge = SpireBridge(backend: backend)
+
+    await bridge.startApplicationCreate()
+
+    #expect(bridge.showCaptureDialog)
+    #expect(bridge.captureDialogTitle == "New application")
+    #expect(backend.prompts == ["create an application"])
+    #expect(bridge.messages.map(\.role) == [.user, .assistant])
+    #expect(bridge.messages.first?.content == "create an application")
+    #expect(bridge.messages.last?.content.contains("which board") == true)
+    #expect(!bridge.isProcessing)
+}
+
 /// `llm/complete` answers a bare envelope, not a `ChatMessage`: `{"content": ...}` on success and
 /// `{"error": ...}` when the model or its tool loop fails. Both must decode to something the
 /// transcript can show — a decode failure would hide the error the core actually reported.

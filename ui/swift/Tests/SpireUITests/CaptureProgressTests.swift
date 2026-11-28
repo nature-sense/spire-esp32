@@ -46,6 +46,20 @@ struct CaptureProgressTests {
         #expect(CaptureProgressModel.latest(in: burst) == "Step 2: idf_add_component")
     }
 
+    /// An application create writes a composition rather than a platform entry or a component, and
+    /// its rounds are the same kind of progress: "Step 2: createProject/ComposeApplication" under
+    /// "Working…" is what says the compose door is being called.
+    @Test("an application create's rounds are progress too")
+    func applicationCreateRoundsAreProgress() {
+        let burst = [
+            line("Step 1: createProject/BriefApplication", source: "application/create"),
+            line("Step 2: createProject/ComposeApplication", source: "application/create"),
+        ]
+        #expect(
+            CaptureProgressModel.latest(in: burst) == "Step 2: createProject/ComposeApplication"
+        )
+    }
+
     @Test("a burst with no authoring line shows nothing")
     func nonCaptureBurstShowsNothing() {
         let burst = [
