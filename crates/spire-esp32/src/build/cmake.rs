@@ -6,7 +6,7 @@
 use async_trait::async_trait;
 use std::path::Path;
 
-use super::generic_helpers::parse_source_file_std;
+use super::ast_parse;
 use super::{BuildModuleMessage, BuildOptions, BuildOutput, ModuleCapability, TestOptions};
 
 use super::generic_helpers::{parse_key_value, run_cmd};
@@ -195,8 +195,7 @@ impl Actor for CmakeBuildModule {
                 file_path,
                 reply_to,
             } => {
-                let result = parse_source_file_std(&std::path::PathBuf::from(&file_path), "C/C++");
-                let _ = reply_to.send(result);
+                let _ = reply_to.send(ast_parse::parse_cpp_file(&file_path));
             }
 
             BuildModuleMessage::ScaffoldBuildConfig {

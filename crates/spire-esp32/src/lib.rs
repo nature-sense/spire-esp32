@@ -5,7 +5,7 @@
 //!
 //! ESP-IDF project scaffolding (`idf_projects`), the `idf.py` build module, the
 //! application/composition spec (`application_spec`), the ESP-IDF environment
-//! doctor (`idf_env`), C++ AST parsing, the platform registry
+//! doctor (`idf_env`), C++/Rust AST parsing (`ast_parse`), the platform registry
 //! types, the build/project/planning subsystems, the coding actors
 //! (coordinator, system, build manager, plan orchestrator, ...), the
 //! composition root / standalone binary, and the C ABI (`ffi`) exported as
@@ -17,7 +17,8 @@ pub mod actors;
 pub mod build;
 pub use build::{
     AstEdgeData, AstNodeData, AstParseResult, BuildModuleMessage, BuildOptions, BuildOutput,
-    CmakeBuildModule, IdfBuildModule, ModuleCapability, ParseSummary, TestOptions,
+    CmakeBuildModule, IdfBuildModule, ModuleCapability, ParseSummary, RustSourceModule,
+    TestOptions,
 };
 pub mod device;
 pub mod ffi;

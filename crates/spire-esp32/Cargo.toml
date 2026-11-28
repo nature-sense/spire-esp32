@@ -62,9 +62,10 @@ regex = "1"
 # YAML — platform definition files (~/.spire/<app>/{boards,chips}/*.yaml)
 serde_yaml = "0.9"
 
-# Tree-sitter — C++ AST parsing (HAL contracts, byte-precise spans)
+# Tree-sitter — C++ and Rust AST parsing (HAL contracts, byte-precise spans)
 tree-sitter = "0.25"
 tree-sitter-cpp = "0.23"
+tree-sitter-rust = "0.24"
 
 # Filesystem walking
 walkdir = "2"

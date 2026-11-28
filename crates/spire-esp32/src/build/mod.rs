@@ -22,8 +22,15 @@ use spire_core::build_types::{BuildMetadata, BuildSpec};
 
 pub mod generic_helpers;
 
+/// Tree-sitter AST extraction shared by the C++ and Rust source modules — the
+/// CST walk that emits the symbol/type graph (`AstParseResult`), byte-precise.
+pub mod ast_parse;
 pub mod cmake;
 pub use cmake::CmakeBuildModule;
+/// Source-only Rust module: `tree-sitter-rust` ASTs for `.rs`, and nothing else —
+/// builds/tests stay with Cargo, which this crate does not own.
+pub mod rust_source;
+pub use rust_source::RustSourceModule;
 /// The AST printer prototype, the counterpart to `targeted_edit`: a CST rendered back to
 /// source, so "what would normalization change?" is a measured diff instead of a guess.
 /// Proof before plumbing — no edit flow calls it yet.
@@ -411,10 +418,16 @@ pub struct AstParseResult {
 }
 
 /// A single AST node extracted from a source file.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AstNodeData {
-    /// "function", "class", "import", "variable", "block", ...
+    /// Semantic category: "function", "class", "import", "variable".
     pub node_type: String,
+    /// Precise grammar-level kind: "struct", "enum", "trait", "impl", "module",
+    /// "field", "parameter", "let", "const", "static", "macro", "variant",
+    /// "method", "include", "use", "type_alias", ... This is what distinguishes
+    /// a Rust `struct` from a C++ `class` once both are stored as `AstClass`.
+    #[serde(default)]
+    pub kind: Option<String>,
     pub name: Option<String>,
     /// Raw source text for the node.
     pub text: String,
@@ -422,18 +435,30 @@ pub struct AstNodeData {
     pub start_col: u32,
     pub end_line: u32,
     pub end_col: u32,
-    /// Nesting depth in the AST.
+    /// Nesting depth in the AST (0 = top level of the file).
     pub depth: u32,
     pub is_public: bool,
     pub is_async: bool,
     pub signature: Option<String>,
     pub return_type: Option<String>,
+    /// Declared type of a variable / field / parameter (`int`, `Vec<T>`, ...).
+    #[serde(default)]
+    pub data_type: Option<String>,
+    /// Enclosing scope path, e.g. `ns::Class` / `crate::module::Type`.
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Import path (`<vector>`, `"foo.h"`, `std::collections::HashMap`).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Import alias (`use foo as bar`).
+    #[serde(default)]
+    pub alias: Option<String>,
     /// Indices into the `nodes` vec (children of this node).
     pub children: Vec<usize>,
 }
 
 /// A directed edge between two nodes in `AstParseResult::nodes`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AstEdgeData {
     /// Index into `nodes` (source).
     pub from_index: usize,
@@ -445,6 +470,9 @@ pub struct AstEdgeData {
     pub order: Option<u32>,
     /// Structural field name (e.g. "body", "condition").
     pub field: Option<String>,
+    /// Occurrence count for a deduplicated `calls`/`references` edge.
+    #[serde(default)]
+    pub count: Option<u32>,
 }
 
 /// Result of persisting a parsed file into the graph.

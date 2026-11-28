@@ -500,6 +500,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         use spire_esp32::Actor as _;
+        // The `rs` extension's parser, for the same reason the C++ module is here:
+        // `parse_and_store` routes by file extension, and without an owner for `rs`
+        // it refuses every Rust file it is handed.
+        let (rust_tx, rust_rx) =
+            tokio::sync::mpsc::channel::<spire_esp32::build::BuildModuleMessage>(8);
+        spire_esp32::build::RustSourceModule::new().spawn(rust_rx);
+        let (t, r) = tokio::sync::oneshot::channel();
+        let _ = rust_tx
+            .send(spire_esp32::build::BuildModuleMessage::DescribeCapabilities { reply_to: t })
+            .await;
+        if let Ok(cap) = r.await {
+            let _ = bm_tx
+                .send(BuildManagerMessage::AddModule {
+                    capability: cap,
+                    module_tx: rust_tx,
+                })
+                .await;
+        }
+    }
+    {
+        use spire_esp32::Actor as _;
         // Registered BY PLATFORM, not by config file. An ESP-IDF project is *also* a CMake
         // project, so claiming `CMakeLists.txt` would replace the cmake module above and send
         // every CMake project down the ESP-IDF path.
