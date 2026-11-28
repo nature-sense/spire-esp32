@@ -1,10 +1,9 @@
 // spire-ffi — C FFI bridge for Swift UI to call the Rust core.
 
 use std::ffi::{CStr, CString};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::OnceLock;
 
-use once_cell::sync::Lazy;
+use async_trait::async_trait;
 
 use crate::actors::tool_providers::build_default_registry;
 use crate::actors::{
@@ -75,7 +74,10 @@ fn spawn_module<A: spire_actor::Actor>(actor: A) -> tokio::sync::mpsc::Sender<A:
 
 struct AppState {
     coordinator_tx: tokio::sync::mpsc::Sender<CoordinatorMessage>,
-    event_rx: std::sync::Mutex<Option<tokio::sync::broadcast::Receiver<String>>>,
+    /// Actor-owned UI event stream, pulled by the FFI via `Next` messages.
+    /// (Replaces the old `Mutex<Option<broadcast::Receiver>>` cursor, which was
+    /// the last interior mutability inside `AppState`.)
+    event_stream: tokio::sync::mpsc::Sender<EventStreamMessage>,
     runtime: tokio::runtime::Runtime,
     /// Actor-owned build-event log, drained by the FFI via `Drain` messages.
     /// (Replaces the old static `Arc<Mutex<Vec>>` buffer shared with the
@@ -85,25 +87,66 @@ struct AppState {
     build_notify: std::sync::Arc<tokio::sync::Notify>,
 }
 
-// `AppState` is `Send + Sync` by construction: `Sender`/`Receiver` are `Send + Sync`
-// (`Receiver` behind a `Mutex`, which is `Sync` because `Receiver: Send`), and
-// `Runtime`/`Arc<Notify>` are both. The manual `unsafe impl Send/Sync` that used to sit
-// here was therefore unnecessary — and an unnecessary `unsafe` is one more thing a reader
-// has to trust without proof. The compiler now proves it.
+// `AppState` is `Send + Sync` by construction: its fields are all `Sender`s,
+// `Runtime`, `Handle`, and `Arc<Notify>` — every one `Send + Sync`. The manual
+// `unsafe impl Send/Sync` that used to sit here was therefore unnecessary — and
+// an unnecessary `unsafe` is one more thing a reader has to trust without proof.
+// The compiler now proves it, and the absence of any `Mutex` inside `AppState`
+// is what lets it live in a plain `OnceLock` below.
 
-static INITIALIZED: AtomicBool = AtomicBool::new(false);
-static STATE: Lazy<Mutex<Option<AppState>>> = Lazy::new(|| Mutex::new(None));
-
-/// Lock the global STATE mutex without panicking on a poisoned lock.
+/// The process-global `AppState`, initialized exactly once.
 ///
-/// A panic while one thread holds STATE (e.g. inside a `block_on`) poisons the
-/// std mutex. Calling `.unwrap()` in every other FFI entry point would then
-/// panic with `PoisonError` and take down the whole UI process (SIGABRT).
-/// Recover the guard from the poison instead so the app keeps running.
-fn lock_state() -> std::sync::MutexGuard<'static, Option<AppState>> {
-    STATE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// This is the one place a process-global is unavoidable: the C ABI entry
+/// points are free functions with no `self`/context to thread the runtime
+/// through, so the handle the Swift UI calls into must be reachable from them
+/// for the process lifetime. It is deliberately a `OnceLock` (not
+/// `Lazy<Mutex<Option<..>>>`): there is no `spire_shutdown`, so the state is
+/// absent until init and present forever after — exactly `OnceLock`'s shape —
+/// and after init every access is a lock-free read of an immutable value.
+static STATE: OnceLock<AppState> = OnceLock::new();
+
+/// Messages for the actor-owned UI event stream.
+enum EventStreamMessage {
+    /// Wait up to `timeout` for the next event; replies with `None` on timeout
+    /// or when the broadcast channel has closed.
+    Next {
+        timeout: std::time::Duration,
+        reply_to: tokio::sync::oneshot::Sender<Option<String>>,
+    },
+}
+
+/// Owns the file-watcher event broadcast receiver the UI pulls from via
+/// `spire_wait_for_event`.
+///
+/// Same shape as `BuildEventLogActor`: the FFI holds only this actor's sender,
+/// so `AppState` carries no interior mutability. A `broadcast::Receiver` is a
+/// cursor (`recv` wants `&mut self`), which is why it lives in an actor rather
+/// than in the immutable `OnceLock<AppState>`.
+struct EventStreamActor {
+    receiver: tokio::sync::broadcast::Receiver<String>,
+}
+
+impl EventStreamActor {
+    fn new(receiver: tokio::sync::broadcast::Receiver<String>) -> Self {
+        Self { receiver }
+    }
+}
+
+#[async_trait]
+impl crate::Actor for EventStreamActor {
+    type Message = EventStreamMessage;
+
+    async fn handle(&mut self, msg: Self::Message) {
+        match msg {
+            EventStreamMessage::Next { timeout, reply_to } => {
+                let next = match tokio::time::timeout(timeout, self.receiver.recv()).await {
+                    Ok(Ok(message)) => Some(message),
+                    _ => None,
+                };
+                let _ = reply_to.send(next);
+            }
+        }
+    }
 }
 
 fn init_tracing() {
@@ -187,14 +230,12 @@ async fn register_build_module(
 }
 
 fn init_actor_system() {
-    if INITIALIZED.load(Ordering::Acquire) {
-        return;
-    }
-    let mut guard = lock_state();
-    if guard.is_some() {
-        return;
-    }
+    // `get_or_init` runs `build_app_state` exactly once even if several threads
+    // race into the C ABI at startup, so no separate init flag or lock is needed.
+    let _ = STATE.get_or_init(build_app_state);
+}
 
+fn build_app_state() -> AppState {
     // Name the application before anything resolves a config path — the library
     // cannot know it, and the config dir is scoped by it — then adopt a
     // pre-scope `~/.spire/*` layout into that scope, once.
@@ -229,11 +270,15 @@ fn init_actor_system() {
         };
 
     let build_notify = std::sync::Arc::new(tokio::sync::Notify::new());
-    let (coord_tx, event_rx, build_event_log_tx) = runtime.block_on(async {
+    let (coord_tx, event_stream_tx, build_event_log_tx) = runtime.block_on(async {
         // Event broadcast channel: the file-watcher forwarder publishes
         // file-change events here; the UI consumes them via spire_wait_for_event.
         let (event_tx, event_rx) = tokio::sync::broadcast::channel::<String>(256);
         let system = std::sync::Arc::new(ActorSystem::new());
+        // Actor-owned UI event stream: a `broadcast::Receiver` is a cursor, so it
+        // lives in an actor the FFI pulls one event at a time from via `Next`.
+        let (event_stream_tx, _event_stream_handle) =
+            system.spawn(EventStreamActor::new(event_rx));
 
         // ── Core actors ──
         let (chat_tx, _) = system.spawn(ChatActor::new());
@@ -886,18 +931,17 @@ fn init_actor_system() {
             })
             .await;
 
-        (coord_tx, event_rx, build_event_log_tx)
+        (coord_tx, event_stream_tx, build_event_log_tx)
     });
 
     tracing::info!("Spire FFI: ready (analysis=unopened)");
-    *guard = Some(AppState {
+    AppState {
         coordinator_tx: coord_tx,
-        event_rx: std::sync::Mutex::new(Some(event_rx)),
+        event_stream: event_stream_tx,
         runtime,
         build_event_log: build_event_log_tx,
         build_notify,
-    });
-    INITIALIZED.store(true, Ordering::Release);
+    }
 }
 
 /// Serialize a `ProjectAnalysis` into the Swift-expected JSON shape
@@ -1700,10 +1744,9 @@ pub(crate) fn serialize_analysis(
 /// dispatch deps attached via `CoordinatorMessage::SetFfiDeps`). This wrapper
 /// only parses, instruments, and forwards — it never branches on the method.
 fn process_json_request(request_json: &str) -> String {
-    let guard = lock_state();
-    if guard.is_none() {
+    let Some(state) = STATE.get() else {
         return r#"{"error":"Not initialized"}"#.to_string();
-    }
+    };
 
     let parsed: serde_json::Value = match serde_json::from_str(request_json) {
         Ok(v) => v,
@@ -1754,17 +1797,10 @@ fn process_json_request(request_json: &str) -> String {
         .cloned()
         .unwrap_or(serde_json::Value::Null);
 
-    // Release the STATE lock (acquired at the top of this function) before
-    // blocking on the coordinator RPC. The build-event waiter
-    // (spire_wait_for_build_event) also needs STATE to reach the shared
-    // buffer; holding the lock across block_on deadlocked that waiter, so
-    // all build/lint lines arrived in one batch at the end instead of
-    // streaming incrementally.
-    let (coord_tx, runtime_handle) = {
-        let state = guard.as_ref().expect("state initialized");
-        (state.coordinator_tx.clone(), state.runtime.handle().clone())
-    };
-    drop(guard); // STATE lock released — waiter can drain during the build
+    // Clone the sender + a runtime handle from the immutable, lock-free state,
+    // then block on the coordinator RPC. No lock is held across `block_on`, so
+    // the build-event waiter can drain while a build is streaming.
+    let (coord_tx, runtime_handle) = (state.coordinator_tx.clone(), state.runtime.handle().clone());
 
     let result: Result<String, String> = runtime_handle.block_on(async {
         let (t, r) = tokio::sync::oneshot::channel();
@@ -1839,39 +1875,26 @@ pub unsafe extern "C" fn spire_wait_for_event(timeout_ms: u32) -> *mut std::ffi:
     init_actor_system();
     let timeout = std::time::Duration::from_millis(timeout_ms as u64);
 
-    // Extract the receiver + a runtime handle under the lock, THEN drop the
-    // lock before blocking. Holding STATE while blocked deadlocks any RPC
-    // (e.g. project/open) that needs the same lock.
-    let (mut receiver, runtime_handle) = {
-        let guard = lock_state();
-        let state = match guard.as_ref() {
-            Some(s) => s,
-            None => return std::ptr::null_mut(),
-        };
-        let mut rx_guard = state.event_rx.lock().unwrap();
-        let rx = match rx_guard.take() {
-            Some(rx) => rx,
-            None => return std::ptr::null_mut(),
-        };
-        (rx, state.runtime.handle().clone())
-    }; // STATE lock dropped here
+    // Ask the actor that owns the broadcast receiver for the next event. The
+    // receiver is a cursor, so it lives in the actor; here we touch only its
+    // sender via an immutable, lock-free read of `STATE`.
+    let Some(state) = STATE.get() else {
+        return std::ptr::null_mut();
+    };
+    let (event_stream_tx, runtime_handle) =
+        (state.event_stream.clone(), state.runtime.handle().clone());
 
-    let payload = runtime_handle.block_on(async {
-        match tokio::time::timeout(timeout, receiver.recv()).await {
-            Ok(Ok(m)) => Some(m),
-            _ => None,
+    let payload = runtime_handle.block_on(async move {
+        let (reply_to, reply) = tokio::sync::oneshot::channel();
+        if event_stream_tx
+            .send(EventStreamMessage::Next { timeout, reply_to })
+            .await
+            .is_err()
+        {
+            return None;
         }
+        reply.await.ok().flatten()
     });
-
-    // Put the receiver back for the next call (re-acquire the lock briefly).
-    {
-        let guard = lock_state();
-        let state = match guard.as_ref() {
-            Some(s) => s,
-            None => return std::ptr::null_mut(),
-        };
-        *state.event_rx.lock().unwrap() = Some(receiver);
-    }
 
     match payload {
         Some(m) => CString::new(m).unwrap().into_raw(),
@@ -1890,19 +1913,15 @@ pub unsafe extern "C" fn spire_wait_for_event(timeout_ms: u32) -> *mut std::ffi:
 pub unsafe extern "C" fn spire_drain_build_events() -> *mut std::ffi::c_char {
     init_actor_system();
     // Drain the actor-owned build-event log: clone the sender + a runtime
-    // handle under the lock, then drop the lock before blocking.
+    // handle from the immutable state, then block (no lock is held).
+    let Some(state) = STATE.get() else {
+        return std::ptr::null_mut();
+    };
     let payload = {
-        let (event_log_tx, runtime) = {
-            let guard = lock_state();
-            let state = match guard.as_ref() {
-                Some(s) => s,
-                None => return std::ptr::null_mut(),
-            };
-            (
-                state.build_event_log.clone(),
-                state.runtime.handle().clone(),
-            )
-        };
+        let (event_log_tx, runtime) = (
+            state.build_event_log.clone(),
+            state.runtime.handle().clone(),
+        );
         runtime.block_on(async move {
             let (t, r) = tokio::sync::oneshot::channel();
             if event_log_tx
@@ -1942,20 +1961,16 @@ pub unsafe extern "C" fn spire_wait_for_build_event(timeout_ms: u32) -> *mut std
     init_actor_system();
     let timeout = std::time::Duration::from_millis(timeout_ms as u64);
 
-    // Clone the sender, notify, and a runtime handle under the lock, then drop
-    // the lock before blocking (holding STATE while blocked deadlocks RPCs).
-    let (event_log_tx, notify, runtime) = {
-        let guard = lock_state();
-        let state = match guard.as_ref() {
-            Some(s) => s,
-            None => return std::ptr::null_mut(),
-        };
-        (
-            state.build_event_log.clone(),
-            state.build_notify.clone(),
-            state.runtime.handle().clone(),
-        )
+    // Clone the sender, notify, and a runtime handle from the immutable state,
+    // then block (no lock is held across the wait).
+    let Some(state) = STATE.get() else {
+        return std::ptr::null_mut();
     };
+    let (event_log_tx, notify, runtime) = (
+        state.build_event_log.clone(),
+        state.build_notify.clone(),
+        state.runtime.handle().clone(),
+    );
 
     // Drain-first-then-wait loop: check the log BEFORE waiting so a wakeup is
     // never missed (Notify coalesces bursts into one permit; anything that
