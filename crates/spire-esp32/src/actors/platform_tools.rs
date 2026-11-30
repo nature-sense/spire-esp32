@@ -759,6 +759,10 @@ tree the person has not asked for.
   checked, so pass the brief **verbatim** and do not retype a shape it already states.
 - **The composition is the application.** Do not add a device, a unit or an edge the brief did not ask
   for. A superset is not a richer design; it is a different one.
+- **The on-chip radio is a capability, not a part.** `radio.wifi` and `radio.bluetooth` come from the
+  silicon; a design reaches them through a `library` component (the library's `ble` provides
+  `radio.bluetooth`), named once as a unit — never as a `driver` on a `bus`, and never with a
+  `resources` entry or a `bus` of its own.
 - When a door returns `error`, report it in the check's own words and fix what it names — the errors
   are written to be repaired from.
 

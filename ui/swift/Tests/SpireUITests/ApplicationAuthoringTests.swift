@@ -430,3 +430,103 @@ func aRefusedSaveAnswersTheReason() async {
             "the refusal says the tree is unchanged: \(String(describing: saved.error))")
 }
 
+
+/// A `project/applicationDesign` answer for a tree that states a design — the file it is in, the spec
+/// for reading, and the composition as the file holds it.
+private func designOnTreeReply() throws -> String {
+    let answer: [String: Any] = [
+        "file": "composition.spire",
+        "spec": designSpecFixture(),
+        "yaml": "framework: actors\nunits: []\n",
+    ]
+    return String(data: try JSONSerialization.data(withJSONObject: answer), encoding: .utf8) ?? "{}"
+}
+
+/// A `createProject/ParseComposition` answer for that file — the raw spec the scaffold is handed.
+private func parsedCompositionReply() throws -> String {
+    let answer: [String: Any] = [
+        "spec": designSpecFixture(),
+        "marker": "// spire:actors",
+        "source": "composition_file",
+        "board": "test-board",
+        "board_resolved": true,
+        "wiring": [],
+    ]
+    return String(data: try JSONSerialization.data(withJSONObject: answer), encoding: .utf8) ?? "{}"
+}
+
+/// **A composition the conversation wrote is read back out of the tree, and the review is built from
+/// what the tree states.**
+///
+/// The chat composes through the core's door, so Swift never sees `ComposeApplication`'s answer — the
+/// file is the artifact. This pins the read-back: `project/applicationDesign` names the file and its
+/// text, `ParseComposition` gives the raw spec the scaffold needs, and the review carries the door the
+/// model decided rather than the file's name.
+@Test("A composition the conversation wrote is read back as the review")
+@MainActor
+func aComposedDesignIsReadBackForReview() async throws {
+    let backend = ScriptedBackend()
+    backend.replies["project/applicationDesign"] = try designOnTreeReply()
+    backend.replies["createProject/ParseComposition"] = try parsedCompositionReply()
+    let bridge = SpireBridge(backend: backend)
+    let authoring = ApplicationAuthoring()
+
+    let read = await authoring.reviewComposedDesign(bridge: bridge, root: "/tmp/meter")
+
+    #expect(read)
+    #expect(authoring.failure == nil)
+    #expect(authoring.reviewed?.source == ApplicationAuthoring.composedSource,
+            "the model decided the composition; the file only carries it: \(String(describing: authoring.reviewed?.source))")
+    #expect(authoring.reviewed?.composition == "/tmp/meter/composition.spire",
+            "the tree names a file, and the review names where it is: \(String(describing: authoring.reviewed?.composition))")
+    #expect(authoring.reviewed?.spec["framework"] as? String == "actors",
+            "the spec scaffolded is the core's own JSON, untouched")
+    #expect(authoring.reviewed?.goal?.contains("the sensor is read") == true,
+            "the composition's justification is the goal the fill is handed")
+    #expect(authoring.compositionNote == "Written to /tmp/meter/composition.spire")
+    #expect(authoring.creationLog.map(\.text).contains { $0.hasPrefix("Composed:") },
+            "the log opens with what was composed: \(authoring.creationLog.map(\.text))")
+    #expect(backend.methods == ["project/applicationDesign", "createProject/ParseComposition"],
+            "the file is read, then held to the same parser a file on a tree is: \(backend.methods)")
+}
+
+/// **A tree with no composition is an answer, not a failure** — the model may have asked a question
+/// instead of composing, and that question is the turn's own answer. The read must leave the review
+/// empty and say nothing.
+@Test("A conversation that wrote no composition leaves nothing to review and no failure")
+@MainActor
+func anUnwrittenCompositionIsAnAnswer() async {
+    let backend = ScriptedBackend()
+    backend.replies["project/applicationDesign"] = #"{"file":null,"spec":null,"yaml":null}"#
+    let bridge = SpireBridge(backend: backend)
+    let authoring = ApplicationAuthoring()
+
+    let read = await authoring.reviewComposedDesign(bridge: bridge, root: "/tmp/undesigned")
+
+    #expect(!read)
+    #expect(authoring.reviewed == nil)
+    #expect(authoring.failure == nil,
+            "nothing stated is not a failure: \(String(describing: authoring.failure))")
+    #expect(authoring.creationLog.isEmpty, "there was nothing to read, so nothing to log")
+    #expect(backend.methods == ["project/applicationDesign"],
+            "no file text, so the parser is not asked: \(backend.methods)")
+}
+
+/// **The review ends when a scaffold reaches its end.** The design is in the tree and the units are
+/// written from it, so the card goes back to the designed surface rather than offering the same
+/// scaffold again — while the account of the run stays in the log.
+@Test("A finished scaffold ends the review and keeps its account")
+@MainActor
+func aFinishedScaffoldEndsTheReview() {
+    let authoring = ApplicationAuthoring()
+
+    authoring.appendLogLine("Built ✓", kind: .done)
+    #expect(authoring.creationLog.count == 1)
+
+    authoring.endReview()
+
+    #expect(authoring.reviewed == nil, "there is no step left to offer")
+    #expect(authoring.creationLog.map(\.text) == ["Built ✓"],
+            "the log is the account of the run, not the review's")
+}
+

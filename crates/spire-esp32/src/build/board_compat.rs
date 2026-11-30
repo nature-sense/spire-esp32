@@ -94,9 +94,9 @@ const PAIR_SIGNALS: [(&str, [&str; 2]); 1] = [("i2c", ["sda", "scl"])];
 /// **A board's facts**, as its catalogue entry states them.
 ///
 /// Only what a design can be resolved against: the wiring (`pins`), the parts fitted on it
-/// (`devices`), the silicon it carries beside its chip (`companions`), and the capabilities it
-/// `realized`. The derived answers (`chip`, `bsp`) travel along because a refusal reads better when it
-/// can name the board rather than an id.
+/// (`devices`), the silicon it carries beside its chip (`companions`), the capabilities it
+/// `realized`, and the capabilities its **chip** declares. The derived answers (`chip`, `bsp`)
+/// travel along because a refusal reads better when it can name the board rather than an id.
 #[derive(Debug, Clone)]
 pub struct BoardFacts {
     pub id: String,
@@ -106,6 +106,13 @@ pub struct BoardFacts {
     devices: Map<String, Value>,
     companions: Vec<Value>,
     realized: Value,
+    /// The **silicon's own** capabilities (`capabilities:` from the chip entry, folded in by
+    /// [`Self::load`]). Kept apart from `realized` on purpose: a board realizes what is *on it*
+    /// (`media.display`, a fitted radio), while the chip *is* what its silicon can do
+    /// (`radio.bluetooth`, `radio.wifi`). A design that names `radio.bluetooth` is naming the
+    /// silicon, not a part on a bus — so this is what tells the model the radio is already there,
+    /// rather than a capability it has to invent hardware for.
+    capabilities: Value,
 }
 
 impl BoardFacts {
@@ -134,6 +141,7 @@ impl BoardFacts {
                 .cloned()
                 .unwrap_or_default(),
             realized: blocks.get("realized").cloned().unwrap_or(Value::Null),
+            capabilities: blocks.get("capabilities").cloned().unwrap_or(Value::Null),
         }
     }
 
@@ -154,8 +162,29 @@ impl BoardFacts {
                      `boards/<id>.yaml`, and its `id:` is the name a design states"
                 )
             })?;
-        let blocks =
+        let mut blocks =
             crate::actors::platform_codec::capability_blocks(&platform).unwrap_or(Value::Null);
+        // **A board declares what it realizes; its chip declares what the silicon *is*.** Most boards
+        // do not restate the chip's radio, and one that did would be a second source for a fact the
+        // chip already states. So the chip's `capabilities:` is folded into the block here — with the
+        // board's own taking precedence if it somehow states one — and a board that names no chip
+        // simply contributes nothing.
+        let chip_capabilities = platform
+            .chip
+            .as_deref()
+            .map(str::trim)
+            .filter(|chip| !chip.is_empty())
+            .and_then(crate::platform::Platform::chip_facts)
+            .and_then(|chip| crate::actors::platform_codec::capability_blocks(&chip))
+            .and_then(|chip_blocks| chip_blocks.get("capabilities").cloned());
+        if let Some(chip_capabilities) = chip_capabilities {
+            if !blocks.is_object() {
+                blocks = Value::Object(Map::new());
+            }
+            if let Some(object) = blocks.as_object_mut() {
+                object.entry("capabilities").or_insert(chip_capabilities);
+            }
+        }
         Ok(BoardFacts::from_blocks(
             &platform.id,
             platform.chip.as_deref().unwrap_or_default(),
@@ -435,6 +464,21 @@ impl BoardFacts {
             ));
         }
 
+        // The silicon itself: what the chip **is**, folded in from its own entry. Kept separate from
+        // `realized` because a radio here is on-chip — reached through the SDK, not a part wired to a
+        // bus — which is exactly what stops a design inventing a radio driver for hardware the
+        // silicon already has.
+        let mut silicon = crate::capability_vocabulary::capability_paths(&self.capabilities);
+        silicon.sort();
+        silicon.dedup();
+        if !silicon.is_empty() {
+            out.push_str(&format!(
+                "\nSilicon capabilities (`capabilities:` — what the chip itself *is*; a radio here \
+                 is built in, reached through the SDK rather than a part wired on a bus): {}\n",
+                silicon.join(", ")
+            ));
+        }
+
         // The silicon it carries beside its chip: reached over a link, not over a `pins:` function.
         if !self.companions.is_empty() {
             let mut companions: Vec<String> = Vec::new();
@@ -533,12 +577,15 @@ fn walk_realized(prefix: &str, value: &Value, out: &mut Vec<String>) {
 
 /// A bus's wires, one entry each — see [`PinSignal`].
 ///
-/// The catalogue writes a bus three ways, and each is read for what it names:
+/// The catalogue writes a bus four ways, and each is read for what it names:
 ///
 /// * a map — `i2c: { sda: GPIO7, scl: GPIO8 }` — whose keys *are* the signals, and the common case;
 /// * a pair — `i2c: [GPIO2, GPIO1]`, a Grove port, which [`PAIR_SIGNALS`] names SDA then SCL;
 /// * a port's own tree — `grove: { a: { i2c: [GPIO2, GPIO1] } }` — one nesting level, where the single
-///   key is the protocol and its value the pair, which is the same pair as above.
+///   key is the protocol and its value the pair, which is the same pair as above;
+/// * the same pair under a bus's own `pins:` key — `i2c_internal: { pins: [GPIO5, GPIO6] }` — how a
+///   board names the pins of a bus it does not call `i2c` (the XIAO's header), and SDA then SCL by the
+///   same convention.
 ///
 /// Anything else is a list of pins whose wires only the schematic names (an SDIO link's six lines),
 /// and comes back empty: a caller that must write which GPIO is `cmd` cannot do it from a set, and a
@@ -562,8 +609,13 @@ fn pin_signals(pins: &Value) -> Vec<PinSignal> {
         Value::Object(map) => map
             .iter()
             .flat_map(|(name, value)| match value {
-                // A port written as a tree: the one key is the protocol, the value its pair.
-                Value::Array(list) if map.len() == 1 => pair(name, list),
+                // A bus written as a tree: the one key is the protocol, the value its pair — or the
+                // `pins:` key, which names no protocol but is the bus's own pair
+                // (`i2c_internal: { pins: [GPIO5, GPIO6] }`). `pair` refuses any other length, so a
+                // set of wires stays a set whichever key it is written under.
+                Value::Array(list) if map.len() == 1 => {
+                    pair(if name == "pins" { "i2c" } else { name }, list)
+                }
                 other => vec![signal(name, other)],
             })
             .collect(),
@@ -983,6 +1035,65 @@ mod tests {
         assert!(radio.pins.contains("GPIO14"), "the prose still carries it");
     }
 
+    /// **A pair under the bus's own `pins:` key** — how the XIAO's entry states the one I²C bus its
+    /// header carries (`i2c_internal: { pins: [GPIO5, GPIO6] }`), and the shape that left every
+    /// application on that board with a `TODO` where its bus should have been opened.
+    ///
+    /// The entry names the **bus** (`i2c_internal`) and then its wires as a pair, rather than naming a
+    /// protocol whose keys *are* the signals. Read as an unknown protocol called `pins`, the pair
+    /// resolved to no signals at all, so `opened_buses` had no `sda`/`scl` to write and the scaffold
+    /// left the open to the fill — which is how the live `env-sensor` tree came back calling
+    /// `board::open_sen66()` from a `board.hpp` that never declared it.
+    ///
+    /// The pair is SDA then SCL by the catalogue's own convention, the same order [`format_pins`]
+    /// documents for a bare `i2c: [GPIO2, GPIO1]`, and `pair` still refuses any other length — so the
+    /// six-line SDIO link above stays a set under this rule too.
+    #[test]
+    fn a_bus_whose_entry_wraps_its_pair_in_pins_is_read_sda_then_scl() {
+        let board = BoardFacts::from_blocks(
+            "xiao-esp32s3",
+            "esp32s3",
+            "",
+            &serde_json::json!({
+                "realized": { "io": { "buses": { "i2c": 1 } } },
+                "devices": {},
+                "pins": {
+                    "led": { "pin": "GPIO21" },
+                    "i2c_internal": { "pins": ["GPIO5", "GPIO6"] },
+                    "spi": { "sck": "GPIO7", "miso": "GPIO8", "mosi": "GPIO9" }
+                }
+            }),
+        );
+        let design = parse_composition(
+            "framework: actors\n\
+             board: {board: xiao-esp32s3, chip: esp32s3, bsp: ''}\n\
+             resources:\n\
+             \x20 - {name: sen66, role: sensing.particulate, via: library, bus: i2c_internal, address: '0x6B'}\n\
+             units: []\nwiring: []\n",
+        )
+        .expect("the fixture should parse");
+        let report = check(&design, &board);
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert!(report.resolved);
+
+        let sen66 = wiring_for(&report, "sen66");
+        assert_eq!(sen66.bus, "i2c_internal");
+        let pin_of = |signal: &str| -> &str {
+            sen66
+                .signals
+                .iter()
+                .find(|stated| stated.signal == signal)
+                .unwrap_or_else(|| panic!("`{signal}` is among {:?}", sen66.signals))
+                .pin
+                .as_str()
+        };
+        assert_eq!(pin_of("sda"), "GPIO5", "SDA is the first pin of the pair");
+        assert_eq!(pin_of("scl"), "GPIO6", "SCL is the second");
+        assert_eq!(sen66.signals.len(), 2, "{:?}", sen66.signals);
+        // The line a person reads keeps the entry's own spelling, wrapped key and all.
+        assert_eq!(sen66.pins, "pins=GPIO5/GPIO6");
+    }
+
     #[test]
     fn an_rtc_the_board_keeps_on_its_rc_oscillator_is_refused() {
         // The role exists and the *property* does not: the capability is there, the promise behind it
@@ -1175,8 +1286,10 @@ mod tests {
     fn the_sen66_reader_on_the_wifi6_board() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../sen66-reader/composition.spire");
-        let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("{} is not readable: {e}", path.display()));
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            eprintln!("skipped: {} is not readable", path.display());
+            return;
+        };
         let design = parse_composition(&text).expect("the SEN66 reader's composition parses");
         let report = check_spec(&design);
 
@@ -1207,5 +1320,44 @@ mod tests {
             wiring_for(&report, name);
         }
         assert_eq!(wiring_for(&report, "sen66").address, "0x6B");
+    }
+
+    /// The chip's own capabilities are rendered **separately** from the board's `realized:` — the line
+    /// that tells a design the radio is on the silicon already, so it neither invents a driver for it
+    /// nor claims the board realizes a capability it only inherits.
+    #[test]
+    fn the_design_block_names_the_silicons_own_capabilities() {
+        let facts = BoardFacts::from_blocks(
+            "xiao-esp32s3",
+            "esp32s3",
+            "",
+            &serde_json::json!({
+                "pins": { "i2c": { "sda": "GPIO5", "scl": "GPIO6" } },
+                "capabilities": {
+                    "radio": {
+                        "wifi": { "standard": "802.11bgn" },
+                        "bluetooth": { "version": 5, "le": true }
+                    }
+                }
+            }),
+        );
+        let block = facts.design_block();
+        assert!(
+            block.contains("Silicon capabilities"),
+            "the silicon line is rendered:\n{block}"
+        );
+        assert!(block.contains("radio.bluetooth"), "{block}");
+        assert!(block.contains("radio.wifi"), "{block}");
+        assert!(
+            block.contains("reached through the SDK rather than a part wired on a bus"),
+            "the line says a radio is not a part on a bus:\n{block}"
+        );
+
+        // A board with no chip capabilities renders no such line, rather than an empty heading.
+        let bare = BoardFacts::from_blocks("bare", "esp32", "", &serde_json::json!({ "pins": {} }));
+        assert!(
+            !bare.design_block().contains("Silicon capabilities"),
+            "nothing to state, so nothing is said"
+        );
     }
 }

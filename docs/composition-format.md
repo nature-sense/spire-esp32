@@ -404,6 +404,19 @@ its device, and the correction is reported rather than refused. A stub an earlie
 ordinary state; the word is the only thing out of date. Which of the three words gets a device wired to
 it is the one distinction worth knowing before writing a design — `docs/glossary.md`.
 
+**The other direction is refused where it is written.** A design that says `existing` about a component
+the library does not carry is a problem in the compose turn that produced it —
+`createProject/ComposeApplication` runs the same reconciliation the scaffold runs, when it was handed a
+`libraryRoot` — so the model is asked to name a component the library has (or mark it `stub`) before the
+design is written, rather than a scaffold refusing a round later. With no library in hand, `existing` is
+a claim about nothing and the request says to mark every component `stub`.
+
+**A `library` component is named once.** It states no `bus` and has no `resources` entry: it is pure code
+— including the stack for the on-chip radio — and is reached through the `uses` of the unit that calls
+it. Only a `driver` is also a device, and only a driver's `resources` entry states a bus and an address;
+a `role: "library"` component with a `resources` entry would be a device invented for code that owns no
+device.
+
 ### An `actor` — the `actors` framework
 
 A classical actor: a `Message` type, the state behind it, and the refs it sends to.

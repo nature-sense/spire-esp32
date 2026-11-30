@@ -542,6 +542,31 @@ impl ComponentSource {
             )),
         }
     }
+
+    /// How far along the door is: a stub is the weakest evidence, a stated spec is a person's word,
+    /// a filled spec is code that passed the component's own gate. A higher rank is a later, stronger
+    /// statement of the same thing.
+    fn rank(self) -> u8 {
+        match self {
+            ComponentSource::Stub => 0,
+            ComponentSource::Stated => 1,
+            ComponentSource::Filled => 2,
+        }
+    }
+
+    /// Whether deciding through `self` after `previous` is a **forward step** a record must capture
+    /// even when the spec it ratifies is byte-for-byte unchanged.
+    ///
+    /// The decision's fingerprint answers "did the spec change?". A door that moved forward answers a
+    /// different question: a fill that leaves the prose intact — because the description already said
+    /// what the fill wrote — is still a new decision, and recording it as `filled` is the whole point
+    /// of the fill. Without this, a `Stated`/`Stub` record was never superseded by the fill, so it
+    /// kept reading as "nobody has filled this" long after the code had been written and gated (the
+    /// env-sensor component that stayed `stub` while its fill succeeded). The rule is one-way: a
+    /// restatement never forgets an earlier fill.
+    pub fn supersedes(self, previous: ComponentSource) -> bool {
+        self.rank() > previous.rank()
+    }
 }
 
 impl decision::Source for ComponentSource {

@@ -2,10 +2,11 @@ import SwiftUI
 
 /// The assistant chat: a transcript, the authoring shortcuts, and a composer.
 ///
-/// One implementation, three homes: floated over the window when **Toggle Chat** (⌘⇧C) is chosen,
-/// embedded (`compact: true`) in the project's Actions pane, and filling an **Add board** /
-/// **Add chip** / **Add component** / **New application** sheet. All four read the same
-/// `bridge.messages` and send
+/// One implementation, four homes: floated over the window when **Toggle Chat** (⌘⇧C) is chosen,
+/// embedded (`compact: true`) in the project's Actions pane, filling an **Add board** / **Add chip** /
+/// **Add component** / **New application** sheet, and inline in an application's **design card** —
+/// where the board-first compose opens it with the board and description already stated. All four
+/// read the same `bridge.messages` and send
 /// through the same `sendChatMessage` — and that method is the one that reaches the
 /// `IntentRouterActor`, so "Add board…" here is exactly what typing the prompt does.
 struct ChatPanelView: View {
@@ -23,6 +24,13 @@ struct ChatPanelView: View {
     /// An authoring sheet declines them: that sheet *is* the conversation, and a button that
     /// re-opened it would be a second door into the same room.
     var showsAuthoringShortcuts: Bool = true
+    /// Whether the composer takes focus when the view appears.
+    ///
+    /// The floating panel does (it was opened to be typed in), the embedded pane does not (it would
+    /// steal the keyboard from the navigator), and the design card's inline compose does — the turn it
+    /// seeds usually ends in a question, and the answer has nowhere to go if the field is not focused.
+    /// `nil` keeps the view's own default, `!compact`.
+    var focusesComposer: Bool? = nil
     /// Dismiss the floating panel, or the capture sheet. Only used when not `compact`.
     var onClose: (() -> Void)? = nil
 
@@ -75,7 +83,7 @@ struct ChatPanelView: View {
                 .stroke(theme.divider, lineWidth: compact ? 0 : 1)
         )
         .onAppear {
-            if !compact { inputFocused = true }
+            if focusesComposer ?? !compact { inputFocused = true }
             captureProgress.start(using: bridge.sharedBuildService)
         }
         .onDisappear {
@@ -111,12 +119,19 @@ struct ChatPanelView: View {
                 ) {
                     Task { await bridge.startComponentCreate() }
                 }
-                authoringButton(
-                    "New application…",
-                    systemImage: "wand.and.stars",
-                    help: "Compose an application — its board, units and wiring — with the assistant"
-                ) {
-                    Task { await bridge.startApplicationCreate() }
+                // **An open application authors in its own card, not here.** With an application
+                // open, the right pane's design card *is* the board-first flow: it has the picker and
+                // the description, and it opens the conversation in the pane. A shortcut that opened
+                // a second, sheet-sized copy of that conversation is the confusion the card exists to
+                // end, so it is offered only where there is no application to author in place.
+                if !bridge.openProjectIsApplication {
+                    authoringButton(
+                        "New application…",
+                        systemImage: "wand.and.stars",
+                        help: "Compose an application — its board, units and wiring — with the assistant"
+                    ) {
+                        Task { await bridge.startApplicationCreate() }
+                    }
                 }
             }
 

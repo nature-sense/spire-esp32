@@ -33,6 +33,11 @@ Today the application-design workflow is external:
    own file is held to), and runs *scaffold in detail*: apply → scaffold → fill → verify → finalize → build
    over that root.
 
+   Since 2026-11 the pane can also *make* the file, so steps 1–3 no longer have to happen elsewhere: its
+   describe step asks for the board and a sentence and opens the assistant **in the pane**, and the
+   assistant calls the same `ComposeApplication` door — which writes `composition.spire` into the tree
+   being designed. See *What is built now*.
+
 Steps 1–3 are the whole design, and they all happen outside Spire. Spire's own design story starts at
 step 4 — it *consumes* a design and cannot yet *make* one.
 
@@ -59,12 +64,12 @@ a composition.
 
 | Cline step (today) | Spire equivalent | Status |
 |---|---|---|
-| "here is what it should do" → structured reading | `createProject/BriefApplication` → `brief_application`: six fixed points, `said`/`decided`, repair ×3 | Exists — `ApplicationDesignCard`'s describe door calls it (through `ComposeApplication`) |
+| "here is what it should do" → structured reading | `createProject/BriefApplication` → `brief_application`: six fixed points, `said`/`decided`, repair ×3 | Exists — `ComposeApplication` reads it from the card's conversation |
 | "what does it need" → capability paths | `capability_vocabulary::is_known_path`, `unknown_names` (a misspelling is refused, not accepted) | Exists |
 | "which board" → the catalogue and what it can really do | `~/.spire/spire-esp32/{boards,chips}/*.yaml`, `capabilities::resolved_profile` | Exists; no `brief.requires` → board ranking |
 | "is the design legal" | `createProject/ParseComposition` → `parse_composition` + `idf_projects::design_that_holds_together` | Exists |
 | "write it, then fix what it refuses" | `spec_gen::emit_valid_spec` + `build_repair_prompt` | Pattern exists, aimed at `AppSpec` only |
-| describe → `composition.spire` | `createProject/ComposeApplication` → `compose_application` (brief + board's facts → `parse_spec` → `validate` → repair) | Exists — reachable from chat and from the design card |
+| describe → `composition.spire` | `createProject/ComposeApplication` → `compose_application` (brief + board's facts → `parse_spec` → `validate` → repair) | Exists — reachable from chat, and from the card's inline conversation |
 | the board's real devices/pins/companions in front of the designer | `board_compat::BoardFacts::design_block` in the compose prompt | Exists |
 | the shape of a message, decided once | `DesignBrief.contracts` (a `message` + `MessageField`s) → `promote_contracts` → `messages[].fields` | Exists — the brief's decision is carried into the file, not retyped in the fill |
 | edit → validate → edit, in one place | `CompositionViewer` (editor) → `createProject/ParseComposition` after every pause, `createProject/SaveComposition` to write | Exists — the panel edits, refuses beside the box, and saves only what holds |
@@ -129,10 +134,12 @@ The door is already correct; the screen is missing.
 reason is the skeleton decision: a design written before the tree existed belonged to no project, no
 library and no board — and the brief is deliberately board-agnostic while a composition is not. So the
 field lives in `ApplicationDesignCard`, where the tree, the library and the catalogue are all in hand:
-one sentence, one board off the catalogue, and `createProject/ComposeApplication` reads the brief and
-composes the design in one call (`SpireBridge.composeApplication` → `ApplicationAuthoring.compose`).
-What the brief *says* is not rendered separately there — the composition it produces is the reading, and
-the brief's own six points are still available to chat (`BriefApplication` stays a door of its own).
+one board off the catalogue, one sentence, and **Start composing** opens the assistant *in the pane*
+seeded with both answers and the project's root. The model composes through
+`createProject/ComposeApplication` — the door reads the brief from that description itself — and the
+card reads the written `composition.spire` back as the review (see *What is built now*). What the brief
+*says* is not rendered separately there — the composition it produces is the reading, and the brief's own
+six points are still available to chat (`BriefApplication` stays a door of its own).
 
 **Gap 1 — a `compose` emitter with a validated repair loop (the core of the workflow).** A door that
 takes `{brief, board}` and returns a `composition.spire` held to `parse_composition` +
@@ -288,11 +295,13 @@ The working manual sequence — what produced `sen66-reader.composition.spire` a
 ## What is built now (2026-11)
 
 The proposal above is implemented as a **chat flow**, the fourth beside **Add board…**, **Add
-chip…** and **Add component…** — and, for the part that needs a tree to design *in*, as a **second
-door in the pane that owns the tree** (`ApplicationDesignCard`). It is additive: the wizard's
-deterministic path (`CreateProjectSheet`, then `ApplicationDesignCard` → `ParseComposition` or
-`ComposeApplication` → `Scaffold` → `Fill`) runs the same handlers the chat reaches, so a design
-composed by a person in the pane and one composed by the chat are composed by one implementation.
+chip…** and **Add component…** — and, for the part that needs a tree to design *in*, as an **inline
+conversation in the pane that owns the tree** (`ApplicationDesignCard`): pick the board, describe the
+application, and the assistant composes through `ComposeApplication` while the pane holds the review.
+It is additive: the wizard's deterministic path (`CreateProjectSheet`, then `ApplicationDesignCard` →
+`ParseComposition` → `Scaffold` → `Fill`) and the direct compose leg still behind
+`ApplicationAuthoring.compose` run the same handlers the chat reaches, so a design composed in the
+pane and one composed by chat are composed by one implementation.
 
 - **`application/create`** — a built-in, chat-shaped intent (`platform_tools::application_create_intent`),
   seeded with the other foundation intents. Its patterns ("create an application", "new application",
@@ -312,6 +321,16 @@ composed by a person in the pane and one composed by the chat are composed by on
   (including `grove.a`-style ports), its fitted `devices` (part, bus, address, roles), its `realized`
   capabilities and its `companions` into the compose prompt — the same facts `check` refuses against,
   so an invented pin is refused by the check the prompt already had the answer to.
+- **The component rule, stated before the first answer.** A live compose run failed all three
+  attempts on one mistake: a BLE driver written as though it *were* the actor that owns it — one id
+  declared twice (a `component` and an `actor`), and that component named in `wiring`. The checks
+  refuse both, and the repair turn fed the refusals back verbatim each attempt (`'{id}' is declared
+  twice`; `a component has no ports and no mailbox`), but a model that never read the rule re-made
+  it three times. The compose request now states the rule in the checks' own words — a `component`
+  is **used, never wired** (no ports, no mailbox, never in `wiring` or a `sends_to`), and the
+  component and the unit that uses it are **two units with two ids**, because every unit id is
+  declared once across the whole composition — so the first answer carries the rule the refusal
+  enforces, and the repair turn is what a mistake gets rather than what the rule gets.
 - **Gap 4.** The brief states the shape of a message in `contracts` — a `message` name and its
   `fields`, in the same schema a declaration uses — and `compose_application` carries it into the
   decomposition with `promote_contracts`, before `validate` sees the design. A message the answer named
@@ -332,18 +351,31 @@ composed by a person in the pane and one composed by the chat are composed by on
   with a comment or a hand edit is kept byte for byte and the note says so. `SPIRE.application.json`
   follows through `read_application_and_sync_record`, but only where a tree already keeps a record —
   the scaffold is what creates one. A compose without a `rootDir` writes nothing, exactly as before.
-- **The wizard's describe door (Gap 0, in the pane that owns the tree).** `ApplicationDesignCard`
-  offers two ways into a review, and they differ only in where the design comes from:
-  `Open composition.spire…` (`ParseComposition`) and a description plus a **board off the catalogue**
-  (`SpireBridge.composeApplication` → `ApplicationAuthoring.compose`). The board is a picker over
-  `platforms/list` filtered to `kind == "board"`, so the `{board, chip, bsp}` payload is the catalogue's
-  entry rather than three hand-typed facts that have to agree — a composed design is checked against
-  *that* board's wiring. `rootDir` is always the open project, so the design is **written into the
-  tree** at review time (`compositionNote` says whether it was written or a person's file was kept),
-  and `Scaffold in detail` then runs the same pipeline it always did. Nothing is rendered in Swift:
-  both doors call the core, so what is reviewed is always something the core validated. It lives
-  there rather than in `CreateProjectSheet` because a design written before the tree existed belonged
-  to no project, no library and no board.
+- **The card's two doors (Gap 0, in the pane that owns the tree).** `ApplicationDesignCard` offers two
+  ways into a review, and they differ only in where the design comes from. `Open composition.spire…`
+  holds a file to `createProject/ParseComposition`. The describe door asks **the board first** — a
+  picker over `platforms/list` filtered to `kind == "board"`, never a text field, because the design is
+  resolved against that board's wiring and a hand-typed chip is the failure a build finds minutes
+  later — and then the sentence. **Start composing** does not compose by itself: it seeds the
+  conversation that opens under the step with the board's catalogue entry (id, chip, BSP), the person's
+  description and `rootDir` = the open project, and the assistant composes through
+  `createProject/ComposeApplication`. The transcript shows the person's own words rather than the seed
+  (`SpireBridge.sendChatMessage(_:displaying:)`), and a model that asks something is answered in the
+  same pane rather than in a sheet. Because the seed states `rootDir`, that door **writes
+  `composition.spire` into the tree** (`compositionNote` says whether it was written or a person's file
+  was kept), the card reads it back and offers `Scaffold in detail`, which runs the same pipeline it
+  always did. Nothing is rendered in Swift: both doors are the core's answer, so what is reviewed is
+  always something the core validated. It lives there rather than in `CreateProjectSheet` because a
+  design written before the tree existed belonged to no project, no library and no board.
+- **The read-back is a fact from the tool result, not a guess from prose.** `llm/complete` answers
+  `composition_changed: true` only when this turn's `ComposeApplication` result says
+  `file.written == true` (`coordinator::composition_written`); a kept person's file, a compose with no
+  `rootDir` and a refusal all read as unchanged, so the card never re-reads a design that did not move.
+  `SpireBridge.compositionTick` bumps on that flag and the card also checks once when a turn ends (a
+  turn can write through another route); a `refreshing` guard keeps the two triggers from reading
+  twice, and the check runs only while the conversation is open, so an unrelated chat turn does not
+  read the tree. The reply's two siblings, `platforms_changed` and `components_changed`, are read the
+  same way.
 - **The editor's save (Gap 3, in the panel that reads the design).** `CompositionViewer` edits
   `composition.spire` and holds every edit to `createProject/ParseComposition` after a pause, so the
   refusal a person reads under the box is the one the scaffold would give. The write is

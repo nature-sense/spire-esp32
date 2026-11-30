@@ -107,6 +107,21 @@ enum MessageSerializer {
         }
         return json["components_changed"] as? Bool ?? false
     }
+
+    /// Whether a `llm/complete` reply says the turn **wrote a composition into a project**.
+    ///
+    /// The third sibling, read from the same envelope
+    /// (`{"content": …, "composition_changed": true}`). A composition is a *tree's* artifact, so the
+    /// surface that re-reads is the open project's design card rather than a catalogue or a library
+    /// list — and a kept file (a tree that states something else) is deliberately not here, so the
+    /// card does not re-read a design the turn did not change. A core that predates the flag — or an
+    /// `{"error": …}` reply — reads `false`.
+    static func compositionChanged(_ data: Data) -> Bool {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        return json["composition_changed"] as? Bool ?? false
+    }
 }
 
 enum MessageError: Error {

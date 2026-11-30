@@ -1796,6 +1796,11 @@ async fn a_tool_round_is_followed_by_another_model_call_and_ends_on_its_text() {
         "a validate-only turn wrote nothing, so the catalogue did not move — and the app must not \
          refresh a list that has not changed: {reply}"
     );
+    assert_eq!(
+        reply["composition_changed"].as_bool(),
+        Some(false),
+        "a validate-only turn wrote no composition, so no project's design moved: {reply}"
+    );
 
     // The follow-up — the request the single-round version got wrong — must still offer the
     // tools, and must carry the result of the round before it. Withholding `tools` here is

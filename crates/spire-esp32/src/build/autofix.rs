@@ -87,6 +87,23 @@ pub fn build_errors_from(diags: &[RawDiagnostic]) -> ErrorsByFile {
     out
 }
 
+/// The error set a run may act on: a build that exited clean has **no** compile errors, whatever
+/// the graph still holds.
+///
+/// The graph supersedes an old run's diagnostics on the next run (the build manager's
+/// `clear_previous_diagnostics`), but that step can miss a node — a stale record whose file spelling
+/// no longer matches, or one recorded before the source was fixed. Trusting those nodes made
+/// "Fix & Verify" report errors on a tree that had just compiled: `build_ok == true`, yet
+/// `errors_before` counted two pre-fix `ble_link.cpp` findings that outlived the fix and a clean
+/// `ninja all`. The process's exit cannot be stale, so it overrides the graph when it is clean.
+pub fn errors_matching_build(build_ok: Option<bool>, errors: ErrorsByFile) -> ErrorsByFile {
+    if build_ok == Some(true) {
+        ErrorsByFile::new()
+    } else {
+        errors
+    }
+}
+
 /// Warning lines grouped by file (same shape as [`ErrorsByFile`]).
 pub type WarningsByFile = ErrorsByFile;
 
@@ -346,6 +363,17 @@ impl AutofixReport {
 pub trait AutofixDriver: Send + Sync {
     /// Error diagnostics currently recorded for the project, grouped by file.
     async fn errors(&self) -> ErrorsByFile;
+    /// The exit of the most recent build this driver ran, `None` when it reported none.
+    ///
+    /// [`Self::errors`] answers "which error diagnostics the graph holds", but a graph can still
+    /// carry an **older run's** nodes when the supersede step missed one (a stale record whose file
+    /// spelling no longer matches, or a run recorded before the source was fixed). A build that
+    /// exited clean has no compile errors *by definition*, and that exit cannot be stale, so it is
+    /// the authority. The default `None` leaves the graph alone, keeping the meaning of any
+    /// implementation that predates this method.
+    fn build_ok(&self) -> Option<bool> {
+        None
+    }
     /// A complete replacement for the file at `path` (None when the model has
     /// nothing). `file` is the raw diagnostic key the errors are recorded under,
     /// which may be relative to the build directory while `path` is resolved.
@@ -400,6 +428,24 @@ pub fn resolve_source_path(file: &str, bases: &[PathBuf]) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Whether `path` lies inside `root` — the project a run is allowed to edit.
+///
+/// A compiler reports files the project does not own: an ESP-IDF component under
+/// `~/.espressif/esp-idf`, a managed dependency, a system header. Rewriting one of those is never the
+/// fix (the project's own source is), and a round spent on it cannot lower the project's error count,
+/// so the loop would spend its whole budget and report failure without ever attempting the thing it
+/// exists to fix. The whole-application `protocomm_console.c` error that shadowed a component
+/// collision is exactly that case: the SDK file was a *symptom*, and the collision was in a component
+/// of the project.
+///
+/// Both sides are canonicalised because the diagnostic's path and the root may name the same
+/// directory through different spellings (a symlink, `.`/`..`, a relative base). A path that cannot
+/// be resolved falls back to its own spelling.
+fn is_within_project(path: &Path, root: &Path) -> bool {
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    canonical(path).starts_with(canonical(root))
 }
 
 /// A fix is rolled back unless the file's error count strictly went down.
@@ -811,9 +857,21 @@ impl ModifyDriver for AutofixAdapter<'_> {
         let mut out = Vec::new();
         match self.phase {
             Phase::Errors => {
+                let project_root = self.bases.first();
                 for file in current.errors.keys() {
-                    let path = resolve_source_path(file, self.bases)
-                        .unwrap_or_else(|| PathBuf::from(file));
+                    let Some(path) = resolve_source_path(file, self.bases) else {
+                        // Keep the existing "not found on disk" verdict in `propose`.
+                        out.push(ChangeTarget::new(file.clone(), PathBuf::from(file)));
+                        continue;
+                    };
+                    // A diagnostic outside the project is not ours to rewrite; attempting it could
+                    // only spend a round that leaves the error count where it was.
+                    if let Some(root) = project_root {
+                        if !is_within_project(&path, root) {
+                            self.skip(file, "not auto-fixable — outside the project".to_string());
+                            continue;
+                        }
+                    }
                     out.push(ChangeTarget::new(file.clone(), path));
                 }
             }
@@ -1217,8 +1275,18 @@ pub async fn run_autofix_inner(
     // rollback rules, and the order of the verdicts — reject the round before any
     // per-file verdict is trusted. Everything autofix-specific lives in the adapter
     // above: the report, the log wording, the byte backups, and the two rules.
-    let errors = driver.errors().await;
+    // A clean build has no compile errors — by definition. If the graph still holds an older run's
+    // error nodes (a supersede step that missed them), they are stale, and trusting them claims
+    // errors on a tree that just compiled. The exit is the authority, and it cannot be stale.
+    let recorded = driver.errors().await;
+    let stale = total(&recorded);
+    let errors = errors_matching_build(driver.build_ok(), recorded);
     report.errors_before = total(&errors);
+    if stale > 0 && report.errors_before == 0 {
+        report.log.push(format!(
+            "the build exited clean, so {stale} recorded error(s) from an earlier run are ignored"
+        ));
+    }
     if report.errors_before == 0 {
         report
             .log
@@ -1368,6 +1436,9 @@ mod tests {
         warning_edits: Mutex<BTreeMap<String, Option<String>>>,
         usage: LlmUsage,
         lints: Mutex<usize>,
+        /// The exit the build that ran before the loop reported; `None` (the default) means the
+        /// graph is the only evidence, as an implementation that predates `build_ok` provides.
+        build_ok: Option<bool>,
     }
 
     impl FakeDriver {
@@ -1381,7 +1452,15 @@ mod tests {
                 warning_edits: Mutex::new(BTreeMap::new()),
                 usage: LlmUsage::default(),
                 lints: Mutex::new(0),
+                build_ok: None,
             }
+        }
+
+        /// Script the exit of the build that ran before the loop, so a test can prove a clean exit
+        /// overrides stale recorded errors.
+        fn with_build_ok(mut self, ok: bool) -> Self {
+            self.build_ok = Some(ok);
+            self
         }
 
         fn proposing(self, file: &str, content: &str) -> Self {
@@ -1429,6 +1508,9 @@ mod tests {
                 .front()
                 .cloned()
                 .unwrap_or_default()
+        }
+        fn build_ok(&self) -> Option<bool> {
+            self.build_ok
         }
         async fn propose(&self, file: &str, _path: &Path) -> Option<String> {
             self.proposals.lock().unwrap().get(file).cloned().flatten()
@@ -1631,6 +1713,49 @@ mod tests {
         );
     }
 
+    /// A diagnostic outside the project — an ESP-IDF component under `~/.espressif`, a managed
+    /// dependency, a system header — is not the project's file to rewrite. The whole-application
+    /// `protocomm_console.c` failure was exactly this: the SDK file's "no such header" was a symptom
+    /// of a component of the project shadowing `console`, and a run that spent its rounds on the SDK
+    /// file could never clear a count it did not own. The file is skipped by name, left untouched,
+    /// and the loop spends no round on it.
+    #[tokio::test]
+    async fn skips_a_diagnostic_that_lives_outside_the_project() {
+        let project = tempfile::tempdir().unwrap();
+        let sdk = tempfile::tempdir().unwrap();
+        let sdk_file = sdk.path().join("protocomm_console.c");
+        std::fs::write(&sdk_file, "void not_ours(void) {}\n").unwrap();
+        let outside = sdk_file.to_string_lossy().to_string();
+
+        let driver = FakeDriver::new(vec![errs(&[(outside.as_str(), 1)])])
+            .proposing(&outside, "void rewritten(void) {}\n");
+        let report = run_autofix(&driver, &[project.path().to_path_buf()], 5).await;
+
+        assert!(
+            !report.success,
+            "the SDK file's error is not the project's to clear: {report:?}"
+        );
+        assert_eq!(report.files_skipped, vec![outside.clone()]);
+        assert!(
+            report
+                .log
+                .iter()
+                .any(|line| line.contains("outside the project")),
+            "the skip names the reason: {:?}",
+            report.log
+        );
+        assert_eq!(
+            std::fs::read_to_string(&sdk_file).unwrap(),
+            "void not_ours(void) {}\n",
+            "a file outside the project was rewritten"
+        );
+        assert_eq!(
+            *driver.rebuilds.lock().unwrap(),
+            0,
+            "no write means no rebuild"
+        );
+    }
+
     /// A project that already compiles is left completely alone.
     #[tokio::test]
     async fn does_nothing_when_there_are_no_errors() {
@@ -1642,6 +1767,47 @@ mod tests {
         assert_eq!(report.rounds, 0);
         assert_eq!(*driver.rebuilds.lock().unwrap(), 0);
         assert!(report.files_fixed.is_empty());
+    }
+
+    /// **A clean build overrides stale recorded errors.** The graph supersedes an old run's
+    /// diagnostics on the next one, but a supersede step can miss a node — the env-sensor
+    /// `ble_link.cpp` case, where two pre-fix compile errors outlived the fix and a clean `ninja all`
+    /// and made "Fix & Verify" report "2 error(s) remain" on a tree that had just built. The build's
+    /// exit is the authority: it cannot be stale, so a clean exit means there is nothing to fix.
+    #[tokio::test]
+    async fn a_clean_build_overrides_stale_recorded_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The graph still reports two errors from an older run…
+        let driver = FakeDriver::new(vec![errs(&[("components/ble_link/src/ble_link.cpp", 2)])])
+            .with_build_ok(true);
+
+        // …but the build that ran before the loop exited clean.
+        let report = run_autofix(&driver, &[tmp.path().to_path_buf()], 5).await;
+
+        assert_eq!(
+            report.errors_before, 0,
+            "a clean exit means no compile errors: {report:?}"
+        );
+        assert_eq!(report.errors_after, 0);
+        assert!(report.success, "{report:?}");
+        assert_eq!(report.rounds, 0);
+        assert!(
+            report.files_fixed.is_empty(),
+            "nothing is rewritten for a tree that compiles"
+        );
+        assert_eq!(
+            *driver.rebuilds.lock().unwrap(),
+            0,
+            "there is nothing to fix, so nothing is rebuilt"
+        );
+        assert!(
+            report
+                .log
+                .iter()
+                .any(|line| line.contains("exited clean") && line.contains("ignored")),
+            "the trace names why the stale errors were dropped: {:?}",
+            report.log
+        );
     }
 
     /// A safe warning is fixed automatically, verified by a re-measure, and kept.

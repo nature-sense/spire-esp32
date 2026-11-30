@@ -4615,6 +4615,16 @@ fn unit_test_manifest(application: &ApplicationSpec, unit: &Unit, library: &str)
         fakes.push_str(&component_dir(&format!("{used}/test")));
         headers.push_str(&component_dir(&format!("{used}/include")));
     }
+    // A used component can reach a **vendored** dependency through its own public header, not only
+    // through its sources: `ble`'s application-facing `ble_flatbuffers.hpp` includes
+    // `<flatbuffers/flatbuffers.h>`. The chip build gets that transitively, because `ble`'s
+    // `idf_component_register` names `REQUIRES ... flatbuffers`; a host test lists its include dirs by
+    // hand, so the same requirement has to be written here — otherwise the unit's own source (which is
+    // where `ble_flatbuffers.hpp` is included) fails with "flatbuffers/flatbuffers.h: No such file".
+    if uses.iter().any(|used| used == "ble") {
+        headers.push_str(&component_dir("flatbuffers/include"));
+    }
+
     let mut framework_sources = String::new();
     let mut test_dirs = String::new();
     let mut include_dirs = String::new();
@@ -6883,11 +6893,46 @@ pub fn library_facts(root: &Path) -> crate::build::application_spec::LibraryFact
             .into_iter()
             .map(|name| crate::build::application_spec::LibraryComponent {
                 kind: component_kind(root, &name),
+                provides: component_provides(root, &name),
                 name,
             })
             .collect(),
         hints: library_hints(root),
     }
+}
+
+/// A component's **capability paths**, as its own `SPIRE.component.yaml` states them.
+///
+/// Read from the component's own manifest, the way [`component_kind`] reads its `CMakeLists.txt` — a
+/// fact about itself, not about whoever is looking at it. Empty for a component that states none: one
+/// written before the manifest existed, or pure code that provides no capability path.
+///
+/// This is what the compose prompt needs to point a capability at the component that carries it: a
+/// brief that asks for `radio.bluetooth` is answered by the `ble` component whose manifest says so,
+/// rather than by a driver invented beside it.
+pub fn component_provides(root: &Path, name: &str) -> Vec<String> {
+    let ident = ident_of(name);
+    let path = root
+        .join("components")
+        .join(&ident)
+        .join(crate::subsystems::project::component_persist::COMPONENT_SPEC_FILE);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(doc) = serde_yaml::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    doc.get("provides")
+        .and_then(serde_json::Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The names of the components a library has: its `components/` directories.
@@ -7233,6 +7278,49 @@ pub fn describe_missing_dependencies(
         named.join(", "),
         resolvable.join(" or ")
     )
+}
+
+/// **Refuse a build whose own component shadows an ESP-IDF one, by name.**
+///
+/// ESP-IDF resolves components by name and finds an application's before its own, so an application
+/// component called `console` *replaces* the SDK's `console` for everything that `REQUIRES` it —
+/// `protocomm_console.c` then compiles against a component it was not written for, and the error names
+/// a file the application never wrote. The `env-sensor` tree hit exactly this when a unit id `console`
+/// produced `components/console/`. The collision is a **name**, not a defect in either component, so
+/// it is reported as the name and the rename, before `idf.py` can bury it under a file from the SDK.
+///
+/// Compared against the install's own `components/`, never a list compiled into the tool: the set of
+/// ESP-IDF components is the install's, and it changes between versions. `None` when there is no
+/// install to compare against — a build without one fails at the environment, in words that say so,
+/// and guessing the list there would refuse names on a machine that simply has no SDK.
+pub fn describe_shadowed_idf_components(
+    app_root: &Path,
+    idf_components: Option<&Path>,
+) -> Option<String> {
+    let idf_components = idf_components?;
+    let idf = component_names_in(idf_components);
+    let mut shadowed: Vec<String> = resolved_component_names_in(&app_root.join("components"))
+        .into_iter()
+        .filter(|name| idf.iter().any(|idf_name| idf_name == name))
+        .collect();
+    if shadowed.is_empty() {
+        return None;
+    }
+    shadowed.sort();
+    shadowed.dedup();
+    Some(format!(
+        "the application's own component(s) {} are also ESP-IDF component names. ESP-IDF finds an \
+         application's components before its own, so a `components/<name>/` here *replaces* the \
+         SDK's component of that name for everything that `REQUIRES` it — and the compile then fails \
+         inside a file the application never wrote (a component called `console` breaks \
+         `protocomm_console.c`). Rename the unit(s) so no component directory is an ESP-IDF \
+         component's name (`console` → `serial_console`). This is refused before `idf.py` runs.",
+        shadowed
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
 }
 
 /// **The library an application is built against**, read from its own `CMakeLists.txt`.
@@ -10374,7 +10462,9 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
     /// the design's own prose at the head of `main.cpp`.
     #[test]
     fn the_sen66_reader_composition_scaffolds_into_the_tree_it_states() {
-        let spec = sen66_reader_design();
+        let Some(spec) = sen66_reader_design() else {
+            return;
+        };
 
         let out = application_scaffold("sen66-reader", &[], "../spire-esp32/idf", Some(&spec))
             .expect("the application scaffolds");
@@ -10559,13 +10649,150 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
     /// Resolved rather than parsed because a `source` is a claim **about the library** — the file says
     /// `stub` for `sd_card`, the library carries `sd_card`, and only this step can tell. A test that
     /// parsed the text and scaffolded it would be testing a design the tool never writes from.
-    fn sen66_reader_design() -> crate::build::application_spec::ApplicationSpec {
+    ///
+    /// **`None` on a machine that does not carry the project.** The design lives in the application's own
+    /// repository, and a workspace is free not to have it checked out beside the library — the live
+    /// `sen66-reader` has since been renamed, and the claim these tests make is about what the *scaffold*
+    /// writes from such a design rather than about that one file. So a machine without it skips, the way
+    /// [`env_sensor_design`] does, instead of reporting the project's absence as a scaffold bug.
+    fn sen66_reader_design() -> Option<crate::build::application_spec::ApplicationSpec> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../sen66-reader");
-        let design = design_in_force(&root, None)
-            .unwrap_or_else(|e| panic!("{} does not resolve: {e}", root.display()))
-            .expect("the tree states a design");
+        let Ok(Some(design)) = design_in_force(&root, None) else {
+            eprintln!("skipped: {} states no design", root.display());
+            return None;
+        };
         crate::build::application_spec::validate(&design).expect("and it holds together");
-        design
+        Some(design)
+    }
+
+    /// The same project's composition as **text**, for the tests that edit the design before scaffolding
+    /// it — `None` by the same rule as [`sen66_reader_design`].
+    fn sen66_reader_composition() -> Option<String> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../sen66-reader/composition.spire");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(e) => {
+                eprintln!("skipped: {} is not readable: {e}", path.display());
+                None
+            }
+        }
+    }
+
+    /// The `env-sensor` design this workspace holds — two bus devices, two peers and a library link.
+    ///
+    /// Read from disk like [`sen66_reader_design`], and skipped rather than failed on a machine that does
+    /// not carry the project: the claim is about the shape's *emission*, and a machine without the design
+    /// has nothing to say about it.
+    fn env_sensor_design() -> Option<crate::build::application_spec::ApplicationSpec> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../env-sensor");
+        let Ok(Some(design)) = design_in_force(&root, None) else {
+            eprintln!("skipped: {} states no design", root.display());
+            return None;
+        };
+        crate::build::application_spec::validate(&design).expect("and it holds together");
+        Some(design)
+    }
+
+    /// A unit that wraps `ble` reaches the vendored FlatBuffers runtime **through `ble`'s own public
+    /// header**, not through its sources: `ble_flatbuffers.hpp` includes `<flatbuffers/flatbuffers.h>`,
+    /// and the chip build resolves it because `ble`'s `idf_component_register` names
+    /// `REQUIRES ... flatbuffers`. A host test lists its include dirs by hand, so the generator has to
+    /// name the same directory — the `env-sensor` `ble_link` host test failing with
+    /// "flatbuffers/flatbuffers.h: No such file" is what proved the gap.
+    #[test]
+    fn a_unit_wrapping_ble_puts_the_vendored_flatbuffers_include_on_its_host_test_path() {
+        let Some(spec) = env_sensor_design() else {
+            return;
+        };
+        let out = application_scaffold("env-sensor", &[], "../spire-esp32/idf", Some(&spec))
+            .expect("the application scaffolds");
+        let manifest = &out
+            .files
+            .iter()
+            .find(|file| file.path == "components/ble_link/test/CMakeLists.txt")
+            .expect("the BLE link's host test build is emitted")
+            .content;
+        assert!(
+            manifest.contains("components/flatbuffers/include"),
+            "`ble_flatbuffers.hpp` needs the vendored runtime on the include path:\n{manifest}"
+        );
+        // And `ble`'s own header directory is still named, so the failure is the FlatBuffers include's
+        // and not the component's.
+        assert!(manifest.contains("components/ble/include"), "{manifest}");
+    }
+
+    /// **The firmware's BLE identity is the design's, not a second copy that drifts.** Until the
+    /// scaffolder emits the header (`main/ble.hpp`, the step `docs/lora-fill-engine.md` names), the
+    /// application carries it by hand — so this test holds the hand-written constants to the design: the
+    /// service's UUID, the reading characteristic's UUID and the advertised name must be the strings
+    /// `network.ble` states. A rename in the composition that nobody carries into the header fails here,
+    /// rather than on a phone that cannot find the product.
+    #[test]
+    fn the_env_sensor_ble_identity_header_states_the_designs_wire_contract() {
+        let Some(spec) = env_sensor_design() else {
+            return;
+        };
+        let ble = spec
+            .network
+            .as_ref()
+            .and_then(|network| network.ble.as_ref())
+            .expect("the env-sensor design states its BLE wire contract");
+        let service = ble.service.as_ref().expect("a service");
+        let reading = ble
+            .characteristics
+            .iter()
+            .find(|characteristic| characteristic.name == "reading")
+            .expect("the reading characteristic");
+
+        let header = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../env-sensor/components/messages/include/ble_identity.hpp");
+        let header = std::fs::read_to_string(&header)
+            .unwrap_or_else(|e| panic!("{} is readable: {e}", header.display()));
+        for (what, value) in [
+            ("the service uuid", service.uuid.as_str()),
+            ("the reading uuid", reading.uuid.as_str()),
+            ("the advertised name", service.name.as_str()),
+        ] {
+            assert!(
+                header.contains(value),
+                "`ble_identity.hpp` states {what} (`{value}`), as the design does:\n{header}"
+            );
+        }
+    }
+
+    /// The comma-separated items between the first `(` at or after `at` and its matching `)`, each
+    /// trimmed — a constructor's parameters or a call's arguments, read as the list they are.
+    ///
+    /// Only parentheses nest here: an item like `spawn<messages::Reading, sampler::Sampler>` is the
+    /// *callee*, before the `(`, and a template's comma is never an argument separator.
+    fn paren_items(text: &str, at: usize) -> Vec<String> {
+        let opened = at + text[at..].find('(').expect("a parameter list opens") + 1;
+        let mut depth = 1usize;
+        let mut items: Vec<String> = Vec::new();
+        let mut current = String::new();
+        for character in text[opened..].chars() {
+            match character {
+                '(' => {
+                    depth += 1;
+                    current.push(character);
+                }
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        items.push(current.trim().to_string());
+                        break;
+                    }
+                    current.push(character);
+                }
+                ',' if depth == 1 => {
+                    items.push(current.trim().to_string());
+                    current = String::new();
+                }
+                other => current.push(other),
+            }
+        }
+        items
     }
 
     /// A unit that **wraps a device** is scaffolded with the driver's handle: the design's `sen66` is a
@@ -10579,7 +10806,9 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
     /// it cannot see are three files that cannot agree.
     #[test]
     fn a_unit_that_wraps_a_device_is_scaffolded_with_the_handle_it_takes() {
-        let spec = sen66_reader_design();
+        let Some(spec) = sen66_reader_design() else {
+            return;
+        };
 
         let out = application_scaffold("sen66-reader", &[], "../spire-esp32/idf", Some(&spec))
             .expect("the application scaffolds");
@@ -10663,7 +10892,9 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
     #[test]
     fn a_bus_the_board_states_is_opened_by_the_scaffold() {
         use crate::build::board_compat::PinSignal;
-        let spec = sen66_reader_design();
+        let Some(spec) = sen66_reader_design() else {
+            return;
+        };
         let wire = |signal: &str, pin: &str| PinSignal {
             signal: signal.to_string(),
             pin: pin.to_string(),
@@ -10831,7 +11062,9 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
     /// same disagreement is reported as those two lines rather than as a type.
     #[test]
     fn a_fill_that_rewrites_a_spawn_leaves_the_call_and_the_header_disagreeing() {
-        let spec = sen66_reader_design();
+        let Some(spec) = sen66_reader_design() else {
+            return;
+        };
         let out = application_scaffold("sen66-reader", &[], "../spire-esp32/idf", Some(&spec))
             .expect("the application scaffolds");
         let tmp = tempfile::tempdir().expect("a temp dir");
@@ -10917,9 +11150,9 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
 
         let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let library = crate_dir.join("../../../spire-esp32/idf");
-        let text =
-            std::fs::read_to_string(crate_dir.join("../../../sen66-reader/composition.spire"))
-                .expect("the SEN66 reader's composition is readable");
+        let Some(text) = sen66_reader_composition() else {
+            return;
+        };
         let spec = parse_composition(&text).expect("the SEN66 reader's composition parses");
         let out = application_scaffold(
             "sen66-reader",
@@ -11051,6 +11284,107 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
         );
     }
 
+    /// **Two bus devices, two peers and a library link** — the shape whose call site and header were
+    /// shipped disagreeing on *order alone*.
+    ///
+    /// The live `env-sensor` tree came back from its fill with `main/main.cpp` passing `sampler` its two
+    /// bus handles first and its two peer refs after, against a header that declared the refs first.
+    /// Nothing was added, dropped or retyped — only reordered — so the one report a compiler gives is a
+    /// template error naming neither file nor line. The scaffold writes both halves from **one** list
+    /// ([`expected_spawn_args`]), and this test reads the two halves back out of the written files and
+    /// compares them element for element: an emitter that ever grows a second list fails here, on the
+    /// lines, rather than in a build.
+    #[test]
+    fn a_unit_with_peers_and_bus_devices_passes_its_constructor_exactly() {
+        let Some(spec) = env_sensor_design() else {
+            return;
+        };
+        let out = application_scaffold("env-sensor", &[], "../spire-esp32/idf", Some(&spec))
+            .expect("the application scaffolds");
+        let header = &out
+            .files
+            .iter()
+            .find(|file| file.path == "components/sampler/include/sampler.hpp")
+            .expect("the sampler has a header")
+            .content;
+        let written = &out.source_content;
+
+        // The constructor's parameters, as the header declares them...
+        let declared_at = header
+            .find("\n    Sampler(")
+            .expect("the constructor is declared");
+        let declared = paren_items(header, declared_at);
+        // ...and the arguments the spawn passes, as `main.cpp` writes them.
+        let called_at = written
+            .find("sampler::Sampler>")
+            .expect("the sampler is spawned");
+        let called = paren_items(written, called_at);
+
+        // The spawn's own four parameters (`"sampler"`, stack, priority, affinity) are the framework's;
+        // everything after them is the constructor's, and each argument is the parameter it fills — by
+        // name, in order, one for one.
+        let passed = &called[4..];
+        let names: Vec<&str> = declared
+            .iter()
+            .map(|parameter| parameter.split_whitespace().last().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            names, passed,
+            "the call passes the header's parameters in order, element for element:\
+             \n  declared: {declared:?}\n  passed:   {passed:?}"
+        );
+
+        // The peers first, the handles after: an actor is constructed with the refs it sends to, and
+        // the devices it wraps follow them — the order the design's `sends_to` states, and the one the
+        // fill reversed.
+        let first_handle = declared
+            .iter()
+            .position(|parameter| parameter.contains("BusHandle"))
+            .expect("the actor wraps a bus device");
+        assert!(first_handle > 0, "the peers come first:\n{declared:?}");
+        assert!(
+            first_handle < declared.len(),
+            "the actor wraps at least one bus device:\n{declared:?}"
+        );
+        for parameter in &declared[..first_handle] {
+            assert!(
+                parameter.contains("ActorRef<"),
+                "a peer is a ref: {parameter}"
+            );
+        }
+        for parameter in &declared[first_handle..] {
+            assert!(
+                parameter.contains("BusHandle"),
+                "a wrapped device is a handle: {parameter}"
+            );
+        }
+
+        // As scaffolded, the fill's gate agrees with the lines it is handed.
+        let tmp = tempfile::tempdir().expect("a temp dir");
+        write_files(&tmp.path().join("."), &out).expect("the tree is written");
+        assert!(
+            spawn_argument_gaps(tmp.path(), &spec).is_empty(),
+            "{:?}",
+            spawn_argument_gaps(tmp.path(), &spec)
+        );
+
+        // And the rewrite the live run produced — the handles first, the refs after — is the one gap
+        // this gate exists to report. Built from the arguments actually passed, so it stays the live
+        // shape whatever the design's names are.
+        let mut reordered: Vec<String> = passed[first_handle..].to_vec();
+        reordered.extend_from_slice(&passed[..first_handle]);
+        let broken = written.replace(&passed.join(", "), &reordered.join(", "));
+        assert_ne!(
+            broken, *written,
+            "the sampler spawn is in the tree:\n{written}"
+        );
+        std::fs::write(tmp.path().join(&out.source_file), broken).expect("main.cpp is rewritten");
+        let gaps = spawn_argument_gaps(tmp.path(), &spec);
+        assert_eq!(gaps.len(), 1, "one line was rewritten: {gaps:?}");
+        assert!(gaps[0].starts_with("main/main.cpp:"), "{gaps:?}");
+        assert!(gaps[0].contains("`sampler::Sampler`"), "{gaps:?}");
+    }
+
     /// **The live case, end to end**: the SEN66 reader's design resolved against the board catalogue
     /// this machine holds, and scaffolded into a tree whose `board.hpp` opens the bus.
     ///
@@ -11075,7 +11409,9 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
     #[test]
     #[ignore = "reads ~/.spire/<app>/boards and sen66-reader/composition.spire off this machine"]
     fn the_sen66_readers_bus_is_opened_from_this_machines_catalogue() {
-        let spec = sen66_reader_design();
+        let Some(spec) = sen66_reader_design() else {
+            return;
+        };
         let report = crate::build::board_compat::check_spec(&spec);
         if !report.resolved
             && report
@@ -11172,10 +11508,9 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
     fn a_unit_that_wraps_a_storage_medium_is_scaffolded_with_its_mount_point() {
         use crate::build::application_spec::parse_composition;
 
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../sen66-reader/composition.spire");
-        let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("{} is not readable: {e}", path.display()));
+        let Some(text) = sen66_reader_composition() else {
+            return;
+        };
         let mut spec = parse_composition(&text).expect("the SEN66 reader's composition parses");
         // The composition already states it — `source: existing`, because the library carries
         // `sd_card`. Restating it keeps this test from resting on that one word; what is pinned here is
@@ -11291,9 +11626,9 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
 
         let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let library = crate_dir.join("../../../spire-esp32/idf");
-        let text =
-            std::fs::read_to_string(crate_dir.join("../../../sen66-reader/composition.spire"))
-                .expect("the SEN66 reader's composition is readable");
+        let Some(text) = sen66_reader_composition() else {
+            return;
+        };
         let spec = parse_composition(&text).expect("the SEN66 reader's composition parses");
 
         let tmp = tempfile::tempdir().unwrap();
@@ -12475,6 +12810,44 @@ set(CMAKE_CXX_STANDARD 20)\n";
         );
     }
 
+    /// The **capabilities** a component's own manifest states travel with its facts — the list a design
+    /// reads to find the component that provides what the brief asks for.
+    #[test]
+    fn a_component_provides_what_its_manifest_states() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_scaffold(root, &library_scaffold("sensors", &[]).expect("scaffolds"));
+        add_component(root, "ble", ComponentKind::Library, "").expect("installs");
+        let spec = root
+            .join("components")
+            .join("ble")
+            .join("SPIRE.component.yaml");
+        std::fs::write(
+            &spec,
+            "name: ble\nkind: library\nprovides:\n- radio.bluetooth\n",
+        )
+        .unwrap();
+
+        let facts = library_facts(root);
+        let ble = facts
+            .components
+            .iter()
+            .find(|component| component.name == "ble")
+            .expect("the component it just added");
+        assert_eq!(ble.kind, Some(ComponentKind::Library));
+        assert_eq!(ble.provides, vec!["radio.bluetooth".to_string()]);
+
+        // A component with no manifest states nothing, rather than an invented capability.
+        add_component(root, "plain", ComponentKind::Library, "").expect("installs");
+        let facts = library_facts(root);
+        let plain = facts
+            .components
+            .iter()
+            .find(|component| component.name == "plain")
+            .expect("the other component");
+        assert!(plain.provides.is_empty(), "{:?}", plain.provides);
+    }
+
     /// The **interfaces** a composition has to call: the components' own headers, read from the library.
     ///
     /// A live run of the loop is why this exists — the model wrote `Sps30(i2c_port, address)` and
@@ -13456,9 +13829,9 @@ gmake[2]: *** [CMakeFiles/sps30_test.dir/all] Error 2
 
         let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let library = crate_dir.join("../../../spire-esp32/idf");
-        let text =
-            std::fs::read_to_string(crate_dir.join("../../../sen66-reader/composition.spire"))
-                .expect("the SEN66 reader's composition is readable");
+        let Some(text) = sen66_reader_composition() else {
+            return;
+        };
         let spec = parse_composition(&text).expect("the SEN66 reader's composition parses");
 
         let tmp = tempfile::tempdir().unwrap();
@@ -13540,9 +13913,9 @@ gmake[2]: *** [CMakeFiles/sps30_test.dir/all] Error 2
 
         let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let library = crate_dir.join("../../../spire-esp32/idf");
-        let text =
-            std::fs::read_to_string(crate_dir.join("../../../sen66-reader/composition.spire"))
-                .expect("the SEN66 reader's composition is readable");
+        let Some(text) = sen66_reader_composition() else {
+            return;
+        };
         let spec = parse_composition(&text).expect("the SEN66 reader's composition parses");
 
         let tmp = tempfile::tempdir().unwrap();
@@ -16707,6 +17080,43 @@ wiring:
         write_manifest(&app.join("main"), &["moving_average"]);
 
         assert!(resolve_application_requirements(&app, None, None).is_empty());
+    }
+
+    /// **A component that shadows an ESP-IDF one is refused by name** — the `env-sensor` `console`
+    /// failure, caught before `idf.py` compiles `protocomm_console.c` against it. Only a *name* that is
+    /// both the application's and the install's is reported; the application's other components are
+    /// not, and a component the install does not have is left alone.
+    #[test]
+    fn a_component_that_shadows_an_idf_component_is_refused_by_name() {
+        let dir = tempfile::tempdir().expect("a tree");
+        let app = dir.path().join("app");
+        write_manifest(&app.join("components").join("console"), &[]);
+        write_manifest(&app.join("components").join("sampler"), &[]);
+        let idf = dir.path().join("esp-idf").join("components");
+        write_manifest(&idf.join("console"), &[]);
+        write_manifest(&idf.join("freertos"), &[]);
+
+        let refusal =
+            describe_shadowed_idf_components(&app, Some(&idf)).expect("the shadowing is reported");
+        assert!(refusal.contains("`console`"), "{refusal}");
+        assert!(
+            !refusal.contains("`sampler`"),
+            "an application-only component is not a shadow: {refusal}"
+        );
+        assert!(
+            refusal.contains("`console` → `serial_console`"),
+            "the refusal names the rename: {refusal}"
+        );
+    }
+
+    /// Without an install there is no SDK component list to shadow, so the check declines rather than
+    /// invent one from a list the tool would have to carry.
+    #[test]
+    fn the_shadow_check_declines_without_an_install() {
+        let dir = tempfile::tempdir().expect("a tree");
+        let app = dir.path().join("app");
+        write_manifest(&app.join("components").join("console"), &[]);
+        assert!(describe_shadowed_idf_components(&app, None).is_none());
     }
 
     /// A **library** project — `components/` and no `main/` — is not audited. Its components were

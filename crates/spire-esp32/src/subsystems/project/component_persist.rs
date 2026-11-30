@@ -415,10 +415,15 @@ pub async fn load_component_freshness(
 /// **Record `spec` as decided**, keeping the record that still ratifies it.
 ///
 /// The rule the composition's accepting leg follows, applied to a component: an unchanged spec is not
-/// decided twice, and an edited one supersedes its record with the next version. So a fill that
-/// changed nothing leaves the record alone, and a fill that changed the prose or added a fact is a new
-/// decision — which is what makes `freshness` say something after the next store.
+/// decided twice, and an edited one supersedes its record with the next version. A fill that changed
+/// nothing *and* arrived through the same door leaves the record alone; one that changed the prose or
+/// added a fact is a new decision — which is what makes `freshness` say something after the next store.
 ///
+/// The door counts too. A fill that leaves the spec byte-for-byte identical is still a forward step
+/// when the record was `stated`/`stub`, and it must be recorded as `filled` (see
+/// [`ComponentSource::supersedes`]). Consulting only the fingerprint left the record reading `stub`
+/// after a fill that did not move the prose — the env-sensor component whose fill succeeded yet whose
+/// record never said so.
 pub async fn decide_component_spec(
     mg_tx: &tokio::sync::mpsc::Sender<MemoryGraphMessage>,
     library: &str,
@@ -427,7 +432,7 @@ pub async fn decide_component_spec(
 ) -> Result<ComponentRecord, String> {
     let existing = load_component_record(mg_tx, library, &spec.name).await?;
     if let Some(record) = &existing {
-        if record.ratifies(spec) {
+        if record.ratifies(spec) && !source.supersedes(record.decision.source) {
             return Ok(record.clone());
         }
     }
@@ -1056,10 +1061,15 @@ mod tests {
             .expect("decided");
         assert_eq!(first.decision.version, 1);
 
-        let again = decide_component_spec(&graph, "spire-idf", &sps30(), ComponentSource::Filled)
+        // The same door, the same spec: not decided twice. (A *forward* door is a new decision —
+        // that is the separate case `a_fill_persists_even_when_the_prose_is_unchanged` pins down.)
+        let again = decide_component_spec(&graph, "spire-idf", &sps30(), ComponentSource::Stated)
             .await
             .expect("decided");
-        assert_eq!(again, first, "an unchanged spec is not decided twice");
+        assert_eq!(
+            again, first,
+            "an unchanged spec through the same door is not decided twice"
+        );
 
         let mut edited = sps30();
         edited.description = "Read PM2.5 and PM10.".to_string();
@@ -1075,6 +1085,61 @@ mod tests {
             load_component_freshness(&graph, "spire-idf", "sps30").await,
             Ok(DesignFreshness::Current)
         );
+    }
+
+    /// **A fill persists even when the prose is unchanged.** The decision's fingerprint cannot see a
+    /// door change, so a `Stated`/`Stub` record whose spec the fill reproduced byte-for-byte was never
+    /// superseded: the fill wrote and gated the code, yet the record kept reading "nobody has filled
+    /// this" (the env-sensor component whose fill succeeded but whose stored source stayed `stub`).
+    /// A forward door is a new decision; a repeat through the same door is not.
+    #[tokio::test]
+    async fn a_fill_persists_even_when_the_prose_is_unchanged() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let graph = fresh_graph(tmp.path()).await;
+        store_component_spec(&graph, "spire-idf", &sps30())
+            .await
+            .expect("stored");
+
+        let stated = decide_component_spec(&graph, "spire-idf", &sps30(), ComponentSource::Stated)
+            .await
+            .expect("decided");
+        assert_eq!(stated.decision.source, ComponentSource::Stated);
+        assert_eq!(stated.decision.version, 1);
+
+        // Same spec, stronger door: the record must catch up to `filled`.
+        let filled = decide_component_spec(&graph, "spire-idf", &sps30(), ComponentSource::Filled)
+            .await
+            .expect("decided");
+        assert_eq!(
+            filled.decision.source,
+            ComponentSource::Filled,
+            "the fill was not recorded"
+        );
+        assert_eq!(
+            filled.decision.version,
+            stated.decision.version + 1,
+            "a forward door is a new decision"
+        );
+        assert!(filled.ratifies(&sps30()));
+
+        // What is stored says `filled`, not the add's `stated`.
+        let stored = load_component_record(&graph, "spire-idf", "sps30")
+            .await
+            .expect("record reads")
+            .expect("there is a record");
+        assert_eq!(stored, filled);
+
+        // Provenance moved, content did not: freshness stays `Current`.
+        assert_eq!(
+            load_component_freshness(&graph, "spire-idf", "sps30").await,
+            Ok(DesignFreshness::Current)
+        );
+
+        // A second identical fill through the same door is not decided a third time.
+        let repeat = decide_component_spec(&graph, "spire-idf", &sps30(), ComponentSource::Filled)
+            .await
+            .expect("decided");
+        assert_eq!(repeat, filled, "a repeat fill is not re-decided");
     }
 
     #[tokio::test]

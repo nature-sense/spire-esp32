@@ -300,7 +300,10 @@ same review, by the same rules a file on a tree is read by.
 **It is opened in the project, not before one exists.** An ESP-IDF application is created as a *skeleton* —
 a name, a place and a library, filled in on the same form every other row uses (`CreateProjectSheet`) — and
 the pane that owns the tree (`ApplicationDesignCard`) is what offers the composition: open it, review it,
-and **scaffold in detail**, which is this pipeline run over the root that already exists. Approval still
+and **scaffold in detail**, which is this pipeline run over the root that already exists. The pane's
+other door produces that file instead — a board off the catalogue, a sentence, and the assistant in
+the pane calling `createProject/ComposeApplication` (see `in-app-application-authoring.md`) — and lands
+in this same review, because the file it writes is read back through this door. Approval still
 comes before the fill and the build, and it now comes after the tree — which is where the file it approves
 actually lives, and where the units it names are written. A skeleton is scaffolded with **no** composition
 on purpose: a tree that wrote an empty one would be claiming a design it does not have, and nothing could

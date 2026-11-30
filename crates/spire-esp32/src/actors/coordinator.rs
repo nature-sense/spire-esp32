@@ -417,6 +417,23 @@ pub fn application_flow_after(
     flow
 }
 
+/// Whether a round of tool results **wrote a composition into a tree**.
+///
+/// `createProject/ComposeApplication` answers `file: { path, written, note }` only when the caller
+/// named a `rootDir`, and `written` is `false` for a tree that kept a person's own file. Both facts
+/// are the door's, so the flag is read from them rather than from the answer's prose: a design that
+/// is not in the tree is not a change the card should read back, and a compose asked for no tree at
+/// all wrote nothing to read.
+pub fn composition_written(tool_results: &[serde_json::Value]) -> bool {
+    tool_results.iter().any(|result| {
+        result.get("tool_name").and_then(|v| v.as_str()) == Some("createProject/ComposeApplication")
+            && result
+                .pointer("/result/file/written")
+                .and_then(|v| v.as_bool())
+                == Some(true)
+    })
+}
+
 /// The Coordinator actor routes requests to the appropriate sub-actors.
 pub struct CoordinatorActor {
     /// Sender for the chat actor.
@@ -1330,6 +1347,14 @@ impl crate::build::autofix::AutofixDriver for CoordinatorAutofix<'_> {
         self.coord.build_error_diagnostics_by_file().await
     }
 
+    /// The exit of the build this loop last ran — the authority a clean compile has over any stale
+    /// error nodes the graph still carries. The coordinator notes the compile it runs before the loop
+    /// starts (`note_build`) ahead of the loop's first `errors()` read, so by the time the loop asks,
+    /// this is the current run's exit.
+    fn build_ok(&self) -> Option<bool> {
+        self.last_build_ok()
+    }
+
     async fn propose(&self, file: &str, path: &std::path::Path) -> Option<String> {
         // Read-only: the loop decides whether the rewrite is written.
         self.coord.activity(
@@ -1371,7 +1396,11 @@ impl crate::build::autofix::AutofixDriver for CoordinatorAutofix<'_> {
         // loop may call the tree compiled, and a rebuild that fails before it reads a file reports
         // no error for `errors()` to find.
         self.note_build(&rebuilt);
-        let errors = self.coord.build_error_diagnostics_by_file().await;
+        // A rebuild that exited clean has no compile errors, whatever an older run left in the graph.
+        let errors = crate::build::autofix::errors_matching_build(
+            self.last_build_ok(),
+            self.coord.build_error_diagnostics_by_file().await,
+        );
         let total: usize = errors.values().map(|v| v.len()).sum();
         if total == 0 {
             self.coord.activity(
@@ -4528,6 +4557,10 @@ impl CoordinatorActor {
                 // a chip moved the catalogue, so the app re-reads it. Kept separate so a chip write
                 // cannot end a board capture.
                 let mut wrote_platform_this_turn = false;
+                // The application flow's artifact: a composition the door **wrote into a tree**.
+                // `ComposeApplication` answers `file` only when the caller named a `rootDir`, so this
+                // is what tells the app the running project now states a design it should read back.
+                let mut wrote_composition_this_turn = false;
                 // A component create completes on `idf_add_component` returning its skeleton — the
                 // spec and the five files land in the same call, so a non-empty `files` is the
                 // whole artifact. Its **fill** is the second stage, and the flow's state is what
@@ -4741,6 +4774,9 @@ impl CoordinatorActor {
                                 Some("board") | Some("chip")
                             )
                     });
+                    // A composition the door wrote is the application flow's artifact — see
+                    // `composition_written` for why it is read from `file.written`.
+                    wrote_composition_this_turn |= composition_written(&tool_results);
                     let tool_results_text = serde_json::to_string_pretty(&tool_results)
                         .unwrap_or_else(|_| "[]".to_string());
                     messages.push(spire_core::subsystems::chat::chat::ChatMessageData {
@@ -4839,6 +4875,11 @@ impl CoordinatorActor {
                     "components_changed": wrote_component_this_turn
                         || filled_component_this_turn
                         || repaired_component_this_turn,
+                    // Whether this turn **wrote a composition into the open project**. The app
+                    // re-reads the tree's design on it, so the card flips from "undesigned" to the
+                    // review — and then to "Scaffold in detail" — the moment the file lands rather
+                    // than on the next visit. A kept file is not here: the tree states something else.
+                    "composition_changed": wrote_composition_this_turn,
                 })
             }
             "llm/stream" => {
@@ -11829,8 +11870,8 @@ wiring:
 #[cfg(test)]
 mod llm_tool_loop_tests {
     use super::{
-        application_flow_after, component_flow_after, ApplicationFlow, ComponentFlow,
-        CoordinatorActor,
+        application_flow_after, component_flow_after, composition_written, ApplicationFlow,
+        ComponentFlow, CoordinatorActor,
     };
 
     #[test]
@@ -12166,6 +12207,73 @@ mod llm_tool_loop_tests {
                 &[brief, composed_again()]
             ),
             None
+        );
+    }
+
+    /// **A written composition is read from the door's own `file`, not from the answer's prose.** The
+    /// flag exists so an open project re-reads its design the moment the file lands; a compose that
+    /// named no tree, a tree that kept a person's file, and a refusal all wrote nothing to re-read.
+    #[test]
+    fn a_written_composition_is_read_from_the_doors_file() {
+        let wrote = serde_json::json!({
+            "tool_call_id": "call_1",
+            "tool_name": "createProject/ComposeApplication",
+            "result": {
+                "spec": { "framework": "actors" },
+                "file": {
+                    "path": "/tmp/meter/composition.spire",
+                    "written": true,
+                    "note": null
+                }
+            },
+        });
+        assert!(
+            composition_written(&[wrote]),
+            "a written file is the artifact"
+        );
+
+        let kept = serde_json::json!({
+            "tool_call_id": "call_2",
+            "tool_name": "createProject/ComposeApplication",
+            "result": {
+                "spec": { "framework": "actors" },
+                "file": {
+                    "path": "/tmp/meter/composition.spire",
+                    "written": false,
+                    "note": "holds a person's edits, so it was left alone"
+                }
+            },
+        });
+        assert!(
+            !composition_written(&[kept]),
+            "a tree that kept a person's file did not change"
+        );
+
+        let no_tree = serde_json::json!({
+            "tool_call_id": "call_3",
+            "tool_name": "createProject/ComposeApplication",
+            "result": { "spec": { "framework": "actors" } },
+        });
+        assert!(
+            !composition_written(&[no_tree]),
+            "a compose asked for a design and no tree wrote nothing to read back"
+        );
+
+        let refused = serde_json::json!({
+            "tool_call_id": "call_4",
+            "tool_name": "createProject/ComposeApplication",
+            "result": { "error": "the board is not in the catalogue" },
+        });
+        assert!(!composition_written(&[refused]), "a refusal wrote nothing");
+
+        let other = serde_json::json!({
+            "tool_call_id": "call_5",
+            "tool_name": "createProject/BriefApplication",
+            "result": { "brief": { "summary": "a PM2.5 meter" } },
+        });
+        assert!(
+            !composition_written(&[other]),
+            "a brief is not a composition and writes no file"
         );
     }
 

@@ -29,6 +29,15 @@ final class SpireBridge {
         if case .idle(let p) = state { return p }
         return nil
     }
+    /// Whether the open project is an ESP-IDF **application** — the one project type whose design is a
+    /// `composition.spire`, and so the one type the right pane's design card authors inline.
+    ///
+    /// The chat header asks this to decide whether **New application…** is a door at all: with an
+    /// application open, the card *is* the door (board, description, the conversation), and a shortcut
+    /// that opened a second, sheet-sized copy of it would be the confusion the card exists to end.
+    var openProjectIsApplication: Bool {
+        projectInfo?.subprojects.contains { $0.structure == "idf_application" } ?? false
+    }
     var loading: Bool {
         if case .opening = state { return true }
         return false
@@ -74,6 +83,11 @@ final class SpireBridge {
     /// capture's new entry appears the moment it lands — the appearance *is* the success signal,
     /// rather than a list that stays stale until the next screen visit.
     var platformsTick: Int = 0
+    /// Bumped when a chat turn reports it wrote a **composition into a project** (`composition_changed`
+    /// in the `llm/complete` reply). The open project's design card keys its read-back on it, so the
+    /// card flips from "undesigned" to the review — and then to "Scaffold in detail" — the moment
+    /// `composition.spire` lands, rather than on the next visit to the pane.
+    var compositionTick: Int = 0
     var currentMode: SpireMode = .project
     /// Which world the window is showing. Not a project mode: Foundation is browsable with no
     /// project open at all, and the choice survives opening or closing one.
@@ -641,11 +655,128 @@ final class SpireBridge {
     /// (`createProject/BriefApplication`, `createProject/ComposeApplication`) and the tree doors, so a
     /// model in this flow cannot write a board or a component. The composition it returns is the
     /// artifact — a person who wants the tree created says so next, and the same flow takes it.
+    ///
+    /// **With an application open this is not the door.** Its design card authors in place — board,
+    /// description, then the conversation — and sends the same intent with the board and root already
+    /// stated (`startApplicationCompose`). The sheet remains for a person whose context is not an
+    /// application they have open, which is why it opens a *new* application from nothing.
     func startApplicationCreate() async {
         captureDialogTitle = "New application"
         showCaptureDialog = true
         guard !isProcessing else { return }
         await sendChatMessage("create an application")
+    }
+
+    /// **Compose this application from the inline conversation** — the board-first flow's first turn.
+    ///
+    /// The card has already asked the two things a composition needs — what the application should do,
+    /// and which board it is built for — so this seed states both and asks for the composition in the
+    /// same turn rather than making the model interview the person again. What travels is deliberately
+    /// exact: the board's catalogue id, its chip and its BSP (the facts the design is resolved
+    /// against), and the project's root, so `createProject/ComposeApplication` writes the file into
+    /// this tree rather than answering with a design no tree has.
+    ///
+    /// The transcript shows the person's own description; the board and the root are the card's, not
+    /// theirs (see `sendChatMessage(displaying:)`). A model that still asks something gets its answer
+    /// in the same inline chat — that is the point of putting the conversation in the pane.
+    func startApplicationCompose(
+        description: String,
+        board: Platform,
+        root: String,
+        libraryRoot: String? = nil
+    ) async {
+        guard let chip = board.chip, !chip.trimmingCharacters(in: .whitespaces).isEmpty else {
+            return
+        }
+        let seed = Self.applicationComposePrompt(
+            description: description,
+            board: board,
+            chip: chip,
+            root: root,
+            libraryRoot: libraryRoot
+        )
+        await sendChatMessage(seed, displaying: description)
+    }
+
+    /// The prose a compose turn starts from: the two answers the card already has, stated as facts,
+    /// and the tree the file belongs in.
+    ///
+    /// It opens with **create an application** because that is the phrase the `application/create`
+    /// intent is seeded with, and matching it is what puts the compose doors in front of the model.
+    /// Everything below is the board as the catalogue states it and the root the card passes — no
+    /// part of it is a guess, and the model is told not to ask for either again.
+    static func applicationComposePrompt(
+        description: String,
+        board: Platform,
+        chip: String,
+        root: String,
+        libraryRoot: String?
+    ) -> String {
+        let name = (root as NSString).lastPathComponent
+        let library = libraryRoot?.trimmingCharacters(in: .whitespaces) ?? ""
+        var payload = [
+            "\"board\": \(jsonLiteral(board.id))",
+            "\"chip\": \(jsonLiteral(chip))",
+        ]
+        if let bsp = board.bsp, !bsp.trimmingCharacters(in: .whitespaces).isEmpty {
+            payload.append("\"bsp\": \(jsonLiteral(bsp))")
+        }
+        let payloadText = "{" + payload.joined(separator: ", ") + "}"
+
+        var lines = [
+            "create an application — compose its design now, into the project that is already open.",
+            "",
+            "What it should do:",
+            description.trimmingCharacters(in: .whitespacesAndNewlines),
+            "",
+            "The board is this one, from the catalogue:",
+            "- board: \(board.name) — `\(board.id)` (chip `\(chip)`)",
+        ]
+        if let bsp = board.bsp, !bsp.trimmingCharacters(in: .whitespaces).isEmpty {
+            lines.append("- bsp: `\(bsp)`")
+        }
+        lines.append("")
+        lines.append("The project already exists on disk, so its composition belongs in its tree:")
+        lines.append("- root: `\(root)`")
+        lines.append("- name: `\(name)`")
+        if !library.isEmpty {
+            lines.append("- library: `\(library)`")
+        }
+        lines.append("")
+        lines.append(
+            "Do not ask what the application should do or which board it is for — both are above, "
+                + "and do not stop for confirmation after a brief: compose in this same turn."
+        )
+        lines.append("Call `createProject/ComposeApplication` with `description`: the sentence above, plus")
+        var call = "`board: \(payloadText)`, `name: \(jsonLiteral(name))`, `rootDir: \(jsonLiteral(root))`"
+        if !library.isEmpty {
+            call += ", `libraryRoot: \(jsonLiteral(library))`"
+        }
+        lines.append(call + " so the composition is written into this project as `composition.spire`.")
+        lines.append(
+            "That door reads the brief from the description itself, so it needs no separate call."
+        )
+        lines.append(
+            "Report what you composed, and stop: scaffolding is a separate request."
+        )
+        return lines.joined(separator: "\n")
+    }
+
+    /// A quoted JSON string for the compose seed's payload, so a board name with a space or a slash
+    /// cannot be read as two facts.
+    private static func jsonLiteral(_ value: String) -> String {
+        var escaped = ""
+        for character in value {
+            switch character {
+            case "\\": escaped += "\\\\"
+            case "\"": escaped += "\\\""
+            case "\n": escaped += "\\n"
+            case "\r": escaped += "\\r"
+            case "\t": escaped += "\\t"
+            default: escaped.append(character)
+            }
+        }
+        return "\"\(escaped)\""
     }
 
     /// Send a prompt to the assistant through the **intent-routed** chat path.
@@ -657,13 +788,18 @@ final class SpireBridge {
     /// exposes `platform/validate` / `platform/write` / `platforms/reload` as tools. The user turn
     /// is recorded first so the dialog stays the source of conversation history; the assistant reply
     /// is recorded after.
-    func sendChatMessage(_ text: String) async {
+    ///
+    /// `displaying` is the transcript's copy of the turn when the prompt itself is not what a person
+    /// typed — the application flow's seed carries the board's id, chip and BSP and the project root,
+    /// and those belong to the core rather than to the bubble. The core still sees `text` (through
+    /// `chat/append` and the completion), so nothing the model is told is lost.
+    func sendChatMessage(_ text: String, displaying shown: String? = nil) async {
         guard !text.trimmingCharacters(in: .whitespaces).isEmpty else { return }
 
         let userMsg = ChatMessage(
             id: UUID().uuidString,
             role: .user,
-            content: text,
+            content: shown ?? text,
             timestamp: Date()
         )
         messages.append(userMsg)
@@ -700,6 +836,12 @@ final class SpireBridge {
             // its status. The new row appearing is the create's success signal.
             if MessageSerializer.componentsChanged(reply) {
                 componentStatusTick &+= 1
+            }
+            // A turn that wrote a composition moved the **open project's tree**: bump the tick so the
+            // design card re-reads the design it now states. The review appearing, with "Scaffold in
+            // detail" under it, is the compose's success signal.
+            if MessageSerializer.compositionChanged(reply) {
+                compositionTick &+= 1
             }
 
             let response = try MessageSerializer.decodeChat(reply)

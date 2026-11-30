@@ -236,6 +236,12 @@ final class ApplicationAuthoring {
     ///
     /// Returns whether there is now something to review — the same answer, in the same shape, as
     /// [`openComposition`], so a caller's two doors differ only in where the design came from.
+    ///
+    /// **The card no longer calls this.** Its describe step seeds the assistant instead
+    /// (`SpireBridge.startApplicationCompose`), so the same door is reached with a board and a sentence
+    /// in front of a model that can ask a question, and the card reads the written file back through
+    /// [`reviewComposedDesign`]. This remains the *direct* path for a caller with no conversation, and it
+    /// is what the tests drive; both go through the core's one `createProject/ComposeApplication`.
     @discardableResult
     func compose(
         bridge: SpireBridge,
@@ -302,6 +308,77 @@ final class ApplicationAuthoring {
         return true
     }
 
+    /// **Read back the design the conversation just wrote** — the compose door's other end.
+    ///
+    /// The inline chat composes through the core's own door, so the composition lands in the tree's
+    /// `composition.spire` and Swift never sees that turn's `spec`. That is the point of writing it:
+    /// the file is the authority every later leg reads. But the review and *Scaffold in detail* still
+    /// need the design **as the tree states it**, so this reads it back through the same two calls a
+    /// panel's open uses — `project/applicationDesign` for the file, `ParseComposition` for the raw
+    /// spec the scaffold is handed — rather than keeping a design that only ever lived in a reply.
+    ///
+    /// Returns whether there is now something to review. An undesigned tree answers `false` **with no
+    /// failure**: the model may have asked a question instead of composing, and that question is the
+    /// turn's own answer rather than an error of this read.
+    @discardableResult
+    func reviewComposedDesign(bridge: SpireBridge, root: String) async -> Bool {
+        let found = await bridge.fetchApplicationDesign(root: root)
+        guard let yaml = found.yaml, !yaml.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            if let error = found.error { failure = error }
+            return false
+        }
+        // The tree names its file (`composition.spire`) rather than a path, because that is how it
+        // states it; the review names the file where a person would open it.
+        let name = found.file ?? Self.compositionFileName
+        let path = name.hasPrefix("/") ? name : (root as NSString).appendingPathComponent(name)
+        let (parsedDesign, spec, _, error) = await bridge.parseComposition(text: yaml, name: name)
+        guard let spec else {
+            failure = error ?? "the composition the conversation wrote could not be read"
+            return false
+        }
+        guard let design = found.design ?? parsedDesign else {
+            failure = error ?? "the composition the conversation wrote did not decode"
+            return false
+        }
+        failure = nil
+        designWarning = nil
+        creationLog = []
+        let started = open("Reading the composition the conversation wrote…")
+        let justification = design.justification?.trimmingCharacters(in: .whitespacesAndNewlines)
+        reviewed = Reviewed(
+            design: design,
+            // The raw spec, untouched: the thing reviewed is the thing scaffolded.
+            spec: spec,
+            // The door the composition came through. The file is how it reached the tree, but the
+            // decision behind it was the model's — that is what the scaffold records.
+            source: Self.composedSource,
+            composition: path,
+            goal: (justification?.isEmpty == false) ? justification : nil
+        )
+        compositionNote = "Written to \(path)"
+        appendLogLine(compositionNote ?? "", kind: .ok)
+        finish(
+            "Composed: \(design.framework), \(design.units.count) unit(s), "
+                + "\(design.componentsToWrite.count) to write",
+            since: started
+        )
+        return true
+    }
+
+    /// The door a **model-composed** design came through — `DesignSource::Model` on the core side.
+    ///
+    /// A composition the chat wrote into a tree is read back from the file, and a file names no door;
+    /// this is the one the scaffold records, because the decision behind the composition was the
+    /// model's.
+    nonisolated static let composedSource = "model"
+
+    /// **The review has no more step to offer.** A scaffold that reached its end put the design in
+    /// the tree and wrote the units from it, so the card goes back to saying what the tree states.
+    /// The log and the closing line stay — they are the account of the run.
+    func endReview() {
+        reviewed = nil
+    }
+
     /// **The board payload** a compose is held against: `{board, chip, bsp}`, with the names a caller
     /// has none of left out rather than sent as empty strings.
     ///
@@ -309,6 +386,11 @@ final class ApplicationAuthoring {
     /// build target, and a guess at it is a build that fails on hardware), while a board with no BSP is
     /// a real answer — Spire generates its own backend — rather than a missing one. A `bsp` of `""`
     /// would travel on to become a dependency key nobody validated.
+    ///
+    /// The card's conversation does not go through this: its seed states the catalogue entry field by
+    /// field (`SpireBridge.applicationComposePrompt`), because the model writes the call itself. The rule
+    /// stated above is still the one that seed follows — a board with no BSP sends no BSP — and the tests
+    /// drive the payload here.
     nonisolated static func boardPayload(
         board: String,
         chip: String,

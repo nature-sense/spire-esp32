@@ -246,6 +246,16 @@ fn refuse_missing_dependencies(path: &Path) -> Result<(), String> {
     let idf_components = install
         .as_ref()
         .map(|install| install.idf_path.join("components"));
+    // **A component that shadows the SDK's is refused by name** before anything else is asked: it is
+    // not a missing name (both exist) but two components answering to one, and the failure it causes
+    // is inside the SDK's own sources. Checked against the install above, so the answer is this
+    // version's components rather than a list the tool carries.
+    if let Some(shadowed) = crate::build::idf_projects::describe_shadowed_idf_components(
+        path,
+        idf_components.as_deref(),
+    ) {
+        return Err(shadowed);
+    }
     let missing = crate::build::idf_projects::resolve_application_requirements(
         path,
         library.as_deref(),
