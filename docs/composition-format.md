@@ -126,7 +126,7 @@ Every key of `ApplicationSpec`, in the order `render_composition` writes them:
 | `wiring` | no | list of `a -> b` | the edges, by unit id — see [`wiring`](#wiring) |
 | `power` | no | mapping | `budget_mah`, `target_days` — see [Facets](#the-facets) |
 | `storage` | no | mapping | `medium`, `retention` |
-| `network` | no | mapping | `transport`, `provision` |
+| `network` | no | mapping | `transport`, `provision`, `ble` — see [Facets](#the-facets) |
 | `security` | no | mapping | `requires: [...]` |
 
 An application with no units is refused outright — *"the spec has no units — an application is a
@@ -602,14 +602,46 @@ power has no power facet, which is a real answer rather than a gap.
 | | `target_days` | how long the composition must run on that budget |
 | `storage` | `medium` | `sd` \| `flash` \| `nvs` \| `ram` |
 | | `retention` | `until_uploaded` \| `7d` \| `forever` |
-| `network` | `transport` | `wifi` \| `ethernet` \| `lora` \| `cellular` |
+| `network` | `transport` | `wifi` \| `ethernet` \| `ble` \| `lora` \| `cellular` |
 | | `provision` | `softap` \| `ble` \| `dhcp` \| `static` |
+| | `ble` | the wire contract a BLE composition advertises — see [`network.ble`](#the-networkble-wire-contract) |
 | `security` | `requires` | a list of the guarantees the composition must hold: `tls`, `secure_boot`, `encrypted_nvs` |
 
 `security.requires` is a **list** rather than a block of fields, because security here is a *policy* —
 and a policy nobody can read off a list is a policy nobody checks. Note that a facet name and a unit id
 may collide legally: a unit `power` and the `power:` facet block are different planes — a unit and a
 lens — and a composition may have both, as `docs/example-composition.spire` does.
+
+### The `network.ble` wire contract
+
+`transport: ble` says the product speaks Bluetooth; it does not say what a phone discovers. The service
+and the characteristics under it are **product** facts — `ble` knows how to advertise a service and
+route a write, not that *this* product's reading arrives on a particular UUID — so the design states
+them, and `validate` refuses a `transport: ble` that does not:
+
+```yaml
+network:
+  transport: ble
+  ble:
+    service: { uuid: 4c196619-2902-4d79-8b24-d6a2e7afea8d, name: naturesense-env }
+    characteristics:
+      - { name: reading, uuid: ea72bdf4-174e-4e00-ad17-3e6c62fd9919, direction: notify,
+          messages: [Reading] }
+```
+
+| key | required | notes |
+| --- | --- | --- |
+| `service.uuid` | **yes** | a 16-/32-bit (`0x181A`) or 128-bit RFC 4122 UUID — what a phone filters discovery by |
+| `service.name` | **yes** | the short name a reviewer reads, **and the device name** the peripheral advertises (`start(device_name)`) — what a phone lists while scanning |
+| `characteristics[].name` | **yes** | the slot's label, unique within the service |
+| `characteristics[].uuid` | **yes** | its UUID, unique within the service — a phone addresses the slot by it |
+| `characteristics[].direction` | **yes** | `read`/`write` (phone → device) or `notify`/`indicate` (device → phone) |
+| `characteristics[].messages` | **yes** | the declared message ids the slot carries — each a `messages:` entry |
+
+The contract is carried **verbatim** into the fill, and a 128-bit UUID is handed over as its 16 bytes
+**in on-air order** (the RFC 4122 string reversed) — the string's own order is a different UUID that no
+phone matches. A `ble` block on a transport that is not `ble` is refused, as is a service with no
+characteristics, a characteristic with no direction, and a message the design does not declare.
 
 ## Prose: the `description` fields
 

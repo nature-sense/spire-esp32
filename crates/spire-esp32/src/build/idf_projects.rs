@@ -6420,7 +6420,15 @@ pub fn composition_block(application: &ApplicationSpec) -> String {
                     uuid_clause(&characteristic.uuid)
                 ));
             }
-            block.push_str(
+            // The device name is a **fact**, not only a rule about where to find one: `start()` is handed
+            // the service's `name`, so the prompt states the literal a phone will list. A fill given only
+            // the rule has to invent the string, and a rename in the design then never reaches firmware.
+            let device_name = if service.name.is_empty() {
+                "the service's **name**".to_string()
+            } else {
+                format!("the service's **name**, `{}`,", service.name)
+            };
+            block.push_str(&format!(
                 "- **register every characteristic above on the service before `start()`**, each with \
                  its own uuid and the property its direction states: a write characteristic's \
                  `set_on_write` goes on the definition **before** `add_characteristic`, because the \
@@ -6437,9 +6445,9 @@ pub fn composition_block(application: &ApplicationSpec) -> String {
                  - the messages a characteristic carries are exactly what its handler encodes or \
                  notifies: a `write` decodes the messages listed for it and nothing else, and a \
                  `notify` sends the ones listed for it;\n\
-                 - `start()` is given the service's **name** as the device name — that is what a phone \
+                 - `start()` is given {device_name} as the device name — that is what a phone \
                  sees while scanning;\n",
-            );
+            ));
             text.push_str(&block);
         }
     }
@@ -14524,6 +14532,59 @@ gmake[2]: *** [CMakeFiles/sps30_test.dir/all] Error 2
         assert!(
             !without.contains("published"),
             "a design with no published component is not told about them:\n{without}"
+        );
+    }
+
+    /// **The wire contract names the device a phone will see, literally.** The UUIDs are handed over as
+    /// bytes because the string's order is not the air's order; the advertised name is handed over as the
+    /// string the design states (`network.ble.service.name`). A fill given only the rule — "use the
+    /// service's name" — invents one, and a rename in the design then never reaches the firmware.
+    #[test]
+    fn the_wire_contract_hands_the_fill_the_device_name_and_on_air_bytes() {
+        use crate::build::application_spec::parse_spec;
+
+        let spec = parse_spec(
+            r#"{
+              "framework": "actors",
+              "justification": "a reading published over Bluetooth",
+              "board": { "chip": "esp32p4", "bsp": "", "hal": "" },
+              "messages": [ { "id": "Reading", "fields": [ { "name": "celsius", "type": "float" } ] } ],
+              "units": [
+                { "id": "hub", "kind": "actor", "message": "Reading" }
+              ],
+              "network": {
+                "transport": "ble",
+                "ble": {
+                  "service": { "uuid": "4c196619-2902-4d79-8b24-d6a2e7afea8d", "name": "naturesense-env" },
+                  "characteristics": [
+                    { "name": "reading", "uuid": "ea72bdf4-174e-4e00-ad17-3e6c62fd9919",
+                      "direction": "notify", "messages": ["Reading"] }
+                  ]
+                }
+              }
+            }"#,
+        )
+        .expect("the BLE example parses");
+
+        let text = composition_block(&spec);
+        assert!(
+            text.contains(
+                "`start()` is given the service's **name**, `naturesense-env`, as the device name"
+            ),
+            "the advertised name is the literal a phone lists:\n{text}"
+        );
+        // The on-air bytes as `on_air_uuid_bytes` derives them: the RFC 4122 string reversed.
+        assert!(
+            text.contains(
+                "`0x8D, 0xEA, 0xAF, 0xE7, 0xA2, 0xD6, 0x24, 0x8B, 0x79, 0x4D, 0x02, 0x29, 0x19, 0x66, 0x19, 0x4C`"
+            ),
+            "the service's bytes are in on-air order:\n{text}"
+        );
+        assert!(
+            text.contains(
+                "`0x19, 0x99, 0xFD, 0x62, 0x6C, 0x3E, 0x17, 0xAD, 0x00, 0x4E, 0x4E, 0x17, 0xF4, 0xBD, 0x72, 0xEA`"
+            ),
+            "the characteristic's bytes are in on-air order:\n{text}"
         );
     }
 
