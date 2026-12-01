@@ -628,16 +628,24 @@ fill that read the spec would have written another sensor's protocol into a driv
 passed its own host test — nothing in the build could notice, because the code agreed with the record and
 the *record* was wrong.
 
-`provenance_problems` (`src/subsystems/project/component_provenance.rs`) is that one rule, and it is run
-from three doors so there is one answer rather than three that agree until they do not: the kind is the
-kind the component's own `CMakeLists.txt` states, a device is named by a driver and by nothing else, and
-every `device-facts` fact is **that part's own** document and one this build ships.
+`provenance_problems` (`src/subsystems/project/component_provenance.rs`) is that one rule, and `problems`
+is the answer every door reads: the rule, plus `record_disagreements` — the stored spec compared with the
+rendered `SPIRE.component.yaml` beside it. The kind is the kind the component's own `CMakeLists.txt`
+states, a device is named by a driver and by nothing else, every `device-facts` fact is **that part's
+own** document and one this build ships, and the file a person opens says the same thing as the graph
+every flow reads.
+
+The second half is what `sd_card` cost: its graph record was the add's early stub — a driver with no
+device, citing another part's document — while the copy beside it held the contract a fill had written,
+and no read ever put the two side by side, so the row described a component the tree did not. A
+disagreement is a finding rather than something a read resolves; two records that each state a contract
+are settled by the author's door, `idf_component_spec`.
 
 | Door | What it covers | Writes |
 |---|---|---|
 | `every_shipped_component_spec_resolves_to_its_own_part` (`tests/component_spec_tests.rs`) | the shipped `idf/` contracts, on every test run | nothing |
 | `idf_component_audit` | every component of a library, or the one `name` names; each reads as origin `graph`, `file` or `implied` | nothing |
-| `idf_component_repair` | the correction where it is computable: `ident_of(part).md`, and nothing beside it | a record that was already stored or already beside the component |
+| `idf_component_repair` | one correction per call, in the order that loses least: the documents (`ident_of(part).md`, and nothing beside it), the tree's record when the copy states everything the graph does and more, the decision a kept fill never landed, then the rendered copy | a record that was already stored or already beside the component; refused when two records state a contract and disagree |
 
 The finding rides **beside** the two reads the Components sheet already makes, rather than only in the
 audit's answer: `project/componentStatus` puts the check's sentences on the row

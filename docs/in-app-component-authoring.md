@@ -272,18 +272,21 @@ The rules, and why each one is not optional:
 
 A kept fill is the **gate's** answer, and the gate is the host test: the files compile and the
 component's own test passes. It says nothing about the **record** — the spec the graph holds, the kind
-the manifest states, the device, the documents its facts stand on. That second question already has
-one answer, `component_provenance::provenance_problems`, and three doors read it: the navigator row,
-the component pane, and `idf_component_audit`.
+the manifest states, the device, the documents its facts stand on, whether the rendered
+`SPIRE.component.yaml` beside the component says the same thing. That second question already has one
+answer, `component_provenance::problems`, and three doors read it: the navigator row, the component
+pane, and `idf_component_audit`.
 
 So the stage exists and the rule does not move into the chat. The guidance
 (`COMPONENT_AUDIT_GUIDANCE`, appended in place of the fill section by `component_audit_guidance`)
 tells the model to call the audit with the component's name and to **quote** the `problems` it
 returns — no added findings, no softened ones, no verdict of its own — then to offer
-`idf_component_repair` for the one correction that is computable (the part's own `device-facts`
-document) and to quote a refusal's `reason` rather than inventing a document. That is the same
-arrangement the fill has: the tool decides, the chat reports, and the row the person is looking at
-cannot disagree with the sentence in the transcript.
+`idf_component_repair` for the corrections that are computable (the part's own `device-facts` document;
+the record the tree already states; the decision a kept fill never landed) and to quote a refusal's
+`reason` rather than inventing a document. The answer names which correction ran (`repair`), because
+"repaired" is four different statements about what the graph now holds. That is the same arrangement the
+fill has: the tool decides, the chat reports, and the row the person is looking at cannot disagree with
+the sentence in the transcript.
 
 What the audit cannot do is **write the record**, and two of its findings are questions only the
 person can answer: prose that cannot be followed, and a device the component states but does not

@@ -94,8 +94,9 @@ struct ComponentStatus: Decodable, Equatable, Identifiable {
     /// The core computes it from the same two facts this row already holds (a stub spec and a kept
     /// gate), so the row reads that answer rather than deriving a second one that could drift.
     var recordUndecided: Bool
-    /// **Why the record cannot be followed**, in the check's own words: the part's own `device-facts`
-    /// document, a kind the manifest agrees with, a device a driver has.
+    /// **Why the record cannot be trusted**, in the check's own words: the part's own `device-facts`
+    /// document, a kind the manifest agrees with, a device a driver has — and the rendered
+    /// `SPIRE.component.yaml` beside the component saying the same thing as the graph's spec.
     ///
     /// The same sentences `idf_component_audit` reports and the shipped-spec test runs, asked of the
     /// spec the core already read: one answer, so a row's dot, a pane's section and a repair's reason

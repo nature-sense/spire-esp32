@@ -47,12 +47,39 @@
 //!   second document is another device's page, and a protocol that came from two devices is a
 //!   protocol that came from neither.
 //!
+//! # The record is written twice
+//!
+//! A component's contract is kept in two places: the graph, which every flow reads, and the rendered
+//! `SPIRE.component.yaml` beside its code, which is the record a person opens. The file is a
+//! projection, so it can never be the authority — but a projection that says something else is a
+//! record written twice, and until [`record_disagreements`] nothing compared the two. `sd_card`
+//! shipped that way: the graph held the add's early stub (a driver with no device, citing another
+//! part's document) while the copy beside it held the contract the fill had written, and every read
+//! answered from the graph — so the row described a component the tree did not.
+//!
+//! A disagreement is reported, never resolved by a read: the graph is what a decision ratified and the
+//! copy is what an author may have edited last, so which of the two is meant is a question only a
+//! person can answer (`idf_component_spec` is where they answer it). There is one direction in which
+//! there is nothing to choose between: when the copy **states everything the graph states and more**,
+//! the graph has simply not caught up, and [`repair_component`] adopts the tree's record through the
+//! door the graph already carries.
+//!
 //! # Repair is deterministic, or it is a refusal
 //!
-//! [`repaired_facts`] is not a search: the part's own document is computable from the part
-//! (`ident_of(part) + ".md"`), so a repair either finds it in the corpus or refuses. Nothing here
-//! asks a model, and nothing here invents prose — a spec whose *description* is wrong is a revision
-//! (`idf_component_spec`), which is the door that takes an author's words.
+//! [`repair_component`] tries **one** correction per call, in the order that loses least:
+//!
+//! 1. **the documents** ([`repaired_facts`]) — not a search: the part's own document is computable
+//!    from the part (`ident_of(part) + ".md"`), so a repair either finds it in the corpus or refuses;
+//! 2. **the tree's own record** — a copy that states everything the graph states and more is adopted,
+//!    because a graph that has not caught up is not a second opinion;
+//! 3. **the decision a kept fill never recorded** — a spec that still reads `stub` beside a kept gate
+//!    is decided [`ComponentSource::Filled`], the same call `idf_component_edit` makes on success;
+//! 4. **the rendered copy**, when the copy beside it states no contract the graph holds.
+//!
+//! Nothing here asks a model, and nothing here invents prose — a spec whose *description* is wrong is
+//! a revision (`idf_component_spec`), which is the door that takes an author's words. Two records that
+//! each state a contract and disagree are refused: a sweep that picked one would be the largest write
+//! in the app behind the smallest verb.
 
 use std::path::Path;
 
@@ -61,7 +88,7 @@ use spire_core::subsystems::graph::memory_graph::MemoryGraphMessage;
 use tokio::sync::mpsc;
 
 use super::component_persist;
-use super::component_spec::{self, ComponentSource, ComponentSpec, FactRef};
+use super::component_spec::{self, ComponentDevice, ComponentSource, ComponentSpec, FactRef};
 use super::component_status::components_of;
 use crate::actors::rag_bundle;
 use crate::build::edit_history;
@@ -296,6 +323,224 @@ pub fn drop_unfollowable_facts(spec: &mut ComponentSpec) -> Vec<String> {
     dropped
 }
 
+/// The documents a spec records, as `corpus/document`, in one line — the shape a sentence compares.
+fn documents(facts: &[FactRef]) -> String {
+    if facts.is_empty() {
+        return "nothing".to_string();
+    }
+    facts
+        .iter()
+        .map(|fact| format!("{}/{}", fact.corpus.trim(), fact.source.trim()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The device a spec records, in one line — `'part' on bus`, or `no device`.
+fn device_summary(device: Option<&ComponentDevice>) -> String {
+    let Some(device) = device else {
+        return "no device".to_string();
+    };
+    let part = device.part.trim();
+    let bus = device.bus.trim();
+    match device.address.as_deref().map(str::trim) {
+        Some(address) if !address.is_empty() => format!("'{part}' on {bus} at {address}"),
+        _ => format!("'{part}' on {bus}"),
+    }
+}
+
+/// `'text'`, shortened so one long description does not fill a tooltip; `nothing` when empty.
+fn quoted(text: &str) -> String {
+    let text = text.trim().replace('\n', " ");
+    if text.is_empty() {
+        return "nothing".to_string();
+    }
+    let short: String = text.chars().take(60).collect();
+    if text.chars().count() > 60 {
+        format!("'{short}…'")
+    } else {
+        format!("'{short}'")
+    }
+}
+
+/// `[a, b]`, or `nothing` — the shape the role and invariant sentences compare.
+fn listed(items: &[String]) -> String {
+    if items.is_empty() {
+        return "nothing".to_string();
+    }
+    format!("[{}]", items.join(", "))
+}
+
+/// **Does `superset` state everything `subset` states?** — the one question that makes adopting one
+/// record over another a correction rather than a choice.
+///
+/// Field by field, `superset` has to say the same thing wherever `subset` speaks; where `subset` is
+/// silent the superset is free. Two records with no such direction — each stating something the other
+/// contradicts — are a disagreement no repair may settle ([`record_disagreements`]).
+///
+/// The documents are deliberately out of the comparison: `device-facts` is keyed by part, so a fact is
+/// either the part's own page or another device's, and which it is is computable ([`repaired_facts`])
+/// rather than a matter of which record was read last.
+fn states_everything(superset: &ComponentSpec, subset: &ComponentSpec) -> bool {
+    superset.kind == subset.kind
+        && (subset.description.trim().is_empty()
+            || superset.description.trim() == subset.description.trim())
+        && subset
+            .invariants
+            .iter()
+            .all(|invariant| superset.invariants.contains(invariant))
+        && (subset.device.is_none() || superset.device == subset.device)
+        && subset
+            .provides
+            .iter()
+            .all(|role| superset.provides.contains(role))
+}
+
+/// The fields two records disagree about, each in a sentence a person can act on — everything except
+/// the documents, which [`facts_disagreement`] words on its own because they are keyed by part.
+fn field_disagreements(graph: &ComponentSpec, copy: &ComponentSpec) -> Vec<String> {
+    let file = component_persist::COMPONENT_SPEC_FILE;
+    let mut sentences = Vec::new();
+    if graph.kind != copy.kind {
+        sentences.push(format!(
+            "says it is a {}, but the copy beside it says it is a {} ({file})",
+            graph.kind.as_str(),
+            copy.kind.as_str()
+        ));
+    }
+    if graph.description.trim() != copy.description.trim() {
+        sentences.push(format!(
+            "records {} as its description, but the copy beside it records {}",
+            quoted(&graph.description),
+            quoted(&copy.description)
+        ));
+    }
+    if graph.invariants != copy.invariants {
+        sentences.push(format!(
+            "records the invariants {}, but the copy beside it records {}",
+            listed(&graph.invariants),
+            listed(&copy.invariants)
+        ));
+    }
+    if graph.device != copy.device {
+        sentences.push(format!(
+            "records {}, but the copy beside it records {}",
+            device_summary(graph.device.as_ref()),
+            device_summary(copy.device.as_ref())
+        ));
+    }
+    if graph.provides != copy.provides {
+        sentences.push(format!(
+            "provides the roles {}, but the copy beside it provides {}",
+            listed(&graph.provides),
+            listed(&copy.provides)
+        ));
+    }
+    sentences
+}
+
+/// The documents two records disagree about, in one sentence — or nothing, when they agree.
+fn facts_disagreement(graph: &ComponentSpec, copy: &ComponentSpec) -> Option<String> {
+    (graph.facts != copy.facts).then(|| {
+        format!(
+            "stands on the documents {}, but the copy beside it stands on {}",
+            documents(&graph.facts),
+            documents(&copy.facts)
+        )
+    })
+}
+
+/// Every way two records of one component disagree, the documents included.
+fn spec_disagreements(graph: &ComponentSpec, copy: &ComponentSpec) -> Vec<String> {
+    let mut sentences = field_disagreements(graph, copy);
+    sentences.extend(facts_disagreement(graph, copy));
+    sentences
+}
+
+/// What the rendered `SPIRE.component.yaml` beside a component says, as one reader answers.
+///
+/// Three states rather than an `Option`, because a repair has to tell them apart: nothing is there, or
+/// something is there but it is not this component's spec (with the sentence saying why), or it is this
+/// component's record.
+enum CopyState {
+    /// No copy is beside the component. The graph is authority, and a projection nobody has rendered
+    /// disagrees with nothing — every door that stores a spec writes one, so its absence is a record
+    /// not yet projected rather than a second opinion.
+    Absent,
+    /// A copy is there, and it cannot be read as this component's record.
+    Broken(String),
+    /// The copy, with the tree's spelling of the name (the directory is the identity).
+    Spec(Box<ComponentSpec>),
+}
+
+/// Read the copy beside `ident` ([`CopyState`]) — never an `Err`, because a copy that cannot be read is
+/// an answer about the record rather than a failure of the read.
+fn read_copy(root: &Path, ident: &str) -> CopyState {
+    let file = component_persist::COMPONENT_SPEC_FILE;
+    let dir = root.join("components").join(ident);
+    // A component the tree does not hold is `provenance_problems`' finding; there is no copy beside it
+    // to ask about, and two sentences for one absence would be one too many.
+    if !dir.is_dir() {
+        return CopyState::Absent;
+    }
+    let text = match std::fs::read_to_string(dir.join(file)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return CopyState::Absent,
+        Err(e) => {
+            return CopyState::Broken(format!("components/{ident}/{file} could not be read: {e}"))
+        }
+    };
+    let mut spec = match component_spec::parse_yaml(&text) {
+        Ok(spec) => spec,
+        Err(e) => {
+            return CopyState::Broken(format!(
+                "components/{ident}/{file} is not a component spec: {e}"
+            ))
+        }
+    };
+    if ident_of(&spec.name) != ident {
+        return CopyState::Broken(format!(
+            "components/{ident}/{file} names '{}', but ships in components/{ident}",
+            spec.name.trim()
+        ));
+    }
+    spec.name = ident.to_string();
+    CopyState::Spec(Box::new(spec))
+}
+
+/// **Every way `name`'s stored spec disagrees with the copy rendered beside it** — the check the two
+/// records never had.
+///
+/// The graph is authority and the copy is its projection, so this is not a vote between equals: a
+/// disagreement means one of the two writes did not happen, and which one is a question for the person
+/// who last edited the component. What it must not be is invisible — a row that shows a contract whose
+/// file says something else describes a component nobody can trust, and `sd_card` stayed that way
+/// because no read ever put the two side by side.
+///
+/// A component with **no copy** disagrees with nothing: the projection is written by every door that
+/// stores a spec, so its absence is not a second opinion. A copy that cannot be read as this
+/// component's spec is the finding, because a record nobody can parse is a record nobody can follow.
+///
+/// Pure: one file, no store, no write — the shape [`provenance_problems`] has, and for the same reason.
+pub fn record_disagreements(root: &Path, name: &str, stored: &ComponentSpec) -> Vec<String> {
+    match read_copy(root, &ident_of(name)) {
+        CopyState::Absent => Vec::new(),
+        CopyState::Broken(sentence) => vec![sentence],
+        CopyState::Spec(copy) => spec_disagreements(stored, copy.as_ref()),
+    }
+}
+
+/// **Every way `name`'s stored spec cannot be trusted** — the provenance rules and the disagreement
+/// with the rendered copy, in one list.
+///
+/// This is the one answer a row's mark, an audit's finding and a repair's report all read, so the three
+/// cannot describe one record three ways. Empty means the record can be followed *and* says the same
+/// thing in both places it is written.
+pub fn problems(root: &Path, name: &str, stored: &ComponentSpec) -> Vec<String> {
+    let mut problems = provenance_problems(root, stored);
+    problems.extend(record_disagreements(root, name, stored));
+    problems
+}
+
 /// Where the spec an audit read came from.
 ///
 /// The **graph** is authority; the file is the projection beside it, believed only when the graph has
@@ -324,11 +569,12 @@ impl SpecOrigin {
     }
 }
 
-/// One component as an audit read it: what was read, and every way it cannot be followed.
+/// One component as an audit read it: what was read, and every way it cannot be trusted.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AuditedComponent {
     pub component: String,
     pub origin: SpecOrigin,
+    /// What [`problems`] answers for the record this read found.
     pub problems: Vec<String>,
 }
 
@@ -338,10 +584,30 @@ pub struct AuditedComponent {
 pub enum RepairVerdict {
     /// Nothing was wrong, so nothing was written.
     Clean,
-    /// The provenance was corrected: the part's own document, nothing beside it.
+    /// The record was corrected — which correction is [`RepairKind`]'s answer.
     Repaired,
     /// It cannot be repaired from what the tree and the corpus hold, and nothing was written.
     Refused,
+}
+
+/// **Which correction a repair made** — one per call, in the order [`repair_component`] tries them.
+///
+/// Named in the answer rather than left to be inferred from the shape of the write: a person reading
+/// "repaired" wants to know whether a document was recomputed, a record adopted from the tree, a
+/// decision recorded, or a copy re-rendered — they are four different statements about what the graph
+/// now holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepairKind {
+    /// The documents were recomputed as the part's own `device-facts` page, and nothing beside it.
+    Facts,
+    /// The graph's spec was re-stated from the copy the tree already holds, because the copy stated
+    /// everything the graph did and more.
+    Adopt,
+    /// A kept fill's decision was recorded: the spec now reads [`ComponentSource::Filled`].
+    Decide,
+    /// The rendered copy was written from the graph, which is authority over its own projection.
+    Render,
 }
 
 /// One component as a repair answered for it.
@@ -349,12 +615,17 @@ pub enum RepairVerdict {
 pub struct RepairOutcome {
     pub component: String,
     pub outcome: RepairVerdict,
-    /// What was wrong with it, in the words [`provenance_problems`] uses.
+    /// Which correction ran — `None` for [`RepairVerdict::Clean`] (nothing was written) and for
+    /// [`RepairVerdict::Refused`] (nothing was written either).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repair: Option<RepairKind>,
+    /// What was wrong with it, in the words [`problems`] uses.
     pub problems: Vec<String>,
     /// The documents it now records — empty unless the outcome is [`RepairVerdict::Repaired`].
     pub facts: Vec<FactRef>,
     /// The door the record came through, preserved: a repair corrects a record, it does not decide a
-    /// new one. `None` when nothing was read.
+    /// new one — unless the decision it is missing is a kept fill's, which is [`RepairKind::Decide`].
+    /// `None` when nothing was read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     /// Why it was refused, when it was.
@@ -362,12 +633,13 @@ pub struct RepairOutcome {
     pub reason: Option<String>,
 }
 
-/// **What `name`'s spec says, and every way it cannot be followed.**
+/// **What `name`'s spec says, and every way it cannot be trusted.**
 ///
 /// Reads the graph first and the rendered copy second, never the other way round: the copy is a
-/// projection, and a second opinion beside the store is how a drift goes unnoticed. A component with
-/// neither is [`SpecOrigin::Implied`] with no problems — nobody has described it, which is the add's
-/// business rather than an audit's finding.
+/// projection, so it is believed only when the graph has nothing — but a stored spec is then compared
+/// with that copy, because two records that disagree are one record written twice
+/// ([`record_disagreements`]). A component with neither is [`SpecOrigin::Implied`] with no problems —
+/// nobody has described it, which is the add's business rather than an audit's finding.
 ///
 /// A shipped component is [`SpecOrigin::Shipped`]: its spec is the template's, so there is nothing of
 /// this library's to check. The audit still names it — a clean library's report lists the three rather
@@ -400,7 +672,7 @@ pub async fn audit_component(
     }
     if let Some(spec) = component_persist::load_component_spec(mg_tx, library, &ident).await? {
         return Ok(AuditedComponent {
-            problems: provenance_problems(root, &spec),
+            problems: problems(root, &ident, &spec),
             component: ident,
             origin: SpecOrigin::Graph,
         });
@@ -462,7 +734,7 @@ pub async fn audit_components(
     Ok(audited)
 }
 
-/// **Correct `name`'s provenance, or say why it cannot be corrected** — the one repair.
+/// **Correct `name`'s record, or say why it cannot be corrected** — the one repair.
 ///
 /// The rules, in the order they matter:
 ///
@@ -472,16 +744,25 @@ pub async fn audit_components(
 /// 2. **A repair corrects a record; it does not mint one.** A component with no stored spec and no
 ///    rendered copy is [`RepairVerdict::Refused`] — filling a library's blanks is `idf_add_component`
 ///    and `idf_component_backfill`'s business, and a "fix the drift" walk that decided contracts
-///    nobody asked for would be the largest write in the app behind the smallest verb.
-/// 3. **The facts are recomputed, never guessed** ([`repaired_facts`]): the part's own document, and
-///    nothing beside it. Prose, invariants, roles and the device are left exactly as they are.
-/// 4. **A spec with another problem is refused rather than half-repaired.** Fixing the facts of a
-///    spec that also disagrees with its manifest would leave a record that still cannot be followed
-///    while reporting success, so the check runs again on the corrected spec and a remaining problem
-///    is the refusal.
-/// 5. **The door is preserved.** A repair is not a new decision: a `filled` component stays `filled`,
-///    and a `stub` stays a `stub`. The version only moves because the spec moved, which is the same
-///    rule every other write follows ([`component_persist::decide_component_spec`]).
+///    nobody asked for would be the largest write in the app behind the smallest verb. A copy that is
+///    there but is not this component's spec is a refusal too: writing over it would discard the one
+///    record somebody did write.
+/// 3. **One correction per call, in the order that loses least** ([`RepairKind`]): the documents
+///    ([`repaired_facts`], recomputed and never guessed); the tree's own record, adopted only when it
+///    states everything the graph states and more, so that nothing graph-side is lost; the decision a
+///    kept fill never recorded; and finally the rendered copy, when the copy beside it states no
+///    contract the graph holds.
+/// 4. **Two records that each state a contract, and disagree, are refused rather than settled.** The
+///    graph is authority and the copy is its projection, but neither is authority over the other's
+///    *words*, so the answer is the author's door (`idf_component_spec`), named in the refusal.
+/// 5. **The record has to hold after the write, not merely be less wrong.** Every correction is
+///    re-checked against the same rules and a remaining problem is the refusal, because an outcome of
+///    `repaired` has to mean the record can be followed now.
+/// 6. **The door is preserved.** A repair is not a new decision: a `filled` component stays `filled`,
+///    and a `stub` stays a `stub`, and the version only moves because the spec moved — the rule every
+///    other write follows ([`component_persist::decide_component_spec`]). The one exception is the
+///    decision a kept fill never landed: that is recorded as what it is
+///    ([`RepairKind::Decide`]), because leaving it out is the orange row this door exists to clear.
 ///
 /// `Err` is a store failure, not a verdict — every *answer* about a component is an outcome.
 pub async fn repair_component(
@@ -491,15 +772,21 @@ pub async fn repair_component(
     name: &str,
 ) -> Result<RepairOutcome, String> {
     let ident = ident_of(name);
-    let outcome =
-        |outcome: RepairVerdict, problems: Vec<String>, reason: Option<String>| RepairOutcome {
-            component: ident.clone(),
-            outcome,
-            problems,
-            facts: Vec::new(),
-            source: None,
-            reason,
-        };
+    // The answer's component is cloned into the closure so `ident` itself stays free for the outcomes
+    // that move it.
+    let component = ident.clone();
+    let outcome = move |outcome: RepairVerdict,
+                        repair: Option<RepairKind>,
+                        problems: Vec<String>,
+                        reason: Option<String>| RepairOutcome {
+        component: component.clone(),
+        outcome,
+        repair,
+        problems,
+        facts: Vec::new(),
+        source: None,
+        reason,
+    };
 
     // Before the store, before the copy: a repair must never be the first write to a shipped
     // component, and the answer is the refusal rather than silence — a caller that named it deserves
@@ -508,121 +795,263 @@ pub async fn repair_component(
     if is_framework_component(&ident) {
         return Ok(outcome(
             RepairVerdict::Refused,
+            None,
             Vec::new(),
             Some(crate::build::idf_projects::framework_record_refusal(&ident)),
         ));
     }
 
     let stored = component_persist::load_component_spec(mg_tx, library, &ident).await?;
-    let spec = match stored {
-        Some(spec) => spec,
-        None => {
-            let file = root
-                .join("components")
-                .join(&ident)
-                .join(component_persist::COMPONENT_SPEC_FILE);
-            if !file.is_file() {
+    let copy = read_copy(root, &ident);
+    let spec =
+        match (&stored, &copy) {
+            (Some(spec), _) => spec.clone(),
+            // A copy is read rather than backfilled: a backfill would store the spec before this function
+            // knows whether it can be repaired, which is a write an outcome of `refused` must not have
+            // made.
+            (None, CopyState::Spec(copy)) => copy.as_ref().clone(),
+            (None, CopyState::Broken(sentence)) => return Ok(outcome(
+                RepairVerdict::Refused,
+                None,
+                vec![sentence.clone()],
+                Some(
+                    "the copy beside the component is not this one's spec, so there is nothing to \
+                     correct — write the spec first"
+                        .to_string(),
+                ),
+            )),
+            (None, CopyState::Absent) => {
                 return Ok(outcome(
                     RepairVerdict::Refused,
+                    None,
                     Vec::new(),
                     Some(format!(
-                        "components/{ident} has no stored spec and no {} — there is no provenance to \
-                         repair",
-                        component_persist::COMPONENT_SPEC_FILE
-                    )),
-                ));
+                    "components/{ident} has no stored spec and no {} — there is no provenance to \
+                     repair",
+                    component_persist::COMPONENT_SPEC_FILE
+                )),
+                ))
             }
-            // Read the copy rather than backfilling it: a backfill would store the spec before this
-            // function knows whether it can be repaired, which is a write an outcome of `refused`
-            // must not have made.
-            let text =
-                std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-            let spec =
-                match component_spec::parse_yaml(&text) {
-                    Ok(spec) => spec,
-                    Err(e) => return Ok(outcome(
-                        RepairVerdict::Refused,
-                        vec![format!(
-                            "components/{ident}/{}: {e}",
-                            component_persist::COMPONENT_SPEC_FILE
-                        )],
-                        Some(
-                            "the copy beside the component is not a spec, so there is nothing to \
-                             correct — write the spec first"
-                                .to_string(),
-                        ),
-                    )),
-                };
-            if ident_of(&spec.name) != ident {
-                return Ok(outcome(
-                    RepairVerdict::Refused,
-                    vec![format!(
-                        "names '{}', but ships in components/{ident}",
-                        spec.name.trim()
-                    )],
-                    Some(
-                        "the copy describes a different component, so it is not this one's record"
-                            .to_string(),
-                    ),
-                ));
-            }
-            let mut spec = spec;
-            spec.name = ident.clone();
-            spec
-        }
-    };
+        };
 
     let source = component_persist::load_component_record(mg_tx, library, &ident)
         .await?
         .map(|record| record.decision.source)
         .unwrap_or(ComponentSource::Stated);
 
-    let problems = provenance_problems(root, &spec);
-    if problems.is_empty() {
-        let mut clean = outcome(RepairVerdict::Clean, Vec::new(), None);
+    // Every way the two records cannot be trusted, in the words the row and the audit use: the
+    // provenance rules, then the disagreement between the graph's spec and the copy beside it.
+    let problems = {
+        let mut problems = provenance_problems(root, &spec);
+        if stored.is_some() {
+            problems.extend(match &copy {
+                CopyState::Absent => Vec::new(),
+                CopyState::Broken(sentence) => vec![sentence.clone()],
+                CopyState::Spec(copy) => spec_disagreements(&spec, copy.as_ref()),
+            });
+        }
+        problems
+    };
+
+    // Not a problem the check reports, and the third thing a repair corrects: a kept fill whose
+    // decision never landed reads as a stub beside a green gate — `record_undecided` on the row.
+    let undecided = stored.is_some()
+        && spec.has_contract()
+        && source != ComponentSource::Filled
+        && last_edit_kept(mg_tx, root, &ident).await;
+
+    if problems.is_empty() && !undecided {
+        let mut clean = outcome(RepairVerdict::Clean, None, Vec::new(), None);
         clean.source = Some(source.as_str().to_string());
         return Ok(clean);
     }
 
-    let facts = match repaired_facts(&spec) {
-        Ok(facts) => facts,
-        Err(reason) => return Ok(outcome(RepairVerdict::Refused, problems, Some(reason))),
+    // A kept fill is what the record should say, so a correction made now is decided through that door
+    // rather than the stale one — otherwise fixing the documents would leave the row orange.
+    let door = if undecided {
+        ComponentSource::Filled
+    } else {
+        source
     };
-    let mut repaired = spec.clone();
-    repaired.facts = facts.clone();
-    // The record has to be followable *after* the repair, not merely less wrong: a spec that still
-    // disagrees with its manifest is a different problem, and calling this outcome `repaired` would
-    // report a fix that did not happen.
-    let remaining = provenance_problems(root, &repaired);
-    if !remaining.is_empty() {
-        return Ok(outcome(
-            RepairVerdict::Refused,
+
+    // Which way the two records relate, when a copy is there: [`states_everything`] says one states
+    // everything the other does, so a write over either loses nothing. Neither direction is a conflict.
+    let (copy_states_nothing_new, copy_states_everything) = match &copy {
+        CopyState::Spec(copy) => (
+            states_everything(&spec, copy.as_ref()),
+            states_everything(copy.as_ref(), &spec),
+        ),
+        // A copy that is not a spec is a record somebody wrote: nothing here renders over it unseen.
+        CopyState::Broken(_) => (false, false),
+        CopyState::Absent => (true, false),
+    };
+
+    let mut reasons: Vec<String> = Vec::new();
+
+    // 1. The documents, recomputed as the part's own page — provided the write that renders the copy
+    //    beside it afterwards would not lose anything the copy states.
+    match repaired_facts(&spec) {
+        Ok(facts) if facts != spec.facts && copy_states_nothing_new => {
+            let mut repaired = spec.clone();
+            repaired.facts = facts;
+            if let Err(reason) = corrected_problems(root, &repaired) {
+                reasons.push(reason);
+            } else {
+                component_persist::store_component_spec(mg_tx, library, &repaired).await?;
+                component_persist::decide_component_spec(mg_tx, library, &repaired, door).await?;
+                component_persist::write_component_spec_file(root, &ident, &repaired)?;
+                return Ok(RepairOutcome {
+                    component: ident,
+                    outcome: RepairVerdict::Repaired,
+                    repair: Some(RepairKind::Facts),
+                    problems,
+                    facts: repaired.facts,
+                    source: Some(door.as_str().to_string()),
+                    reason: None,
+                });
+            }
+        }
+        // The documents already are the part's own: nothing for this correction to say.
+        Ok(_) => {}
+        Err(reason) => reasons.push(reason),
+    }
+
+    // 2. The record the tree already states, adopted when it says everything the graph says and more:
+    //    then there is no choice between two records — the graph simply has not caught up.
+    if copy_states_everything && !copy_states_nothing_new {
+        if let CopyState::Spec(copy) = &copy {
+            let mut adopted = copy.as_ref().clone();
+            adopted.name = ident.clone();
+            // Adopting a record that cites another device's page would keep the very lie this door
+            // exists to correct, so the documents are recomputed wherever they can be.
+            if let Ok(facts) = repaired_facts(&adopted) {
+                adopted.facts = facts;
+            }
+            if let Err(reason) = corrected_problems(root, &adopted) {
+                reasons.push(reason);
+            } else {
+                component_persist::store_component_spec(mg_tx, library, &adopted).await?;
+                component_persist::decide_component_spec(mg_tx, library, &adopted, door).await?;
+                component_persist::write_component_spec_file(root, &ident, &adopted)?;
+                return Ok(RepairOutcome {
+                    component: ident,
+                    outcome: RepairVerdict::Repaired,
+                    repair: Some(RepairKind::Adopt),
+                    problems,
+                    facts: adopted.facts,
+                    source: Some(door.as_str().to_string()),
+                    reason: None,
+                });
+            }
+        }
+    }
+
+    // 3. The decision a kept fill never landed — recorded as what it is, not as the door the stale
+    //    record carries.
+    if undecided && problems.is_empty() {
+        let decided = component_persist::decide_component_spec(
+            mg_tx,
+            library,
+            &spec,
+            ComponentSource::Filled,
+        )
+        .await?;
+        return Ok(RepairOutcome {
+            component: ident,
+            outcome: RepairVerdict::Repaired,
+            repair: Some(RepairKind::Decide),
             problems,
-            Some(format!(
-                "correcting the documents would not make the record followable: {}",
-                remaining.join("; ")
-            )),
+            facts: spec.facts.clone(),
+            source: Some(decided.decision.source.as_str().to_string()),
+            reason: None,
+        });
+    }
+
+    // 4. The rendered copy, when the graph's own record is sound and the copy is the only thing
+    //    disagreeing with it: rendering loses nothing the copy states, and the graph is authority over
+    //    its own projection.
+    if stored.is_some()
+        && copy_states_nothing_new
+        && matches!(&copy, CopyState::Spec(_))
+        && provenance_problems(root, &spec).is_empty()
+    {
+        component_persist::write_component_spec_file(root, &ident, &spec)?;
+        return Ok(RepairOutcome {
+            component: ident,
+            outcome: RepairVerdict::Repaired,
+            repair: Some(RepairKind::Render),
+            problems,
+            facts: spec.facts.clone(),
+            source: Some(source.as_str().to_string()),
+            reason: None,
+        });
+    }
+
+    // Two records that each state a contract, and disagree: nothing here may pick one. Said before the
+    // fallback so the answer names the door that can.
+    if !copy_states_nothing_new && !copy_states_everything {
+        if let CopyState::Spec(copy) = &copy {
+            reasons.push(format!(
+                "the graph and the copy beside it state different contracts ({}), and a repair never \
+                 chooses between two records — state the contract you mean through \
+                 `idf_component_spec`",
+                spec_disagreements(&spec, copy.as_ref()).join("; ")
+            ));
+        }
+    }
+    if stored.is_some() && matches!(&copy, CopyState::Broken(_)) {
+        reasons.push(
+            "the copy beside it is not this component's spec, so it is the copy that has to be \
+             corrected or removed — nothing here writes over a record nobody can read"
+                .to_string(),
+        );
+    }
+    if reasons.is_empty() {
+        reasons.push(format!(
+            "the record cannot be corrected from what the tree and the corpus hold — {}",
+            problems.join("; ")
         ));
     }
-    if let Err(e) = repaired.validate() {
-        return Ok(outcome(RepairVerdict::Refused, problems, Some(e)));
-    }
-    if let Err(e) = component_persist::check_kind(root, &repaired) {
-        return Ok(outcome(RepairVerdict::Refused, problems, Some(e)));
-    }
-
-    component_persist::store_component_spec(mg_tx, library, &repaired).await?;
-    component_persist::decide_component_spec(mg_tx, library, &repaired, source).await?;
-    component_persist::write_component_spec_file(root, &ident, &repaired)?;
-
-    Ok(RepairOutcome {
-        component: ident,
-        outcome: RepairVerdict::Repaired,
+    Ok(outcome(
+        RepairVerdict::Refused,
+        None,
         problems,
-        facts,
-        source: Some(source.as_str().to_string()),
-        reason: None,
-    })
+        Some(reasons.join("; ")),
+    ))
+}
+
+/// **Is `spec` a record that can be written?** — the checks every correction runs after it has been
+/// made rather than before, because an outcome of `repaired` has to mean the record can be followed
+/// *now*: the documents, the kind the manifest states, and the vocabulary its roles come from.
+fn corrected_problems(root: &Path, spec: &ComponentSpec) -> Result<(), String> {
+    let remaining = provenance_problems(root, spec);
+    if !remaining.is_empty() {
+        return Err(format!(
+            "correcting the record would not make it followable: {}",
+            remaining.join("; ")
+        ));
+    }
+    spec.validate()?;
+    component_persist::check_kind(root, spec)
+}
+
+/// Whether the newest recorded edit run for `ident` was **kept** — the same `success` flag
+/// [`component_status`](super::component_status) reads, asked of the same one-record read.
+///
+/// A refusal answers `false` (its files were put back) and a component no fill has run for has no run
+/// at all, so only a kept run beside a spec that never became [`ComponentSource::Filled`] is the
+/// `record_undecided` state a repair may correct.
+async fn last_edit_kept(
+    mg_tx: &mpsc::Sender<MemoryGraphMessage>,
+    root: &Path,
+    ident: &str,
+) -> bool {
+    edit_history::component_edit_history(mg_tx, &root.to_string_lossy(), ident, 1)
+        .await
+        .into_iter()
+        .next()
+        .and_then(|record| record["success"].as_bool())
+        .unwrap_or(false)
 }
 
 /// Every component of `root` — or the one `only` names — repaired, one at a time.
@@ -727,5 +1156,167 @@ pub async fn repair_answer(
             })
         }
         Err(e) => serde_json::json!({ "error": format!("idf_component_repair: {e}") }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build::idf_projects::component_kind_line;
+
+    /// A library tree holding `components/<name>/CMakeLists.txt` for each entry, stating its kind.
+    fn library_with(components: &[(&str, ComponentKind)]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("a temp dir");
+        for (name, kind) in components {
+            let dir = root.path().join("components").join(name);
+            std::fs::create_dir_all(&dir).expect("the component's directory");
+            std::fs::write(
+                dir.join("CMakeLists.txt"),
+                format!("{}\n", component_kind_line(*kind)),
+            )
+            .expect("the manifest");
+        }
+        root
+    }
+
+    /// Render `spec` beside its component — the write every door that stores a spec makes, so a
+    /// fixture with a record in the graph and a copy in the tree is the state the app leaves.
+    fn render(root: &Path, spec: &ComponentSpec) {
+        component_persist::write_component_spec_file(root, &spec.name, spec).expect("rendered");
+    }
+
+    /// A driver whose record can be followed: its own part, its own document, a device on a bus.
+    fn sps30() -> ComponentSpec {
+        ComponentSpec {
+            name: "sps30".to_string(),
+            kind: ComponentKind::Driver,
+            description: "Read PM2.5 from the SPS30 over I2C.".to_string(),
+            invariants: vec!["a failed checksum is a reading, not an exception".to_string()],
+            device: Some(ComponentDevice {
+                part: "sps30".to_string(),
+                bus: "i2c".to_string(),
+                address: Some("0x69".to_string()),
+            }),
+            provides: vec!["sensing.particulate".to_string()],
+            facts: vec![FactRef {
+                corpus: "device-facts".to_string(),
+                source: "sps30.md".to_string(),
+            }],
+        }
+    }
+
+    /// **A copy rendered from the record agrees with it** — the state every door that stores a spec
+    /// leaves, and the one the check has to accept so its findings mean something.
+    #[test]
+    fn a_record_that_matches_its_rendered_copy_disagrees_about_nothing() {
+        let tree = library_with(&[("sps30", ComponentKind::Driver)]);
+        render(tree.path(), &sps30());
+
+        assert_eq!(
+            record_disagreements(tree.path(), "sps30", &sps30()),
+            Vec::<String>::new()
+        );
+        assert!(problems(tree.path(), "sps30", &sps30()).is_empty());
+    }
+
+    /// **The `sd_card` shape**: the graph holds the add's early stub — a driver with no device and no
+    /// document — while the copy beside it holds the contract a fill wrote. Nothing compared the two,
+    /// so the row read as a stub for as long as the graph said so; now the disagreement is the finding,
+    /// and the copy states everything the stub does, which is what lets a repair adopt it.
+    #[test]
+    fn a_record_the_tree_has_outgrown_is_reported_against_the_copy() {
+        let tree = library_with(&[("sps30", ComponentKind::Driver)]);
+        render(tree.path(), &sps30());
+
+        let stub = ComponentSpec::new("sps30", ComponentKind::Driver);
+        let reported = record_disagreements(tree.path(), "sps30", &stub);
+        assert!(
+            reported.iter().any(|s| s.contains("no device")),
+            "the missing device has to be named: {reported:?}"
+        );
+        assert!(
+            reported
+                .iter()
+                .any(|s| s.contains("stands on the documents nothing")),
+            "the missing document has to be named: {reported:?}"
+        );
+
+        // The direction the repair adopts on: the copy says everything the stub does, and the stub
+        // does not say everything the copy does.
+        assert!(states_everything(&sps30(), &stub));
+        assert!(!states_everything(&stub, &sps30()));
+    }
+
+    /// **Two contracts that disagree are reported field by field** — one sentence each, so a person
+    /// reading a tooltip does not have to diff two files, and neither direction covers the other, so
+    /// no repair may pick one.
+    #[test]
+    fn two_contracts_that_differ_are_reported_field_by_field() {
+        let tree = library_with(&[("sps30", ComponentKind::Driver)]);
+        let mut copy = sps30();
+        copy.description = "Read PM10 from the SPS30.".to_string();
+        render(tree.path(), &copy);
+
+        let reported = record_disagreements(tree.path(), "sps30", &sps30());
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert!(reported[0].contains("as its description"), "{reported:?}");
+        assert!(reported[0].contains("Read PM2.5"), "{reported:?}");
+        assert!(reported[0].contains("Read PM10"), "{reported:?}");
+
+        assert!(
+            !states_everything(&sps30(), &copy) && !states_everything(&copy, &sps30()),
+            "each states something the other contradicts"
+        );
+    }
+
+    /// A copy that is there but is not a spec is the finding as it stands: a record nobody can parse
+    /// is a record nobody can follow, and a repair must not render over what it cannot read.
+    #[test]
+    fn a_copy_that_is_not_a_spec_is_reported_as_it_stands() {
+        let tree = library_with(&[("sps30", ComponentKind::Driver)]);
+        std::fs::write(
+            tree.path()
+                .join("components/sps30")
+                .join(component_persist::COMPONENT_SPEC_FILE),
+            "name: sps30\nkind: rotary\n",
+        )
+        .expect("a copy that will not parse");
+
+        let reported = record_disagreements(tree.path(), "sps30", &sps30());
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert!(
+            reported[0].contains("is not a component spec"),
+            "{reported:?}"
+        );
+    }
+
+    /// A copy naming another component is not this component's record, whatever it says about the
+    /// documents — the directory is the identity.
+    #[test]
+    fn a_copy_that_names_another_component_is_reported() {
+        let tree = library_with(&[("sps30", ComponentKind::Driver)]);
+        std::fs::write(
+            tree.path()
+                .join("components/sps30")
+                .join(component_persist::COMPONENT_SPEC_FILE),
+            "name: bme280\nkind: driver\n",
+        )
+        .expect("another component's copy");
+
+        let reported = record_disagreements(tree.path(), "sps30", &sps30());
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert!(reported[0].contains("names 'bme280'"), "{reported:?}");
+    }
+
+    /// **A component with no rendered copy disagrees about nothing.** The graph is authority, and a
+    /// projection nobody has written is not a second opinion — otherwise every component whose copy a
+    /// failed write left out would read as broken rather than as unrendered.
+    #[test]
+    fn a_component_with_no_rendered_copy_disagrees_about_nothing() {
+        let tree = library_with(&[("sps30", ComponentKind::Driver)]);
+        assert_eq!(
+            record_disagreements(tree.path(), "sps30", &sps30()),
+            Vec::<String>::new()
+        );
     }
 }

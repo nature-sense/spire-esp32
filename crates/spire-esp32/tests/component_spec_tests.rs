@@ -294,3 +294,81 @@ facts:
         "a corpus beside the part's own page has to be refused: {beside:?}"
     );
 }
+
+/// **The rendered copy is a lossless projection**: what `render_yaml` writes, `parse_yaml` reads back
+/// as the same spec — so a copy is a record of exactly what the graph holds, not a paraphrase of it.
+/// Every shipped spec has to be a fixed point of its own projection as well: a file whose fields do
+/// not survive a render-then-parse is a file the graph could never have written, and the standing
+/// check that compares a stored spec with its copy would report drift on a record nobody touched.
+#[test]
+fn a_rendered_spec_parses_back_to_the_spec_it_projects() {
+    let root = common::idf_root();
+    let specs = shipped_specs(&root);
+    assert!(
+        specs.len() >= 10,
+        "the walk found {} specs under {}",
+        specs.len(),
+        root.join("components").display()
+    );
+
+    for path in &specs {
+        let text = std::fs::read_to_string(path).expect("a readable copy");
+        let spec =
+            component_spec::parse_yaml(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let rendered = component_spec::render_yaml(&spec);
+        assert_eq!(
+            component_spec::parse_yaml(&rendered),
+            Ok(spec),
+            "{} does not survive its own projection",
+            path.display()
+        );
+    }
+}
+
+/// **A copy rendered from the graph's spec agrees with it** — the state every door that stores a spec
+/// leaves, and the one the standing check has to accept. Then one field is moved in the copy, and the
+/// disagreement is reported in the sentence naming that field: the finding `sd_card` never got.
+#[test]
+fn a_rendered_copy_agrees_with_the_record_and_a_moved_field_is_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let dir = root.join("components").join("sps30");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("CMakeLists.txt"),
+        format!(
+            "{}\n",
+            idf_projects::component_kind_line(ComponentKind::Driver)
+        ),
+    )
+    .unwrap();
+
+    let mut spec = component_spec::ComponentSpec::new("sps30", ComponentKind::Driver);
+    spec.description = "Read PM2.5 from the SPS30 over I2C.".to_string();
+    spec.device = Some(component_spec::ComponentDevice {
+        part: "sps30".to_string(),
+        bus: "i2c".to_string(),
+        address: Some("0x69".to_string()),
+    });
+    spec.facts = vec![component_spec::FactRef {
+        corpus: "device-facts".to_string(),
+        source: "sps30.md".to_string(),
+    }];
+    std::fs::write(dir.join(SPEC_FILE), component_spec::render_yaml(&spec)).unwrap();
+
+    assert_eq!(
+        component_provenance::record_disagreements(root, "sps30", &spec),
+        Vec::<String>::new(),
+        "a copy rendered from the record disagrees with nothing"
+    );
+    assert!(component_provenance::problems(root, "sps30", &spec).is_empty());
+
+    // The fill's prose reaches the graph but not the file — the drift `sd_card` shipped with.
+    let mut drifted = spec.clone();
+    drifted.description = "Read PM10 from the SPS30.".to_string();
+    std::fs::write(dir.join(SPEC_FILE), component_spec::render_yaml(&drifted)).unwrap();
+
+    let reported = component_provenance::record_disagreements(root, "sps30", &spec);
+    assert_eq!(reported.len(), 1, "{reported:?}");
+    assert!(reported[0].contains("as its description"), "{reported:?}");
+}
