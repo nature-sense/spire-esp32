@@ -1,10 +1,11 @@
 # Small models for the unit fill — plan
 
 **Status:** Part A (the assembler), the Stage 1 harness and Stage 2 (the keyless
-on-device backend) are implemented, and Stage 3 has been measured on one unit: the
+on-device backend) are implemented. Stages 3 and 4 have been measured on one unit: the
 full request sits 1–2 tokens **past** the on-device model's 8192-token window and is
 refused about a third of the time, while the bounded one is answered and parses every
-time. The compile-and-test gold standard is still open.
+time — but the compile-and-test gold standard, now wired in, says the bounded fills
+**do not build**: 0 of 6 compiled, against 1 of 2 for the full request.
 **Key idea:** use a small on-device model (Apple Foundation Models, ~3B) for the
 *per-unit fill* step by making its context a **deterministic projection of the
 spec**, not a search — so a small window stops being a capacity problem.
@@ -125,6 +126,11 @@ B = bounded `unit_fill_prompt`.
 `cpp_syntax_check` pass rate, retry-needed rate, collapse signature
 (`describe_collapse`), repeatability, and the gold standard — the produced files
 compile and pass the scaffold's own `actor_unit_test`.
+
+The gold standard is not a second prompt. Both arms ask for the unit's **source**
+(declarations stay in the header, the host test beside it is the scaffold's), so the gate
+is `build_host_test` + `run_host_test_binary` on `components/<unit>/src/<unit>.cpp` — the
+same two calls the modify spine already makes, one file wide.
 
 **Knobs:** `SPIRE_FILL_RUNS`, `SPIRE_FILL_URL`, `SPIRE_FILL_MODEL`, a fixture
 override. Record "What it has already said" in the header, like the other
@@ -263,16 +269,75 @@ Five such runs, three samples per arm each:
   its validate-and-retry loop. One shot is not a strategy on this model.
 - **`syntax_ok` is the floor, not the gate.** A ~900-character answer that parses is not
   obviously a whole actor; what separates "a short file that parses" from "the unit" is the
-  gold standard — compile it and pass the scaffold's `actor_unit_test` — and neither arm does
-  that yet. Arm A is also not *worse* when it is served (10/10 parsed): what the projection
-  bought here is admissibility first, and latency second.
+  gold standard — compile it and pass the scaffold's `actor_unit_test`. Stage 4 measures that
+  below, and it changes the verdict. Arm A is also not *worse* when it is served (10/10
+  parsed): what the projection bought here is admissibility first, and latency second.
 
 Two things the harness had to learn to say this honestly: a refusal is **recorded**
 (`refused=` on that arm) instead of panicking, because "the full request does not fit" is one
 of the results being asked for and crashing there would discard the arm that matters; and an
 arm with one answer reports `repeatable=false`, since one sample demonstrates nothing.
 
-Still open: the compile-and-test gold standard, sampling controls
-(`GenerationOptions(temperature:)` reaches nothing yet), a wider sample, and the same
-measurement on a smaller unit.
+### Stage 4, measured (2026-03-12) — the compile-and-test gold standard
+
+The structural check was measured *before* the compile gate existed, and the Stage 3 numbers
+say what it is worth: it decides whether a reply is **a file**, not whether it is **code**.
+`small_model_fill_live_measurement` now runs the real gate on every answer — the reply is
+written to `components/air_quality/src/air_quality.cpp`, built with
+`cmake --build --clean-first`, then run through the scaffold's own `actor_unit_test` with
+`ctest`. That is `build_host_test` + `run_host_test_binary`, the two calls the modify spine
+already makes; it costs **1–2 s per answer** against 8–30 s to generate one.
+
+`the_compile_gate_judges_the_filled_source` is the offline control, and it is what makes the
+`compiled=` column mean anything: the scaffold's own source builds and its test passes; a body
+naming a type nothing declares — which `cpp_syntax_check` accepts, the exact gap the compiler
+is there for — does **not** compile; and a source that builds but aborts when the test binary
+starts does **not** pass. Every one of those assertions is on a verdict the gate produced, not
+on a mock.
+
+Two runs, three samples per arm, same command as Stage 3:
+
+| run | A/full answered · parsed · **compiled · passed** | B/bounded answered · parsed · **compiled · passed** |
+| --- | ------------------------------------------------ | --------------------------------------------------- |
+| 1 | 1 · 1/1 · **0 · 0** (2 refused) | 3 · 3/3 · **0 · 0** |
+| 2 | 1 · 1/1 · **1 · 1** (2 refused) | 3 · 3/3 · **0 · 0** |
+
+Verbatim, the run in which the full arm's answer cleared the gate and none of the bounded
+ones did:
+
+```text
+  A/full #2 answered in 29.2s: 1522 chars · syntax_ok=true collapsed=false · compiled=true test-passed=true (+2.2s)
+  B/bounded #2 answered in 8.1s: 895 chars · syntax_ok=true collapsed=false · compiled=false test-passed=false (+0.7s)
+    does not compile: …/air_quality.cpp:3:10: fatal error: 'spire/actor.hpp' file not found
+A/full      calls=1 … first-pass-syntax=1/1 …
+            gold-standard: compiled=1/1 test-passed=1/1
+B/bounded   calls=3 … first-pass-syntax=3/3 …
+            gold-standard: compiled=0/3 test-passed=0/3
+            first gate failure: does not compile: … 'spire/actor.hpp' file not found
+```
+
+**What the numbers say — this is the stage's verdict, and it reverses Stage 3's headline:**
+
+- **The gate is not a wall.** In run 2, arm A's second sample — the only answer that arm
+  served that run — **compiled and passed the unit's own test**. The tree, the fixture and
+  the gate are right, and a model answer *can* satisfy all three — the positive control the
+  offline test could only prove on the scaffold.
+- **`syntax_ok` does not predict `compiled`.** 6 of 6 bounded answers parsed; **0 of 6
+  compiled**. Every one was accepted by `cpp_syntax_check`; not one could be built. Whatever
+  the bounded prompt buys in admissibility, it does not buy code.
+- **The failure is a missing *fact*, not a missing *size*.** At least three of the six invented
+  a framework include that does not exist (`<spire/actor.hpp>` in both run 2 answers, `<spire.hpp>`
+  in run 1's first); the framework's header is `<actor.hpp>`, and the bounded request condenses the
+  framework block to one sentence and never states the include path. One used `rolling_average` as
+  a type name instead of `rolling_average::RollingAverage`. One full-request answer re-declared
+  `class AirQuality` inside the source (`redefinition of 'AirQuality'`) — the "one file" mis-scope,
+  in the arm that had more context, not less.
+- So the projection's **structure** survived (Stage 1's claim holds) and its **code** did not.
+  The next increment is not a smaller prompt: it is the **include paths and the wrapped
+  components' qualified names** in the bounded context — and validate-and-retry fed by the
+  compiler's own line, which the gate now produces for free.
+
+Still open: the prompt facts the gold standard just exposed (include paths, qualified names),
+sampling controls (`GenerationOptions(temperature:)` reaches nothing yet), a wider sample, and
+the same measurement on a smaller unit.
 

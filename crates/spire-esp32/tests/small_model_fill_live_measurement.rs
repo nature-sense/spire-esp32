@@ -22,9 +22,16 @@
 //! full request — is reported as `refused=` and does not stop the other arm from being measured, because
 //! "the full request does not fit" is one of the answers this harness is asked for.
 //!
-//! The gold standard — the produced files *compile and pass the scaffold's `actor_unit_test`* — is the
-//! existing host-test gate, and wiring it in is the next increment; the structural check measured here is
-//! the gate immediately before it.
+//! [`the_compile_gate_judges_the_filled_source`] is the gold standard, offline: it exercises the gate the
+//! live measurement uses and proves it can say *no* — the scaffold's own source builds and its own test
+//! passes, an invented type (which `cpp_syntax_check` accepts) does not compile, and a source that builds
+//! but aborts when the binary starts does not pass. Without that control, a `compiled=` in the live report
+//! would be a claim nothing had earned.
+//!
+//! The live half runs that same gate on every answer: the reply is written where both requests say the code
+//! belongs (`components/<unit>/src/<unit>.cpp`), built with `cmake --build --clean-first` and run with
+//! `ctest`. That is the check `cpp_syntax_check` is only the **floor** of — tree-sitter sees neither a
+//! missing include nor an invented type name, which is precisely how a small model's reply fails a build.
 //!
 //! ```text
 //! SPIRE_APP_NAME=spire-esp32 cargo test -p spire-esp32 \
@@ -36,14 +43,18 @@
 //! `SPIRE_FILL_PROVIDER` (`apple_foundation_models` runs both arms against the on-device helper,
 //! named by `SPIRE_FILL_URL`, with no key at all — the Stage 3 comparison).
 
+mod common;
+
+use common::gate_is_runnable;
+
 use spire_core::subsystems::llm::llm::{LlmActor, LlmModelRole, LlmProvider};
 use spire_esp32::build::application_spec::{examples, parse_spec};
 use spire_esp32::build::generic_helpers::{
     cpp_syntax_check, describe_collapse, estimate_tokens, strip_code_block_as_file,
 };
 use spire_esp32::build::idf_projects::{
-    add_component, application_scaffold, library_scaffold, unit_edit_request, unit_fill_request,
-    ComponentKind,
+    add_component, application_scaffold, build_host_test, library_scaffold, run_host_test_binary,
+    unit_edit_request, unit_fill_request, ComponentKind,
 };
 use spire_esp32::build::ScaffoldFile;
 use std::path::{Path, PathBuf};
@@ -85,6 +96,129 @@ fn write_files(root: &Path, files: &[ScaffoldFile]) {
         std::fs::write(&path, &file.content).expect("write file");
     }
 }
+
+/// Where a unit's answer belongs: the source `components/<ident>/src/<ident>.cpp`.
+///
+/// Both requests say so in as many words — "the header is the contract and the source is the code …
+/// every definition belongs in `components/<ident>/src/<ident>.cpp`" — so this is the file a reply is
+/// claiming to be, and the only one the gate should be handed.
+fn unit_source_path(app: &Path, unit: &str) -> PathBuf {
+    app.join("components")
+        .join(unit)
+        .join("src")
+        .join(format!("{unit}.cpp"))
+}
+
+/// What a unit's own host test said about one answer.
+///
+/// Three outcomes, not two: the gate has two legs and they fail differently. A source that does not
+/// **compile** never reaches `ctest`, while one that compiles may still fail the unit's test — and
+/// collapsing those into one `bool` is what lets "the build failed" be reported as "the test failed",
+/// the same conflation the two separate entry points exist to prevent.
+struct AnswerGate {
+    compiled: bool,
+    passed: bool,
+    seconds: f64,
+    /// The compiler's or `ctest`'s own words — the diagnosis a bare `false` throws away.
+    output: String,
+}
+
+/// Write one answer down as the unit's source and let the unit's own host test judge it.
+///
+/// The gate compiles the **tree it is handed**, so the only honest way to ask "does this compile" is to
+/// put the bytes where the prompt said they go and build. A failed build is returned with
+/// `compiled: false` rather than as `Err`: an answer failing the gate is the measurement, and a caller
+/// that turned it into a panic would have to catch the panic to report it.
+async fn gate_answer(app: &Path, unit: &str, answer: &str) -> AnswerGate {
+    let started = std::time::Instant::now();
+    let source = unit_source_path(app, unit);
+    std::fs::write(&source, answer).expect("write the answer as the unit's source");
+
+    let build = match build_host_test(app, unit).await {
+        Ok(build) => build,
+        Err(error) => {
+            return AnswerGate {
+                compiled: false,
+                passed: false,
+                seconds: started.elapsed().as_secs_f64(),
+                output: error,
+            }
+        }
+    };
+    let seconds = started.elapsed().as_secs_f64();
+    if !build.success {
+        return AnswerGate {
+            compiled: false,
+            passed: false,
+            seconds,
+            output: build.output,
+        };
+    }
+    let run = match run_host_test_binary(app, unit).await {
+        Ok(run) => run,
+        Err(error) => {
+            return AnswerGate {
+                compiled: true,
+                passed: false,
+                seconds: started.elapsed().as_secs_f64(),
+                output: error,
+            }
+        }
+    };
+    AnswerGate {
+        compiled: true,
+        passed: run.success,
+        seconds: started.elapsed().as_secs_f64(),
+        output: run.output,
+    }
+}
+
+/// Sources that are **not** the answer — what the gate must be able to refuse.
+///
+/// Two classes, because the gate is two legs and a reply fails them differently: one does not compile
+/// (a body naming a type nothing declares — valid C++ to tree-sitter, so `cpp_syntax_check` calls it
+/// fine), the other does not build at all (an include nothing provides — the commonest way a small
+/// model's reply dies).
+const BROKEN_FILLS: &[(&str, &str)] = &[
+    (
+        "a body naming a type nothing declares — parses, cannot compile",
+        r#"// SPDX-License-Identifier: GPL-3.0-or-later
+#include <air_quality.hpp>
+
+namespace {
+
+void post_verdict(const NoSuchReading& reading) { (void)reading; }
+
+}  // namespace
+"#,
+    ),
+    (
+        "an include nothing provides",
+        r#"// SPDX-License-Identifier: GPL-3.0-or-later
+#include <air_quality.hpp>
+#include <does_not_exist.hpp>
+"#,
+    ),
+];
+
+/// A source that **compiles** and fails the unit's own test — the case that proves the second leg runs.
+///
+/// A static initialiser that aborts when the test binary starts. The scaffold's own cases are untouched,
+/// so nothing but the test leg can see it; if this were reported as passing, `test-passed=` in the live
+/// report would be measuring nothing.
+const FAILING_FILL: &str = r#"// SPDX-License-Identifier: GPL-3.0-or-later
+#include <air_quality.hpp>
+
+#include <cstdlib>
+
+namespace {
+
+struct AbortOnStart {
+    AbortOnStart() { std::abort(); }
+} abort_on_start;
+
+}  // namespace
+"#;
 
 /// **The bounded request is smaller and keeps every fact the fill cannot recover.**
 ///
@@ -135,6 +269,73 @@ fn the_bounded_request_is_smaller_and_keeps_every_fixed_fact() {
     );
 }
 
+/// **The compile gate judges the unit's source — and it can say no.**
+///
+/// The live measurement reports `compiled=`/`test-passed=` for every answer the model produces; this is
+/// what makes those numbers mean something. The **control** comes first: the scaffold's own source is
+/// only the header include, so it is the smallest source that can compile, and if *it* did not, a broken
+/// toolchain would make every case below look like detection. Then the two ways a fill fails — a source
+/// that does not compile, and one that compiles but fails the unit's test — are each asserted to be
+/// refused, so the gate is shown to have both legs rather than to return the same verdict twice.
+#[tokio::test]
+async fn the_compile_gate_judges_the_filled_source() {
+    if !gate_is_runnable() {
+        eprintln!("no cmake/ctest — the compile gate cannot run, so this is skipped");
+        return;
+    }
+    let (_tmp, app) = fixture();
+    let source = unit_source_path(&app, UNIT);
+    let pristine = std::fs::read_to_string(&source).expect("read the scaffolded source");
+
+    // The control. Without it, a tree that never built — or a `ctest` that fails for a reason of its own
+    // — would make every case below look caught.
+    let control = gate_answer(&app, UNIT, &pristine).await;
+    assert!(
+        control.compiled,
+        "the scaffold's own source does not compile, so no verdict below is about the fill:\n{}",
+        control.output
+    );
+    assert!(
+        control.passed,
+        "the scaffold's own host test does not pass, so `test-passed=` would mean nothing:\n{}",
+        control.output
+    );
+
+    // The gap this gate closes, stated rather than assumed: the invented type is *valid C++* to the
+    // structural check. If a future parser ever catches it, this assertion says so instead of letting the
+    // case quietly stop being the one `cpp_syntax_check` misses.
+    assert!(
+        cpp_syntax_check(BROKEN_FILLS[0].1).ok,
+        "`cpp_syntax_check` no longer accepts the invented type, so it is no longer the case that only \
+         a compiler can refuse it"
+    );
+    for (why, broken) in BROKEN_FILLS {
+        let verdict = gate_answer(&app, UNIT, broken).await;
+        assert!(
+            !verdict.compiled,
+            "the gate accepted a source that cannot compile ({why}) — a reply that does not build would \
+             be reported as one that does:\n{}",
+            verdict.output
+        );
+    }
+
+    // The second leg, on a source that *does* compile: a build that succeeds is not a test that passes.
+    let failing = gate_answer(&app, UNIT, FAILING_FILL).await;
+    assert!(
+        failing.compiled,
+        "the abort-on-start source was expected to compile, so the test leg had nothing to fail:\n{}",
+        failing.output
+    );
+    assert!(
+        !failing.passed,
+        "the gate passed a source whose test aborts — the test leg is not being run:\n{}",
+        failing.output
+    );
+
+    // Leave the tree as it arrived: a failure above must not be blamed on the previous case.
+    std::fs::write(&source, &pristine).expect("restore the scaffolded source");
+}
+
 /// One arm's running totals over a live sample.
 struct Tally {
     name: &'static str,
@@ -145,6 +346,15 @@ struct Tally {
     calls: usize,
     refusals: usize,
     first_refusal: Option<String>,
+    /// Answers the gold-standard gate was asked about. A refusal produced no answer to compile, so this —
+    /// not `calls` — is the denominator the compile rate is honest against.
+    gated: usize,
+    compiled: usize,
+    passed: usize,
+    /// The first answer the gate refused, in one line. Kept because the rate alone cannot say *how* a fill
+    /// failed: an invented type reads differently from a missing include, and that difference is the next
+    /// fix to the prompt.
+    first_gate_failure: Option<String>,
     answers: Vec<String>,
 }
 
@@ -159,6 +369,10 @@ impl Tally {
             calls: 0,
             refusals: 0,
             first_refusal: None,
+            gated: 0,
+            compiled: 0,
+            passed: 0,
+            first_gate_failure: None,
             answers: Vec::new(),
         }
     }
@@ -191,6 +405,19 @@ impl Tally {
         }
     }
 
+    /// One answer's verdict from the unit's own host test — the gold standard the plan is named for.
+    ///
+    /// Recorded rather than asserted: a small model's reply failing to compile is a *result*, and the
+    /// point of measuring it is to report the rate, not to make the harness refuse the number it produced.
+    fn record_gate(&mut self, gate: &AnswerGate) {
+        self.gated += 1;
+        self.compiled += usize::from(gate.compiled);
+        self.passed += usize::from(gate.passed);
+        if (!gate.compiled || !gate.passed) && self.first_gate_failure.is_none() {
+            self.first_gate_failure = Some(summarise_gate(gate));
+        }
+    }
+
     /// Whether every answer this arm produced was identical. **One answer is not a repeat** — a single
     /// sample says nothing about determinism, and reporting it as repeatable would flatter the arm that
     /// the provider refused twice.
@@ -216,6 +443,15 @@ impl Tally {
                 self.refusals,
                 tail(self.first_refusal.as_deref().unwrap_or("")),
             ));
+        }
+        if self.gated > 0 {
+            line.push_str(&format!(
+                "\n            gold-standard: compiled={}/{} test-passed={}/{}",
+                self.compiled, self.gated, self.passed, self.gated
+            ));
+            if let Some(failure) = &self.first_gate_failure {
+                line.push_str(&format!("\n            first gate failure: {failure}"));
+            }
         }
         line
     }
@@ -247,6 +483,35 @@ fn tail(message: &str) -> String {
     collapsed.chars().skip(skip).collect()
 }
 
+/// One line naming *how* the gate refused an answer.
+///
+/// `build_host_test` keeps the whole transcript — configure, every object, the link — and a report wants
+/// the one line that says what was wrong with the fill. The compiler's `error:` line is that line; a
+/// test failure has no such marker, so the first non-empty line of `ctest`'s output stands in.
+fn summarise_gate(gate: &AnswerGate) -> String {
+    let outcome = if gate.compiled {
+        "compiled, test failed"
+    } else {
+        "does not compile"
+    };
+    let lines: Vec<&str> = gate
+        .output
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let complaint = lines
+        .iter()
+        .find(|line| line.contains(" error: "))
+        .or_else(|| lines.iter().find(|line| line.contains("Failed")))
+        .or_else(|| lines.first())
+        .map(|line| line.trim())
+        .unwrap_or("(no output)");
+    format!(
+        "{outcome}: {}",
+        complaint.chars().take(200).collect::<String>()
+    )
+}
+
 /// `SPIRE_FILL_RUNS` samples per arm, floored at one so a zero cannot pass for a clean sample.
 fn runs() -> usize {
     std::env::var("SPIRE_FILL_RUNS")
@@ -260,9 +525,12 @@ fn runs() -> usize {
 ///
 /// Sends arm A and arm B to the configured model `SPIRE_FILL_RUNS` times each and reports, per arm: the
 /// provider's own token counts, the first-attempt `cpp_syntax_check` verdict, whether a reply collapsed,
-/// and whether the same prompt was answered identically every time. The assertions are the Stage 1
-/// claims: the bounded prompt is genuinely smaller on the provider's count, and it does not cost
-/// first-attempt structural validity.
+/// and whether the same prompt was answered identically every time. Where `cmake` and `ctest` are present
+/// it also runs the **gold standard** on every answer — staged as the unit's source, built, and run
+/// through the unit's own host test — and reports `compiled=`/`test-passed=` rather than asserting a rate,
+/// because a small model's reply failing to compile is a result and not a harness fault. The assertions
+/// are the Stage 1 claims: the bounded prompt is genuinely smaller on the provider's count, and it does not
+/// cost first-attempt structural validity.
 #[ignore = "live model: sends real completions — run explicitly with `--ignored`"]
 #[tokio::test]
 async fn the_bounded_request_loses_nothing_on_the_real_model() {
@@ -318,6 +586,18 @@ async fn the_bounded_request_loses_nothing_on_the_real_model() {
         estimate_tokens(&bounded),
     );
 
+    // The gold standard, made explicit: without cmake/ctest there is no compile verdict to report, and
+    // saying so is better than a silent absence of one in the table.
+    let gate_runnable = gate_is_runnable();
+    if gate_runnable {
+        eprintln!(
+            "gold standard: every answer is written to components/{UNIT}/src/{UNIT}.cpp, built with \
+             `cmake --build --clean-first`, then run with ctest"
+        );
+    } else {
+        eprintln!("gold standard: skipped — cmake/ctest are not on PATH");
+    }
+
     let provider = configs.coding.provider;
     let actor = LlmActor::new(configs);
     let mut full_arm = Tally::new("A/full");
@@ -349,12 +629,36 @@ async fn the_bounded_request_loses_nothing_on_the_real_model() {
             let answer = strip_code_block_as_file(&completion.text);
             let collapsed = describe_collapse(&answer).is_some();
             let syntax_ok = cpp_syntax_check(&answer).ok;
+            // The gold standard, on the answer as it arrived: write it where both requests say the code
+            // belongs and let the unit's own host test judge it. `cpp_syntax_check` is the floor of this,
+            // not a substitute for it — an invented type name is valid C++ to tree-sitter.
+            let gate = if gate_runnable {
+                Some(gate_answer(&app, UNIT, &answer).await)
+            } else {
+                None
+            };
             eprintln!(
-                "  {} #{sample} answered in {:.1}s: {} chars · syntax_ok={syntax_ok} collapsed={collapsed}",
+                "  {} #{sample} answered in {:.1}s: {} chars · syntax_ok={syntax_ok} collapsed={collapsed}{}",
                 tally.name,
                 started.elapsed().as_secs_f64(),
                 answer.chars().count(),
+                match &gate {
+                    Some(gate) => format!(
+                        " · compiled={} test-passed={} (+{:.1}s)",
+                        gate.compiled, gate.passed, gate.seconds
+                    ),
+                    None => " · gate: no cmake/ctest".to_string(),
+                }
             );
+            if let Some(gate) = &gate {
+                // The rate is not the diagnosis: "invented a header" and "re-declared the class" are
+                // different prompt failures, so the one line that names the refusal is printed here
+                // rather than only for the first one.
+                if !gate.compiled || !gate.passed {
+                    eprintln!("    {}", summarise_gate(gate));
+                }
+                tally.record_gate(gate);
+            }
             tally.record(
                 completion.usage.prompt_tokens,
                 completion.usage.completion_tokens,
@@ -366,6 +670,20 @@ async fn the_bounded_request_loses_nothing_on_the_real_model() {
     }
     eprintln!("{}", full_arm.report());
     eprintln!("{}", bounded_arm.report());
+
+    // The gate only says something about an answer if it was actually asked. When the tools are here and
+    // an arm got answers, every one of them must have a verdict — a `compiled=` column that silently
+    // skipped a sample would be the "check that cannot fail" this harness exists to avoid.
+    if gate_runnable {
+        for (arm, label) in [(&full_arm, "full"), (&bounded_arm, "bounded")] {
+            assert!(
+                arm.gated == arm.answers.len(),
+                "the compile gate judged {} of the {label} arm's {} answer(s)",
+                arm.gated,
+                arm.answers.len()
+            );
+        }
+    }
 
     // The size claim, counted the way the provider actually counts. An HTTP endpoint bills in
     // tokens and that is the number worth asserting; the on-device model exposes no tokenizer
