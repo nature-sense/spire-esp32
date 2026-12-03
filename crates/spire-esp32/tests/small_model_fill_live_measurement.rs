@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 NatureSense
+
+//! Stage 1 of `docs/small-model-fill-plan.md`: does a **bounded** per-unit context lose anything?
+//!
+//! The plan's claim is that a unit's fill context is a *deterministic transcription of its slice of the
+//! graph* rather than a retrieval problem — so the whole composition YAML and the full framework prose
+//! can be replaced by the unit's own stanza, its contract header, the APIs it wraps and the user's
+//! words. What that buys is a prompt a small window can hold; what it risks is dropping a fact the fill
+//! cannot recover. This file measures both halves.
+//!
+//! [`the_bounded_request_is_smaller_and_keeps_every_fixed_fact`] is the deterministic half: it builds
+//! the same application `idf_component_edit_tests` builds, assembles **arm A** (`unit_edit_request`, the
+//! full request) and **arm B** (`unit_fill_request`, the bounded one), and asserts B is smaller and still
+//! carries the facts that decide whether the code compiles — the class, the message type, the peer and
+//! its message, the wrapped component, and the user's instruction.
+//!
+//! [`the_bounded_request_loses_nothing_on_the_real_model`] is the live half: it sends both prompts to the
+//! configured model and reports the provider's own `prompt_tokens` / `completion_tokens`, the
+//! first-attempt `cpp_syntax_check` verdict and the collapse signature. It is `#[ignore]` so a plain
+//! `cargo test` never spends a call.
+//!
+//! The gold standard — the produced files *compile and pass the scaffold's `actor_unit_test`* — is the
+//! existing host-test gate, and wiring it in is the next increment; the structural check measured here is
+//! the gate immediately before it.
+//!
+//! ```text
+//! SPIRE_APP_NAME=spire-esp32 cargo test -p spire-esp32 \
+//!     --test small_model_fill_live_measurement -- --ignored --nocapture
+//! ```
+//!
+//! Knobs: `SPIRE_FILL_RUNS` (samples per arm, default 2), `SPIRE_FILL_URL` and `SPIRE_FILL_MODEL`
+//! (override the configured endpoint/model — what points this at a local 27B), and
+//! `SPIRE_FILL_PROVIDER` (`apple_foundation_models` runs both arms against the on-device helper,
+//! named by `SPIRE_FILL_URL`, with no key at all — the Stage 3 comparison).
+
+use spire_core::subsystems::llm::llm::{LlmActor, LlmModelRole, LlmProvider};
+use spire_esp32::build::application_spec::{examples, parse_spec};
+use spire_esp32::build::generic_helpers::{
+    cpp_syntax_check, describe_collapse, estimate_tokens, strip_code_block_as_file,
+};
+use spire_esp32::build::idf_projects::{
+    add_component, application_scaffold, library_scaffold, unit_edit_request, unit_fill_request,
+    ComponentKind,
+};
+use spire_esp32::build::ScaffoldFile;
+use std::path::{Path, PathBuf};
+
+/// The unit under test: an actor that wraps a library component and posts to a peer. It is the
+/// canonical actor of the worked example, and the one `idf_component_edit_tests` edits.
+const UNIT: &str = "air_quality";
+
+/// A believable instruction — the one thing in the prompt the design cannot supply.
+const INSTRUCTION: &str =
+    "Average the PM2.5 readings over a minute and post the verdict to the view actor.";
+
+/// Scaffold a `PM25_METER` application beside a library that carries the component `air_quality` uses,
+/// exactly as `idf_component_edit_tests::UnitSeam` does — so what this measures is the request the
+/// product builds, not a hand-written approximation of it.
+fn fixture() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().expect("temp root");
+    let root = tmp.path().to_path_buf();
+
+    let sensors = root.join("sensors");
+    let library = library_scaffold("sensors", &[]).expect("the library scaffolds");
+    write_files(&sensors, &library.files);
+    add_component(&sensors, "rolling_average", ComponentKind::Library, "")
+        .expect("the library gains the component the unit uses");
+
+    let spec = parse_spec(examples::PM25_METER).expect("PM25_METER parses");
+    let application = application_scaffold("pm25-meter", &[], "../sensors", Some(&spec))
+        .expect("the application scaffolds");
+    let app = root.join("pm25-meter");
+    write_files(&app, &application.files);
+    (tmp, app)
+}
+
+/// Write a scaffold's files out under `root`, as `idf_apply_design` does.
+fn write_files(root: &Path, files: &[ScaffoldFile]) {
+    for file in files {
+        let path = root.join(&file.path);
+        std::fs::create_dir_all(path.parent().expect("a path has a parent")).expect("create dir");
+        std::fs::write(&path, &file.content).expect("write file");
+    }
+}
+
+/// **The bounded request is smaller and keeps every fact the fill cannot recover.**
+///
+/// This is the deterministic half of Stage 1: it runs in a plain `cargo test`, spends no network, and
+/// pins the property the live measurement is about — the projection drops *bulk* (the whole composition
+/// YAML and the full framework prose) and keeps *facts* (the class, the message, the peer, the wrapped
+/// component, the user's words).
+#[test]
+fn the_bounded_request_is_smaller_and_keeps_every_fixed_fact() {
+    let (_tmp, app) = fixture();
+
+    let full = unit_edit_request(&app, UNIT, ComponentKind::Actor, INSTRUCTION)
+        .expect("the full request builds");
+    let bounded = unit_fill_request(&app, UNIT, ComponentKind::Actor, INSTRUCTION)
+        .expect("the bounded request builds");
+
+    let full_estimate = estimate_tokens(&full);
+    let bounded_estimate = estimate_tokens(&bounded);
+    eprintln!(
+        "estimate: full {full_estimate} tok · bounded {bounded_estimate} tok · saved {}%",
+        (full_estimate.saturating_sub(bounded_estimate)) * 100 / full_estimate.max(1)
+    );
+    assert!(
+        bounded_estimate < full_estimate,
+        "the bounded request is not smaller: bounded={bounded_estimate} tok full={full_estimate} tok"
+    );
+
+    // Not lossy: everything that decides whether the fill compiles survives the projection.
+    for needle in [
+        "class AirQuality",
+        "messages::Reading",
+        "`view`",
+        "messages::Report",
+        "rolling_average",
+        INSTRUCTION,
+        "FRAMEWORK: `actors`",
+    ] {
+        assert!(
+            bounded.contains(needle),
+            "the bounded request lost `{needle}`:\n{bounded}"
+        );
+    }
+
+    // …and the bulk it is allowed to drop really is gone: no whole-composition YAML.
+    assert!(
+        !bounded.contains("```yaml"),
+        "the whole composition should not be in the bounded request:\n{bounded}"
+    );
+}
+
+/// One arm's running totals over a live sample.
+struct Tally {
+    name: &'static str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    syntax_ok: usize,
+    collapsed: usize,
+    calls: usize,
+    answers: Vec<String>,
+}
+
+impl Tally {
+    fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            syntax_ok: 0,
+            collapsed: 0,
+            calls: 0,
+            answers: Vec::new(),
+        }
+    }
+
+    fn record(
+        &mut self,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        syntax_ok: bool,
+        collapsed: bool,
+        answer: String,
+    ) {
+        self.prompt_tokens += prompt_tokens;
+        self.completion_tokens += completion_tokens;
+        self.syntax_ok += usize::from(syntax_ok);
+        self.collapsed += usize::from(collapsed);
+        self.calls += 1;
+        self.answers.push(answer);
+    }
+
+    fn repeatable(&self) -> bool {
+        self.answers.windows(2).all(|pair| pair[0] == pair[1])
+    }
+
+    fn report(&self) -> String {
+        format!(
+            "{:<11} calls={} prompt={} completion={} first-pass-syntax={}/{} collapsed={} repeatable={}",
+            self.name,
+            self.calls,
+            self.prompt_tokens,
+            self.completion_tokens,
+            self.syntax_ok,
+            self.calls,
+            self.collapsed,
+            self.repeatable(),
+        )
+    }
+
+    fn last_preview(&self) -> String {
+        self.answers
+            .last()
+            .map(|answer| preview(answer))
+            .unwrap_or_else(|| "(no answer)".to_string())
+    }
+}
+
+/// The first non-empty line of an answer, for a failure message that stays readable.
+fn preview(answer: &str) -> String {
+    answer
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(120)
+        .collect()
+}
+
+/// `SPIRE_FILL_RUNS` samples per arm, floored at one so a zero cannot pass for a clean sample.
+fn runs() -> usize {
+    std::env::var("SPIRE_FILL_RUNS")
+        .ok()
+        .and_then(|raw| raw.trim().parse().ok())
+        .filter(|n: &usize| *n > 0)
+        .unwrap_or(2)
+}
+
+/// **The bounded request loses nothing on the real model.**
+///
+/// Sends arm A and arm B to the configured model `SPIRE_FILL_RUNS` times each and reports, per arm: the
+/// provider's own token counts, the first-attempt `cpp_syntax_check` verdict, whether a reply collapsed,
+/// and whether the same prompt was answered identically every time. The assertions are the Stage 1
+/// claims: the bounded prompt is genuinely smaller on the provider's count, and it does not cost
+/// first-attempt structural validity.
+#[ignore = "live model: sends real completions — run explicitly with `--ignored`"]
+#[tokio::test]
+async fn the_bounded_request_loses_nothing_on_the_real_model() {
+    let mut configs = spire_core::config::resolve_llm_configs();
+    // `SPIRE_FILL_PROVIDER=apple_foundation_models` runs both arms against the on-device
+    // helper instead of an HTTP endpoint — the Stage 3 comparison, and the reason the
+    // backend exists. It is keyless by design, so the key skip below is the HTTP provider's
+    // question only (see `LlmProvider::needs_api_key`).
+    if let Ok(name) = std::env::var("SPIRE_FILL_PROVIDER") {
+        let name = name.trim();
+        if !name.is_empty() {
+            let provider: LlmProvider =
+                serde_json::from_value(serde_json::Value::String(name.to_string()))
+                    .unwrap_or_else(|_| panic!("unknown SPIRE_FILL_PROVIDER `{name}`"));
+            configs.base.provider = provider;
+            configs.coding.provider = provider;
+        }
+    }
+    if configs.base.provider.needs_api_key() && configs.base.api_key.is_empty() {
+        eprintln!(
+            "skipped: no api key in {} (SPIRE_APP_NAME=spire-esp32 points a test binary at the app's \
+             config dir)",
+            spire_core::config::llm_profiles_path().display()
+        );
+        return;
+    }
+    if let Ok(url) = std::env::var("SPIRE_FILL_URL") {
+        let url = url.trim();
+        if !url.is_empty() {
+            configs.base.api_url = url.to_string();
+            configs.coding.api_url = url.to_string();
+        }
+    }
+    if let Ok(model) = std::env::var("SPIRE_FILL_MODEL") {
+        let model = model.trim();
+        if !model.is_empty() {
+            configs.base.model = model.to_string();
+            configs.coding.model = model.to_string();
+        }
+    }
+
+    let (_tmp, app) = fixture();
+    let full = unit_edit_request(&app, UNIT, ComponentKind::Actor, INSTRUCTION)
+        .expect("the full request builds");
+    let bounded = unit_fill_request(&app, UNIT, ComponentKind::Actor, INSTRUCTION)
+        .expect("the bounded request builds");
+
+    eprintln!(
+        "live endpoint: {} ({})\n  fixture {UNIT} · estimate full {} tok · bounded {} tok",
+        configs.coding.api_url,
+        configs.coding.model,
+        estimate_tokens(&full),
+        estimate_tokens(&bounded),
+    );
+
+    let provider = configs.coding.provider;
+    let actor = LlmActor::new(configs);
+    let mut full_arm = Tally::new("A/full");
+    let mut bounded_arm = Tally::new("B/bounded");
+    for _ in 0..runs() {
+        for (tally, prompt) in [
+            (&mut full_arm, full.as_str()),
+            (&mut bounded_arm, bounded.as_str()),
+        ] {
+            let name = tally.name;
+            let completion = actor
+                .complete_prompt_with_usage(prompt, LlmModelRole::Coding)
+                .await
+                .unwrap_or_else(|e| panic!("{name} completion failed: {e}"));
+            let answer = strip_code_block_as_file(&completion.text);
+            let collapsed = describe_collapse(&answer).is_some();
+            let syntax_ok = cpp_syntax_check(&answer).ok;
+            tally.record(
+                completion.usage.prompt_tokens,
+                completion.usage.completion_tokens,
+                syntax_ok,
+                collapsed,
+                answer,
+            );
+        }
+    }
+    eprintln!("{}", full_arm.report());
+    eprintln!("{}", bounded_arm.report());
+
+    // The size claim, counted the way the provider actually counts. An HTTP endpoint bills in
+    // tokens and that is the number worth asserting; the on-device model exposes no tokenizer
+    // (see `LlmProvider::AppleFoundationModels`), so its arms are compared in characters — the
+    // Stage 3 caveat, made executable here.
+    if provider == LlmProvider::AppleFoundationModels {
+        eprintln!("usage: the on-device provider reports none (no tokenizer) — chars instead");
+        assert!(
+            bounded.chars().count() < full.chars().count(),
+            "the bounded prompt is not smaller in characters: bounded={} full={}",
+            bounded.chars().count(),
+            full.chars().count()
+        );
+    } else {
+        assert!(
+            bounded_arm.prompt_tokens > 0 && full_arm.prompt_tokens > 0,
+            "the provider reported no usage"
+        );
+        assert!(
+            bounded_arm.prompt_tokens < full_arm.prompt_tokens,
+            "the bounded prompt is not smaller: bounded={} full={}",
+            bounded_arm.prompt_tokens,
+            full_arm.prompt_tokens,
+        );
+    }
+    assert!(
+        bounded_arm.syntax_ok >= full_arm.syntax_ok,
+        "the bounded prompt lost structural fidelity: bounded {}/{} vs full {}/{}",
+        bounded_arm.syntax_ok,
+        bounded_arm.calls,
+        full_arm.syntax_ok,
+        full_arm.calls,
+    );
+    assert!(
+        bounded_arm.syntax_ok > 0,
+        "the bounded arm never produced parsable C++ — {} collapse(s); last reply began:\n{}",
+        bounded_arm.collapsed,
+        bounded_arm.last_preview(),
+    );
+}

@@ -8373,7 +8373,7 @@ fn component_kind_for_prompt(root: &Path, ident: &str) -> ComponentKind {
 /// message type nothing declares, so a tree that states no design is refused by name rather than written
 /// into — the same refusal [`unit_component_refusal`] gives the paths that would *install* one, made here
 /// for the one path that *edits* one.
-fn unit_edit_request(
+pub fn unit_edit_request(
     root: &Path,
     ident: &str,
     kind: ComponentKind,
@@ -8459,6 +8459,253 @@ fn unit_edit_request(
             ))
         }
     })
+}
+
+/// The **bounded** per-unit request: the same design facts [`unit_edit_request`] carries, projected
+/// onto one unit and cut to what a small window can hold.
+///
+/// The full request inlines the whole composition as YAML, then states every framework rule in prose.
+/// Most of the prose is *identical for every unit of a kind* — the scaffold's invariants, not this
+/// unit's facts — and most of the YAML is another unit's business. This emits the unit's own slice, its
+/// contract header, the APIs of the components it wraps, the device handles it is passed, and the rules
+/// that kind has to keep: the per-unit payload rather than the whole design.
+///
+/// It is a **transcription, not a search**. Every fact is a `Unit` field or a scaffold that already
+/// exists — [`unit_design_block`] reads the design's edge list into the framework's terms,
+/// [`actor_unit_header`] / [`stage_unit_header`] wrote the header, [`unit_devices`] resolved the
+/// handles. Nothing is retrieved, which is the point: a small model is handed the facts rather than
+/// asked to find them.
+pub fn unit_fill_request(
+    root: &Path,
+    ident: &str,
+    kind: ComponentKind,
+    instruction: &str,
+) -> Result<String, String> {
+    let Some(design) = read_application(root)? else {
+        return Err(format!(
+            "components/{ident} is a unit of an application's composition, and {root} states no \
+             design (`{APPLICATION_FILE}` and `{COMPOSITION_FILE}` are both absent): a {kind} is \
+             written from its design, so there is nothing here to write it from.",
+            root = root.display(),
+            kind = kind.as_str(),
+        ));
+    };
+    let Some(unit) = design
+        .units
+        .iter()
+        .find(|unit| component_ident(unit.id.as_str()) == ident)
+    else {
+        return Err(format!(
+            "components/{ident} is not a unit of the design in {root}: the composition names no unit \
+             '{ident}', so there is nothing for this component to be written from.",
+            root = root.display(),
+        ));
+    };
+    // Only a unit reaches this function: a driver or a library belongs to a library, and its contract
+    // is [`component_edit_request`]'s — not a unit's design slice.
+    if matches!(kind, ComponentKind::Driver | ComponentKind::Library) {
+        return Err(format!(
+            "components/{ident} is a {}, not a unit of an application: `unit_fill_request` writes a \
+             unit.",
+            kind.as_str()
+        ));
+    }
+    let header_path = component_header_relpath(kind, ident);
+    let header = std::fs::read_to_string(root.join("components").join(ident).join(&header_path))
+        .map_err(|e| format!("cannot read components/{ident}/{header_path}: {e}"))?;
+    // The wrapped components' real headers, read from the library the application points at — the
+    // same source the full request uses, and the only part of this context that is not a `Unit` field.
+    let library_root = library_dir_of(root).unwrap_or_else(|| root.to_path_buf());
+    let component_apis = wrapped_components_section(ident, &unit_uses_apis(&library_root, unit));
+    Ok(UnitFillContext::of(&design, unit, kind, header, component_apis, instruction).render(root))
+}
+
+/// The **actor** rules a bounded fill keeps — the invariants [`actor_unit_edit_request`] states at
+/// length, condensed to what changes the code a fill writes. Identical for every actor, so a caller
+/// that caches the static tier holds it in the system prompt; the per-unit payload is everything above.
+const ACTOR_FILL_RULES: &str = "\
+* the message type is the design's, never one you invent: a sender elsewhere holds `ActorRef` of that \
+same type and posts it, so the declaration is a boundary this edit keeps;
+* `on_message` is a **reaction, not a loop**: the framework gives this class its mailbox and its task;
+* the component it wraps stays **framework-agnostic**: it holds a device or an algorithm and knows no \
+task, no mailbox and no framework;
+* the constructor's parameters are fixed by `main/` — do not add, remove, reorder or retype one, and do \
+not swap a peer ref for a registry lookup;
+* the source may name only the members the header declares: a member the body needs belongs in the \
+header in the same change;
+* when it writes a fixed-size record, serialise field by field at explicit offsets (little-endian, \
+`std::memcpy` for `float`/`double`) — never by struct layout, whose padding differs host-to-chip;
+* it reports a refusal by returning `false`, not by logging;
+* delete a `TODO` you have answered; leave one you have not, saying what is missing.";
+
+/// The **stage** rules a bounded fill keeps, condensed from [`stage_unit_edit_request`].
+const STAGE_FILL_RULES: &str = "\
+* a stage is called **inline, on the producer's own stack**: the body is bounded — no blocking, no \
+waiting for another task, nothing that can recurse back into the chain;
+* the ports and their types are the design's: write what happens *between* them, never what crosses \
+them;
+* it names **no task, no mailbox and no framework type**, and a library component it wraps stays \
+framework-agnostic;
+* the signatures are fixed — keep every declaration and move only the bodies to the source;
+* the source may name only the members the header declares: a member the body needs belongs in the \
+header in the same change;
+* it reports failure by returning `false` (or a status value), never by logging;
+* delete a `TODO` you have answered; leave one you have not, saying what is missing.";
+
+/// The **per-unit context** a bounded fill is written from.
+///
+/// Every field is a `Unit` field or a scaffold that already exists: the design's own reading of the
+/// unit ([`unit_design_block`]), the header the scaffold wrote, the wrapped components' APIs
+/// ([`unit_uses_apis`]), the device handles [`unit_devices`] resolved, and the user's words. Named as a
+/// struct so the static/per-unit split is visible: **only these fields vary per unit.**
+struct UnitFillContext {
+    ident: String,
+    type_name: String,
+    kind: ComponentKind,
+    framework: ApplicationFramework,
+    /// The unit's own stanza, in the framework's terms (message, state, peers with the receiver's
+    /// resolved message type, the components it wraps, the wiring it sits on).
+    design_slice: String,
+    /// The scaffolded contract header, read from disk — the declarations the fill must keep.
+    header: String,
+    /// The wrapped components' real headers; empty when the unit wraps none.
+    component_apis: String,
+    /// The device handles `main/` passes, one line each; empty for a unit that wraps no existing driver.
+    devices: Vec<String>,
+    /// True when the actor cannot be handed peer refs and resolves them by name in `init()`.
+    on_a_cycle: bool,
+    /// The user's instruction, or the design-only refusal when they gave none.
+    intent: String,
+}
+
+impl UnitFillContext {
+    /// Project a unit's slice of the design — the one place the bounded context is assembled.
+    fn of(
+        design: &ApplicationSpec,
+        unit: &Unit,
+        kind: ComponentKind,
+        header: String,
+        component_apis: String,
+        instruction: &str,
+    ) -> Self {
+        let ident = component_ident(&unit.id);
+        let devices = unit_devices(design, unit)
+            .iter()
+            .map(|device| {
+                if device.medium {
+                    format!(
+                        "`{id}` arrives as `const char* {param}` — the mount point `main/board.hpp` \
+                         states.",
+                        id = device.id,
+                        param = device.param,
+                    )
+                } else {
+                    format!(
+                        "`{id}` arrives as `{ns}::BusHandle {param}` — `main/` opened the bus and \
+                         added the part; the driver takes the handle and knows no address.",
+                        id = device.id,
+                        ns = device.ident,
+                        param = device.param,
+                    )
+                }
+            })
+            .collect();
+        let intent = if instruction.trim().is_empty() {
+            format!(
+                "The user has said nothing beyond this unit's name. The design says what `{ident}` \
+                 **is**, and nothing about what it **does** with it: leave the `TODO`s in place, \
+                 change no declaration the design fixed, and invent no algorithm, constant or policy \
+                 you were not given."
+            )
+        } else {
+            instruction.trim().to_string()
+        };
+        Self {
+            type_name: type_name(&ident),
+            ident,
+            kind,
+            framework: design.framework,
+            design_slice: unit_design_block(design, unit, kind),
+            header,
+            component_apis,
+            devices,
+            on_a_cycle: is_on_a_cycle(design, unit),
+            intent,
+        }
+    }
+
+    /// Render the bounded request. The framework line is one sentence rather than the full block: the
+    /// model is handed the design's facts, not taught the framework a second time.
+    fn render(&self, root: &Path) -> String {
+        let device_section = if self.devices.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n## The device handles `main/` passes (fixed — take them exactly as the header \
+                 declares)\n\n{}\n",
+                self.devices.join("\n")
+            )
+        };
+        let cycle_note = if self.on_a_cycle {
+            "\nThis actor is **on a cycle**: its constructor takes the scheduler's `Registry` (the \
+             header above declares it) and resolves each peer **by name** in `init()`, returning \
+             `false` if one is invalid. Do not add a peer-ref parameter.\n"
+        } else {
+            ""
+        };
+        let rules = match self.kind {
+            ComponentKind::Actor => ACTOR_FILL_RULES,
+            ComponentKind::Stage => STAGE_FILL_RULES,
+            ComponentKind::Driver | ComponentKind::Library => "",
+        };
+        format!(
+            r#"Write `{ident}`, the **{kind}** `{type_name}`, one unit of the ESP-IDF application at {root}.
+
+FRAMEWORK: `{framework}` — already chosen and reviewed. Do not choose again and do not mix.
+
+## This unit, as the design states it
+
+{design_slice}
+{device_section}{cycle_note}
+## The contract header (the scaffold wrote it — keep its declarations exactly)
+
+`components/{ident}/include/{ident}.hpp`:
+
+```cpp
+{header}
+```
+
+{component_apis}
+## What the user says this {kind} should do
+
+{intent}
+
+## The shape this unit has to keep
+
+{rules}
+
+## How this will be checked
+
+`components/{ident}/test/{ident}_test.cpp` is built and run on this machine by CMake and ctest. The
+change is kept only if the component compiles and that test passes; otherwise every file is restored
+byte-for-byte. The **header is the contract and the source is the code**: declarations stay in
+`include/{ident}.hpp`, and every definition belongs in `components/{ident}/src/{ident}.cpp`, which
+`#include`s the header. Do not edit the `CMakeLists.txt` beside either, and do not re-decide anything
+the design above fixed."#,
+            root = root.display(),
+            ident = self.ident.as_str(),
+            kind = self.kind.as_str(),
+            type_name = self.type_name.as_str(),
+            framework = self.framework.as_str(),
+            design_slice = self.design_slice.as_str(),
+            device_section = device_section.as_str(),
+            cycle_note = cycle_note,
+            header = self.header.as_str(),
+            component_apis = self.component_apis.as_str(),
+            intent = self.intent.as_str(),
+            rules = rules,
+        )
+    }
 }
 
 /// One unit's **slice of the design**, as the prompt's own reading of it.
