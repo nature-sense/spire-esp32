@@ -813,6 +813,105 @@ re-running is the way a design changes; re-scaffolding is not a redesign.
 broken composition is not a composition, and quietly reading the older record in its place is how a
 project builds something other than what is written in the file.
 
+## The graph the composition becomes
+
+At runtime the design is not held as YAML: a composition is **decomposed into the memory graph** as typed
+nodes and edges (`composition_graph::decompose`), one node per entity, and rebuilt from them with no loss
+(`reconstruct(decompose(spec)) == spec`). The files are renderings of that spec — `composition.spire` the
+one a person edits, `SPIRE.application.json` the record the fill phase reads — written from the graph,
+never parsed straight into code. Editing the file stays the supported way to change a design: the graph is
+re-written from it.
+
+| node | holds |
+| --- | --- |
+| `anchor` | the framework, its justification, the `wiring` list, the whole-application `description` |
+| `board` | the board's catalogue **id** and the chip/bsp/hal derived from it, plus any `sdkconfig` build facts |
+| `resource` | one per declared device — its `roles`, `via`, `bus`, `address`: the device, not the driver |
+| `facet` | a `power` / `storage` / `network` / `security` block, when the composition states one |
+| `component` / `actor` / `stage` | one per unit, discriminated by its `kind` |
+| `message` | a bare message type a `message:` names, deduplicated by name |
+| `message_set` | a `messages:` declaration, with its `fields` or `kinds` |
+| `design_record` | the decision that produced the composition — the door, when, the version, the fingerprint it ratifies |
+
+Every containment edge leaves the **anchor** — `HAS_BOARD`, `HAS_RESOURCE`, `HAS_FACET`, `HAS_UNIT`,
+`HAS_MESSAGE_SET`, `HAS_DESIGN_RECORD`. The wiring edges join one unit to another: `USES` to a unit (or,
+for a board part with no unit of its own, to that part's resource node), `SENDS_TO` and `WIRED_TO` to a
+receiver, and `HAS_MESSAGE` from an actor to the message type it receives. A resource and a message-set
+hang off the anchor rather than the board or a unit, because a device and a named inbox are the
+application's own claims, not part of the board.
+
+For a concrete composition — `env-sensor`, a SEN66 and a VEML7700 merged once a second and pushed over
+BLE — `decompose` yields thirteen nodes; the store attaches a fourteenth, the `design_record` of the
+decision that produced it (`decompose` decides nothing, so the record is not part of it).
+
+**What the design contains** — the containment edges:
+
+```mermaid
+flowchart TB
+  anchor["composition → env-sensor<br/>framework: actors"]
+
+  board["board<br/>board: xiao-esp32s3 · chip: esp32s3<br/>sdkconfig: BT_ENABLED, BT_NIMBLE_ENABLED"]
+  res_sen66["resource.sen66<br/>roles: sensing.particulate/.temperature/.humidity/.co2/.voc/.nox<br/>bus: i2c_internal · address: 0x6B"]
+  res_veml7700["resource.veml7700<br/>roles: sensing.light<br/>bus: i2c_internal · address: 0x10"]
+  net["network (facet)<br/>transport: ble<br/>service: naturesense-env (4c196619…)<br/>char: reading (ea72bdf4…) — notify"]
+  mset["message_set.Reading<br/>12 fields"]
+  u_sen66["sen66 · component/driver"]
+  u_veml7700["veml7700 · component/driver"]
+  u_ble["ble · component/library"]
+  u_sampler["sampler · actor"]
+  u_console["serial_console · actor"]
+  u_blelink["ble_link · actor"]
+  rec["design_record<br/>door · version · fingerprint"]
+
+  anchor -->|HAS_BOARD| board
+  anchor -->|HAS_RESOURCE| res_sen66
+  anchor -->|HAS_RESOURCE| res_veml7700
+  anchor -->|HAS_FACET| net
+  anchor -->|HAS_MESSAGE_SET| mset
+  anchor -->|HAS_UNIT| u_sen66
+  anchor -->|HAS_UNIT| u_veml7700
+  anchor -->|HAS_UNIT| u_ble
+  anchor -->|HAS_UNIT| u_sampler
+  anchor -->|HAS_UNIT| u_console
+  anchor -->|HAS_UNIT| u_blelink
+  anchor -->|HAS_DESIGN_RECORD| rec
+```
+
+**How the units connect** — the wiring edges:
+
+```mermaid
+flowchart LR
+  u_sampler["sampler"]
+  u_console["serial_console"]
+  u_blelink["ble_link"]
+  u_sen66["sen66 (driver)"]
+  u_veml7700["veml7700 (driver)"]
+  u_ble["ble (library)"]
+  msg["Reading"]
+
+  u_sampler -->|USES| u_sen66
+  u_sampler -->|USES| u_veml7700
+  u_blelink -->|USES| u_ble
+  u_sampler -->|SENDS_TO| u_console
+  u_sampler -->|SENDS_TO| u_blelink
+  u_sampler -.->|WIRED_TO| u_console
+  u_sampler -.->|WIRED_TO| u_blelink
+  u_sampler -->|HAS_MESSAGE| msg
+  u_console -->|HAS_MESSAGE| msg
+  u_blelink -->|HAS_MESSAGE| msg
+```
+
+Two things the picture shows that the flat file does not:
+
+- **One name, two nodes.** `sen66` is both `resource.sen66` (the device: six `sensing.*` roles and
+  `0x6B`) and the `sen66` *unit* (the driver that reads it) — distinct nodes. The `USES` edge reaches the
+  **unit**, because a driver's resource shares its id and the unit is the thing that does the work.
+- **The wiring edges are a projection.** `USES`, `SENDS_TO` and `WIRED_TO` are rebuilt from the
+  `uses` / `sends_to` / `wiring` **properties** on the owning node and never read back — the property is
+  authoritative, the edge only makes "what does `sampler` use?" one hop. That is why `sampler` carries
+  both a `SENDS_TO` and a `WIRED_TO` edge to `serial_console`: the composition names the receiver in
+  `sends_to` *and* in `wiring:`, and each property projects its own edge.
+
 ## A worked example
 
 `docs/example-composition.spire` is a complete, commented composition — a room air-quality monitor — and
