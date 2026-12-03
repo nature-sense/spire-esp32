@@ -39,9 +39,11 @@
 //! ```
 //!
 //! Knobs: `SPIRE_FILL_RUNS` (samples per arm, default 2), `SPIRE_FILL_URL` and `SPIRE_FILL_MODEL`
-//! (override the configured endpoint/model — what points this at a local 27B), and
+//! (override the configured endpoint/model — what points this at a local 27B),
 //! `SPIRE_FILL_PROVIDER` (`apple_foundation_models` runs both arms against the on-device helper,
-//! named by `SPIRE_FILL_URL`, with no key at all — the Stage 3 comparison).
+//! named by `SPIRE_FILL_URL`, with no key at all — the Stage 3 comparison), and
+//! `SPIRE_FILL_ANSWER_DIR` (keep every reply, the gate's transcript and each refusal's sentence on
+//! disk — the bytes a `compiled=0/6` is a verdict about).
 
 mod common;
 
@@ -464,6 +466,43 @@ impl Tally {
     }
 }
 
+/// Where to keep the live run's bytes when `SPIRE_FILL_ANSWER_DIR` is set — `None` keeps nothing.
+///
+/// The gate reports a verdict, and the answer that earned it dies with the fixture's temp dir, so a
+/// rate of `compiled=0/6` cannot by itself be read back into *which* clause of the prompt a model got
+/// wrong. Pointing this at a directory keeps, per sample, the reply (`*.cpp`), the gate's whole
+/// transcript (`*.gate.txt`) and a refusal's own sentence (`*.refused.txt`) — the material a diagnosis
+/// is made from. Unset, the run behaves exactly as before.
+fn answer_dir() -> Option<PathBuf> {
+    std::env::var("SPIRE_FILL_ANSWER_DIR")
+        .ok()
+        .map(|raw| raw.trim().to_string())
+        .filter(|raw| !raw.is_empty())
+        .map(PathBuf::from)
+}
+
+/// `A/full`, sample `2`, `cpp` → `a-full-2.cpp`: a file name, not a path carrying the arm's slash.
+fn answer_name(arm: &str, sample: usize, extension: &str) -> String {
+    format!(
+        "{}-{sample}.{extension}",
+        arm.to_lowercase().replace('/', "-")
+    )
+}
+
+/// Keep one piece of a live run under `dir`. Best-effort on purpose: a diagnostic that cannot write
+/// its own file must not turn the measurement into a panic, so the failure is printed and the run goes
+/// on to the next sample.
+fn keep(dir: &Path, name: &str, text: &str) {
+    if let Err(error) = std::fs::create_dir_all(dir) {
+        eprintln!("  could not create {}: {error}", dir.display());
+        return;
+    }
+    let path = dir.join(name);
+    if let Err(error) = std::fs::write(&path, text) {
+        eprintln!("  could not keep {}: {error}", path.display());
+    }
+}
+
 /// The first non-empty line of an answer, for a failure message that stays readable.
 fn preview(answer: &str) -> String {
     answer
@@ -602,6 +641,7 @@ async fn the_bounded_request_loses_nothing_on_the_real_model() {
     let actor = LlmActor::new(configs);
     let mut full_arm = Tally::new("A/full");
     let mut bounded_arm = Tally::new("B/bounded");
+    let answers_dir = answer_dir();
     for sample in 1..=runs() {
         for (tally, prompt) in [
             (&mut full_arm, full.as_str()),
@@ -614,19 +654,26 @@ async fn the_bounded_request_loses_nothing_on_the_real_model() {
             {
                 Ok(completion) => completion,
                 Err(error) => {
+                    let message = error.to_string();
                     // A refusal is recorded, not fatal: the on-device model rejects a prompt that does
                     // not fit its window, and that verdict on arm A is one of the results this harness
                     // exists to produce. Crashing here would throw away arm B's measurement.
-                    eprintln!(
-                        "  {} #{sample} refused: {}",
-                        tally.name,
-                        tail(&error.to_string())
-                    );
-                    tally.record_refusal(&error.to_string());
+                    eprintln!("  {} #{sample} refused: {}", tally.name, tail(&message));
+                    if let Some(dir) = &answers_dir {
+                        keep(
+                            dir,
+                            &answer_name(tally.name, sample, "refused.txt"),
+                            &message,
+                        );
+                    }
+                    tally.record_refusal(&message);
                     continue;
                 }
             };
             let answer = strip_code_block_as_file(&completion.text);
+            if let Some(dir) = &answers_dir {
+                keep(dir, &answer_name(tally.name, sample, "cpp"), &answer);
+            }
             let collapsed = describe_collapse(&answer).is_some();
             let syntax_ok = cpp_syntax_check(&answer).ok;
             // The gold standard, on the answer as it arrived: write it where both requests say the code
@@ -637,6 +684,16 @@ async fn the_bounded_request_loses_nothing_on_the_real_model() {
             } else {
                 None
             };
+            if let (Some(dir), Some(gate)) = (&answers_dir, &gate) {
+                keep(
+                    dir,
+                    &answer_name(tally.name, sample, "gate.txt"),
+                    &format!(
+                        "compiled={} test-passed={} seconds={:.1}\n{}",
+                        gate.compiled, gate.passed, gate.seconds, gate.output
+                    ),
+                );
+            }
             eprintln!(
                 "  {} #{sample} answered in {:.1}s: {} chars · syntax_ok={syntax_ok} collapsed={collapsed}{}",
                 tally.name,

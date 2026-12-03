@@ -132,7 +132,8 @@ The gold standard is not a second prompt. Both arms ask for the unit's **source*
 is `build_host_test` + `run_host_test_binary` on `components/<unit>/src/<unit>.cpp` — the
 same two calls the modify spine already makes, one file wide.
 
-**Knobs:** `SPIRE_FILL_RUNS`, `SPIRE_FILL_URL`, `SPIRE_FILL_MODEL`, a fixture
+**Knobs:** `SPIRE_FILL_RUNS`, `SPIRE_FILL_URL`, `SPIRE_FILL_MODEL`, `SPIRE_FILL_PROVIDER`,
+`SPIRE_FILL_ANSWER_DIR` (keeps every reply and the gate's transcript on disk), a fixture
 override. Record "What it has already said" in the header, like the other
 harnesses.
 
@@ -321,7 +322,8 @@ B/bounded   calls=3 … first-pass-syntax=3/3 …
 - **The gate is not a wall.** In run 2, arm A's second sample — the only answer that arm
   served that run — **compiled and passed the unit's own test**. The tree, the fixture and
   the gate are right, and a model answer *can* satisfy all three — the positive control the
-  offline test could only prove on the scaffold.
+  offline test could only prove on the scaffold. Stage 4b reads those bytes back and shows
+  the limit of that claim: an answer can compile and pass while contributing nothing at all.
 - **`syntax_ok` does not predict `compiled`.** 6 of 6 bounded answers parsed; **0 of 6
   compiled**. Every one was accepted by `cpp_syntax_check`; not one could be built. Whatever
   the bounded prompt buys in admissibility, it does not buy code.
@@ -337,7 +339,76 @@ B/bounded   calls=3 … first-pass-syntax=3/3 …
   components' qualified names** in the bounded context — and validate-and-retry fed by the
   compiler's own line, which the gate now produces for free.
 
-Still open: the prompt facts the gold standard just exposed (include paths, qualified names),
-sampling controls (`GenerationOptions(temperature:)` reaches nothing yet), a wider sample, and
-the same measurement on a smaller unit.
+### Stage 4b, measured (2026-03-12) — the answers, finally, on disk
+
+`compiled=` is a verdict; it is not a diagnosis, and the bytes that earned it died with the
+fixture's temp dir. `SPIRE_FILL_ANSWER_DIR` now keeps them — the reply (`*.cpp`), the gate's whole
+transcript (`*.gate.txt`) and each refusal's sentence (`*.refused.txt`) — so a rate can be read
+back into *which* clause of the prompt failed. One run, three samples per arm, the Stage 3 command
+plus one variable:
+
+```text
+SPIRE_FILL_ANSWER_DIR=/tmp/spire-fill-answers …
+```
+
+```text
+  A/full #1 answered in 24.3s: 768 chars · syntax_ok=true collapsed=false · compiled=true test-passed=true (+3.3s)
+  B/bounded #1 answered in 15.4s: 1767 chars · syntax_ok=true collapsed=false · compiled=false test-passed=false (+0.9s)
+    does not compile: … air_quality.cpp:33:20: error: use of undeclared identifier 'rolling_average'
+  A/full #2 answered in 20.2s: 502 chars · syntax_ok=true collapsed=false · compiled=true test-passed=true (+3.7s)
+  B/bounded #2 refused: … Content contains 8194 tokens, which exceeds the maximum allowed context size of 8192.
+  A/full #3 refused: … Content contains 8194 tokens … 8192.
+  B/bounded #3 answered in 26.8s: 3494 chars · syntax_ok=true collapsed=false · compiled=false test-passed=false (+1.8s)
+    does not compile: … air_quality.cpp:57:20: error: no member named 'run' in namespace 'rolling_average';
+                      did you mean 'rolling_average::RollingAverage::run'?
+A/full      calls=2 … refused=1 … gold-standard: compiled=2/2 test-passed=2/2
+B/bounded   calls=2 … refused=1 … gold-standard: compiled=0/2 test-passed=0/2
+```
+
+**The two "passes" are dead code.** Both full-request answers declare the class in the **global**
+namespace and never implement anything the header lacks:
+
+```cpp
+#include "air_quality.hpp"
+
+class AirQuality final : public spire::Actor<messages::Reading> { … };
+```
+
+The unit's test includes `<air_quality.hpp>` and builds `air_quality::AirQuality`, whose
+constructor and `on_message` are **defined inline in the scaffold's stub header**. A global
+`class AirQuality` is a different type that nothing links, so the tree builds and the smoke case
+passes while the answer contributes nothing. `compiled && passed` is therefore **necessary and
+not sufficient**: it says the answer did not break the tree, not that the answer is the unit.
+
+**The bounded failures are a handful of concrete, quotable mistakes:**
+
+| what the answer wrote | what the compiler said | what the header actually says |
+| --- | --- | --- |
+| `#pragma once` atop the `.cpp` | `warning: #pragma once in main file` | a source is a translation unit, not a header |
+| `namespace air_quality { class AirQuality … }`, no `#include <air_quality.hpp>` | builds — a *second* definition in that TU | the class belongs to the header; the source defines only what is not inline |
+| `rolling_average::run()` | `no member named 'run' in namespace 'rolling_average'; did you mean 'rolling_average::RollingAverage::run'?` | `run()` is a **non-static member** of `RollingAverage` |
+| `view_->post(…)` | `'spire::ActorRef<…>' is not a pointer; did you mean to use '.'?` | an `ActorRef` is a value |
+| `view_.post(…)` | `no member named 'post' in 'spire::ActorRef<…>'` | the method is **`send`** — the header's doc says "Post a message", which is the trap |
+| `messages::Report { static_cast<float>(avg) }` | `excess elements in struct initializer` | the design declared no `Report` fields, so the type is empty |
+| `auto avg = rolling_average::run(); if (!avg)` | — | `run()` returns `bool`, not an average |
+
+That is not a token-budget problem; it is six facts, and the compiler states each in a line a
+retry could act on. The first two are what the bounded request dropped.
+
+**One failure is not the model's: runaway generation.** `B/bounded #2` and `A/full #3` each ran
+~3 minutes and were refused at **8194 tokens against the 8192 window**. The bounded prompt is
+~2 500 real tokens, so what filled the window was *generation*: `max_tokens` is on the wire and
+the bridge runs the framework's defaults, so nothing stops the model. That is the deferred
+`GenerationOptions` item, now with a measurement behind it.
+
+**The fixture bounds what can be concluded.** `rolling_average` is an **empty library stub** —
+`bool run();` and nothing else — and the PM2.5 spec declares no `messages:`, so `messages::Report`
+has no fields. No answer *can* be right; the fixture can only ask "does it compile", which is
+exactly what the gate answers.
+
+Still open: the prompt facts above (include paths, qualified names), an
+**out-of-line-definition check** so `passed` means "the answer is the unit" rather than "the
+answer did not break the tree", sampling controls (`GenerationOptions(temperature:)` and a
+`max_tokens` that stops a runaway generation), a wider sample, and the same measurement on a
+smaller unit.
 
