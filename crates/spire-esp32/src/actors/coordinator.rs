@@ -4953,6 +4953,14 @@ impl CoordinatorActor {
                         spire_core::subsystems::llm::llm::LlmConfig::default()
                             .disable_repetition_penalties,
                     );
+                // The wire this connection speaks. Absent keeps the meaning this RPC has
+                // always had — an OpenAI-compatible HTTP endpoint — and an explicit
+                // `"apple_foundation_models"` makes `apiUrl` the on-device helper's path
+                // and `apiKey` irrelevant (see `LlmConfig::provider`).
+                let provider = params
+                    .get("provider")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 // One entry, every role: this RPC predates the role assignment and
                 // carries no profile name, so it means "use this connection for
@@ -4960,6 +4968,7 @@ impl CoordinatorActor {
                 // as it always was). Profiles are edited through config/saveProfile
                 // and pointed at through config/setAssignment.
                 let entry = spire_core::subsystems::llm::llm::LlmConfig {
+                    provider,
                     api_key,
                     model,
                     api_url,

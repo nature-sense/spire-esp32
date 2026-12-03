@@ -1,6 +1,7 @@
 # Small models for the unit fill — plan
 
-**Status:** design complete, not implemented.
+**Status:** Part A (the assembler), the Stage 1 harness and Stage 2 (the keyless
+on-device backend) are implemented; Stage 3 (the AFM verdict) is not started.
 **Key idea:** use a small on-device model (Apple Foundation Models, ~3B) for the
 *per-unit fill* step by making its context a **deterministic projection of the
 spec**, not a search — so a small window stops being a capacity problem.
@@ -84,6 +85,30 @@ fn static_rules_preamble(kind: UnitKind) -> &'static str;   // cached, sent once
   signatures + device handles + component APIs + the one cycle/peer branch +
   the user's ask.
 
+### What landed (2026-03-12)
+
+The plan's two aspirational pieces became one entry point and two static strings,
+and the peer/device surfaces reuse the scaffold's own resolvers rather than new
+structs:
+
+- `unit_fill_request(root, ident, kind, instruction)` — the bounded request, the
+  sibling of `unit_edit_request` (`idf_projects.rs:8376`).
+- `UnitFillContext` (private) — the per-unit projection:
+  `unit_design_block` (the stanza, with peer message types resolved), the header
+  read from disk, `wrapped_components_section(unit_uses_apis(..))`, the
+  `unit_devices` lines, `is_on_a_cycle`, and the user's words.
+- `ACTOR_FILL_RULES` / `STAGE_FILL_RULES` — the static tier (`static_rules_preamble`
+  in the sketch above).
+- `tests/small_model_fill_live_measurement.rs` — the offline fidelity/size test
+  plus the `#[ignore]` live A/B (`SPIRE_FILL_RUNS`, `SPIRE_FILL_URL`,
+  `SPIRE_FILL_MODEL`).
+
+Measured on the `PM25_METER` → `air_quality` fixture (chars/4 estimate): the full
+request is **6722 tokens**, the bounded one **2040** — **69% smaller** — while still
+carrying the class, the message, the peer and its message, the wrapped component and
+the user's instruction. The live arm (provider tokens, first-attempt
+`cpp_syntax_check`, collapse, repeatability) is the next thing to run.
+
 ## Part B — the measurement harness
 
 New file `crates/spire-esp32/tests/small_model_fill_live_measurement.rs`,
@@ -108,9 +133,66 @@ harnesses.
    prompt must produce files that compile + pass the scaffold test at the same
    rate as arm A. This proves the assembler loses no information.
 2. **Keyless backend:** `CompletionBackend` trait + `LlmProvider::AppleFoundationModels`,
-   moving the `api_key`/`Bearer` guard out of the shared path
-   (`llm.rs:570, :750, :856`) into the OpenAI backend.
+   moving the `api_key`/`Bearer` guard out of the shared path (it sat in front of
+   `complete`, `complete_with_messages` and `complete_with_tools`) into the OpenAI
+   backend.
 3. **The verdict:** run the harness against AFM. Caveat: AFM's tokenizer is not
    OpenAI BPE, so compare characters in/out, pass rate and repeatability; treat
    token counts as provider-specific.
+
+### Stage 2, as built (2026-03-12)
+
+`spire-core/src/subsystems/llm/llm.rs`:
+
+- `LlmProvider { OpenAi, AppleFoundationModels }` — a **field on the profile**
+  (`LlmConfig::provider`, `#[serde(default)]`, so every profile written before it
+  existed still deserialises to `openai` and behaves exactly as before). A provider is
+  a property of the connection, next to the endpoint and the key; it is never inferred
+  from an empty key or a non-`http` endpoint.
+- `trait CompletionBackend` (`name`, `complete(config, prompt, role) -> LlmCompletion`)
+  with two implementations:
+  - `OpenAiBackend` — everything the codebase already had (pooled client, the
+    wake-from-sleep `post_with_retry`, `request_body_for`, the `choices`/`usage` reply),
+    plus **the key guard and the `Authorization` header**, which belong to this wire
+    alone. `require_key` asks `LlmProvider::needs_api_key()`; `require_wire` refuses
+    `messages`/`tools`/`stream` requests from a non-OpenAI profile in one sentence
+    instead of sending them.
+  - `AppleFoundationModelsBackend` — keyless and socketless. It spawns the local
+    helper named by `api_url` (a **path** for this provider, falling back to
+    `spire-afm-bridge` on `PATH`), writes one JSON object to its stdin, closes stdin,
+    and reads `{"text":…,"usage":{…}}` or `{"error":…}` back, under the same 900 s
+    stall guard as an HTTP request (`kill_on_drop` takes the child with it). No token
+    count is invented: a helper that cannot count omits `usage` and the fields stay 0.
+- `LlmActor::complete` is now the provider-neutral half and runs once for both: the
+  prompt log (`keep_prompt`), the entry line naming provider/model/budget/endpoint, and
+  the dispatch through `LlmActor::backend(config)`.
+
+`tools/afm-bridge/` (spire-esp32): `main.swift`, `build.sh`, `README.md` — the Swift
+side of that contract, because Foundation Models is a Swift framework and a JSON object
+per request is a contract that survives an SDK change (and that a shell script can
+stand in for).
+
+`spire-core/tests/llm_provider_tests.rs` — eight offline tests: the helper is run and
+its answer becomes the completion (text + usage + what the model was asked), a keyless
+profile is **not** refused for its missing key, a helper's `error` reaches the caller
+(whether it exits 0 or, like the real bridge, exits non-zero with the object on stdout —
+the first live attempt reported only `exited 1:` until that was fixed), an answer with no
+`text` is refused, an `openai` profile with no key still gets the original sentence, a
+profile without `provider` parses as `openai`, and a profile saved to the store reads
+back with its provider intact.
+
+Two things Stage 2 does **not** claim: `max_tokens`/`temperature` reach the bridge but
+the helper runs the framework's own defaults, and chat/tool/stream requests are
+OpenAI-only by design (they are that wire's vocabulary) — a base profile on the
+on-device provider says so plainly rather than failing obscurely. Stage 3's harness
+uses one-shot completions, which both providers serve.
+
+The Stage 1 harness now selects the provider too: `SPIRE_FILL_PROVIDER=apple_foundation_models`
+with `SPIRE_FILL_URL` holding the helper's path runs both arms through the on-device
+backend, skips the api-key gate (there is no key), and — because Foundation Models
+reports no tokenizer — asserts the size claim in **characters** and prints that it did.
+Verified end to end offline with a script in place of the helper: both arms answered
+through the backend, both parsed, neither collapsed, and the run was repeatable. Stage 3
+is the same command against the real helper, plus the scaffold gate as the gold standard
+(`actor_unit_test` compile + ctest), which neither arm runs yet.
 

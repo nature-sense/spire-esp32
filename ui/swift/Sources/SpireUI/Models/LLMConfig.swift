@@ -15,6 +15,16 @@ import Foundation
 /// `Hashable` so [`LLMProfile`] is: a profile is a name plus one of these, and
 /// SwiftUI's list/picker wants the pair comparable.
 struct LLMConfig: Codable, Hashable {
+    /// Which wire this profile speaks: `"openai"` (an HTTP endpoint, the default) or
+    /// `"apple_foundation_models"` (the on-device model, no key, reached through the local
+    /// helper named by [`apiUrl`]).
+    ///
+    /// Not in `CodingKeys`: the flat `deepseek.*` store the per-key writer speaks predates
+    /// providers, so every entry in it is an HTTP endpoint. It travels in the profile
+    /// payload (`corePayload`) instead, which is what the core persists — and carrying it
+    /// there is what keeps a save from the settings sheet from turning an on-device profile
+    /// back into an HTTP one.
+    var provider: String = "openai"
     /// Full URL of an OpenAI-compatible chat-completions endpoint.
     ///
     /// Defaults to DeepSeek; point it at a local server to run offline, e.g.
@@ -101,6 +111,7 @@ extension LLMConfig {
     /// per-key writer speaks).
     init(core: [String: Any]) {
         self.init()
+        if let value = core["provider"] as? String { provider = value }
         if let value = core["api_url"] as? String { apiUrl = value }
         if let value = core["api_key"] as? String { apiKey = value }
         if let value = core["model"] as? String { model = value }
@@ -129,6 +140,7 @@ extension LLMConfig {
     /// property of the chosen model, so it saves through `config/set`.
     var corePayload: [String: Any] {
         [
+            "provider": provider,
             "api_url": apiUrl,
             "api_key": apiKey,
             "model": model,
