@@ -196,3 +196,11 @@ through the backend, both parsed, neither collapsed, and the run was repeatable.
 is the same command against the real helper, plus the scaffold gate as the gold standard
 (`actor_unit_test` compile + ctest), which neither arm runs yet.
 
+**Stage 3, first contact (2026-03-12).** `tools/afm-bridge/build.sh` builds clean against
+the macOS 27 SDK (Swift 6.4), and the binary speaks the contract: a request object on
+stdin, a reply object on stdout, exit 1 when it fails. On the development Mac the model
+itself is not ready — `{"error":"model unavailable: modelNotReady"}`, i.e. Apple
+Intelligence is off or still downloading — so the harness stops at the first completion
+with exactly that sentence. That is the state Stage 3 starts from: the transport is
+proven, the verdict needs a machine whose on-device model answers.
+
