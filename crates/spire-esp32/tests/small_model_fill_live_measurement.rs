@@ -18,7 +18,9 @@
 //! [`the_bounded_request_loses_nothing_on_the_real_model`] is the live half: it sends both prompts to the
 //! configured model and reports the provider's own `prompt_tokens` / `completion_tokens`, the
 //! first-attempt `cpp_syntax_check` verdict and the collapse signature. It is `#[ignore]` so a plain
-//! `cargo test` never spends a call.
+//! `cargo test` never spends a call. An arm the provider *refuses* — an on-device window smaller than the
+//! full request — is reported as `refused=` and does not stop the other arm from being measured, because
+//! "the full request does not fit" is one of the answers this harness is asked for.
 //!
 //! The gold standard — the produced files *compile and pass the scaffold's `actor_unit_test`* — is the
 //! existing host-test gate, and wiring it in is the next increment; the structural check measured here is
@@ -141,6 +143,8 @@ struct Tally {
     syntax_ok: usize,
     collapsed: usize,
     calls: usize,
+    refusals: usize,
+    first_refusal: Option<String>,
     answers: Vec<String>,
 }
 
@@ -153,6 +157,8 @@ impl Tally {
             syntax_ok: 0,
             collapsed: 0,
             calls: 0,
+            refusals: 0,
+            first_refusal: None,
             answers: Vec::new(),
         }
     }
@@ -173,12 +179,27 @@ impl Tally {
         self.answers.push(answer);
     }
 
+    /// A call the provider refused outright rather than answered.
+    ///
+    /// For the on-device model this is a result and not an accident: a prompt larger than the window
+    /// is refused before a token is generated, and *whether the full request fits at all* is one of the
+    /// things this harness is measuring. Recording it keeps the arm that does fit measurable.
+    fn record_refusal(&mut self, error: &str) {
+        self.refusals += 1;
+        if self.first_refusal.is_none() {
+            self.first_refusal = Some(error.to_string());
+        }
+    }
+
+    /// Whether every answer this arm produced was identical. **One answer is not a repeat** — a single
+    /// sample says nothing about determinism, and reporting it as repeatable would flatter the arm that
+    /// the provider refused twice.
     fn repeatable(&self) -> bool {
-        self.answers.windows(2).all(|pair| pair[0] == pair[1])
+        self.answers.len() >= 2 && self.answers.windows(2).all(|pair| pair[0] == pair[1])
     }
 
     fn report(&self) -> String {
-        format!(
+        let mut line = format!(
             "{:<11} calls={} prompt={} completion={} first-pass-syntax={}/{} collapsed={} repeatable={}",
             self.name,
             self.calls,
@@ -188,7 +209,15 @@ impl Tally {
             self.calls,
             self.collapsed,
             self.repeatable(),
-        )
+        );
+        if self.refusals > 0 {
+            line.push_str(&format!(
+                "\n            refused={} ({})",
+                self.refusals,
+                tail(self.first_refusal.as_deref().unwrap_or("")),
+            ));
+        }
+        line
     }
 
     fn last_preview(&self) -> String {
@@ -208,6 +237,14 @@ fn preview(answer: &str) -> String {
         .chars()
         .take(120)
         .collect()
+}
+
+/// The **end** of a message, collapsed to one line: a provider's refusal states the limit last, and the
+/// first 120 characters of it are only the helper's path.
+fn tail(message: &str) -> String {
+    let collapsed = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    let skip = collapsed.chars().count().saturating_sub(160);
+    collapsed.chars().skip(skip).collect()
 }
 
 /// `SPIRE_FILL_RUNS` samples per arm, floored at one so a zero cannot pass for a clean sample.
@@ -285,19 +322,39 @@ async fn the_bounded_request_loses_nothing_on_the_real_model() {
     let actor = LlmActor::new(configs);
     let mut full_arm = Tally::new("A/full");
     let mut bounded_arm = Tally::new("B/bounded");
-    for _ in 0..runs() {
+    for sample in 1..=runs() {
         for (tally, prompt) in [
             (&mut full_arm, full.as_str()),
             (&mut bounded_arm, bounded.as_str()),
         ] {
-            let name = tally.name;
-            let completion = actor
+            let started = std::time::Instant::now();
+            let completion = match actor
                 .complete_prompt_with_usage(prompt, LlmModelRole::Coding)
                 .await
-                .unwrap_or_else(|e| panic!("{name} completion failed: {e}"));
+            {
+                Ok(completion) => completion,
+                Err(error) => {
+                    // A refusal is recorded, not fatal: the on-device model rejects a prompt that does
+                    // not fit its window, and that verdict on arm A is one of the results this harness
+                    // exists to produce. Crashing here would throw away arm B's measurement.
+                    eprintln!(
+                        "  {} #{sample} refused: {}",
+                        tally.name,
+                        tail(&error.to_string())
+                    );
+                    tally.record_refusal(&error.to_string());
+                    continue;
+                }
+            };
             let answer = strip_code_block_as_file(&completion.text);
             let collapsed = describe_collapse(&answer).is_some();
             let syntax_ok = cpp_syntax_check(&answer).ok;
+            eprintln!(
+                "  {} #{sample} answered in {:.1}s: {} chars · syntax_ok={syntax_ok} collapsed={collapsed}",
+                tally.name,
+                started.elapsed().as_secs_f64(),
+                answer.chars().count(),
+            );
             tally.record(
                 completion.usage.prompt_tokens,
                 completion.usage.completion_tokens,
@@ -334,6 +391,20 @@ async fn the_bounded_request_loses_nothing_on_the_real_model() {
             full_arm.prompt_tokens,
         );
     }
+    // An arm can be refused before it generates anything — the on-device window is small enough that
+    // the *full* request does not fit. What must still hold is that the bounded arm, the one the plan
+    // would ship, is answered and holds structure; if the full arm was answered too, bounded may not be
+    // worse than it.
+    assert!(
+        bounded_arm.calls > 0,
+        "the bounded arm got no answer at all — {}",
+        bounded_arm
+            .first_refusal
+            .clone()
+            .unwrap_or_else(|| "(no refusal recorded)".to_string())
+    );
+    // Fidelity is compared against what arm A actually produced: a refusal adds no answer, so a full
+    // arm that was refused outright cannot make the bounded arm look worse than it.
     assert!(
         bounded_arm.syntax_ok >= full_arm.syntax_ok,
         "the bounded prompt lost structural fidelity: bounded {}/{} vs full {}/{}",

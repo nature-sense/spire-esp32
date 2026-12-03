@@ -1,7 +1,10 @@
 # Small models for the unit fill — plan
 
 **Status:** Part A (the assembler), the Stage 1 harness and Stage 2 (the keyless
-on-device backend) are implemented; Stage 3 (the AFM verdict) is not started.
+on-device backend) are implemented, and Stage 3 has been measured on one unit: the
+full request sits 1–2 tokens **past** the on-device model's 8192-token window and is
+refused about a third of the time, while the bounded one is answered and parses every
+time. The compile-and-test gold standard is still open.
 **Key idea:** use a small on-device model (Apple Foundation Models, ~3B) for the
 *per-unit fill* step by making its context a **deterministic projection of the
 spec**, not a search — so a small window stops being a capacity problem.
@@ -190,17 +193,86 @@ uses one-shot completions, which both providers serve.
 The Stage 1 harness now selects the provider too: `SPIRE_FILL_PROVIDER=apple_foundation_models`
 with `SPIRE_FILL_URL` holding the helper's path runs both arms through the on-device
 backend, skips the api-key gate (there is no key), and — because Foundation Models
-reports no tokenizer — asserts the size claim in **characters** and prints that it did.
-Verified end to end offline with a script in place of the helper: both arms answered
-through the backend, both parsed, neither collapsed, and the run was repeatable. Stage 3
-is the same command against the real helper, plus the scaffold gate as the gold standard
-(`actor_unit_test` compile + ctest), which neither arm runs yet.
+reports no tokenizer — asserts the size claim in **characters** and prints that it did. A
+provider that *refuses* a request (the on-device model does, when the prompt exceeds its
+window) is recorded as `refused=` on that arm and the other arm is still measured, so the
+run produces a verdict instead of stopping at the first refusal. Verified offline with a
+script in place of the helper — both arms answered through the backend, both parsed, neither
+collapsed — and then against the real model, below.
 
-**Stage 3, first contact (2026-03-12).** `tools/afm-bridge/build.sh` builds clean against
-the macOS 27 SDK (Swift 6.4), and the binary speaks the contract: a request object on
-stdin, a reply object on stdout, exit 1 when it fails. On the development Mac the model
-itself is not ready — `{"error":"model unavailable: modelNotReady"}`, i.e. Apple
-Intelligence is off or still downloading — so the harness stops at the first completion
-with exactly that sentence. That is the state Stage 3 starts from: the transport is
-proven, the verdict needs a machine whose on-device model answers.
+### Stage 3, measured (2026-03-12)
+
+`tools/afm-bridge/build.sh` builds clean against the macOS 27 SDK (Swift 6.4) and speaks the
+contract: one request object on stdin, one reply object on stdout, exit 1 with an `error`
+object when it cannot answer. The model itself answered once Apple Intelligence had finished
+downloading its assets (`modelNotReady` until then — the same sentence, correctly reported).
+
+The command is the Stage 1 one with the provider knob, three samples per arm, five times over:
+
+```text
+SPIRE_APP_NAME=spire-esp32 SPIRE_FILL_PROVIDER=apple_foundation_models \
+SPIRE_FILL_URL=$PWD/tools/afm-bridge/spire-afm-bridge SPIRE_FILL_RUNS=3 \
+cargo test -p spire-esp32 --test small_model_fill_live_measurement -- --ignored --nocapture
+```
+
+One run, verbatim — the run in which the full arm was refused twice:
+
+```text
+  fixture air_quality · estimate full 6722 tok · bounded 2040 tok
+  A/full #1 refused: … exited exit status: 1: Content contains 8193 tokens, which exceeds
+                     the maximum allowed context size of 8192.
+  B/bounded #1 answered in 52.7s: 6653 chars · syntax_ok=true collapsed=false
+  A/full #2 answered in 37.4s: 2390 chars · syntax_ok=true collapsed=false
+  B/bounded #2 answered in 7.8s: 894 chars · syntax_ok=true collapsed=false
+  A/full #3 refused: … Content contains 8194 tokens, which exceeds …
+  B/bounded #3 answered in 8.0s: 919 chars · syntax_ok=true collapsed=false
+A/full      calls=1 prompt=0 completion=0 first-pass-syntax=1/1 collapsed=0 repeatable=false
+            refused=2 (… 8193 tokens, which exceeds the maximum allowed context size of 8192.)
+B/bounded   calls=3 prompt=0 completion=0 first-pass-syntax=3/3 collapsed=0 repeatable=false
+usage: the on-device provider reports none (no tokenizer) — chars instead
+```
+
+Five such runs, three samples per arm each:
+
+| run | A/full answered · parsed · refused | B/bounded answered · parsed · refused | wall |
+| --- | ----------------------------------- | ------------------------------------- | ---- |
+| 1 | 2 · 2/2 · **1** | 3 · 3/3 · 0 | 121 s |
+| 2 | 2 · 2/2 · **1** | 3 · 3/3 · 0 | 138 s |
+| 3 | 2 · 2/2 · **1** | 3 · 3/3 · 0 | 124 s |
+| 4 | 1 · 1/1 · **2** | 3 · 3/3 · 0 | 189 s |
+| 5 | 3 · 3/3 · 0 | 3 · 3/3 · 0 | 99 s |
+| **all** | **10 · 10/10 · 5** | **15 · 15/15 · 0** | |
+
+**What the numbers say:**
+
+- **The full request sits *on* the window, and is refused about a third of the time.** The
+  model's own count of arm A is **8193–8194 tokens against an 8192-token context** — 1 or 2
+  tokens over — and 5 of 15 attempts were refused outright with that sentence before a token
+  was generated. The refusals are not positional — one run lost #1 and #3, another answered all
+  three, the remaining three lost exactly one each — so this is a boundary the request straddles
+  rather than a warm-up artefact: an identical prompt is admissible one minute and inadmissible
+  the next.
+  `estimate_tokens` puts the same request at 6722, ~22% low, so the local estimate is a floor
+  and can never be spent as a budget.
+- **The bounded request never came near the boundary: 15 of 15 answered, 15 of 15 parsed on
+  the first attempt**, nothing collapsed, 2040 estimated tokens against the 8192 window. Its
+  answers are short and fast — 821–1137 characters, typically ~8 s — with one 6653-character
+  outlier at 53 s.
+- **Neither arm is repeatable.** Identical prompts produced different files in every run
+  (`repeatable=false` on both, and a single answer counts as *not* a repeat), so the fill keeps
+  its validate-and-retry loop. One shot is not a strategy on this model.
+- **`syntax_ok` is the floor, not the gate.** A ~900-character answer that parses is not
+  obviously a whole actor; what separates "a short file that parses" from "the unit" is the
+  gold standard — compile it and pass the scaffold's `actor_unit_test` — and neither arm does
+  that yet. Arm A is also not *worse* when it is served (10/10 parsed): what the projection
+  bought here is admissibility first, and latency second.
+
+Two things the harness had to learn to say this honestly: a refusal is **recorded**
+(`refused=` on that arm) instead of panicking, because "the full request does not fit" is one
+of the results being asked for and crashing there would discard the arm that matters; and an
+arm with one answer reports `repeatable=false`, since one sample demonstrates nothing.
+
+Still open: the compile-and-test gold standard, sampling controls
+(`GenerationOptions(temperature:)` reaches nothing yet), a wider sample, and the same
+measurement on a smaller unit.
 
