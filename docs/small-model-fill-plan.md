@@ -24,7 +24,8 @@ pump 7c's `main/main.cpp` asks for one the build can accept: `main/` names `tool
 the request a **stage**'s fill is actually sent — through `unit_fill_request`, the entry point no
 test had called — and pins the facts 7b–7e put in the header and in `main/` where the model reads
 them; it also corrects one word Stage 7 wrote, because the request the harness measures is not yet
-the one the product sends.
+the one the product sends. Stage 7g pins the **other** side of that sentence: the branch the product
+does take, which no test had ever driven at all.
 **Key idea:** use a small on-device model (Apple Foundation Models, ~3B) for the
 *per-unit fill* step by making its context a **deterministic projection of the
 spec**, not a search — so a small window stops being a capacity problem.
@@ -1136,11 +1137,60 @@ shipped request is the only one that can be asked at all"*. The measurement is r
 the harness sends `unit_fill_request`, and the product sends `unit_edit_request` — the unit branch of
 `component_edit_request` — so the on-device model, as shipped, is still asked the 8193-token request it
 refuses 2/2. Routing the product through the bounded assembler is a **decision about the shipped prompt**,
-not a repair: it changes what every provider is sent, and it retires controls that pin the full request's
-own words (the composition as YAML, the framework's rules in prose, *"the constructor's parameters are
-already fixed by `main/`"*). So Stage 7's sentence is corrected to say what the tree does, and this stage
-makes the bounded request's **stage** half a claim with a test behind it — the half a stage's fill would be
-sent the day that decision is taken.
+not a repair: it changes what every provider is sent, cloud included — and cloud is where the full request
+is the one that has been measured to work. What it would **not** cost is a control, which is worth saying
+because an earlier draft of this paragraph guessed that it would: arm A of the harness and every assertion
+on the full request's own words (the composition as YAML, the framework's rules in prose, *"the
+constructor's parameters are already fixed by `main/`"*) call `unit_edit_request` **directly**, so they pin
+that function rather than the product's routing — and **no test in the tree drives
+`component_edit_request` down its unit branch at all**. That absence is the thing to repair before the
+routing is decided: a shipped prompt that no control reads is a prompt nothing would notice changing. So
+Stage 7's sentence is corrected to say what the tree does, and this stage makes the bounded request's
+**stage** half a claim with a test behind it — the half a stage's fill would be sent the day that decision
+is taken.
 
-**Still not done.** The pump, unchanged — see Stages 7c and 7e. And the routing above: measured request and
-shipped request are two different requests, and only one of them has been to the model.
+**Still not done.** The pump, unchanged — see Stages 7c and 7e. And the routing: measured request and
+shipped request are two different requests, only one of them has been to the model, and the branch that
+ships the other had no control on it. That last clause is Stage 7g, below.
+
+### Stage 7g, built (2026-04-12) — the branch the product actually takes
+
+**The door no control knocked on.** 7f found that the request measured and the request shipped are two
+different requests. The next move is not to change the shipped one — that is a decision about what every
+provider is sent — but to make sure the next person who changes it cannot do it in silence. Here the tree
+was empty: `component_edit_request` is the door a project fill goes through, and **nothing in either tree
+drove it down its unit branch**. Every assertion on the full request's own words (the composition as YAML,
+the framework's rules in prose, *"the constructor's parameters are already fixed by `main/`"*) and arm A of
+the measurement harness call `unit_edit_request` **directly** — so they pin that function, not the routing,
+and "the request the product sends" was a claim about something no test had ever asked the product to send.
+
+**What is pinned, as it is.** `the_product_still_asks_a_unit_for_the_full_request` builds the 7f chain and,
+for the first time, the **library** beside it — a driver has to exist somewhere for the device half to be
+asked of anything — and then:
+
+- `component_edit_request(root, "read", …)` equals `unit_edit_request(root, "read", Stage, …)` byte for
+  byte: the unit branch is that function and nothing else;
+- and it is **not** the bounded request, with the difference named rather than implied: the product's bytes
+  carry the composition's `yaml` fence and the bounded ones do not;
+- a unit is **not a device**: a reference corpus and a spec's invariants handed to the same door change
+  nothing at all, and neither the `## Reference material retrieved for this device` section nor the
+  invariant's own sentence appears anywhere in the request. The branch was decided by the **kind**, before
+  either was read — which is correct, because what a unit needs is the design, and there is no datasheet to
+  quote at it;
+- the same door, one tree over, still answers a **driver** from its part's protocol — *"A register read is
+  `bus_write_read`"*, and no composition in sight;
+- and the framework is still refused **before** the kind is asked. That one has to be asked of the library
+  tree, because an application depends on the framework rather than carrying a copy of it — and it is a
+  second hole of the same shape: no test asserted this refusal either, so the ordering that makes it
+  reachable (`components/ramen` exists, and *then* the name is refused) had nothing holding it.
+
+**Why pin today's answer instead of the better one.** A control that asserts what *should* be true pins the
+author's opinion; one that asserts what *is* true makes the next change visible. The plan's verdict on the
+shipped request is unfavourable — the on-device model refuses it 2/2 and the bounded one lands twice — so
+the routing will change, and when it does this control fails first, naming the one line of behaviour that
+moved. It is the ledger entry the routing decision was missing, and 7f's control is its other half: the
+facts the alternative would have to carry.
+
+**Still not done.** The routing itself, and the pump — both decisions about the product rather than repairs
+to it: one about what every provider is sent, one about where a ramen chain's clock comes from. Neither is
+taken here, and neither is cheaper for having been described.

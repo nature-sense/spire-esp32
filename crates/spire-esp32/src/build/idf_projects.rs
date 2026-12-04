@@ -9915,6 +9915,9 @@ pub fn component_edit_request(
     // and a unit's architecture is the design. This is the same distinction `add_component` draws, made
     // for a *different* question: a unit is not installed by hand, but it **is** editable.
     if matches!(kind, ComponentKind::Actor | ComponentKind::Stage) {
+        // The routing this line performs is pinned by
+        // `the_product_still_asks_a_unit_for_the_full_request`: what a unit's fill is sent is a decision
+        // about the shipped prompt, and one no test read before that control existed.
         return unit_edit_request(root, &ident, kind, instruction);
     }
 
@@ -21131,5 +21134,110 @@ struct AbortOnStart {
         let err = unit_fill_request(root, "sen66", ComponentKind::Driver, "")
             .expect_err("a driver is not a unit");
         assert!(err.contains("is a driver, not a unit"), "{err}");
+    }
+
+    /// The **branch** the product actually takes, pinned where it is taken.
+    ///
+    /// `component_edit_request` is the door a project fill goes through, and its unit branch hands the
+    /// work to [`unit_edit_request`]. Nothing in the tree asserted that: arm A of the measurement harness
+    /// and every assertion on the full request's own words call `unit_edit_request` **directly**, so the
+    /// *routing* — which of the two per-unit requests a fill is actually sent — was unread by anything.
+    /// Stage 7f measured the bounded request and found the product does not send it; this control says
+    /// what it **does** send, as it is rather than as it ought to be, so the day the routing changes it
+    /// changes in a diff instead of in silence. Which request the product *should* send is a decision
+    /// about the shipped prompt, and one this test deliberately does not take: it pins today's answer,
+    /// and Stage 7f's control pins what the other answer would have to carry.
+    ///
+    /// The branch is decided by the **kind**, not by the name, and that is the second half: a reference
+    /// corpus and a spec's invariants handed to this door are *dropped* for a unit — what a unit needs is
+    /// the design, and there is no datasheet to quote at it — while the same door still answers a driver
+    /// from the device's own protocol, and still refuses the framework before it asks anything.
+    #[test]
+    fn the_product_still_asks_a_unit_for_the_full_request() {
+        use crate::build::application_spec::parse_spec;
+
+        let application =
+            parse_spec(RAMEN_STAGE_CHAIN).expect("the stage chain parses and holds together");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        // The library `../sensors` the chain reads its driver from, carrying `sen66` — so the device half
+        // below is asked of a tree that really holds the part, rather than of a path that does not exist.
+        let sensors = root.join("sensors");
+        write_scaffold(
+            &sensors,
+            &library_scaffold("sensors", &[]).expect("the library scaffolds"),
+        );
+        add_component(&sensors, "sen66", ComponentKind::Driver, "i2c")
+            .expect("the library gains the driver the chain reads");
+        write_scaffold(
+            root,
+            &application_scaffold("logger", &[], "../sensors", Some(&application))
+                .expect("the chain scaffolds"),
+        );
+
+        // The routing, byte for byte: a stage is answered by the full per-unit request.
+        let product = component_edit_request(root, "read", "Read the part once.", "", &[])
+            .expect("a stage is a component to edit");
+        let full = unit_edit_request(root, "read", ComponentKind::Stage, "Read the part once.")
+            .expect("the source stage is a unit of the design");
+        assert_eq!(
+            product, full,
+            "the unit branch is `unit_edit_request` and nothing else"
+        );
+
+        // And it is **not** the bounded one, which is the finding Stage 7f wrote down: the two differ by
+        // the composition as YAML and the framework's rules in prose — the bulk the projection drops.
+        let bounded = unit_fill_request(root, "read", ComponentKind::Stage, "Read the part once.")
+            .expect("the source stage is a unit of the design");
+        assert_ne!(
+            product, bounded,
+            "today the product does not send the bounded request"
+        );
+        assert!(
+            product.contains("```yaml"),
+            "the full request states the whole composition:\n{product}"
+        );
+        assert!(!bounded.contains("```yaml"), "{bounded}");
+
+        // A unit is not a device. Reference material and a spec's invariants are what a *driver's*
+        // request is about, so handing them to this door for a stage changes nothing at all — the branch
+        // was already chosen, and nothing device-shaped reaches the unit's request.
+        let with_device_material = component_edit_request(
+            root,
+            "read",
+            "Read the part once.",
+            "## sht20\n\nThe measurement command is 0x7C.",
+            &["a failed checksum is a reading, not an exception".to_string()],
+        )
+        .expect("a stage is a component to edit");
+        assert_eq!(
+            with_device_material, product,
+            "a unit's request is the same whatever a device would have been given"
+        );
+        assert!(
+            !with_device_material.contains("## Reference material retrieved for this device")
+                && !with_device_material.contains("a failed checksum is a reading"),
+            "no datasheet, and no spec invariant, is quoted at a unit:\n{with_device_material}"
+        );
+
+        // The same door, one tree over, is still a device's: the driver this chain reads is written from
+        // its part's protocol and from the library's bus seam.
+        let driver = component_edit_request(&sensors, "sen66", "Id register 0xD0.", "", &[])
+            .expect("the driver is a component to edit");
+        assert!(
+            driver.contains("A register read is `bus_write_read`"),
+            "the driver keeps the device-shaped request:\n{driver}"
+        );
+        assert!(!driver.contains("```yaml"), "{driver}");
+
+        // And the framework is refused **before** the kind is asked: it is not a unit to fill in, it is
+        // the code the library *is*. Asked of the library tree, which is where the framework lives — an
+        // application depends on it rather than carrying a copy.
+        let refusal = component_edit_request(&sensors, "ramen", "", "", &[])
+            .expect_err("the framework is refused");
+        assert!(
+            refusal.contains("is this library's **framework**"),
+            "{refusal}"
+        );
     }
 }
