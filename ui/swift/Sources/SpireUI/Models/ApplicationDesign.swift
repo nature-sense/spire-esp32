@@ -212,6 +212,15 @@ struct ApplicationDesign: Codable, Equatable {
         var state: String?
         var pulls: String?
         var pushes: String?
+        /// Stages only: **how often `main/` pumps this stage**, in milliseconds.
+        ///
+        /// A ramen chain is pumped from outside it, and *how often* is a product decision rather than a
+        /// code one — a two-minute sample and a frame at camera rate are two products — so the design is
+        /// where the period belongs, on the stage the chain starts from.
+        ///
+        /// **Absent is a fact, not a gap**: a pump driven by what it reads (a camera delivering frames)
+        /// has no cadence to keep, and the review says nothing about a clock the design does not state.
+        var everyMs: Int?
         var uses: [String]?
         var sendsTo: [String]?
 
@@ -219,6 +228,7 @@ struct ApplicationDesign: Codable, Equatable {
             case id, kind, role, source, registry, provides, description, bus, message, state, pulls,
                 pushes, uses
             case sendsTo = "sends_to"
+            case everyMs = "every_ms"
         }
 
         var isComponent: Bool { kind == "component" }
@@ -226,6 +236,10 @@ struct ApplicationDesign: Codable, Equatable {
         /// One line of the review, saying what this unit *is*: a driver on a bus, a library, an actor on
         /// a message, a stage that pulls and pushes. The shape is the part a reviewer checks — a unit
         /// described only by its name is a unit the person cannot disagree with.
+        ///
+        /// A stage's line also says **what pumps it**, when the design states a period: a chain with no
+        /// clock and a chain paced to two minutes are the same shapes and different products, and the
+        /// period is the one fact about a source stage that its ports do not carry.
         var summary: String {
             switch kind {
             case "component":
@@ -249,7 +263,11 @@ struct ApplicationDesign: Codable, Equatable {
                 }
                 return text
             default:
-                return "stage: pulls \(pulls ?? "nothing"), pushes \(pushes ?? "nothing")"
+                var text = "stage: pulls \(pulls ?? "nothing"), pushes \(pushes ?? "nothing")"
+                // Stated, not assumed: a design that says no period has a pump with none to keep, and
+                // writing "every ? ms" there would invent the number the design left out.
+                if let everyMs { text += ", pumped every \(everyMs) ms" }
+                return text
             }
         }
 

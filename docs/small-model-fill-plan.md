@@ -1303,6 +1303,15 @@ and a period on a stage that pulls is refused with its reason.
 scaffold's numbers saying whose they are, `vTaskDelay(1)` with no `kPumpEveryMs` in sight, and the parking
 `app_main` — and still compiles the file, which is what makes the claim about the call sites real.
 
+**And the review reads it.** The wizard's review is a second reader of the same design
+(`ApplicationDesign.Unit` in `ui/swift`), so a field that reader does not decode is a fact the reviewer
+cannot check: a chain paced to two minutes and a chain that runs at camera rate review identically
+without it. It decodes there as `everyMs` (a number, from the format's own spelling) and joins the
+stage's one line — `stage: pulls nothing, pushes readings, pumped every 120000 ms` — while a stage that
+states no period keeps the line it had, because absence is still a fact rather than a gap. Pinned by
+`stagePeriodReviews` in `SpireUITests`. The UI *reads* a design and never writes one back, so this was a
+hole in the review rather than a field that could have been dropped on save.
+
 **Still not done.** Nothing in this stage. What remains in the plan is measurement rather than scaffolding:
 the bounded request has to be *run* against the device now that it is the one the product sends, and that is
 a live-run question rather than a code one.

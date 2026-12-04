@@ -654,6 +654,41 @@ func designReplyDecodes() throws {
     #expect(stage.summary == "stage: pulls frames, pushes tensors")
 }
 
+/// A **ramen chain's clock**, from both sides.
+///
+/// `every_ms` is the one field of a stage that its ports cannot carry: a chain paced to two minutes and
+/// a chain running at camera rate have the same shapes, and without the period they review identically —
+/// which is the review approving a product nobody described. Read here through the same door the review
+/// uses, asserting three things: the number decodes from the format's own spelling (`every_ms`), it
+/// reaches the line a person reads, and a stage that states **no** period keeps the line it had, because
+/// a chain with no clock is a fact about the design rather than a gap in the review.
+@Test("A stage's period is reviewed, and its absence is not a gap")
+func stagePeriodReviews() throws {
+    let json = """
+    {
+      "framework": "ramen",
+      "board": { "chip": "esp32s3", "bsp": "waveshare/esp32_s3" },
+      "units": [
+        { "id": "read", "kind": "stage", "pushes": "readings", "every_ms": 120000,
+          "uses": ["sps30"] },
+        { "id": "average", "kind": "stage", "pulls": "readings", "pushes": "smoothed" }
+      ],
+      "wiring": ["read -> average"]
+    }
+    """
+
+    let design: ApplicationDesign = try MessageSerializer.decode(Data(json.utf8))
+
+    #expect(design.composition.map(\.id) == ["read", "average"])
+    // The period is a **number** in the format, and it is read as one.
+    #expect(design.composition[0].everyMs == 120_000)
+    #expect(design.composition[0].summary
+            == "stage: pulls nothing, pushes readings, pumped every 120000 ms")
+    // A stage the chain does not start from states no period, and the line says nothing about a clock.
+    #expect(design.composition[1].everyMs == nil)
+    #expect(design.composition[1].summary == "stage: pulls readings, pushes smoothed")
+}
+
 /// A **message declaration** decodes in every shape the format allows, and is read for its shape.
 ///
 /// An actor's `message` names one by id — `actor on supervision` — which says nothing until the
