@@ -13,7 +13,14 @@ in the scaffold — `uses: <library component>` is now a **member of the header*
 the design states (`type: rolling_average::RollingAverage`) — so the state four of six answers
 invented is already in the contract. Stage 7b applies the same rule to a **stage**, where the
 gap failed silently instead of being refused: its header holds what it wraps too, and the TODO
-names the body the calls on that member belong in.
+names the body the calls on that member belong in. Stage 7c closes the half 7b named: a stage
+that `uses` a **driver** holds it, built from a bus handle its **constructor** takes, and
+`main/main.cpp` for a ramen design is **generated** — every stage constructed, every edge the
+design states transcribed as one `>>`. Stage 7d closes the silence 7c left in the other direction:
+a unit that `uses` a driver the library has **not** written is told so, with the one repair, in its
+header and in its fill's prompt, instead of reading as a unit that wraps nothing. Stage 7e makes the
+pump 7c's `main/main.cpp` asks for one the build can accept: `main/` names `toolkit`, so the
+`spire::Task` that paragraph tells the fill to write is an include that resolves.
 **Key idea:** use a small on-device model (Apple Foundation Models, ~3B) for the
 *per-unit fill* step by making its context a **deterministic projection of the
 spec**, not a search — so a small window stops being a capacity problem.
@@ -828,7 +835,257 @@ compiler at all, which is what `ramen.hpp` had been missing. The example itself 
 `published`, which `used_components` skips (a managed dependency is not a component this scaffold can
 include), so `INSECT_TRAP`'s stages are unchanged and its gate arms still measure what they measured.
 
-**Still not done, and now named where it is.** A stage that `uses` a **driver** gets nothing: a driver is
-reached through a bus handle, and `main/` does not construct stages — it wires ports — so there is no
-call site to hand one over at. That is *"a stage holds the device it reads"*, and closing it moves the
-construction of stages into `main/`, which is a bigger claim than a header's member list.
+**Still not done when 7b shipped, and now named where it is.** A stage that `uses` a **driver** got
+nothing: a driver is reached through a bus handle, and `main/` does not construct stages — it wires
+ports — so there is no call site to hand one over at. That is *"a stage holds the device it reads"*, and
+closing it moves the construction of stages into `main/`, which is a bigger claim than a header's member
+list. Stage 7c, below, makes exactly that claim.
+
+### Stage 7c, built (2026-04-12) — a stage holds the device it reads, and `main/` is the design's wiring
+
+**The half Stage 7b named and could not finish.** A stage that `uses` a **driver** got nothing from its
+header, and the gap fails in the other direction from Stage 7b's: a fill that needs the sensor finds no
+member to call, so it writes the one thing the header does allow — a local — and builds the driver inside
+the port lambda, which is a bus opened per pushed value. Both halves of that are the scaffold's now.
+
+**A driver is a constructor parameter, never an address.** The handle is the type the driver's own header
+declares, the pins and the address are the application's (`board::kSen66Address`), and the driver is built
+from the handle where the unit is built:
+
+```cpp
+#include <sen66.hpp>
+
+#include <optional>
+…
+///  * it **holds the device it reads**: `sen66_` — a **member of this class**, built once from the
+///    handle `main/` opened for it, so every value the chain pushes is read through the same driver;
+///    a driver is a protocol and knows no port, so what it is asked to do is its own header's;
+///
+/// The calls on the device this stage reads — `sen66` is built from the handle `main/` passed —
+/// have no in-port to go in: this stage only pushes, …
+class Read final {
+public:
+    /// Constructed with what `main/` opened for it: a stage is **wired**, not spawned, and a
+    /// driver is handed an open handle rather than an address it could not use.
+    /// It takes the **open bus handle** for `sen66` — the driver this stage wraps.
+    /// A driver takes the handle and knows no address, so `main/` opens the bus, adds the
+    /// part at `board::kSen66Address`, and passes what comes back to the stage's constructor.
+    Read(sen66::BusHandle sen66_handle) : sen66_handle_(sen66_handle) {
+        // The driver is built from the handle `main/` passed: the bus was opened there
+        // and the part was added at the address in `main/board.hpp`.
+        sen66_.emplace(sen66_handle_);
+    }
+
+    /// The value this stage **pushes**: `Readings`.
+    ramen::Pusher<messages::Readings> out_readings{};
+
+private:
+    /// The open bus handle `main/` passed when it constructed this stage.
+    sen66::BusHandle sen66_handle_;
+    /// The `sen66` driver, built from the handle above — a driver is non-copyable
+    /// and has no handle until the bus is open, so it is held here by `std::optional`.
+    std::optional<sen66::Sen66> sen66_;
+};
+```
+
+The driver is a `std::optional` because it is **non-copyable** and has no handle until the bus is open, so
+it is `emplace`d into rather than assigned to — and a handle that is still a placeholder leaves a null
+device rather than no member at all. A **medium** takes the mount point (`const char*`) instead: `SdCard`
+declares no `BusHandle`, so a `BusHandle` parameter there would be one of a type that does not exist.
+
+**Nothing about the rule is written twice.** Everything the actor's header did for its devices is a helper
+both headers call — `device_constructor_params`, `device_constructor_inits`, `device_doc_lines`,
+`device_member_declarations`, `device_build`, `device_built_from`, `device_includes` — so an actor's header
+and a stage's cannot disagree about the same fact. What genuinely differs is the name of the call site that
+hands the handle over, and that is data: `DeviceWording { role, passed, passes_to, takes, hold_verb }`,
+with `ACTOR_DEVICES` saying ``at `spawn` `` / ``here at `spawn` `` / `It also takes` / `wraps`, and
+`STAGE_DEVICES` saying `when it constructed this stage` / `to the stage's constructor` / `It takes` /
+`reads`. The actor's `main/` and headers are **byte-identical** through the extraction — the Stage 7
+controls, `an_actor_holds_the_component_it_wraps` and
+`the_scaffolded_wiring_spawns_each_actor_with_the_constructor_its_header_declares` included, pass
+unmodified — which is the same claim Stage 7b made for `holds`.
+
+**`main/main.cpp` is generated, not filled.** The one file in the project that `main/` used to leave to a
+model is the one file that is *purely* the design's: every stage it constructs comes from `units`, every
+argument from that stage's `uses`, every line of the chain from `wiring`. `ramen_main` writes it — the
+includes (the shared types, each stage's header, each driver's, `board.hpp` when a board fact is stated,
+no FreeRTOS at all), the board facts with their call site named `the stage constructions below`, one
+construction per stage in the design's order, and then one `>>` per edge, in the design's order:
+
+```cpp
+    // **The stages.** One object per stage, constructed before anything is wired: `>>` links two
+    // objects that already exist, and a chain is pumped from outside it. …
+    read::Read read{sen66_handle};
+    smooth::Smooth smooth{sen66_handle};
+    show::Show show;
+
+    // **The chain.** One line per edge the design states, in the order it states them. …
+    read.out_readings >> smooth.in_readings;
+    smooth.out_smoothed >> show.in_smoothed;
+
+    // **Nothing drives the chain yet.** What pushes into the chain is the one thing the design does
+    // not state: a timer, a task, or a read of the device belongs in this function, driving the
+    // source stage (`read`).
+    //
+    // Pushing is synchronous: by the time the call returns, every stage downstream has run.
+    ESP_LOGI(kTag, "the chain is wired and nothing drives it yet");
+```
+
+**An edge the two headers cannot express is a `TODO`, not a `>>`.** A design can state `read -> show` where
+`read` pushes `Readings` and `show` pulls `Smoothed`; written as `>>` that is a compile error in a file the
+person has not touched. It is written as what it is — *"`read -> show` names no value: `read` pushes
+`Readings` and `show` pulls `Smoothed`, so the two ports are not the same type. One of the two is the wrong
+value; nothing is wired here until the design says which"* — and the stage it names is still constructed,
+marked `[[maybe_unused]]`, because nothing in the file reads it. That marking is derived from the `>>`s
+actually written, not from the edges the design states: a stage whose only edge failed to wire is as unused
+as one no edge names, and a bare named local is a warning in a build that may treat warnings as errors.
+
+**What is left is the one thing the design does not state**, and the file says so instead of inventing a
+loop: a ramen chain runs on whoever pushes into it, and a source stage's pump — a timer, a task, or a read
+of the device — is the fill's. So `app_main` ends at the wiring, and returns: nothing is running that the
+task would have to stay alive for. (A design with no source stage gets the other sentence: *"no stage here
+is a source, so every value enters from outside this function"*.) The template's paragraph about **spawns**
+is likewise rewritten to the chain's — a stage is not spawned, and a sentence that says it is would be a
+false sentence in a file the fill reads as the truth about its own shape.
+
+**The controls.** `a_stage_holds_the_device_it_reads` reads the header the chain's `read` stage gets: the
+driver's include, `<optional>`, the constructor with its handle parameter and its member initialiser, the
+`emplace`, the class doc's bullet naming the member, the address in the constructor's doc, the source-stage
+TODO (*"have no in-port to go in"*), the data members read back through `data_members` (so the prompt and
+the fold see the same list the class declares), `smooth`'s calls landing in `in_readings`'s lambda, `show`
+keeping a header that gained no `private:` section — and then the whole ramen application's **host tests
+compiled**, which is the call site's half of the claim: the test constructs
+`read::Read stage{sen66_handle}` from a value-initialised `sen66::BusHandle`, exactly as `main/` constructs
+it from an open one. `a_ramen_chain_is_wired_the_way_the_design_states_it` reads `main/main.cpp`: both
+constructions with the handle their constructors declare, both `>>` in the design's order, no
+`scheduler.spawn` and no spawns paragraph, the chain paragraph in its place, the tail naming the source
+stage, and then the file through `-fsyntax-only` against a stub `sen66.hpp` — one compile that holds every
+argument list to the constructor beside it and every `>>` to the two port types, in a chain of three stages
+no test had ever written down.
+
+`data_members` gained braced declarations on the way, because a port is one: `ramen::Pusher<T> out{};` ends
+at its `}`, so the member's name is the token before that `{` and not the last token of the body. Without
+that, a stage's own out-port was invisible to the reader the prompt and the fold share — the one place a
+fill looks to find what it may call.
+
+**Still not done, and now named where it is.** A stage that reads a device now has a **constructor**, so
+anything outside `main/` that constructs one has to be updated with it. And a chain is still not **pumped**:
+what pushes into a source stage is the fill's, so a ramen application is not a running program until that
+one function is written.
+
+The other clause that stood here was wrong, and Stage 7d below is the correction: a design that states a
+**driver the library does not ship** used to get *nothing* — no include, no member, no sentence — rather than
+an `#include` with no header to find.
+
+### Stage 7d, built (2026-04-12) — a driver the library has not written is named, not skipped
+
+**What Stage 7c's own reading of `unit_devices` hid.** The function drops a `uses` naming a driver the
+library does not carry as `existing`, and it is right to: there is no header to include, no `BusHandle` to
+type a parameter after, no class to declare a member of. But the *header* then said nothing at all, and a
+class doc that lists what a unit wraps reads as complete: a unit that names `sen66` and mentions it nowhere
+looks like a unit that reads no device. That is Stage 7b's defect in the other direction — the header is not
+merely unhelpful, it is a **false statement by omission** — and the fill, reading `TODO: the behaviour`,
+writes `auto sensor = sen66::Sen66(bus);` inside the port lambda: a device per value, and a header that
+contradicts it nowhere.
+
+**One decision, two readers.** `unit_devices` is now a thin reader of `unit_device_decisions`, which returns
+`(&str, Result<DeviceHandle, DeviceGap>)` per `uses`; `unit_devices` takes the `Ok` and
+`unit_unheld_devices` takes the `Err`. The gap is an enum, not a `bool`, because each cause has a different
+repair and one sentence cannot carry three:
+
+| `DeviceGap` | when | the one repair |
+| --- | --- | --- |
+| `Unwritten` | `source: stub` (or unstated) | write the driver, state `source: existing` |
+| `Published` | `source: published` | reach it through the component that owns the seam |
+| `NoBus` | no bus and no mount point | state `bus:` for it |
+
+`NoBus` is unreachable through `validate` — a driver with no bus is refused at the design's door — and is
+kept because `unit_devices` drops such a driver for the same reason, so the answer has to exist for a design
+that reached the scaffold unvalidated. It is the only arm whose control mutates a parsed design instead of
+parsing one.
+
+**Said in three places, from one function.** `unheld_device_bullets` writes the class-doc bullet, and both
+headers call it — the actor's after its `holds` bullet, the stage's after its *holds the device it reads* one
+— with `DeviceWording`'s `role` the only word that differs, so the two sides of the framework axis cannot
+disagree about the same design. The bullet predicts **nothing**: no filename, no handle type, no class name,
+because for an unwritten driver all three are the fill's to choose (`ble` declaring `Peripheral` where the id
+says `ble` is the answer that taught that rule). The third place is the bounded fill's prompt, which gained
+`## The devices this unit reads and **no member holds** — do not declare one`: the model that would otherwise
+write the device as a local is told the reason and the prohibition, in the section where it previously read
+nothing.
+
+```
+///  * it also **reads `sen66`**, and **nothing here holds it**: the library has not written
+///    that driver yet, so there is no header to include and no handle type to take. Write
+///    the driver, state `source: existing` for `sen66` in the composition, and the handle,
+///    the member and this stage's constructor appear — until then the calls on the part
+///    have no member to go to;
+```
+
+**The controls.** `a_driver_the_library_has_not_written_is_named_where_its_member_would_be` reads the
+`read` stage of the ramen chain with `sen66` set to `stub`: the bullet, the repair, and then the absence of
+every name a prediction would have added — `#include <sen66.hpp>`, `<optional>`, `sen66::BusHandle`,
+`sen66_`, `private:` — plus `main/main.cpp` constructing `read::Read read;` with no argument and no driver
+include. It then reads an **actor**'s header for a unit with the same `uses`, which is the one-rule-two-
+headers claim made executable. `a_published_or_bus_less_driver_is_named_with_its_own_repair` covers the other
+two reasons, and `a_fill_is_told_which_device_it_cannot_be_handed` the prompt section, with the ordinary case
+(a driver the library carries) asserted unchanged: the section that says *the device handles `main/` passes*,
+and no second section after it. The three tests are additions only — every earlier control, the actor
+byte-identity pair included, passes untouched, because no fixture that reaches the scaffold had a gap before
+this.
+
+**Still not done.** The gap is *named*, not closed: a stage that reads a driver the library has not written
+still cannot hold it, so the fill's calls on the part have nowhere to go until the driver exists and the
+composition says so. And the pump is still the fill's — see Stage 7c.
+
+### Stage 7e, built (2026-04-12) — the pump the file asks for is one the build can include
+
+**A sentence the tree could not keep.** Stage 7c ends a ramen `main.cpp` at the wiring and says why: a
+chain runs on whoever pushes into it, what pushes into a source stage is a timer, a task or a read of the
+device, and it "belongs in this function". True of the design — it states no clock — and not true of the
+**build**. `main/CMakeLists.txt` named `ramen` and the composition, and `ramen` requires nothing at all
+(`templates/esp-idf/framework/ramen/CMakeLists.txt` has no `REQUIRES` line: neither framework requires the
+other, which `hints.md` states as the one thing that makes them alternatives). So the library's own way
+to do what the sentence asks — `spire::Task`, one loop on a task of its own with a stated stack,
+`#include <task.hpp>` — resolved to nothing: the fill was told what to write and handed a build that
+refused it, with the failure on an include line in the one file it may edit and the repair in a file that
+is **structural**.
+
+**One question, two writers.** The paragraph is `ramen_main`'s; the requirement is `requires_block`'s.
+Both now ask through one function, `ramen_chain_source`: the stage with an out-port and no in-port, or
+`None`. A source stage is exactly what makes a pump possible, and exactly when the `TODO` says *"driving the
+source stage (`read`)"* — so a chain whose every stage pulls gets neither the requirement nor that
+sentence, and keeps the one it had (*"no stage here is a source, so every value enters from outside this
+function"*). Written twice, the two files could disagree, and the disagreement would be precisely a
+manifest without `toolkit` under a paragraph naming `spire::Task`.
+
+**Said where it is read.** The generated `main/CMakeLists.txt` carries the reason beside the name rather
+than a bare component:
+
+```cmake
+    # `toolkit` is named for the **pump**: `spire::Task` (`#include <task.hpp>`) is the one task
+    # seam both frameworks share, a chain is driven from this file, and `ramen` does not require it.
+    REQUIRES ramen toolkit messages read smooth show sen66
+```
+
+and the `TODO` in `main.cpp` names the same seam and the same include — *"A task is `spire::Task` —
+`#include <task.hpp>`, and `toolkit` is in this component's `REQUIRES` for exactly that"* — so the file
+that asks and the file that permits answer together. The actor side is untouched: its framework is named
+as the two components it is (`actors`, and the `toolkit` seam its loops stand on), which is where `toolkit`
+was already, and an actors design has nothing to pump.
+
+**The controls.** `the_pump_the_chain_asks_for_is_one_the_build_can_include` reads the chain's
+`main/CMakeLists.txt` for `REQUIRES ramen toolkit messages read smooth show sen66` **and** for the sentence
+beside it; reads `main.cpp` for the paragraph naming `spire::Task` and `<task.hpp>`; then takes the same
+design with its source stage removed (the `read` unit and its edge) and asserts neither appears — the fill
+gets the other paragraph there, and a `toolkit` required for a pump that cannot exist would be a dependency
+nobody asked for. Last, `PM25_METER` — an actors design — keeps `toolkit` once, for its own reason. (The
+control's first version used `INSECT_TRAP` and failed: the insect trap is a ramen chain, so `toolkit`
+appeared for the pump. That is the control doing its job, and it is why the actor case is a fixture that
+states `framework: actors` rather than one assumed to.)
+
+**Still not done.** The pump itself. The scaffold names the seam and does not write the loop: the period,
+the stack size and whether the source reads on the task it pushes from are the design's — or the fill's —
+and inventing them would be inventing an architecture. A ramen application compiles and links and runs
+nothing until that one function is written; what changed is that writing it is now possible in the
+library's idiom rather than against its build.

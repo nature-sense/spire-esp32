@@ -34,8 +34,8 @@
 //! caught it.) Only `project()` and the log tag carry the project's own name.
 
 use crate::build::application_spec::{
-    ApplicationFramework, ApplicationSpec, BleDirection, ComponentRole, Resource, ResourceVia,
-    Unit, UnitKind, UnitSource,
+    parse_edge, ApplicationFramework, ApplicationSpec, BleDirection, ComponentRole, Resource,
+    ResourceVia, Unit, UnitKind, UnitSource,
 };
 use crate::build::board_compat::{BoardReport, ResourceWiring};
 use crate::build::generic_helpers::run_cmd;
@@ -557,13 +557,16 @@ pub fn application_scaffold_with_board(
     };
 
     // `main/main.cpp` is the one template a **design** rewrites: the wiring is transcribed from the
-    // composition rather than left to the fill (see [`application_main`], and the live run that is why),
-    // and a design that states no actor keeps the blank entry point the template already is.
+    // composition rather than left to the fill — the actors' spawns by [`application_main`], a ramen
+    // chain's `>>`s by [`ramen_main`] — and a design that states no unit keeps the blank entry point the
+    // template already is.
     let main_source = rename(include_str!(
         "../../templates/esp-idf/application/main/main.cpp"
     ));
     let main_source = match application {
-        Some(spec) => application_main(spec, &main_source, board).unwrap_or(main_source),
+        Some(spec) => application_main(spec, &main_source, board)
+            .or_else(|| ramen_main(spec, &main_source, board))
+            .unwrap_or(main_source),
         None => main_source,
     };
 
@@ -805,8 +808,9 @@ fn application_main(
     // these buses from the board's own pins, so `main/` is emitted already holding what came back, and
     // a device the board's wiring cannot answer keeps the value-initialised placeholder it had before.
     let opened = opened_buses(application, board_report);
-    let is_open = |device: &DeviceHandle| opened.iter().any(|bus| bus.ident == device.ident);
-    let has_open = devices.iter().any(|device| is_open(device));
+    let has_open = devices
+        .iter()
+        .any(|device| opened.iter().any(|bus| bus.ident == device.ident));
     // Which refs a later `spawn` actually consumes. A bound local nobody reads is a warning in a build
     // that may treat warnings as errors, so only a consumed ref is given a name.
     let mut consumed: BTreeSet<String> = BTreeSet::new();
@@ -868,55 +872,7 @@ fn application_main(
     // The board facts, as `main/`'s seam: the handle (or mount point) each unit needs, stated where the
     // pins, the bus and the mount point are known. A device this board's wiring answers is opened by
     // `board.hpp`, and `main/` is handed the result; one it does not keeps the placeholder.
-    let mut board = String::new();
-    if !devices.is_empty() {
-        board.push_str(concat!(
-            "    // **The board facts.** `main/board.hpp` states where each part sits, the address it\n",
-            "    // answers at, and — where this board's catalogue entry states the bus's pins — opens\n",
-            "    // that bus and adds the part at its address. Each handle below is what those opens\n",
-            "    // returned, and the `spawn` calls take them in this order.\n",
-            "    //\n",
-        ));
-        let placeholders = devices
-            .iter()
-            .any(|device| !device.medium && !is_open(device));
-        if placeholders {
-            board.push_str(concat!(
-                "    // TODO: a placeholder below is a bus this board's wiring does not answer — open it here,\n",
-                "    // add the part at its address, and replace the placeholder with the handle that returns.\n",
-                "    // Until then the driver built from it is a null device: the tree compiles, and nothing\n",
-                "    // runs yet. What is left here is the pins, the bus and the address — facts about this\n",
-                "    // board, not about the composition.\n",
-            ));
-        }
-        for device in &devices {
-            if device.medium {
-                board.push_str(&format!(
-                    "    const char* {param} = board::k{type_name}MountPoint;  // `{id}` — the mount point its driver mounts at\n",
-                    param = device.param,
-                    type_name = device.type_name,
-                    id = device.id,
-                ));
-            } else if let Some(bus) = opened.iter().find(|bus| bus.ident == device.ident) {
-                board.push_str(&format!(
-                    "    const {namespace}::BusHandle {param} = board::open_{ident}();  // `{id}` — `{function}` opened, the part added at {address}\n",
-                    namespace = bus.namespace,
-                    param = device.param,
-                    ident = device.ident,
-                    id = device.id,
-                    function = bus.function,
-                    address = bus.address,
-                ));
-            } else {
-                board.push_str(&format!(
-                    "    {ident}::BusHandle {ident}_handle{{}};  // `{id}` — TODO: the handle its bus returned\n",
-                    ident = device.ident,
-                    id = device.id,
-                ));
-            }
-        }
-        board.push('\n');
-    }
+    let board = board_facts_block(&devices, &opened, "the `spawn` calls");
     // `main.cpp` is a template whose head is the composition's own prose and whose `app_main` does
     // nothing; the wiring replaces that body, and the includes go under `<esp_log.h>`. Splitting on the
     // marker rather than reprinting the template keeps the head exactly as the scaffold wrote it.
@@ -955,7 +911,307 @@ fn application_main(
     Some(format!("{head}{body}"))
 }
 
-/// The arguments a unit's `spawn` call passes to its constructor, in the order the header declares them.
+/// The **chain**, as `main/main.cpp`: every stage constructed with what it takes, and every edge the design
+/// states wired with `>>`.
+///
+/// This is [`application_main`]'s counterpart on the other side of the framework axis, and the reason it
+/// exists is the same: a design already states every stage and every edge, so the wiring is not a
+/// decision — it is a transcription. Written by a fill it came back wrong in the ways a model cannot see
+/// from one file: a port named for a value it does not carry, and a `>>` pointing the wrong way. Written
+/// here, each edge is one line between the two ports the headers beside it declare, and one compile proves
+/// all of them at once.
+///
+/// What it is **not** is a pump. A ramen chain runs on whoever pushes into it, and what pushes into a
+/// source stage is `main/`'s — a timer, a task, or a device read — which the design does not state and the
+/// scaffold will not invent. So the file ends at the wiring, with the `TODO` naming what is left, and
+/// `app_main` returns: nothing is running that the task would have to stay alive for.
+///
+/// What the scaffold owes that `TODO` is a build the pump can be written in. The task it names is
+/// `spire::Task`, and `ramen` does not require `toolkit` — neither framework requires the other — so
+/// [`requires_block`] names it for exactly as long as there is a source stage to drive. The sentence and
+/// the requirement are written from one function ([`ramen_chain_source`]): a manifest without `toolkit`
+/// under a paragraph naming `spire::Task` is the state that function exists to end.
+///
+/// `None` when the design is not the `ramen` framework, or states no stage: a composition-less scaffold
+/// keeps the template's blank entry point, which is the honest answer to a design that says nothing.
+fn ramen_main(
+    application: &ApplicationSpec,
+    text: &str,
+    board_report: Option<&BoardReport>,
+) -> Option<String> {
+    if application.framework != ApplicationFramework::Ramen {
+        return None;
+    }
+    let stages: Vec<&Unit> = application
+        .units
+        .iter()
+        .filter(|unit| unit.kind == UnitKind::Stage)
+        .collect();
+    if stages.is_empty() {
+        return None;
+    }
+    // Every device any of them reads, once, in the order the design states the units — the order the
+    // handles are declared in below, and the order each stage's constructor takes them in.
+    let mut devices: Vec<DeviceHandle> = Vec::new();
+    for stage in &stages {
+        for device in unit_devices(application, stage) {
+            if !devices.iter().any(|known| known.ident == device.ident) {
+                devices.push(device);
+            }
+        }
+    }
+    let has_medium = devices.iter().any(|device| device.medium);
+    let opened = opened_buses(application, board_report);
+    let has_open = devices
+        .iter()
+        .any(|device| opened.iter().any(|bus| bus.ident == device.ident));
+    // The includes: the shared types, each stage's own header (this file constructs every one of them),
+    // the drivers whose handles it declares, and the board facts when there are any to read.
+    let mut includes = String::from("#include <messages.hpp>\n");
+    for stage in &stages {
+        includes.push_str(&format!("#include <{}.hpp>\n", component_ident(&stage.id)));
+    }
+    if !devices.is_empty() {
+        includes.push('\n');
+        for device in &devices {
+            includes.push_str(&format!("#include <{}.hpp>\n", device.ident));
+        }
+    }
+    if has_medium || has_open {
+        includes.push_str("\n#include \"board.hpp\"\n");
+    }
+    // The edges, in the design's order, and which stages a `>>` actually names. A stage nothing wires is
+    // still constructed — the design says it exists — and marked, because a named local nobody reads is a
+    // warning in a build that may treat warnings as errors. An edge the two headers cannot express wires
+    // nothing, so it marks nothing: its stages are as unused as they are unwired.
+    let mut wired: BTreeSet<String> = BTreeSet::new();
+    let mut chain = String::from(concat!(
+        "    // **The chain.** One line per edge the design states, in the order it states them. `>>` points in\n",
+        "    // the direction of control flow — the stage that pushes on the left, the port it triggers on the\n",
+        "    // right — and pushing is synchronous, so the value has crossed the whole chain before it returns.\n",
+    ));
+    for edge in &application.wiring {
+        let Some((from, to)) = parse_edge(edge) else {
+            continue;
+        };
+        let Some(pusher) = stages.iter().find(|stage| stage.id == from) else {
+            continue;
+        };
+        let Some(puller) = stages.iter().find(|stage| stage.id == to) else {
+            continue;
+        };
+        let out = unit_ports(pusher).into_iter().find(|port| !port.incoming);
+        let into = unit_ports(puller).into_iter().find(|port| port.incoming);
+        match (out, into) {
+            // The one shape that is a wire: the value pushed is the value pulled, so `>>` type-checks and
+            // the two headers agree about what crosses this edge.
+            (Some(out), Some(into)) if out.value == into.value => {
+                wired.insert(from.to_string());
+                wired.insert(to.to_string());
+                chain.push_str(&format!(
+                    "    {pusher}.{out} >> {puller}.{into};\n",
+                    pusher = component_ident(from),
+                    puller = component_ident(to),
+                    out = out.member,
+                    into = into.member,
+                ));
+            }
+            // The design states an edge the two headers cannot express. Written as the TODO it is rather
+            // than as a `>>` that does not compile: which of the two ends is wrong is the design's to say.
+            (Some(out), Some(into)) => chain.push_str(&format!(
+                "    // TODO: `{from} -> {to}` names no value: `{from}` pushes `{pushed}` and `{to}` pulls\n\
+                 \x20   // `{pulled}`, so the two ports are not the same type. One of the two is the wrong value;\n\
+                 \x20   // nothing is wired here until the design says which.\n",
+                pushed = out.value,
+                pulled = into.value,
+            )),
+            (None, _) => chain.push_str(&format!(
+                "    // TODO: `{from} -> {to}` cannot be wired: `{from}` states no `pushes`, so it has no\n\
+                 \x20   // out-port to link from. State the value it pushes on.\n"
+            )),
+            (_, None) => chain.push_str(&format!(
+                "    // TODO: `{from} -> {to}` cannot be wired: `{to}` states no `pulls`, so it has no\n\
+                 \x20   // in-port to link to. State the value it pulls.\n"
+            )),
+        }
+    }
+    let mut body = board_facts_block(&devices, &opened, "the stage constructions below");
+    body.push_str(concat!(
+        "    // **The stages.** One object per stage, constructed before anything is wired: `>>` links two\n",
+        "    // objects that already exist, and a chain is pumped from outside it. A stage that reads a\n",
+        "    // device is handed the handle `board.hpp` opened, in the `uses` order its constructor declares.\n",
+    ));
+    for stage in &stages {
+        let ident = component_ident(&stage.id);
+        let args = unit_devices(application, stage)
+            .iter()
+            .map(|device| device.param.clone())
+            .collect::<Vec<_>>();
+        body.push_str(&format!(
+            "    {unused}{ns}::{type_name} {ident}{args};\n",
+            unused = if wired.contains(stage.id.as_str()) {
+                ""
+            } else {
+                // Nothing in this file reads it: no `>>` names it, so either the design leaves it to the
+                // fill or its only edge could not be expressed and stands here as a TODO.
+                "[[maybe_unused]] "
+            },
+            ns = unit_namespace(&ident),
+            type_name = type_name(&ident),
+            args = if args.is_empty() {
+                String::new()
+            } else {
+                format!("{{{}}}", args.join(", "))
+            },
+        ));
+    }
+    body.push('\n');
+    body.push_str(&chain);
+    // The one thing the scaffold cannot write: what pushes into the chain. A **source** stage — one with an
+    // out-port and no in-port — is where a chain starts, and the design says nothing about the clock, the
+    // task or the read behind it.
+    let source = ramen_chain_source(application);
+    body.push('\n');
+    let driven = match source.as_deref() {
+        Some(ident) => format!(
+            "    // **Nothing drives the chain yet.** What pushes into the chain is the one thing the design does\n\
+             \x20   // not state: a task or a timer belongs in this function, driving the source stage (`{ident}`).\n\
+             \x20   // A task is `spire::Task` — `#include <task.hpp>`, and `toolkit` is in this component's\n\
+             \x20   // `REQUIRES` for exactly that — and one task is enough, because it runs the whole chain, so its\n\
+             \x20   // stack needs room for every stage downstream. A timer is FreeRTOS's (`freertos/timers.h`).\n"
+        ),
+        None => "    // **Nothing drives the chain yet.** What pushes into the chain is the one thing the design does\n\
+                 \x20   // not state: no stage here is a source, so every value enters from outside this function.\n"
+            .to_string(),
+    };
+    body.push_str(&driven);
+    body.push_str(concat!(
+        "    //\n",
+        "    // Pushing is synchronous: by the time the call returns, every stage downstream has run.\n",
+        "    ESP_LOGI(kTag, \"the chain is wired and nothing drives it yet\");\n",
+        "}\n",
+    ));
+    // `main.cpp` is a template whose head is the composition's own prose; the wiring replaces the body, and
+    // the includes go under `<esp_log.h>`. The **spawns** paragraph is the actors' and would be a false
+    // sentence in a chain — a ramen stage is not spawned — so it is rewritten for this file.
+    const MAIN_MARKER: &str = "extern \"C\" void app_main() {";
+    const SPAWNS_PARAGRAPH: &str = "\
+// **The spawns below are the scaffold's when a design was reviewed**, and they are a transcription of\n\
+// it rather than a decision: each actor is built with the peers whose refs it holds, a receiver is\n\
+// spawned before its sender, and an actor on a cycle takes the scheduler's registry instead — the one\n\
+// wiring a ref cannot express. Every argument list matches the constructor its header declares, one\n\
+// parameter at a time, which is what makes the two agree.";
+    const CHAIN_PARAGRAPH: &str = "\
+// **The chain below is the scaffold's when a design was reviewed**, and it is a transcription of it\n\
+// rather than a decision: every stage is constructed once, and every edge the design states is one `>>`\n\
+// between the port that pushes and the port that pulls. Pushing is synchronous, so a value crosses the\n\
+// chain inline. Every constructor argument matches the constructor its header declares, one parameter at\n\
+// a time, which is what makes the two agree.";
+    let split = text.find(MAIN_MARKER)?;
+    // `text[..split]` ends with the template's blank line before `namespace {`, so `includes` is written
+    // without its own trailing newline — one blank line between the last include and the namespace, as the
+    // template has it.
+    let head = text[..split]
+        .replace(
+            "#include <esp_log.h>",
+            &format!("#include <esp_log.h>\n\n{}", includes.trim_end()),
+        )
+        .replace(SPAWNS_PARAGRAPH, CHAIN_PARAGRAPH);
+    Some(format!("{head}{MAIN_MARKER}\n{body}"))
+}
+
+/// The **source stage** of a ramen chain — the one stage with an out-port and no in-port, which is where
+/// a chain begins and so the only stage a pump can drive — as its component ident.
+///
+/// One function because two files answer to the same question: [`ramen_main`] names the stage in the `TODO`
+/// that asks for a pump, and [`requires_block`] names `toolkit` in `main/`'s `REQUIRES` because the pump is
+/// a task. Written twice, the two could disagree — a manifest without `toolkit` under a paragraph naming
+/// `spire::Task`, which is the exact state this function exists to end.
+///
+/// `None` for a design that is not a chain, or states no such stage: a chain whose every stage pulls is one
+/// nothing inside `main/` can start, and the file says that instead of inventing a source.
+fn ramen_chain_source(application: &ApplicationSpec) -> Option<String> {
+    if application.framework != ApplicationFramework::Ramen {
+        return None;
+    }
+    application
+        .units
+        .iter()
+        .filter(|unit| unit.kind == UnitKind::Stage)
+        .find(|stage| {
+            let ports = unit_ports(stage);
+            !ports.iter().any(|port| port.incoming) && ports.iter().any(|port| !port.incoming)
+        })
+        .map(|stage| component_ident(&stage.id))
+}
+
+/// The **board facts** as `main/`'s seam: the handle (or mount point) each unit needs, stated where the
+/// pins, the bus and the mount point are known.
+///
+/// A device this board's wiring answers is opened by `board.hpp`, and `main/` is handed the result; one it
+/// does not keeps the value-initialised placeholder, with the `TODO` that says which fact is still missing.
+/// The mount point of a **medium** is a board fact too, so it is read out of `board.hpp` rather than
+/// restated here.
+///
+/// `call_site` is the phrase naming what takes the handles — ``the `spawn` calls`` for an actor application,
+/// `the stage constructions below` for a ramen chain — because the same block is read by two kinds of
+/// `main/`, and a comment that names the wrong one is a comment that lies. Empty for a design that wraps no
+/// device at all.
+fn board_facts_block(devices: &[DeviceHandle], opened: &[OpenedBus], call_site: &str) -> String {
+    let mut board = String::new();
+    if devices.is_empty() {
+        return board;
+    }
+    let is_open = |device: &DeviceHandle| opened.iter().any(|bus| bus.ident == device.ident);
+    board.push_str(&format!(
+        "    // **The board facts.** `main/board.hpp` states where each part sits, the address it\n\
+         \x20   // answers at, and — where this board's catalogue entry states the bus's pins — opens\n\
+         \x20   // that bus and adds the part at its address. Each handle below is what those opens\n\
+         \x20   // returned, and {call_site} take them in this order.\n\
+         \x20   //\n"
+    ));
+    if devices
+        .iter()
+        .any(|device| !device.medium && !is_open(device))
+    {
+        board.push_str(concat!(
+            "    // TODO: a placeholder below is a bus this board's wiring does not answer — open it here,\n",
+            "    // add the part at its address, and replace the placeholder with the handle that returns.\n",
+            "    // Until then the driver built from it is a null device: the tree compiles, and nothing\n",
+            "    // runs yet. What is left here is the pins, the bus and the address — facts about this\n",
+            "    // board, not about the composition.\n",
+        ));
+    }
+    for device in devices {
+        if device.medium {
+            board.push_str(&format!(
+                "    const char* {param} = board::k{type_name}MountPoint;  // `{id}` — the mount point its driver mounts at\n",
+                param = device.param,
+                type_name = device.type_name,
+                id = device.id,
+            ));
+        } else if let Some(bus) = opened.iter().find(|bus| bus.ident == device.ident) {
+            board.push_str(&format!(
+                "    const {namespace}::BusHandle {param} = board::open_{ident}();  // `{id}` — `{function}` opened, the part added at {address}\n",
+                namespace = bus.namespace,
+                param = device.param,
+                ident = device.ident,
+                id = device.id,
+                function = bus.function,
+                address = bus.address,
+            ));
+        } else {
+            board.push_str(&format!(
+                "    {ident}::BusHandle {ident}_handle{{}};  // `{id}` — TODO: the handle its bus returned\n",
+                ident = device.ident,
+                id = device.id,
+            ));
+        }
+    }
+    board.push('\n');
+    board
+}
+
 ///
 /// One list, assembled once. [`application_main`] writes it into `main/main.cpp` after the four
 /// structural arguments (the name, the stack, the priority and the affinity), and
@@ -1941,6 +2197,19 @@ fn requires_block(application: Option<&ApplicationSpec>) -> String {
         .iter()
         .map(|name| name.to_string())
         .collect();
+    // A **chain is pumped from `main/`**, and a pump is a task: `spire::Task` in `toolkit` is the one seam
+    // both frameworks share, and `main/` is the only file a pump can live in. `ramen` does not require
+    // `toolkit` — neither framework requires the other — so without this line the file's own `TODO` would
+    // name an include the build cannot resolve: told what to write, and handed a build that refuses it, with
+    // the failure at an include in the one file it may edit and the repair in a file that is structural.
+    // Named only when there is a **source stage** to drive ([`ramen_chain_source`], the same function the
+    // paragraph is written from), so a design with nothing to pump is not given a task seam it cannot use.
+    // A ramen application is the only one that reaches this: an actor's `main/` already has `toolkit`, for a
+    // different reason.
+    let pumps = ramen_chain_source(application).is_some();
+    if pumps {
+        names.push("toolkit".to_string());
+    }
     // The composition's **own** components, before the library's: the shared types, then each unit —
     // `main.cpp` includes their headers to spawn and wire them (and, for a ramen chain, to pump it), and the
     // manifest is structural, so the scaffold names them rather than the model. Every one of them is a
@@ -1975,9 +2244,18 @@ fn requires_block(application: Option<&ApplicationSpec>) -> String {
             names.push(ident);
         }
     }
+    // The reason is written where the name is read: a model opening this file to write the pump sees
+    // `toolkit` in the list *and* the sentence saying what it is for, rather than a component it has to
+    // deduce the purpose of — and the file it is `REQUIRES`-ed from is the file that asked for the pump.
+    let pump_note = if pumps {
+        "    # `toolkit` is named for the **pump**: `spire::Task` (`#include <task.hpp>`) is the one task\n    \
+         # seam both frameworks share, a chain is driven from this file, and `ramen` does not require it.\n"
+    } else {
+        ""
+    };
     format!(
         "    # The framework's components, then this composition's own — the shared types and one component\n    \
-         # per unit — then the components of the reviewed design it wraps.\n    \
+         # per unit — then the components of the reviewed design it wraps.\n{pump_note}    \
          REQUIRES {}\n",
         names.join(" ")
     )
@@ -3444,13 +3722,45 @@ struct DeviceHandle {
     medium: bool,
 }
 
+/// Why a driver a unit `uses` is **not** one of [`unit_devices`]: the decision named, so a header can say
+/// it instead of reading as though the unit wraps nothing.
+///
+/// Every cause is "the library gives this header nothing to include yet", and each has a different repair,
+/// so they are three reasons rather than one sentence. Nothing here is guessed: the whole point is that the
+/// class name and the handle type a member would need are in a file that does not exist.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DeviceGap {
+    /// `source: stub` — the driver is the fill's to write, header and constructor with it, so there is no
+    /// `<ns>::BusHandle` for a constructor parameter and no `<ns>::<Part>` for a member. The repair is the
+    /// driver itself, then `source: existing` for it in the composition ([`reconcile_sources`] does that
+    /// rewrite by itself once the library carries the part, and says so when it does).
+    Unwritten,
+    /// `source: published` — a registry package written in **C**: no C++ header to include and no handle
+    /// type to wrap. It is reached through the component that owns the seam, which the unit manifest's own
+    /// note names.
+    Published,
+    /// No bus, and no mount point either. A bus-less driver is refused at the design's door, so this is
+    /// only reachable for a design that reached the scaffold unvalidated — and it is a gap rather than a
+    /// silence for the same reason: a driver is handed an open bus, and without one there is nothing to
+    /// hand it.
+    NoBus,
+}
+
 /// The **devices** a unit wraps, resolved the way [`actor_peers`] resolves peers: a `uses` that names
-/// a **driver** component the design declares, reached through a bus.
+/// a **driver** component the design declares, reached through a bus — each with the decision about it.
 ///
 /// The order is `uses`' own, so a unit that wraps two devices takes their handles in the order the
 /// design states them — the same rule the peer refs follow, and the reason `main/` and the host test
 /// pass arguments in a fixed order rather than by name.
-fn unit_devices(application: &ApplicationSpec, unit: &Unit) -> Vec<DeviceHandle> {
+///
+/// One walk with two readers: [`unit_devices`] takes the `Ok` (a handle, a member, a constructor
+/// parameter) and [`unit_unheld_devices`] takes the `Err` (the sentence a header writes instead of a
+/// silence). A decision written twice is two decisions free to disagree about the same design, which is the
+/// defect Stage 7b removed from `holds`.
+fn unit_device_decisions<'a>(
+    application: &'a ApplicationSpec,
+    unit: &'a Unit,
+) -> Vec<(&'a str, Result<DeviceHandle, DeviceGap>)> {
     unit.uses
         .iter()
         .filter_map(|used| {
@@ -3460,12 +3770,21 @@ fn unit_devices(application: &ApplicationSpec, unit: &Unit) -> Vec<DeviceHandle>
                 .find(|candidate| candidate.id == *used)?;
             if component.kind != UnitKind::Component
                 || component.role != Some(ComponentRole::Driver)
-                // Only a driver the **library already carries** has a header for the scaffold to name
-                // and a `BusHandle` to take. A `stub` driver does not exist yet — the fill writes it,
-                // and its constructor with it — and a `published` one is C with no header at all.
-                || component.source != Some(UnitSource::Existing)
             {
                 return None;
+            }
+            let id = component.id.as_str();
+            // Only a driver the **library already carries** has a header for the scaffold to name and a
+            // `BusHandle` to take. A `stub` driver does not exist yet — the fill writes it, and its
+            // constructor with it — and a `published` one is C with no header at all. Both are reported,
+            // not dropped: an absent member reads exactly like a unit that wraps nothing.
+            let gap = match component.source {
+                Some(UnitSource::Existing) => None,
+                Some(UnitSource::Published) => Some(DeviceGap::Published),
+                _ => Some(DeviceGap::Unwritten),
+            };
+            if let Some(gap) = gap {
+                return Some((id, Err(gap)));
             }
             let resource = application
                 .resources
@@ -3502,7 +3821,7 @@ fn unit_devices(application: &ApplicationSpec, unit: &Unit) -> Vec<DeviceHandle>
                 stated
             };
             if bus.is_empty() && !medium {
-                return None;
+                return Some((id, Err(DeviceGap::NoBus)));
             }
             let ident = component_ident(&component.id);
             // A bus device takes its `<ns>::BusHandle`; a medium takes the mount point it mounts at.
@@ -3512,21 +3831,287 @@ fn unit_devices(application: &ApplicationSpec, unit: &Unit) -> Vec<DeviceHandle>
             } else {
                 format!("{ident}_handle")
             };
-            Some(DeviceHandle {
-                id: component.id.clone(),
-                param,
-                handle_member: if medium {
-                    format!("{ident}_mount_point_")
-                } else {
-                    format!("{ident}_handle_")
-                },
-                device_member: format!("{ident}_"),
-                type_name: type_name(&ident),
-                ident,
-                medium,
-            })
+            Some((
+                id,
+                Ok(DeviceHandle {
+                    id: component.id.clone(),
+                    param,
+                    handle_member: if medium {
+                        format!("{ident}_mount_point_")
+                    } else {
+                        format!("{ident}_handle_")
+                    },
+                    device_member: format!("{ident}_"),
+                    type_name: type_name(&ident),
+                    ident,
+                    medium,
+                }),
+            ))
         })
         .collect()
+}
+
+/// The **devices** a unit's header can hold: one per `uses` naming a driver the library already carries,
+/// in `uses`' own order. The `Ok` half of [`unit_device_decisions`].
+fn unit_devices(application: &ApplicationSpec, unit: &Unit) -> Vec<DeviceHandle> {
+    unit_device_decisions(application, unit)
+        .into_iter()
+        .filter_map(|(_, decision)| decision.ok())
+        .collect()
+}
+
+/// The **drivers a unit reads and cannot hold** — the `Err` half of [`unit_device_decisions`], with the
+/// reason. Empty for the ordinary case, and empty for a unit that wraps nothing at all.
+///
+/// Reported rather than silently skipped for the same reason [`unit_unnameable_components`] is: "this unit
+/// reads `sen66`" and "this header holds it" are two claims, and only the first is true while the driver is
+/// the fill's to write. A header that says nothing reads as a unit that reads nothing — which is the state a
+/// fill then makes permanent by declaring its own driver inside the port lambda.
+fn unit_unheld_devices<'a>(
+    application: &'a ApplicationSpec,
+    unit: &'a Unit,
+) -> Vec<(&'a str, DeviceGap)> {
+    unit_device_decisions(application, unit)
+        .into_iter()
+        .filter_map(|(id, decision)| decision.err().map(|gap| (id, gap)))
+        .collect()
+}
+/// The words in which an **actor**'s device handling and a **stage**'s differ.
+///
+/// The rule itself is one contract on both sides of the framework axis, and it is the one a live run of
+/// the SEN66 reader taught: a driver is handed an **open bus handle** and knows no address, so the handle
+/// is a constructor argument and the driver is built from it where the unit is built. What differs is only
+/// the call site that hands it over — `spawn` for an actor, `main/`'s own construction for a stage — and
+/// the words are data here rather than a second copy of five doc sentences. Written twice, the two headers
+/// would be free to disagree about the same rule, which is the defect Stage 7b removed from `holds`.
+#[derive(Clone, Copy)]
+struct DeviceWording {
+    /// What the class is, in the class doc's words: `actor` / `stage`.
+    role: &'static str,
+    /// Where `main/` puts the handle, for a member's doc line: `at `spawn``, or `when it constructed this
+    /// stage`.
+    passed: &'static str,
+    /// The same fact as the end of a sentence: `here at `spawn``, or `to the stage's constructor`.
+    passes_to: &'static str,
+    /// How the sentence opens when the handle is the only thing the constructor takes: `It also takes` for
+    /// an actor whose peers were named a line above, `It takes` for a stage, which has none.
+    takes: &'static str,
+    /// What the unit does with a part it **cannot** hold, as a verb: a stage `reads` it, an actor `wraps` it.
+    /// A bullet that said "reads" of an actor would be the framework's word on the wrong side of the axis.
+    hold_verb: &'static str,
+}
+
+/// The wording an **actor**'s header uses: the scheduler hands the handle over at `spawn`.
+const ACTOR_DEVICES: DeviceWording = DeviceWording {
+    role: "actor",
+    passed: "at `spawn`",
+    passes_to: "here at `spawn`",
+    takes: "It also takes",
+    hold_verb: "wraps",
+};
+
+/// The wording a **stage**'s header uses: there is no `spawn` — `main/` constructs the stage itself and
+/// passes what its board opens to the constructor.
+const STAGE_DEVICES: DeviceWording = DeviceWording {
+    role: "stage",
+    passed: "when it constructed this stage",
+    passes_to: "to the stage's constructor",
+    takes: "It takes",
+    hold_verb: "reads",
+};
+
+/// A device's **constructor parameter**: the type the driver's own header declares, under the name
+/// [`DeviceHandle::param`] gives it.
+///
+/// A bus device takes `<ns>::BusHandle` — the driver's, never a chip type: the driver's header is where
+/// that type is declared, and the address is already inside the handle. A **medium** takes the mount point
+/// instead, because `SdCard` declares no `BusHandle` at all.
+fn device_constructor_params(devices: &[DeviceHandle]) -> Vec<String> {
+    devices
+        .iter()
+        .map(|device| {
+            if device.medium {
+                format!("const char* {param}", param = device.param)
+            } else {
+                format!(
+                    "{ident}::BusHandle {param}",
+                    ident = device.ident,
+                    param = device.param
+                )
+            }
+        })
+        .collect()
+}
+
+/// The member-initialiser for each device's handle (or mount point), in `uses` order — the same order
+/// [`device_constructor_params`] declares them in, because the two are one list read twice.
+fn device_constructor_inits(devices: &[DeviceHandle]) -> Vec<String> {
+    devices
+        .iter()
+        .map(|device| {
+            format!(
+                "{member}({param})",
+                member = device.handle_member,
+                param = device.param
+            )
+        })
+        .collect()
+}
+
+/// The two sentences a constructor's doc gains when it takes a handle or a mount point: which parts, and
+/// who opened them. Empty for a unit that wraps no device, so its constructor reads as one.
+///
+/// The sentences are the *reason* the handle is a parameter rather than something the unit opens: a driver
+/// knows no address, so the bus, the pins and the address are the application's, and one place opens them.
+fn device_doc_lines(devices: &[DeviceHandle], words: DeviceWording) -> String {
+    let bus_devices: Vec<&DeviceHandle> = devices.iter().filter(|device| !device.medium).collect();
+    let medium_devices: Vec<&DeviceHandle> =
+        devices.iter().filter(|device| device.medium).collect();
+    let mut doc = String::new();
+    if !bus_devices.is_empty() {
+        let names = bus_devices
+            .iter()
+            .map(|device| format!("`{}`", device.id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let addresses = bus_devices
+            .iter()
+            .map(|device| format!("`board::k{}Address`", device.type_name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        doc.push_str(&format!(
+            " {takes} the **open bus handle** for {names} — the driver this {role} wraps.\n\
+             \x20   /// A driver takes the handle and knows no address, so `main/` opens the bus, adds the\n\
+             \x20   /// part at {addresses}, and passes what comes back {passes_to}.",
+            role = words.role,
+            takes = words.takes,
+            passes_to = words.passes_to,
+        ));
+    }
+    if !medium_devices.is_empty() {
+        let names = medium_devices
+            .iter()
+            .map(|device| format!("`{}`", device.id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mounts = medium_devices
+            .iter()
+            .map(|device| format!("`board::k{}MountPoint`", device.type_name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        doc.push_str(&format!(
+            " {takes} the **mount point** for {names} — the storage medium this {role} wraps.\n\
+             \x20   /// A medium is handed where it mounts, not a bus handle, so `main/` states it once at\n\
+             \x20   /// {mounts} and passes it {passes_to}.",
+            role = words.role,
+            takes = words.takes,
+            passes_to = words.passes_to,
+        ));
+    }
+    doc
+}
+
+/// The members a device adds: the handle (or mount point) `main/` passed, and the driver built from it.
+///
+/// The driver is a `std::optional` because it is **non-copyable** and has no handle until the bus is open
+/// (or no medium until it is mounted) — so it is `emplace`d into rather than assigned to, and a handle that
+/// is still a placeholder leaves a null device rather than no member at all.
+fn device_member_declarations(
+    devices: &[DeviceHandle],
+    words: DeviceWording,
+    indent: &str,
+) -> String {
+    let mut text = String::new();
+    for device in devices {
+        if device.medium {
+            text.push_str(&format!(
+                "{indent}/// The mount point `main/` passed {passed} — stated once in `main/board.hpp`.\n\
+                 {indent}const char* {handle};\n\
+                 {indent}/// The `{id}` storage medium, mounted at the mount point above — a driver is\n\
+                 {indent}/// non-copyable and has no handle until it is mounted, so it is held here by `std::optional`.\n\
+                 {indent}std::optional<{ident}::{type_name}> {device};\n",
+                id = device.id,
+                ident = device.ident,
+                type_name = device.type_name,
+                handle = device.handle_member,
+                device = device.device_member,
+                passed = words.passed,
+            ));
+        } else {
+            text.push_str(&format!(
+                "{indent}/// The open bus handle `main/` passed {passed}.\n\
+                 {indent}{ident}::BusHandle {handle};\n\
+                 {indent}/// The `{id}` driver, built from the handle above — a driver is non-copyable\n\
+                 {indent}/// and has no handle until the bus is open, so it is held here by `std::optional`.\n\
+                 {indent}std::optional<{ident}::{type_name}> {device};\n",
+                id = device.id,
+                ident = device.ident,
+                type_name = device.type_name,
+                handle = device.handle_member,
+                device = device.device_member,
+                passed = words.passed,
+            ));
+        }
+    }
+    text
+}
+
+/// Where the driver itself is built: `emplace` on the handle `main/` passed, never an assignment. The
+/// bus was opened in `main/` and the part added at the address `main/board.hpp` states, so there is
+/// nothing left for the unit to do but hold what came back.
+fn device_build(devices: &[DeviceHandle], indent: &str) -> String {
+    let mut text = String::new();
+    for device in devices {
+        if device.medium {
+            text.push_str(&format!(
+                "{indent}// The driver is built from the mount point `main/` passed, stated once in\n\
+                 {indent}// `main/board.hpp`.\n\
+                 {indent}{device}.emplace({handle});\n",
+                indent = indent,
+                device = device.device_member,
+                handle = device.handle_member,
+            ));
+        } else {
+            text.push_str(&format!(
+                "{indent}// The driver is built from the handle `main/` passed: the bus was opened there\n\
+                 {indent}// and the part was added at the address in `main/board.hpp`.\n\
+                 {indent}{device}.emplace({handle});\n",
+                indent = indent,
+                device = device.device_member,
+                handle = device.handle_member,
+            ));
+        }
+    }
+    text
+}
+
+/// How the drivers a unit holds were built, as the phrase its TODO uses.
+///
+/// A medium is not "built from a handle" — it is mounted at the mount point it was handed, and saying
+/// otherwise sends the fill looking for a `BusHandle` the component does not declare.
+fn device_built_from(devices: &[DeviceHandle]) -> &'static str {
+    if devices.iter().all(|device| device.medium) {
+        "is mounted at the mount point `main/` passed"
+    } else if devices.iter().any(|device| device.medium) {
+        "is built from what `main/` passed"
+    } else {
+        "is built from the handle `main/` passed"
+    }
+}
+
+/// The headers a unit that wraps a device includes: each driver's own — its `BusHandle` and its class are
+/// declared there and nothing else names them — plus `<optional>` for the member that holds a
+/// non-copyable driver. Empty for a unit that wraps no device, so nothing is added to its includes.
+fn device_includes(devices: &[DeviceHandle]) -> String {
+    if devices.is_empty() {
+        return String::new();
+    }
+    let mut text = String::new();
+    for device in devices {
+        text.push_str(&format!("\n#include <{}.hpp>", device.ident));
+    }
+    text.push_str("\n\n#include <optional>");
+    text
 }
 
 /// A **component a unit wraps** that is not a device: the framework-agnostic code the actor is the layer
@@ -3726,6 +4311,49 @@ fn holds_bullet(held: &[HeldComponent], unnameable: &[&str], words: HoldsWording
         ));
     }
     text
+}
+
+/// The class doc's bullets for the drivers this unit **reads and cannot hold** — one per device, with the
+/// repair its own reason has; empty when every `uses` is held.
+///
+/// The alternative is a silence, and a silence is the worst of the three answers: the class doc lists what
+/// the unit wraps, so a driver missing from that list reads as a driver the unit does not read — and a fill
+/// reading that writes the part's calls as a local in the port lambda, which opens a device per value.
+/// Naming the gap costs a bullet; naming the **repair** is what makes it actionable, because each reason has
+/// exactly one.
+///
+/// Nothing here predicts a name: the include's filename, the handle type and the class are the driver's own
+/// header's, and for an unwritten driver that header does not exist yet. `ble` declaring `Peripheral` where
+/// the id says `ble` is the answer that taught this rule.
+fn unheld_device_bullets(unheld: &[(&str, DeviceGap)], words: DeviceWording) -> String {
+    unheld
+        .iter()
+        .map(|(id, gap)| match gap {
+            DeviceGap::Unwritten => format!(
+                "///  * it also **{verb} `{id}`**, and **nothing here holds it**: the library has not written\n\
+                 ///    that driver yet, so there is no header to include and no handle type to take. Write\n\
+                 ///    the driver, state `source: existing` for `{id}` in the composition, and the handle,\n\
+                 ///    the member and this {role}'s constructor appear — until then the calls on the part\n\
+                 ///    have no member to go to;\n",
+                role = words.role,
+                verb = words.hold_verb,
+            ),
+            DeviceGap::Published => format!(
+                "///  * it also **{verb} `{id}`**, and **nothing here holds it**: `{id}` is a `published`\n\
+                 ///    component — a registry package written in **C** — so it declares no C++ header and\n\
+                 ///    no handle type for a class to wrap. It is reached through the component that owns\n\
+                 ///    that seam, which this unit's own manifest note names;\n",
+                verb = words.hold_verb,
+            ),
+            DeviceGap::NoBus => format!(
+                "///  * it also **{verb} `{id}`**, and **nothing here holds it**: no bus is stated for that\n\
+                 ///    driver, and a driver is handed an **open bus handle**, never a pin set. State `bus:`\n\
+                 ///    for `{id}` and the handle, the member and this {role}'s constructor appear;\n",
+                role = words.role,
+                verb = words.hold_verb,
+            ),
+        })
+        .collect()
 }
 
 /// The class a component's header declares, as the design states it — or `None` when it states none.
@@ -4095,139 +4723,16 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
     // actor that wraps nothing.
     let held = unit_held_components(application, unit);
     let unnameable = unit_unnameable_components(application, unit);
-    let device_params = devices
-        .iter()
-        .map(|device| {
-            if device.medium {
-                format!("const char* {param}", param = device.param)
-            } else {
-                format!(
-                    "{ident}::BusHandle {param}",
-                    ident = device.ident,
-                    param = device.param
-                )
-            }
-        })
-        .collect::<Vec<_>>();
-    let device_inits = devices
-        .iter()
-        .map(|device| {
-            format!(
-                "{member}({param})",
-                member = device.handle_member,
-                param = device.param
-            )
-        })
-        .collect::<Vec<_>>();
-    // The sentences a constructor's doc gains when it takes a handle or a mount point: who opens the
-    // bus (or states the mount point), and why the unit is handed the result rather than an address it
-    // would have no way to use.
-    let device_doc = {
-        let bus_devices: Vec<&DeviceHandle> =
-            devices.iter().filter(|device| !device.medium).collect();
-        let medium_devices: Vec<&DeviceHandle> =
-            devices.iter().filter(|device| device.medium).collect();
-        let mut doc = String::new();
-        if !bus_devices.is_empty() {
-            let names = bus_devices
-                .iter()
-                .map(|device| format!("`{}`", device.id))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let addresses = bus_devices
-                .iter()
-                .map(|device| format!("`board::k{}Address`", device.type_name))
-                .collect::<Vec<_>>()
-                .join(", ");
-            doc.push_str(&format!(
-                " It also takes the **open bus handle** for {names} — the driver this actor wraps.\n\
-                 \x20   /// A driver takes the handle and knows no address, so `main/` opens the bus, adds the\n\
-                 \x20   /// part at {addresses}, and passes what comes back here at `spawn`."
-            ));
-        }
-        if !medium_devices.is_empty() {
-            let names = medium_devices
-                .iter()
-                .map(|device| format!("`{}`", device.id))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let mounts = medium_devices
-                .iter()
-                .map(|device| format!("`board::k{}MountPoint`", device.type_name))
-                .collect::<Vec<_>>()
-                .join(", ");
-            doc.push_str(&format!(
-                " It also takes the **mount point** for {names} — the storage medium this actor wraps.\n\
-                 \x20   /// A medium is handed where it mounts, not a bus handle, so `main/` states it once at\n\
-                 \x20   /// {mounts} and passes it here at `spawn`."
-            ));
-        }
-        doc
-    };
-    // Where the driver is built: `init()` on a cycle (which is also where the registry is read), the
-    // constructor itself otherwise. Either way it is `emplace`, never an assignment — a driver is
-    // non-copyable, and a handle that is still a placeholder leaves a null device rather than no member.
-    let device_build = |indent: &str| -> String {
-        let mut text = String::new();
-        for device in &devices {
-            if device.medium {
-                text.push_str(&format!(
-                    "{indent}// The driver is built from the mount point `main/` passed, stated once in\n\
-                     {indent}// `main/board.hpp`.\n\
-                     {indent}{device}.emplace({handle});\n",
-                    indent = indent,
-                    device = device.device_member,
-                    handle = device.handle_member,
-                ));
-            } else {
-                text.push_str(&format!(
-                    "{indent}// The driver is built from the handle `main/` passed: the bus was opened there\n\
-                     {indent}// and the part was added at the address in `main/board.hpp`.\n\
-                     {indent}{device}.emplace({handle});\n",
-                    indent = indent,
-                    device = device.device_member,
-                    handle = device.handle_member,
-                ));
-            }
-        }
-        text
-    };
-    // The members a device adds: the handle (or mount point) `main/` passed, and the driver built from
-    // it. The driver is a `std::optional` because it is non-copyable and has no handle until the bus is
-    // open (or no medium until it is mounted).
-    let device_members = |indent: &str| -> String {
-        let mut text = String::new();
-        for device in &devices {
-            if device.medium {
-                text.push_str(&format!(
-                    "{indent}/// The mount point `main/` passed at `spawn` — stated once in `main/board.hpp`.\n\
-                     {indent}const char* {handle};\n\
-                     {indent}/// The `{id}` storage medium, mounted at the mount point above — a driver is\n\
-                     {indent}/// non-copyable and has no handle until it is mounted, so it is held here by `std::optional`.\n\
-                     {indent}std::optional<{ident}::{type_name}> {device};\n",
-                    id = device.id,
-                    ident = device.ident,
-                    type_name = device.type_name,
-                    handle = device.handle_member,
-                    device = device.device_member,
-                ));
-            } else {
-                text.push_str(&format!(
-                    "{indent}/// The open bus handle `main/` passed at `spawn`.\n\
-                     {indent}{ident}::BusHandle {handle};\n\
-                     {indent}/// The `{id}` driver, built from the handle above — a driver is non-copyable\n\
-                     {indent}/// and has no handle until the bus is open, so it is held here by `std::optional`.\n\
-                     {indent}std::optional<{ident}::{type_name}> {device};\n",
-                    id = device.id,
-                    ident = device.ident,
-                    type_name = device.type_name,
-                    handle = device.handle_member,
-                    device = device.device_member,
-                ));
-            }
-        }
-        text
-    };
+    // The drivers it reads that this header **cannot** hold — a `stub` or `published` component, or a driver
+    // with no bus — said in the class doc with the repair its own reason has. An actor that names a part and
+    // declares no member for it is the silence `unnameable` was written for, one kind over.
+    let unheld = unit_unheld_devices(application, unit);
+    // The handle (or mount point) each device arrives in, and the members it adds: shared with a
+    // **stage**'s header, which takes the same handle at the one call site it has. See
+    // [`ACTOR_DEVICES`] for the words that differ — the rule is one rule.
+    let device_params = device_constructor_params(&devices);
+    let device_inits = device_constructor_inits(&devices);
+    let device_doc = device_doc_lines(&devices, ACTOR_DEVICES);
     let ctor = if on_a_cycle {
         // A cycle is the one wiring an actor cannot be handed refs for: two actors that reach each
         // other cannot each be constructed with the other's ref, and a peer spawned later does not
@@ -4282,7 +4787,7 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
         let body = if devices.is_empty() {
             "{}".to_string()
         } else {
-            format!("{{\n{}    }}", device_build("        "))
+            format!("{{\n{}    }}", device_build(&devices, "        "))
         };
         format!(
             "{doc}    {type_name}({params}) : {inits} {body}\n",
@@ -4320,7 +4825,7 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
         // The device is built here rather than in the constructor: `init()` is where a unit's held
         // components come to life, and a handle that is still a placeholder leaves a null device
         // rather than no member at all.
-        text.push_str(&device_build("        "));
+        text.push_str(&device_build(&devices, "        "));
         let check = if ok.is_empty() {
             "true".to_string()
         } else {
@@ -4340,7 +4845,7 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
                 ident = peer.ident,
             ));
         }
-        text.push_str(&device_members("    "));
+        text.push_str(&device_member_declarations(&devices, ACTOR_DEVICES, "    "));
         text.push_str(&held_component_members(&held, "actor", "    "));
         text
     } else if !peers.is_empty() || !devices.is_empty() || !held.is_empty() {
@@ -4354,7 +4859,7 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
                 ident = peer.ident,
             ));
         }
-        text.push_str(&device_members("    "));
+        text.push_str(&device_member_declarations(&devices, ACTOR_DEVICES, "    "));
         text.push_str(&held_component_members(&held, "actor", "    "));
         text
     } else {
@@ -4370,16 +4875,10 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
     // A unit that wraps a driver includes the driver's own header — its `BusHandle` and its class are
     // declared there, and nothing else names them — plus `<optional>` for the member that holds a
     // non-copyable driver. Empty for a unit that wraps no device, so nothing is added to its includes.
-    let device_includes = if devices.is_empty() {
-        String::new()
-    } else {
-        let mut text = String::new();
-        for device in &devices {
-            text.push_str(&format!("\n#include <{}.hpp>", device.ident));
-        }
-        text.push_str("\n\n#include <optional>");
-        text
-    };
+    // A unit that wraps a driver includes the driver's own header — its `BusHandle` and its class are
+    // declared there, and nothing else names them — plus `<optional>` for the member that holds a
+    // non-copyable driver. Empty for a unit that wraps no device, so nothing is added to its includes.
+    let device_includes = device_includes(&devices);
     // A **held** component's own header: its class is declared there and nowhere else, and no `<optional>`
     // comes with it — the member is the component itself. Empty for a unit that holds nothing.
     let held_includes = held_includes(&held);
@@ -4409,19 +4908,11 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
             .map(|device| format!("`{}`", device.id))
             .collect::<Vec<_>>()
             .join(", ");
-        // A medium is not "built from a handle" — it is mounted at the mount point it was handed, and
-        // saying otherwise sends the fill looking for a `BusHandle` the component does not declare.
-        let built_from = if devices.iter().all(|device| device.medium) {
-            "is mounted at the mount point `main/` passed"
-        } else if devices.iter().any(|device| device.medium) {
-            "is built from what `main/` passed"
-        } else {
-            "is built from the handle `main/` passed"
-        };
         format!(
             "{todo}/// TODO: the driver's calls — {named} {built_from}, so what\n\
              /// it is asked to do goes in `on_message` (and `init()`, if the part has to be probed before\n\
-             /// it is trusted), in exactly the terms its own header states.\n"
+             /// it is trusted), in exactly the terms its own header states.\n",
+            built_from = device_built_from(&devices),
         )
     };
     // A unit that **holds** a component is told the same thing a device handle says, because the failure is
@@ -4470,6 +4961,7 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
     // themselves, and the fold refused every one of them. The `uses` this header cannot name a class for
     // are stated too, beside the remedy — see [`holds_bullet`].
     let holds = holds_bullet(&held, &unnameable, ACTOR_HOLDS);
+    let unheld_bullet = unheld_device_bullets(&unheld, ACTOR_DEVICES);
     format!(
         r#"// SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 NatureSense
@@ -4496,7 +4988,7 @@ namespace {ns} {{
 /// What is fixed is the shape, and the shape is the framework's:
 ///
 {receives}
-{holds}///  * `on_message` runs on the **actor's own task**: it may take as long as this actor needs and holds
+{holds}{unheld_bullet}///  * `on_message` runs on the **actor's own task**: it may take as long as this actor needs and holds
 ///    nobody else up. That is why a mailbox and a task are worth their cost here, and why a slow actor is
 ///    not a slow system;
 ///  * the component it wraps stays framework-agnostic: it holds a device or an algorithm and knows no
@@ -4553,6 +5045,19 @@ fn stage_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
     let unnameable = unit_unnameable_components(application, unit);
     let holds = holds_bullet(&held, &unnameable, STAGE_HOLDS);
     let held_includes = held_includes(&held);
+    // The **devices** this stage reads, each reached through a handle `main/` opened. A driver's
+    // constructor takes the handle and never an address, so the handle is this stage's constructor
+    // parameter and the driver is built from it — the same rule the actor's header follows, at the one
+    // call site a stage has. A stage is not **spawned**: `main/` constructs it, so that is where the
+    // handle comes from, and `ramen_main` writes exactly this call. See [`STAGE_DEVICES`].
+    let devices = unit_devices(application, unit);
+    // The drivers it reads that this header **cannot** hold — a `stub` or `published` component, or a
+    // driver with no bus — stated as bullets with their repair, because a class doc that lists what it
+    // wraps and omits one of them reads as a unit that reads nothing. See [`unheld_device_bullets`].
+    let unheld = unit_unheld_devices(application, unit);
+    let device_params = device_constructor_params(&devices);
+    let device_inits = device_constructor_inits(&devices);
+    let device_includes = device_includes(&devices);
     let edges = if ports.is_empty() {
         "(the design states no port)".to_string()
     } else {
@@ -4608,6 +5113,75 @@ fn stage_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
             ),
         }
     };
+    // A stage that **reads a device** is told what the driver is for, and where its calls go. The member is
+    // already built from the handle `main/` handed its constructor, so the work left is the calls the
+    // driver's own header declares — never a second driver, and never a protocol written here. Which body
+    // those calls go in is the same question the held components answer, and the same answer: the in-port's
+    // lambda, or nothing at all for a source stage.
+    let todo = if devices.is_empty() {
+        todo
+    } else {
+        let named = devices
+            .iter()
+            .map(|device| format!("`{}`", device.id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        match ports.iter().find(|port| port.incoming) {
+            Some(incoming) => format!(
+                "{todo}///\n\
+                 /// The calls on the device this stage reads — {named} {built_from} —\n\
+                 /// go in the **in-port's body** (`{member}`'s lambda), in exactly the terms the driver's own\n\
+                 /// header states. The driver is the stage's **state**: it was opened once, in `main/`, so\n\
+                 /// every value the chain pushes is read through the same object.\n",
+                member = incoming.member,
+                built_from = device_built_from(&devices),
+            ),
+            None => format!(
+                "{todo}///\n\
+                 /// The calls on the device this stage reads — {named} {built_from} —\n\
+                 /// have no in-port to go in: this stage only pushes, so nothing in this class is called by the\n\
+                 /// chain yet. The driver is where the work will live, and what calls it is `main/`, which owns\n\
+                 /// whatever drives a source stage.\n",
+                built_from = device_built_from(&devices),
+            ),
+        }
+    };
+    // The constructor the handle arrives in, and the driver it builds. A stage with no device has no
+    // constructor at all — its ports are default-initialised, and a class that declares nothing is the
+    // stub it already was.
+    let ctor = if devices.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "    /// Constructed with what `main/` opened for it: a stage is **wired**, not spawned, and a\n\
+             \x20   /// driver is handed an open handle rather than an address it could not use.\n\
+             \x20   ///{device_doc}\n\
+             \x20   {type_name}({params}) : {inits} {{\n\
+             {build}    }}\n\n",
+            params = device_params.join(", "),
+            inits = device_inits.join(", "),
+            build = device_build(&devices, "        "),
+            device_doc = device_doc_lines(&devices, STAGE_DEVICES),
+        )
+    };
+    // The class doc's bullet for the device, beside the one the held components write: the member exists,
+    // it is built once, and the driver's API is where the calls go. Without it a fill reads the class doc,
+    // finds no member named, and declares its own driver inside the port lambda — a device opened per value.
+    let device_bullet = if devices.is_empty() {
+        String::new()
+    } else {
+        let members = devices
+            .iter()
+            .map(|device| format!("`{}`", device.device_member))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "///  * it **holds the device it reads**: {members} — a **member of this class**, built once from the\n\
+             ///    handle `main/` opened for it, so every value the chain pushes is read through the same driver;\n\
+             ///    a driver is a protocol and knows no port, so what it is asked to do is its own header's;\n"
+        )
+    };
+    let unheld_bullet = unheld_device_bullets(&unheld, STAGE_DEVICES);
     let mut text = format!(
         r#"// SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 NatureSense
@@ -4616,7 +5190,7 @@ fn stage_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
 
 #include <ramen.hpp>
 
-#include <messages.hpp>{held_includes}
+#include <messages.hpp>{held_includes}{device_includes}
 
 namespace {ns} {{
 
@@ -4640,10 +5214,10 @@ namespace {ns} {{
 ///  * the **out-port is a `ramen::Pusher`** (`out_<value>`): calling it hands the value to everything
 ///    wired to it, before the call returns. The `>>`s are written in `main/`, where the chain is;
 ///  * the component it wraps stays framework-agnostic: a device or an algorithm knows no port.
-{holds}///
+{holds}{device_bullet}{unheld_bullet}///
 {todo}class {type_name} final {{
 public:
-"#
+{ctor}"#
     );
     for port in &ports {
         let value_ident = ident_of(&port.value);
@@ -4673,11 +5247,13 @@ public:
             ));
         }
     }
-    // What this stage **holds**, in the same two shapes the actor's header uses: the member (with its
-    // include, above) and the class doc's bullet naming it. A stage that wraps nothing gains neither, so
-    // its header is the ports and nothing else — which is what it was before this.
-    if !held.is_empty() {
+    // What this stage **holds**, in the same shapes the actor's header uses: the device (with its handle,
+    // its include above and the driver built from it) and the library components — the member, and the class
+    // doc's bullet naming it. A stage that wraps nothing gains neither, so its header is the ports and
+    // nothing else — which is what it was before this.
+    if !held.is_empty() || !devices.is_empty() {
         text.push_str("private:\n");
+        text.push_str(&device_member_declarations(&devices, STAGE_DEVICES, "    "));
         text.push_str(&held_component_members(&held, "stage", "    "));
     }
     text.push_str(&format!("}};\n\n}}  // namespace {ns}\n"));
@@ -4694,7 +5270,7 @@ public:
 fn unit_test(application: &ApplicationSpec, unit: &Unit, kind: ComponentKind) -> String {
     match kind {
         ComponentKind::Actor => actor_unit_test(application, unit),
-        ComponentKind::Stage => stage_unit_test(unit),
+        ComponentKind::Stage => stage_unit_test(application, unit),
         // A driver's test runs against a fake bus and a library's is a table of cases; `driver_files` and
         // `library_files` are what write those, and neither is a unit of a composition.
         ComponentKind::Driver | ComponentKind::Library => String::new(),
@@ -4916,12 +5492,50 @@ int main() {{
 }
 
 /// A **stage**'s host test: the ports the design named, and the chain linking the way `main/` will.
-fn stage_unit_test(unit: &Unit) -> String {
+///
+/// A stage that **reads a device** is constructed here the way `main/` constructs it: with the handle its
+/// driver takes, value-initialised. That is the same placeholder the scaffold's `main/` starts from, so the
+/// driver is built on this machine exactly as it is built on the chip — a null device, never a second code
+/// path — and nothing dereferences it, which is what keeps the case a *shape* claim rather than a test of
+/// hardware that is not here.
+fn stage_unit_test(application: &ApplicationSpec, unit: &Unit) -> String {
     let ident = component_ident(&unit.id);
     let id = unit.id.as_str();
     let type_name = type_name(&ident);
     let ns = unit_namespace(&ident);
     let ports = unit_ports(unit);
+    let devices = unit_devices(application, unit);
+    // The handles before the stage, in `uses` order — the order the constructor declares them in, so the
+    // one call site here and the one in `main/` read the same.
+    let mut handles = String::new();
+    for device in &devices {
+        if device.medium {
+            handles.push_str(&format!(
+                "    const char* {param} = \"/sdcard\";  // `{id}` — the mount point the driver mounts at\n",
+                param = device.param,
+                id = device.id,
+            ));
+        } else {
+            handles.push_str(&format!(
+                "    {ident}::BusHandle {param}{{}};  // `{id}` — TODO: the handle its bus returns on the chip\n",
+                ident = device.ident,
+                param = device.param,
+                id = device.id,
+            ));
+        }
+    }
+    let construct = if devices.is_empty() {
+        format!("    {ns}::{type_name} stage;")
+    } else {
+        format!(
+            "    {ns}::{type_name} stage{{{params}}};",
+            params = devices
+                .iter()
+                .map(|device| device.param.clone())
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+    };
     let mut text = format!(
         r#"// SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 NatureSense
@@ -4934,7 +5548,8 @@ fn stage_unit_test(unit: &Unit) -> String {
 // downstream — because pushing is **synchronous and inline**: by the time the push returns, this stage has run.
 //
 // Nothing here needs a board, a task or a fake. The framework is a header and a chain is a chain of calls,
-// which is what makes a stage testable on this machine the same way it is on the chip.
+// which is what makes a stage testable on this machine the same way it is on the chip. The one thing it does
+// need is what `main/` hands a stage that reads a device: a handle — value-initialised here, opened there.
 
 #include <{ident}.hpp>
 
@@ -4958,7 +5573,7 @@ void expect(bool ok, const char* what) {{
 }}  // namespace
 
 int main() {{
-    {ns}::{type_name} stage;
+{handles}{construct}
 
     // The ports, as the types they have to be — the design's word for each edge, and the value on it:
 "#
@@ -6501,10 +7116,17 @@ fn data_members(header: &str) -> Vec<String> {
     let mut members: Vec<String> = Vec::new();
     let mut start = open + 1;
     let mut depth = 0i64;
+    // Where the region's brace group opened, when it has one. A braced declaration (`int x{0};`, and every
+    // port the framework default-initialises: `ramen::Pusher<T> out{};`) ends at its `}`, and its name is the
+    // token just before that `{` — never the last token of the body, which is a value or nothing at all.
+    let mut braced = 0usize;
     for index in open + 1..=close {
         // A region ends at the `;` of a declaration, or at the `}` that closes a braced one (`int x{0};`).
         let ends = match token(index) {
             "{" => {
+                if depth == 0 {
+                    braced = index;
+                }
                 depth += 1;
                 false
             }
@@ -6518,15 +7140,20 @@ fn data_members(header: &str) -> Vec<String> {
         if !ends {
             continue;
         }
-        let (mut first, last) = (start, index);
-        start = index + 1;
+        let last = index;
+        let (mut first, name_at) = if token(last) == "}" && braced > start {
+            (start, braced - 1)
+        } else {
+            (start, last - 1)
+        };
+        start = last + 1;
         while first + 1 < last
             && matches!(token(first), "public" | "protected" | "private")
             && token(first + 1) == ":"
         {
             first += 2;
         }
-        if last <= first + 1 {
+        if last <= first + 1 || name_at <= first {
             continue;
         }
         // A function or a nested type: `(`, or a keyword that declares something other than a member.
@@ -6538,7 +7165,6 @@ fn data_members(header: &str) -> Vec<String> {
         }) {
             continue;
         }
-        let name_at = last - 1;
         let name = token(name_at);
         if !is_cpp_identifier(name) {
             continue;
@@ -9870,6 +10496,11 @@ struct UnitFillContext {
     component_apis: String,
     /// The device handles `main/` passes, one line each; empty for a unit that wraps no existing driver.
     devices: Vec<String>,
+    /// The drivers this unit reads that its header **cannot** hold, one line each with the reason; empty for
+    /// a unit whose every `uses` is held. Stated because the header's silence is not the only place it would
+    /// be read: a fill told nothing about the part writes its calls as a local, which opens a device per
+    /// value, and the model is the one blamed for it.
+    unheld: Vec<String>,
     /// True when the actor cannot be handed peer refs and resolves them by name in `init()`.
     on_a_cycle: bool,
     /// The user's instruction, or the design-only refusal when they gave none.
@@ -9908,6 +10539,28 @@ impl UnitFillContext {
                 }
             })
             .collect();
+        // The other half of the same resolution: the drivers this unit reads that no member can hold. The
+        // fill is told the reason and the one repair, because the alternative instruction — silence — is
+        // what makes a model write the part's calls as a local and open a device per value.
+        let unheld = unit_unheld_devices(design, unit)
+            .iter()
+            .map(|(id, gap)| match gap {
+                DeviceGap::Unwritten => format!(
+                    "`{id}` — this unit reads it, and **no member holds it**: the library has not written \
+                     that driver yet, so there is no header to include and no handle type to take. Do not \
+                     declare a driver here and do not write the part's protocol: the member appears once the \
+                     driver exists and the composition says `source: existing` for it."
+                ),
+                DeviceGap::Published => format!(
+                    "`{id}` — a `published` registry package written in **C**: no C++ header and no handle \
+                     type to wrap. It is reached through the component that owns the seam, never from here."
+                ),
+                DeviceGap::NoBus => format!(
+                    "`{id}` — no bus is stated for it, so there is no open handle to take: state `bus:` for \
+                     it in the composition."
+                ),
+            })
+            .collect();
         let intent = if instruction.trim().is_empty() {
             format!(
                 "The user has said nothing beyond this unit's name. The design says what `{ident}` \
@@ -9927,6 +10580,7 @@ impl UnitFillContext {
             header,
             component_apis,
             devices,
+            unheld,
             on_a_cycle: is_on_a_cycle(design, unit),
             intent,
         }
@@ -9942,6 +10596,14 @@ impl UnitFillContext {
                 "\n## The device handles `main/` passes (fixed — take them exactly as the header \
                  declares)\n\n{}\n",
                 self.devices.join("\n")
+            )
+        };
+        let unheld_section = if self.unheld.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n## The devices this unit reads and **no member holds** — do not declare one\n\n{}\n",
+                self.unheld.join("\n")
             )
         };
         let cycle_note = if self.on_a_cycle {
@@ -9966,7 +10628,7 @@ FRAMEWORK: `{framework}` — already chosen and reviewed. Do not choose again an
 ## This unit, as the design states it
 
 {design_slice}
-{device_section}{cycle_note}
+{device_section}{unheld_section}{cycle_note}
 ## The contract header (already written — read its declarations, do not repeat or edit them)
 
 `components/{ident}/include/{ident}.hpp`:
@@ -10002,6 +10664,7 @@ the design above fixed."#,
             framework = self.framework.as_str(),
             design_slice = self.design_slice.as_str(),
             device_section = device_section.as_str(),
+            unheld_section = unheld_section.as_str(),
             cycle_note = cycle_note,
             header = self.header.as_str(),
             component_apis = self.component_apis.as_str(),
@@ -19731,5 +20394,597 @@ struct AbortOnStart {
             .expect_err("another class is not the unit's");
         assert!(refused.contains("`struct AbortOnStart`"), "{refused}");
         assert!(refused.contains("`AirQuality`"), "{refused}");
+    }
+
+    /// **A ramen chain with one driver in it**: `read` is a source stage that reads `sen66`, `smooth` a
+    /// transform that reads it too (a stage may both pull and read), and `show` a sink that wraps nothing.
+    /// Three stages, two edges, one device — the shape the assertions below need, and small enough that an
+    /// unexpected line in the output is obvious.
+    const RAMEN_CHAIN: &str = r#"{
+      "framework": "ramen",
+      "board": { "chip": "esp32s3", "bsp": "x/y", "hal": "bsp" },
+      "resources": [
+        { "name": "sen66", "role": "sensing.temperature", "via": "library",
+          "bus": "i2c", "address": "0x6B" }
+      ],
+      "units": [
+        { "id": "sen66", "kind": "component", "role": "driver", "source": "existing",
+          "bus": "i2c" },
+        { "id": "read", "kind": "stage", "uses": ["sen66"], "pushes": "readings" },
+        { "id": "smooth", "kind": "stage", "uses": ["sen66"], "pulls": "readings",
+          "pushes": "smoothed" },
+        { "id": "show", "kind": "stage", "pulls": "smoothed" }
+      ],
+      "wiring": ["read -> smooth", "smooth -> show"]
+    }"#;
+
+    fn ramen_chain_spec() -> crate::build::application_spec::ApplicationSpec {
+        use crate::build::application_spec::parse_spec;
+        parse_spec(RAMEN_CHAIN).expect("the chain parses and validates")
+    }
+
+    /// The driver's own header, standing in for `sen66` from the library — written out here because this
+    /// test compiles the scaffold **alone**, and a device's `BusHandle` and class are declared in a file the
+    /// application does not carry. It is the shape the library's driver has: a handle type and a
+    /// constructor that takes one, which is exactly what the stage's header is written against.
+    fn sen66_driver_include() -> Option<tempfile::TempDir> {
+        let dir = tempfile::tempdir().ok()?;
+        std::fs::write(
+            dir.path().join("sen66.hpp"),
+            "#pragma once\n\nnamespace sen66 {\n\n\
+             using BusHandle = void*;\n\n\
+             class Sen66 {\npublic:\n    Sen66(BusHandle handle) : handle_(handle) {}\n\n    \
+             bool start();\n\nprivate:\n    BusHandle handle_;\n};\n\n}  // namespace sen66\n",
+        )
+        .ok()?;
+        Some(dir)
+    }
+
+    /// **A stage holds the device it reads**, on the same rule the actor's header follows.
+    ///
+    /// This is the half Stage 7b left open, and it is not the same claim as `holds`: an algorithm the
+    /// design states a `type` for is constructed in place, while a **driver** is handed an open `BusHandle`
+    /// and knows no address — the bus, the pins and `board::kSen66Address` are the application's. So the
+    /// handle is the stage's **constructor parameter**, the driver is built from it, and `main/` is the one
+    /// place that has a board to open. A header that named the member and no way in would be a member no
+    /// one can build; one that told the stage to open its own bus would be a unit inventing board facts.
+    #[test]
+    fn a_stage_holds_the_device_it_reads() {
+        let application = ramen_chain_spec();
+        let unit = |id: &str| {
+            application
+                .units
+                .iter()
+                .find(|unit| unit.id == id)
+                .unwrap_or_else(|| panic!("the chain states a stage `{id}`"))
+        };
+
+        // A **source** stage that reads a device: the include, the handle parameter, the driver built from
+        // it, the class doc's bullet, and the TODO admitting there is no in-port to make the calls in.
+        let read = stage_unit_header(&application, unit("read"));
+        assert!(
+            read.contains("#include <sen66.hpp>"),
+            "the driver's header must be included:\n{read}"
+        );
+        assert!(
+            read.contains("#include <optional>"),
+            "a non-copyable driver is held by `std::optional`:\n{read}"
+        );
+        assert!(
+            read.contains("Read(sen66::BusHandle sen66_handle) : sen66_handle_(sen66_handle) {"),
+            "the handle is the constructor parameter `main/` passes:\n{read}"
+        );
+        assert!(
+            read.contains("sen66_.emplace(sen66_handle_);"),
+            "the driver is built from it, once, in the constructor:\n{read}"
+        );
+        assert!(
+            read.contains("it **holds the device it reads**: `sen66_`"),
+            "the class doc must name the member:\n{read}"
+        );
+        assert!(
+            read.contains("have no in-port to go in"),
+            "a source stage has no lambda for the calls, and the TODO says so:\n{read}"
+        );
+        assert!(
+            read.contains("board::kSen66Address"),
+            "the constructor doc names the address `main/` adds the part at:\n{read}"
+        );
+        assert_eq!(
+            data_members(&read),
+            vec![
+                "ramen::Pusher<messages::Readings> out_readings".to_string(),
+                "sen66::BusHandle sen66_handle_".to_string(),
+                "std::optional<sen66::Sen66> sen66_".to_string(),
+            ],
+            "the header's data members, read rather than predicted"
+        );
+
+        // A stage that **pulls** as well: the calls on the driver go in the in-port's lambda, which is the
+        // one body the framework invokes — the same answer the held components get.
+        let smooth = stage_unit_header(&application, unit("smooth"));
+        assert!(
+            smooth
+                .contains("Smooth(sen66::BusHandle sen66_handle) : sen66_handle_(sen66_handle) {"),
+            "{smooth}"
+        );
+        assert!(
+            smooth.contains("go in the **in-port's body** (`in_readings`'s lambda)"),
+            "the TODO must name the body the calls belong in:\n{smooth}"
+        );
+
+        // A stage that reads nothing keeps its header as it was: ports and no private section at all.
+        let show = stage_unit_header(&application, unit("show"));
+        assert!(!show.contains("sen66"), "{show}");
+        assert!(!show.contains("#include <optional>"), "{show}");
+        assert!(!show.contains("private:"), "{show}");
+
+        // And the header **compiles against the constructor's call site** — the host test beside it, which
+        // constructs the stage with the handle its driver takes. The `BusHandle` is value-initialised there,
+        // so the driver is built exactly as `main/` builds it from the real one.
+        let Some(library) = sen66_driver_include() else {
+            return;
+        };
+        let out = application_scaffold("logger", &[], "../sensors", Some(&application))
+            .expect("the chain scaffolds");
+        let read_test = &out
+            .files
+            .iter()
+            .find(|file| file.path == "components/read/test/read_test.cpp")
+            .expect("the source stage has a host test")
+            .content;
+        assert!(
+            read_test.contains("sen66::BusHandle sen66_handle{};")
+                && read_test.contains("read::Read stage{sen66_handle};"),
+            "the host test constructs the stage the way `main/` does:\n{read_test}"
+        );
+        if let Some(result) = write_and_compile_host_tests(&out, &[library.path().to_path_buf()]) {
+            result.unwrap_or_else(|errors| {
+                panic!("the chain's host tests do not compile:\n{errors}")
+            });
+        }
+    }
+
+    /// **The chain is wired, and it is the design's wiring** — every stage constructed once, every edge one
+    /// `>>` between the port that pushes and the port that pulls.
+    ///
+    /// Ramen wiring used to be the fill's, guided by prose: a model reading one file could name a port for a
+    /// value it does not carry, or point a `>>` the wrong way, and nothing in the tree said so. The design
+    /// already states both ends of every edge, so this is a transcription — and one compile proves all of
+    /// it, which is what this test does.
+    #[test]
+    fn a_ramen_chain_is_wired_the_way_the_design_states_it() {
+        let application = ramen_chain_spec();
+        let out = application_scaffold("logger", &[], "../sensors", Some(&application))
+            .expect("the chain scaffolds");
+        let main = &out.source_content;
+
+        // What it includes: the shared values, each stage it constructs, and the driver whose handle it
+        // declares.
+        for header in [
+            "<messages.hpp>",
+            "<read.hpp>",
+            "<smooth.hpp>",
+            "<show.hpp>",
+            "<sen66.hpp>",
+        ] {
+            assert!(
+                main.contains(&format!("#include {header}")),
+                "{header} is missing:\n{main}"
+            );
+        }
+
+        // The stages: constructed before anything is wired, and handed what their constructors take. One
+        // handle for the one device, because two stages reading the same part share the bus `main/` opened.
+        assert!(
+            main.contains("sen66::BusHandle sen66_handle{};"),
+            "a bus the board does not answer keeps the placeholder:\n{main}"
+        );
+        assert!(main.contains("read::Read read{sen66_handle};"), "{main}");
+        assert!(
+            main.contains("smooth::Smooth smooth{sen66_handle};"),
+            "{main}"
+        );
+        assert!(
+            main.contains("show::Show show;"),
+            "a stage that reads nothing takes nothing:\n{main}"
+        );
+
+        // The edges, in the order the design states them, each between the two ports the headers declare.
+        let first = main
+            .find("read.out_readings >> smooth.in_readings;")
+            .unwrap_or_else(|| panic!("the first edge is missing:\n{main}"));
+        let second = main
+            .find("smooth.out_smoothed >> show.in_smoothed;")
+            .unwrap_or_else(|| panic!("the second edge is missing:\n{main}"));
+        assert!(
+            first < second,
+            "the edges follow the design's order:\n{main}"
+        );
+
+        // Not an actor application: no scheduler, no spawn — and the template's paragraph about spawns is
+        // rewritten, because a ramen stage is not spawned.
+        assert!(!main.contains("scheduler.spawn"), "{main}");
+        assert!(!main.contains("The spawns below"), "{main}");
+        assert!(main.contains("The chain below"), "{main}");
+
+        // What is left is the one thing the design does not state, and it is named: what pushes into it.
+        assert!(
+            main.contains("What pushes into the chain is the one thing the design does")
+                && main.contains("source stage (`read`)"),
+            "the tail names what the design leaves open, and which stage it drives:\n{main}"
+        );
+
+        // Which compiles — every construction against the constructor beside it, and every `>>` against the
+        // two port types. `-fsyntax-only`, so nothing here needs a chip.
+        let Some(library) = sen66_driver_include() else {
+            return;
+        };
+        if let Some(result) = write_and_compile(&out, &[library.path().to_path_buf()]) {
+            result.unwrap_or_else(|errors| {
+                panic!("the chain's scaffolded `main.cpp` does not compile:\n{errors}")
+            });
+        }
+
+        // A bus the **board** states is opened by the scaffold, so the handle is what `board::open_sen66()`
+        // returned rather than a placeholder — the same rule the actors' `main/` follows.
+        use crate::build::board_compat::PinSignal;
+        let wire = |signal: &str, pin: &str| PinSignal {
+            signal: signal.to_string(),
+            pin: pin.to_string(),
+        };
+        let report = BoardReport {
+            board: "waveshare-esp32-p4-wifi6".to_string(),
+            resolved: true,
+            note: None,
+            problems: Vec::new(),
+            wiring: vec![ResourceWiring {
+                resource: "sen66".to_string(),
+                roles: vec!["sensing.temperature".to_string()],
+                via: "library".to_string(),
+                bus: "i2c".to_string(),
+                pins: "sda=GPIO7, scl=GPIO8".to_string(),
+                signals: vec![wire("sda", "GPIO7"), wire("scl", "GPIO8")],
+                address: "0x6B".to_string(),
+            }],
+        };
+        let opened = application_scaffold_with_board(
+            "logger",
+            &[],
+            "../sensors",
+            Some(&application),
+            Some(&report),
+        )
+        .expect("the chain scaffolds with its board");
+        let main = &opened.source_content;
+        assert!(
+            main.contains("const sen66::BusHandle sen66_handle = board::open_sen66();"),
+            "the handle is the open's return, not a zero:\n{main}"
+        );
+        assert!(main.contains("#include \"board.hpp\""), "{main}");
+        assert!(
+            !main.contains("TODO: the handle its bus returned"),
+            "nothing is left to open by hand:\n{main}"
+        );
+        if let Some(result) = write_and_compile(&opened, &[library.path().to_path_buf()]) {
+            result.unwrap_or_else(|errors| {
+                panic!("the chain's `main.cpp` with its board does not compile:\n{errors}")
+            });
+        }
+
+        // An edge the two headers **cannot** express is written as the TODO it is, never as a `>>` that does
+        // not compile: `show` pulls `Smoothed` and `read` pushes `Readings`, and which of the two the design
+        // got wrong is the design's to say. The stage nothing wires is marked unused rather than warned
+        // about.
+        use crate::build::application_spec::parse_spec;
+        let crossed = parse_spec(&RAMEN_CHAIN.replace(r#""smooth -> show""#, r#""read -> show""#))
+            .expect("the crossed chain still parses");
+        let out =
+            application_scaffold("logger", &[], "../sensors", Some(&crossed)).expect("scaffolds");
+        let main = &out.source_content;
+        assert!(
+            main.contains("`read -> show` names no value"),
+            "an edge the ports cannot carry is stated, not compiled:\n{main}"
+        );
+        assert!(!main.contains("read.out_readings >> show"), "{main}");
+        assert!(
+            main.contains("[[maybe_unused]] show::Show show;"),
+            "the stage the failed edge names is constructed and marked, not left to warn:\n{main}"
+        );
+        assert!(
+            main.contains("smooth::Smooth smooth{sen66_handle};"),
+            "the edge that does express is still wired:\n{main}"
+        );
+    }
+    /// **The pump the chain's file asks for is one the build can include** — `main/`'s `REQUIRES` names
+    /// `toolkit`, and the paragraph asking for a pump names the seam that resolves.
+    ///
+    /// `ramen_main` ends at the wiring and says so, because a chain runs on whoever pushes into it and the
+    /// design states no clock. The library's own answer to that is `spire::Task` — one loop, on a task of its
+    /// own, with a stated stack, `#include <task.hpp>` from `toolkit`. But `ramen` does not require `toolkit`
+    /// (neither framework requires the other), and `main/CMakeLists.txt` is **structural**: a scaffold that
+    /// named only the framework asked the fill for a task and handed it a build that could not resolve one,
+    /// with the failure at an include in the one file it may edit and the repair in a file it may not. So the
+    /// manifest is written from the same function the paragraph is, and only when a **source stage** exists
+    /// to drive: a chain with nothing to pump is not handed a task seam it cannot use.
+    #[test]
+    fn the_pump_the_chain_asks_for_is_one_the_build_can_include() {
+        let own_manifest = |out: &ScaffoldOutput| {
+            out.files
+                .iter()
+                .find(|file| file.path == "main/CMakeLists.txt")
+                .expect("the application's own component")
+                .content
+                .clone()
+        };
+
+        let application = ramen_chain_spec();
+        let out = application_scaffold("logger", &[], "../sensors", Some(&application))
+            .expect("the chain scaffolds");
+
+        // The requirement, in the same list the framework's own components are named in — and the reason
+        // beside it, in the file the model opens to write the pump.
+        let own = own_manifest(&out);
+        assert!(
+            own.contains("    REQUIRES ramen toolkit messages read smooth show sen66\n"),
+            "the pump is a task, and a task is `toolkit`'s:\n{own}"
+        );
+        assert!(
+            own.contains("`toolkit` is named for the **pump**")
+                && own.contains("`spire::Task` (`#include <task.hpp>`)"),
+            "the name carries its reason where it is read:\n{own}"
+        );
+
+        // And the paragraph that asks for one names that seam, so the file and the manifest are the same
+        // answer rather than two that happen to be near each other.
+        let main = &out.source_content;
+        assert!(
+            main.contains("A task is `spire::Task` — `#include <task.hpp>`")
+                && main.contains("`toolkit` is in this component's"),
+            "the TODO names the include the manifest makes resolvable:\n{main}"
+        );
+
+        // A chain where every stage **pulls** has nothing inside this function that could start it, so the
+        // paragraph says that instead — and nothing names a task seam for a pump that cannot exist.
+        let mut headless = application.clone();
+        headless.units.retain(|unit| unit.id != "read");
+        headless.wiring.retain(|edge| !edge.starts_with("read ->"));
+        let out = application_scaffold("logger", &[], "../sensors", Some(&headless))
+            .expect("the chain without its source scaffolds");
+        assert!(
+            !own_manifest(&out).contains("toolkit"),
+            "nothing to pump names no task seam:\n{}",
+            own_manifest(&out)
+        );
+        assert!(
+            out.source_content.contains("no stage here is a source"),
+            "and the file says so:\n{}",
+            out.source_content
+        );
+
+        // An **actor**'s `main/` is untouched: the framework is named as the two components it is —
+        // `actors`, and the `toolkit` seam its actor loops stand on — once, and for its own reason. An
+        // actors design has nothing to pump, so nothing there is the pump's.
+        use crate::build::application_spec::{examples, parse_spec};
+        let meter = parse_spec(examples::PM25_METER).expect("the worked example parses");
+        let out = application_scaffold("pm25-meter", &[], "../sensors", Some(&meter))
+            .expect("an actors design scaffolds");
+        let own = own_manifest(&out);
+        assert!(
+            own.contains("REQUIRES actors toolkit")
+                && own.matches("toolkit").count() == 1
+                && !own.contains("for the **pump**"),
+            "an actor's `REQUIRES` keeps its own reason, and says it once:\n{own}"
+        );
+    }
+
+    /// **A driver the library has not written is named where its member would be** — not left out of the
+    /// class doc, and not predicted into an `#include`.
+    ///
+    /// A unit can name a part the composition says is `stub`: the driver is the fill's to write, its header
+    /// and its constructor with it, so this header cannot include it, cannot type a constructor parameter
+    /// after it and cannot declare a member of it. What it **must not** do is say nothing — the class doc
+    /// lists what the unit wraps, so an omission reads as a unit that reads nothing, and a fill that believes
+    /// it writes the part's calls as a local, which opens a device per value. So the gap is a bullet, with the
+    /// one repair its reason has.
+    #[test]
+    fn a_driver_the_library_has_not_written_is_named_where_its_member_would_be() {
+        use crate::build::application_spec::parse_spec;
+
+        // The same chain, with `sen66` still to be written. `reconcile_sources` is what promotes a `stub` to
+        // `existing` once the library carries the part, and it does not here.
+        let spec =
+            parse_spec(&RAMEN_CHAIN.replace(r#""source": "existing""#, r#""source": "stub""#))
+                .expect("the chain with an unwritten driver parses");
+        let read = spec
+            .units
+            .iter()
+            .find(|unit| unit.id == "read")
+            .expect("the source stage");
+        let header = stage_unit_header(&spec, read);
+        assert!(
+            header.contains("it also **reads `sen66`**, and **nothing here holds it**"),
+            "the class doc names the driver it cannot hold:\n{header}"
+        );
+        assert!(
+            header.contains("state `source: existing` for `sen66` in the composition"),
+            "and the repair is the one word in the composition:\n{header}"
+        );
+        // Nothing is predicted, because nothing can be: no include, no handle type, no member, and so no
+        // private section and no constructor for a handle nothing could hand over.
+        for absent in [
+            "#include <sen66.hpp>",
+            "#include <optional>",
+            "sen66::BusHandle",
+            "sen66_",
+            "private:",
+        ] {
+            assert!(
+                !header.contains(absent),
+                "{absent} must not appear:\n{header}"
+            );
+        }
+
+        // `main/` says the same by construction: the stage is built with no argument, and the part is not in
+        // the include list, because there is no header to include.
+        let out =
+            application_scaffold("logger", &[], "../sensors", Some(&spec)).expect("scaffolds");
+        let main = &out.source_content;
+        assert!(main.contains("read::Read read;"), "{main}");
+        assert!(!main.contains("#include <sen66.hpp>"), "{main}");
+
+        // **One rule, two headers**: an actor that reads the same part is told the same thing, in its own
+        // words. The actor's version of this silence is where the per-message device was first measured.
+        let actors = parse_spec(
+            r#"{
+              "framework": "actors",
+              "board": { "chip": "esp32s3", "bsp": "m5stack_core_s3" },
+              "messages": [ { "id": "Reading", "fields": [ { "name": "pm_2_5" } ] } ],
+              "units": [
+                { "id": "sensor", "kind": "component", "role": "driver", "source": "stub",
+                  "bus": "i2c", "provides": "a reading" },
+                { "id": "air_quality", "kind": "actor", "message": "Reading", "uses": ["sensor"],
+                  "state": "the last reading" },
+                { "id": "view", "kind": "actor", "message": "Reading" }
+              ],
+              "wiring": [ "air_quality -> view" ]
+            }"#,
+        )
+        .expect("the actor design with an unwritten driver parses");
+        let actor = actors
+            .units
+            .iter()
+            .find(|unit| unit.id == "air_quality")
+            .expect("the actor");
+        let header = actor_unit_header(&actors, actor);
+        assert!(
+            header.contains("it also **wraps `sensor`**, and **nothing here holds it**"),
+            "the actor's class doc names the driver it cannot hold too:\n{header}"
+        );
+        assert!(!header.contains("#include <sensor.hpp>"), "{header}");
+    }
+
+    /// The two other reasons a header holds no member for a driver it reads — a **published** component and
+    /// a **bus-less** one — because each has a different repair and one sentence cannot carry both.
+    ///
+    /// A bus-less driver is refused at the design's door, so that half mutates a validated design rather than
+    /// parsing an invalid one: what is under test is the scaffold's answer, and that answer has to exist
+    /// because [`unit_devices`] drops such a driver for the same reason.
+    #[test]
+    fn a_published_or_bus_less_driver_is_named_with_its_own_repair() {
+        use crate::build::application_spec::parse_spec;
+
+        let published = parse_spec(
+            r#"{
+              "framework": "ramen",
+              "board": { "chip": "esp32s3", "bsp": "x/y", "hal": "bsp" },
+              "units": [
+                { "id": "radio", "kind": "component", "role": "driver", "source": "published",
+                  "registry": "espressif/esp_hosted" },
+                { "id": "read", "kind": "stage", "uses": ["radio"], "pushes": "readings" },
+                { "id": "show", "kind": "stage", "pulls": "readings" }
+              ],
+              "wiring": [ "read -> show" ]
+            }"#,
+        )
+        .expect("the design with a published driver parses");
+        let read = published
+            .units
+            .iter()
+            .find(|unit| unit.id == "read")
+            .expect("the source stage");
+        let header = stage_unit_header(&published, read);
+        assert!(
+            header.contains("`radio` is a `published`")
+                && header.contains("registry package written in **C**"),
+            "a published part is C, and the header says so:\n{header}"
+        );
+        assert!(
+            header.contains("the component that owns")
+                && header.contains("that seam, which this unit's own manifest note names"),
+            "and the repair is the component that owns the seam:\n{header}"
+        );
+
+        // The bus-less half: no bus on the driver and none on its resource, which no validation admits — and
+        // which the scaffold still answers in words rather than by dropping the part.
+        let mut spec = ramen_chain_spec();
+        for unit in &mut spec.units {
+            if unit.id == "sen66" {
+                unit.bus = None;
+            }
+        }
+        for resource in &mut spec.resources {
+            resource.bus = String::new();
+        }
+        let read = spec
+            .units
+            .iter()
+            .find(|unit| unit.id == "read")
+            .expect("the source stage");
+        let header = stage_unit_header(&spec, read);
+        assert!(
+            header.contains("no bus is stated for that")
+                && header.contains("State `bus:`"),
+            "a driver with no bus has no handle, and the header says which word fixes it:\n{header}"
+        );
+        assert!(!header.contains("sen66::BusHandle"), "{header}");
+    }
+
+    /// The **bounded fill** is told what the header says, in the place the model reads it: a unit whose
+    /// driver no member can hold gets a section naming the part and forbidding a declaration of its own,
+    /// instead of a prompt that reads as though the unit reads no device at all.
+    #[test]
+    fn a_fill_is_told_which_device_it_cannot_be_handed() {
+        use crate::build::application_spec::parse_spec;
+
+        let stub =
+            parse_spec(&RAMEN_CHAIN.replace(r#""source": "existing""#, r#""source": "stub""#))
+                .expect("the chain with an unwritten driver parses");
+        let read = stub
+            .units
+            .iter()
+            .find(|unit| unit.id == "read")
+            .expect("the source stage");
+        let prompt = UnitFillContext::of(
+            &stub,
+            read,
+            ComponentKind::Stage,
+            String::new(),
+            String::new(),
+            "",
+        )
+        .render(std::path::Path::new("/tmp/logger"));
+        assert!(
+            prompt.contains("## The devices this unit reads and **no member holds**"),
+            "the fill is told, not left to infer it:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("`sen66` — this unit reads it, and **no member holds it**")
+                && prompt.contains("Do not declare a driver here"),
+            "with the reason and the prohibition:\n{prompt}"
+        );
+
+        // The ordinary case is untouched: a driver the library carries is a handle the fill is handed, and
+        // no second section says otherwise.
+        let held = ramen_chain_spec();
+        let read = held
+            .units
+            .iter()
+            .find(|unit| unit.id == "read")
+            .expect("the source stage");
+        let prompt = UnitFillContext::of(
+            &held,
+            read,
+            ComponentKind::Stage,
+            String::new(),
+            String::new(),
+            "",
+        )
+        .render(std::path::Path::new("/tmp/logger"));
+        assert!(
+            prompt.contains("## The device handles `main/` passes"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("no member holds"), "{prompt}");
     }
 }
