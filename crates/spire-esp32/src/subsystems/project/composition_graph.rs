@@ -167,6 +167,7 @@ const P_FACET: &str = "facet";
 const P_ROLE: &str = "role";
 const P_VIA: &str = "via";
 const P_SOURCE: &str = "source";
+const P_TYPE: &str = "type";
 const P_REGISTRY: &str = "registry";
 const P_PROVIDES: &str = "provides";
 const P_USES: &str = "uses";
@@ -454,6 +455,7 @@ pub fn decompose(spec: &ApplicationSpec) -> CompositionGraph {
         for (key, value) in [
             (P_DESCRIPTION, &u.description),
             (P_REGISTRY, &u.registry),
+            (P_TYPE, &u.type_name),
             (P_PROVIDES, &u.provides),
             (P_BUS, &u.bus),
             (P_STATE, &u.state),
@@ -650,6 +652,7 @@ pub fn reconstruct(g: &CompositionGraph) -> Result<ApplicationSpec, String> {
             role: prop_str(n, P_ROLE).as_deref().and_then(unit_role),
             source: prop_str(n, P_SOURCE).as_deref().and_then(unit_source),
             registry: prop_str(n, P_REGISTRY),
+            type_name: prop_str(n, P_TYPE),
             provides: prop_str(n, P_PROVIDES),
             bus: prop_str(n, P_BUS),
             uses: prop_list(n, P_USES),

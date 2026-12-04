@@ -1,11 +1,19 @@
 # Small models for the unit fill — plan
 
-**Status:** Part A (the assembler), the Stage 1 harness and Stage 2 (the keyless
-on-device backend) are implemented. Stages 3 and 4 have been measured on one unit: the
-full request sits 1–2 tokens **past** the on-device model's 8192-token window and is
-refused about a third of the time, while the bounded one is answered and parses every
-time — but the compile-and-test gold standard, now wired in, says the bounded fills
-**do not build**: 0 of 6 compiled, against 1 of 2 for the full request.
+**Status:** Part A (the assembler), the Stage 1 harness, Stage 2 (the keyless on-device
+backend) and the Stage 5–7b fixes are implemented, and Stages 3, 4, 5 and 6 have been measured
+on one unit. The bounded request is answered and parses every time; the full one sits within a
+token of the on-device model's 8192-token window and is refused a third to two thirds of the
+time. Neither arm produces an answer that **is** the unit: Stage 5 added the leg that says so
+(`implemented=`, 0/m on both arms) where `compiled && passed` said 1/1 for a source that
+declared nothing. Stage 6 folded an inline class into out-of-line definitions, which made a
+model's answer *fillable* (`implemented=` 0/6 → 1/6 on the same bytes) and exposed the real
+gap: the actor's header held no member for the component the unit wraps. Stage 7 closes that
+in the scaffold — `uses: <library component>` is now a **member of the header**, with the type
+the design states (`type: rolling_average::RollingAverage`) — so the state four of six answers
+invented is already in the contract. Stage 7b applies the same rule to a **stage**, where the
+gap failed silently instead of being refused: its header holds what it wraps too, and the TODO
+names the body the calls on that member belong in.
 **Key idea:** use a small on-device model (Apple Foundation Models, ~3B) for the
 *per-unit fill* step by making its context a **deterministic projection of the
 spec**, not a search — so a small window stops being a capacity problem.
@@ -56,6 +64,7 @@ tier**.
 | peers sent to | `actor_peers(app, unit)` -> `ActorPeer { id, type_name, ident, message }` |
 | devices wrapped | `unit_devices(app, unit)` -> `DeviceHandle` |
 | wrapped component APIs | `uses_apis` |
+| wrapped component type names | `qualified_types(header)` — read from each header, never predicted from the id |
 | cycle branch | `is_on_a_cycle(app, unit)` |
 | stage ports | `pulls` / `pushes` |
 
@@ -406,9 +415,421 @@ the bridge runs the framework's defaults, so nothing stops the model. That is th
 has no fields. No answer *can* be right; the fixture can only ask "does it compile", which is
 exactly what the gate answers.
 
-Still open: the prompt facts above (include paths, qualified names), an
-**out-of-line-definition check** so `passed` means "the answer is the unit" rather than "the
-answer did not break the tree", sampling controls (`GenerationOptions(temperature:)` and a
-`max_tokens` that stops a runaway generation), a wider sample, and the same measurement on a
-smaller unit.
+Still open as of Stage 4b, closed or answered in Stage 5 below: the prompt facts above (include
+paths, qualified names), an **out-of-line-definition check** so `passed` means "the answer is the
+unit" rather than "the answer did not break the tree", sampling controls
+(`GenerationOptions(temperature:)` and a `max_tokens` that stops a runaway generation), a wider
+sample, and the same measurement on a smaller unit.
 
+### Stage 5, built (2026-03-12) — the three fixes the diagnosis named
+
+Stage 4b closed with six quotable mistakes and one runaway generation. Each has exactly one
+cause, and this stage fixes the causes rather than adding a reminder to the prompt:
+
+| Stage 4b finding | the fix, where |
+| --- | --- |
+| `rolling_average::run` / `rolling_average::RollingAverage::run` — the wrapped type's qualified name | `qualified_types(header)` reads the class and namespace **out of the wrapped header** and `wrapped_components_section` prints `` `ble` → `ble::Peripheral`, `{instance}.method()` ``; the id no longer predicts the type |
+| `view_->post(…)` / `view_.post(…)` — an `ActorRef` is a value, and its method is `send` | the design block's peer line now says `` sends … with `ref.send(message)` `` instead of "posts", and the static tier has a `` `ref.send(…)`, never `ref.post(…)` `` rule |
+| `#pragma once` atop the `.cpp`, and a second `class AirQuality` — the *type* mistake | `redeclared_contract(ident, source)` (a third leg beside compile and test), the request's closing section names both shapes, and `normalize_filled_cxx` still repairs the include and namespace a fill reverts |
+| runaway generation: 8194 tokens against an 8192 window | `spire-afm-bridge` now applies the profile's `max_tokens` and `temperature` as `GenerationOptions(temperature:maximumResponseTokens:)` |
+| the retry the plan asked for and nothing performed | one capped second turn: `retry_prompt` appends the gate's own `error:` lines (or the shape's sentence) to the request, and the harness reports `retried: n/m accepted on the second attempt` |
+
+The third leg is the one that matters most, because it is the only check that could have
+caught Stage 4b's dead code. `the_compile_gate_judges_the_filled_source` now carries a source
+that **compiles and passes** while declaring `class AirQuality` at global scope, and asserts that
+`AnswerGate::ok()` is **false** for it: `compiled && passed` is reported as necessary and not
+sufficient, and `implemented=` is the column that means "the answer is the unit".
+
+**It is not yet in the shipping gate.** `redeclared_contract` lives in the harness's
+`AnswerGate`, not in `CoordinatorComponentModify::host_tests`, which is where the modify spine
+decides a change is kept. Wiring it there is one call and one `Diagnostic` — but it also decides
+what a *user's* component edit is allowed to look like, and that is a change with its own tests
+(and its own rollback), so it is stated here rather than slipped in under a measurement. Until
+then, `implemented=` measures a check the product does not yet enforce: the harness knows more
+about an answer than the spine that would accept it.
+
+Stage 5 was built with offline controls only; the run that says whether the fixes help is the
+same command as Stage 3, and its numbers are in **Stage 5, measured** below:
+
+```text
+SPIRE_FILL_PROVIDER=apple_foundation_models SPIRE_FILL_URL=$PWD/tools/afm-bridge/spire-afm-bridge \
+SPIRE_FILL_ANSWER_DIR=/tmp/spire-fill-answers SPIRE_FILL_RUNS=3 \
+  cargo test -p spire-esp32 --test small_model_fill_live_measurement -- --ignored --nocapture
+```
+
+`$PWD` because the path is absolute in the profile and a wrong one fails every request with
+`cannot run the local helper` — which the first attempt at this run did. Clear
+`SPIRE_FILL_ANSWER_DIR` first: the harness writes beside the previous run's bytes, so a stale
+`*.refused.txt` reads as this run's.
+
+**What the run has to show, to count as progress:** `implemented=` above zero on the bounded
+arm. `compiled=` rising while `implemented=` stays at zero would mean the gate learned to accept
+dead code, which is the failure Stage 4b found — so the report prints all three columns in that
+order, and the first gate failure names whichever leg refused.
+
+**The fixture still bounds the conclusion.** `rolling_average` is `bool run();` and nothing else,
+and the PM2.5 spec declares no `messages:`, so `messages::Report` is empty and no answer *can* be
+complete: the ceiling is the `measured=` it reaches, not a number it should reach. The honest next
+fixture is a wrapped library that returns something, and a spec that declares one message field.
+
+### Stage 5, measured (2026-03-12) — the third leg earns its place, the sentences do not
+
+```text
+A/full      calls=1 prompt=0 completion=0 first-pass-syntax=1/1 collapsed=0 repeatable=false
+            refused=2 (… Content contains 8193 tokens, which exceeds the maximum allowed context size of 8192.)
+            gold-standard: compiled=1/1 test-passed=1/1 implemented=0/1
+            first gate failure: not the unit: it does not `#include <air_quality.hpp>` …
+B/bounded   calls=3 prompt=0 completion=0 first-pass-syntax=3/3 collapsed=0 repeatable=false
+            gold-standard: compiled=0/3 test-passed=0/3 implemented=0/3
+            retried: 0/3 accepted on the second attempt
+            first gate failure: does not compile: …:7:7: error: redefinition of 'AirQuality'
+```
+
+`implemented=` did **not** clear zero, so by the criterion above this run is not progress — but
+every one of its columns says something the Stage 3 report could not, and none of them is "the
+facts were still wrong".
+
+- **The third leg is the only check that spoke, and it caught the exact Stage 4b crime.** `A/full
+  #1` is that answer: `#pragma once`, `<actor.hpp>`, `namespace air_quality {`, the whole `class
+  AirQuality` and a `TODO … (void)message;`, written into the `.cpp` with no
+  `#include <air_quality.hpp>` anywhere. It `compiled=true test-passed=true` because the unit's
+  test builds the *header's* class while the compiler builds this second one, and it reads
+  `implemented=false` for the only reason that matters. The Stage 3 report would have shown
+  `compiled=1/1 test-passed=1/1` and called it a good answer.
+- **The prompt facts took effect; the shape survived them.** All three bounded answers now
+  `#include <air_quality.hpp>` (Stage 4b's include-path mistake is gone) and call
+  `rolling_average::RollingAverage` and `view_.send(...)` (the qualified-name and `post` mistakes
+  are gone) — and then declare `class AirQuality` *under* their own include, which is a hard
+  `error: redefinition of 'AirQuality'`. Correct facts turned a silent wrong answer into a loud
+  one: `compiled` went 2/3 → 0/3 and `implemented` stayed 0/3. That is the measurement becoming
+  honest, not the model becoming better.
+- **The retry does not repair the shape — it hides it.** All three retries came back
+  `compiled=true test-passed=true` and still re-declared: told not to, the model moved the class
+  to global scope and dropped the `namespace air_quality {` (`b-bounded-1.retry.cpp`), so the
+  redefinition error vanished and the answer returned to green-and-dead. `retried: 0/3`. A refusal
+  appended to a request is one more sentence, and a sentence is what the model already ignored.
+- **But the retry did fix the *content*.** `b-bounded-1` invented `rollingaverage.value()` (the stub
+  declares `bool run();` and nothing else), built the component as a local inside the handler — so
+  the average would reset on every message — and sent `messages::Report{that value}`. Both retries
+  dropped the invented call, held the component as a **member** (state survives the message), and
+  sent `messages::Report()` — the only value an empty struct admits. So a sentence about *what the
+  code does* lands, and a sentence about *what the file looks like* does not. That splits the work
+  cleanly, and it is the reason the next step below is a transformer rather than a bigger prompt:
+  content is a second turn's job, shape is the tool's.
+- **The full arm no longer fits the window at all.** Two of three *identical* requests were
+  refused before the model ran: `Content contains 8193 tokens … 8192`. The local estimate said
+  6840 because `estimate_tokens` is chars/4 and C++ tokenizes ~20% denser, so the full request sits
+  within one token of the ceiling and whether it is sent at all is a coin flip. Applying
+  `max_tokens` did not cause this — the window did — and it is the strongest argument the bounded
+  request has: at 2364 estimated tokens it is nowhere near the edge.
+- **Still not repeatable** (`repeatable=false`, both arms), and `syntax_ok=3/3` beside
+  `compiled=0/3` restates the standing fact that tree-sitter is a floor.
+
+**So the next fix is mechanical, not rhetorical.** A request sentence is a fact the model may
+ignore; the shape has to be repaired in code, the way `normalize_filled_cxx` already repairs a
+reverted include and namespace. Two changes, in this order:
+
+1. **Fold an inline class into out-of-line definitions.** When a fill's source defines the unit's
+   own class, keep its member *bodies* and re-emit them as `Ret AirQuality::method(args) {…}`
+   against the header's declarations; refuse, naming the member, only if it declares state the
+   header does not (`rollingaverage_` in `b-bounded-1.retry.cpp` is that case). The kept answers in
+   `SPIRE_FILL_ANSWER_DIR` are this transformer's fixtures: three failures and three retries, one
+   of each shape.
+2. **Ask for a shape, not a rule.** A skeleton of the whole expected file — licence line, the one
+   include, `namespace air_quality {`, the out-of-line definitions with empty bodies, the closing
+   brace — is what a small model copies. "Do not re-declare the class" is what it ignored three
+   times out of three, and what it ignored again when the retry repeated it.
+
+### Stage 6, measured (2026-04-12) — the fold works, and it found a deeper wound
+
+**What was built.** `fold_inline_class(ident, header, source)` in `idf_projects.rs`, beside
+`redeclared_contract`: when a fill's source declares the unit's own class, its member *bodies* are
+re-emitted as `Ret AirQuality::method(args) {…}` under `namespace <unit>`, with the answer's other
+`#include`s carried over and its `#pragma once`/class dropped. It moves what the header only declares
+and refuses the rest, and each refusal is a finding rather than a fallback:
+
+| the answer | the fold |
+| --- | --- |
+| a member function with a body | moved, verbatim but for the `override`/`final` an out-of-line definition may not repeat |
+| a member the **header already defines** (the constructor, with its initializer list) | dropped: the header's copy stands, and a second one is a redefinition |
+| state the header does not declare (`rollingaverage_`) | refused, naming the member **and the members the header does declare**: the header is the contract, and a guessed member list is what compiles and lies |
+| a body that does no work (`(void)message;`) | refused: folding it would pass the gate on an answer that implements nothing |
+| a class that is not the unit's (`struct AbortOnStart`) | refused, naming both classes: re-emitting its members as `AirQuality::…` would be a rename, not a move |
+| no class at all (`#pragma once` and an include) | refused: the repair there is a deletion, and a fold that deleted would call an empty answer green |
+
+It runs inside the harness's `gate_answer` only — not in the production `normalize_filled_cxx` path
+— so the measurement judges the folded tree and reports `folded=yes` / `folded=refused (…)` beside
+`implemented=`, and `Tally` prints `fold: folded=N refused=M` with the first refusal. Nothing is
+hidden inside the `implemented=` column.
+
+**The deeper wound it found.** The first end-to-end run of the fold failed with
+`error: redefinition of 'AirQuality' … previous definition is here: include/air_quality.hpp:54`. The
+scaffold's **actor header defined the whole unit**: the constructor (with its initializer list) and
+`on_message`, with a `TODO … (void)message;` body. `src/<ident>.cpp` was a compile check —
+`unit_source`'s own doc said so ("most of it lives in the header … this file is the header's compile
+check"). So for an actor, "the source is the unit" was **not a prompt sentence the model ignored; it
+was impossible**: any out-of-line definition of `on_message` was a redefinition of the header's, and
+`implemented=` could not clear zero for *any* answer, with or without the fold. Stage 5's 0/6 is
+explained by that, not only by the shape failures — and the scaffold contradicted the prompt it
+ships (`idf_projects.rs:9597`: "a constructor's *body*, the body of `on_message`, goes in
+`components/{ident}/src/{ident}.cpp`").
+
+**The fix, in the scaffold.** An actor's `on_message` is now declared in the header and **defined in
+the source** (`actor_unit_header` → `void on_message(…) override;`, `unit_source` → the `TODO` body),
+so a freshly scaffolded application still builds and its host test still passes, and a fill now has
+one place to write the one thing the design has not written. Stages keep their `TODO` in the header,
+for a mechanical reason that is not a preference: a stage's behaviour is a member lambda, and a
+lambda's body can only be written where the lambda is. That asymmetry is documented on `unit_source`.
+
+**The measurement — the six Stage 5 answers, replayed through the folded gate** (offline: the bytes
+the model produced, on the real scaffold, through the real `ctest`; no new model call, so
+`repeatable=` is *not* re-measured here):
+
+```text
+a-full-1.cpp          folded=refused (on_message's body is still a TODO)    compiled=0  implemented=0
+b-bounded-1.cpp       folded=yes                                           compiled=0  implemented=0
+                      …: error: no member named 'value' in 'rolling_average::RollingAverage'
+b-bounded-2.cpp       folded=yes                                           compiled=1  test-passed=1  implemented=1
+b-bounded-3.cpp       folded=refused (declares the state `rollingaverage_`) compiled=0  implemented=0
+b-bounded-*.retry.cpp folded=refused (declares the state `rollingaverage_`) compiled=0  implemented=0
+```
+
+Against the pre-registered rule — *"fold moves 0/3 → ≥2/3 pass is success"* — this is **not a
+success by the letter**: the fold moved **2/3** first-attempt bounded answers into the right shape,
+and **1/3** then cleared `implemented=`. But it is the first run in four stages in which
+`implemented=` is not zero, and the reason is now precise:
+
+- **The fold is correct.** `b-bounded-2` writes `rolling_average::RollingAverage rollingaverage;
+  … rollingaverage.run(); … view_.send(messages::Report());` inside a class; the fold moves that body
+  into `void AirQuality::on_message(…)`, leaves the header's constructor alone, and the unit's own
+  host test passes. Before, the same answer was `compiled=0/3` — `error: redefinition of
+  'AirQuality'`. The fold's output *is* the file the prompt asked for, and it is now the file the
+  scaffold accepts.
+- **`b-bounded-1` fails on content, not shape**: `rollingaverage.value()` — a member the stub
+  `rolling_average.hpp` does not have (`bool run();`). That is the degenerate fixture, and it now
+  costs exactly one answer instead of all of them.
+- **`b-bounded-3` and all three retries fail on *state***: they declare
+  `rolling_average::RollingAverage rollingaverage_;` as a member, which the header does not. That is
+  the largest gap left (4 of 6 answers), and it is not a fold problem — the fold refuses precisely
+  because it cannot answer "which members does the unit have?" from a header that never mentions the
+  component the unit wraps. **The next fix is the actor header's member list**: a unit with a `uses:`
+  library component should be scaffolded with a member for it, so "hold the thing you wrap" is
+  already true of the contract and a fill only has to use it.
+- **`a-full-1` still implements nothing** — a `TODO` body and no `#include` of its own header. The
+  fold refuses rather than converting an empty body into a green test, which is the property that
+  made it worth building.
+
+So the answer to the experiment's question is: **a small model does not fill a component by being
+asked, but a mechanical fold plus a scaffold that actually splits contract from code makes a model's
+answer *fillable* — 0/6 → 1/6 implemented on the same bytes, with every remaining failure attributable
+to a named cause rather than to "the shape again".** The fold is kept: it is what makes those causes
+visible, and it is the difference between "the model cannot" and "nothing could".
+
+**What was deliberately not done.** The plan's second Day-2 item — a real `rolling_average.hpp`
+(`push`/`average`) and a one-field `messages:` block — was left alone. The six kept answers are the
+sample this measurement is taken on, and changing the fixture under them would make the before/after
+incomparable for the sake of a number that no longer bounds the result: `b-bounded-2` compiles and
+passes against the shallow stub, so the ceiling is not the stub. What the stub does bound is
+*meaning* — `bool run()` is a component that computes nothing — and that is a separate problem from
+"can the model fill a unit", which is the question this experiment was for. The degenerate fixture
+is still degenerate; it is now known not to be what stopped the fill.
+
+### Stage 7, built (2026-04-12) — "hold what you wrap" is the contract's job
+
+**The cause Stage 6 named, closed where it lives.** Four of six bounded answers declared
+`rolling_average::RollingAverage rollingaverage_;` **inside a class** and were refused for state
+the header did not have. The fold was right to refuse: it cannot answer "which members does this
+unit have?" from a header that never mentions the component the unit wraps. So the header now
+says it:
+
+```cpp
+#include <messages.hpp>
+#include <rolling_average.hpp>
+...
+///  * it **holds** what it wraps: `rolling_average_`. A **member of this class**, never a local in
+///    the handler — the sentence above is about what survives between messages, and an
+///    algorithm constructed per message is not state. The member's own line below names its
+///    class, and the calls on it are that class's header's;
+class AirQuality final : public spire::Actor<messages::Reading> {
+...
+private:
+    /// The `view` peer, handed over at `spawn`.
+    spire::ActorRef<messages::Report> view_;
+    /// The `rolling_average` this actor wraps — **held, not fetched**: one member for the actor's
+    /// whole life, which is what makes it the state the design's sentence describes.
+    rolling_average::RollingAverage rolling_average_;
+};
+```
+
+**The type is the design's to state — and the library's to answer.** `type:` on a component unit
+(`"type": "rolling_average::RollingAverage"`), validated as namespace-qualified and refused on
+anything that is not a component. The alternative — predicting `{id}::{Type(id)}` — is what the
+tool does for the components *it* scaffolds, and it is wrong for a library's own: `ble` declares
+`Peripheral`, and `type_name("ble")` says `Ble`, which is the invention the Stage 4b answers
+already recorded. A guessed member is a header that does not compile, so a component whose type
+the design does not state gets **no** member, and the class doc says so with the remedy
+(`type: <namespace>::<Class>`) instead of leaving a silence that reads like "wraps nothing". Where
+the type *is* stated, the member is emitted, the include is emitted, and the TODO tells the fill
+where its calls go.
+
+A **composed** design almost never states it — the model wrote `uses: [rolling_average]` and the
+class is in a file it was not asked to open — so the second half is
+`reconcile_types_with_library(root, spec)`, beside `reconcile_sources_with_library`: for every
+**held** library component whose `type` is unstated, it reads the class out of
+`components/<id>/include/*.hpp` (`qualified_types`, the same reader the fill prompt uses) and sets
+it, reporting the sentence a person can act on. Unambiguous only: one class is the answer, several
+and the one named for the component wins (`rolling_average` → `RollingAverage`), and `ble`'s
+`Peripheral`/`Uuid` pair with no match stays unstated — a guess is the one outcome worse than a
+gap. The pure rule is `application_spec::reconcile_types` (a closure in, so it is testable without
+a tree, like `component_plan`'s `has`); the library is resolved from the same
+`set(SPIRE_LIBRARY_DIR …)` line `cmake` reads, exactly as the `source` pass does.
+
+**The prompt follows the header, instead of contradicting it.** Stage 5's prompt said *"declare
+one (`rolling_average::RollingAverage rollingaverage;`)"* — which a `.cpp` cannot do, and which is
+exactly the member the fold refused; a second rule said a needed member "belongs in the header in
+the same change", which a source-only fill also cannot do. Both are gone: the bounded request now
+**quotes the header's data members** (`data_members(header)` — read with the token scanner, so
+prose is not a declaration) and says the source may name only those and cannot declare one. The
+fold's refusal names them too, so a retry is given the repair (`the members it does declare are
+…`) rather than only the mistake.
+
+**What is measured.** The gate has a new control, `HELD_STATE_FILL` — the Stage 5 shape exactly, with
+the header's own member name — and it must `folded=yes`, `compiled=1`, `test-passed=1`,
+`implemented=1`; `FOLDABLE_FILL` now *calls* the held member (`rolling_average_.run()`), so the fold's
+output is judged against a body that uses the contract rather than one that ignores it; and
+`MECHANICAL_FILL` is the live model's own bytes (below), which must land through the seam's repair with
+no fold at all. All three run offline, on the real scaffold, through the real `cmake`/`ctest` — the
+link includes the library's own `rolling_average.cpp`, so "the member exists" is a compiler's verdict
+rather than a string comparison. On the scaffolding side the controls are
+`an_actor_holds_the_component_it_wraps` (member, include, doc, TODO, and the unstated case),
+`the_wrapped_components_class_is_read_from_the_library` (one class, no class, and `ble`'s ambiguity)
+and `a_components_type_is_qualified_and_only_a_component_states_one`.
+
+### Stage 7, measured (2026-04-12) — the bounded fill lands, twice, on identical bytes
+
+The same command as Stages 3–6, `SPIRE_FILL_RUNS=2` — two samples per arm, on the same fixture:
+
+```text
+SPIRE_APP_NAME=spire-esp32 SPIRE_FILL_PROVIDER=apple_foundation_models \
+SPIRE_FILL_URL=$PWD/tools/afm-bridge/spire-afm-bridge SPIRE_FILL_RUNS=2 \
+  cargo test -p spire-esp32 --test small_model_fill_live_measurement -- --ignored --nocapture
+```
+
+```text
+A/full      calls=0 ... repeatable=false
+            refused=2 (the on-device model: Content contains 8193 tokens, which exceeds 8192)
+B/bounded   calls=2 ... first-pass-syntax=2/2 collapsed=0 repeatable=true
+            gold-standard: compiled=2/2 test-passed=2/2 implemented=2/2
+            fold: folded=0 refused=0 normalised=2
+```
+
+**`implemented=2/2`, and the two samples are byte-identical.** What the model wrote, both times:
+
+```cpp
+#include <rolling_average.hpp>
+
+void AirQuality::on_message(const messages::Reading& message) {
+    rolling_average_.run();
+    view_.send(messages::Report());
+}
+```
+
+That is the thing this stage was for. The class is **not** repeated — the instruction that the answer is
+`src/air_quality.cpp` and the header is already written is what the six Stage 5 answers never got — and
+the state it uses is the member the header declares, `rolling_average_`, with the method that member's
+class actually has. `view_.send(...)`, not `post`. Nothing was invented; `repeatable=true` is the first
+time the bounded arm has produced the same answer twice.
+
+**What it still gets wrong is mechanical, and the seam already had a place for it.** Three defects, one
+answer each: the wrapped component's include instead of the unit's own, no `namespace air_quality`
+around the definitions, and (`override`, in the first run's samples) a class-body specifier carried onto
+an out-of-line definition — `error: 'override' specifier is not allowed outside a class definition`.
+`normalize_filled_cxx` grows a `components/<id>/src/` repair for exactly those three
+(`repair_unit_source`: its own header, the specifier off a definition, the namespace around it), and
+nothing more: the *content* is not its business, which is why the first run's other sample — the retry
+that called `rolling_average_.run(message)`, a parameter the header's `run()` does not take — stays
+refused. The gate now runs the seam's normalizer before the fold, because a gate fed the raw reply
+measures bytes that never reach the tree; `normalised=` is reported beside `folded=` for the same reason
+the fold is: an answer that lands through a repair is not an answer that arrived.
+
+**The full request no longer fits the device, and that is now the honest reading of it.** `A/full` was
+refused **2/2** — 8193 tokens against an 8192 window — where Stage 5's full arm answered. The header
+grew by the held member, its include, and the class-doc bullet that explains them, and that is the last
+few dozen tokens of a request already at the edge. The bounded request is 2858 estimated tokens and does
+not come close. So on this model the *shipped* request is the only one that can be asked at all, which
+is the Stage 1 claim arriving as a fact rather than a preference.
+
+**Not done, on purpose.** The fixture stays shallow (`bool run()`), for the comparability reason Stage 6
+gives, and the `value()` failure in `b-bounded-1` is still the fixture's, not the model's. The stage's
+half of this contract was one of these too and no longer is — Stage 7b, below.
+
+### Stage 7b, built (2026-04-12) — the same contract on the stage side
+
+**What Stage 7 left out, and why it could not wait any longer.** A stage's header was ports and nothing
+else, so the one thing a stage is *for* beyond moving a value — keeping something between values — had
+nowhere to live. A fill handed that header has exactly one legal place for state (the port's lambda's
+local) and that lambda is created and destroyed once per pushed value, so an "average" written there
+averages exactly one reading and compiles. The actor got a member because four answers were refused for
+wanting one; a stage's version fails silently instead, which is why it is the worse half.
+
+`stage_unit_header` now takes the `application` and resolves the components the stage `uses` through the
+**actor's own two functions** — `unit_held_components` and `unit_unnameable_components` — because it is
+one question in both: which of the design's `uses` names a class this header can declare. Same member
+name (`<id>_`), same include, same `private:` section, same remedy when the design states no `type`:
+
+```cpp
+#include <messages.hpp>
+#include <esp_dl.hpp>
+
+///  * the component it wraps stays framework-agnostic: a device or an algorithm knows no port.
+///  * it **holds** what it wraps: `esp_dl_`. A **member of this class**, never a local in
+///    a port's body — the sentence above is about what survives between pushes, and an
+///    algorithm constructed per push is not state. The member's own line below names its
+///    class, and the calls on it are that class's header's;
+///
+/// TODO: the behaviour — what this stage does with what it pulls, and what it pushes on. …
+/// The calls on what this stage holds — `esp_dl_` — go in the **in-port's body**
+/// (`in_tensors`'s lambda), in exactly the terms the component's own header states. …
+class Detector final {
+public:
+    ramen::Pushable<messages::Tensors> in_tensors = [](const messages::Tensors& tensors) { … };
+    ramen::Pusher<messages::Detections> out_detections{};
+
+private:
+    /// The `esp_dl` this stage wraps — **held, not fetched**: one member for the
+    /// stage's whole life, which is what makes it the state the design's sentence describes.
+    esp_dl::Inference esp_dl_;
+};
+```
+
+**One copy of the rule, two sets of words.** The bullet, the include and the member are emitted by
+`holds_bullet`, `held_includes` and `held_component_members`, which the actor's header calls too — the
+rule is the same contract on both sides of the framework axis, and a second copy would be free to drift
+from it. What genuinely differs is the *wording*, and it is data rather than a fork: `ACTOR_HOLDS` says
+`the handler` / `between messages` / `per message`, `STAGE_HOLDS` says `a port's body` / `between
+pushes` / `per push`. The actor's header is byte-identical through the extraction — the Stage 7
+controls, `an_actor_holds_the_component_it_wraps` included, pass unmodified.
+
+**A source stage has no in-port to put the calls in**, and the TODO says that rather than pointing at a
+body that is not there: *"…have no in-port to go in: this stage only pushes, so nothing in this class is
+called by the chain yet. The member is where the work will live, and what calls it is `main/`, which owns
+whatever drives a source stage."* That is the seam's rule about a stated gap, applied to the shape
+instead of the content.
+
+**The control** is `a_stage_holds_the_component_it_wraps`, on the ramen example with `esp_dl` stated as
+`existing` + `type: esp_dl::Inference`: the include, the member, the doc bullet, the body the calls go
+in, the member read back through `data_members` (so the prompt and the fold see it), the stage's own
+words and not the actor's, the source-stage TODO, a stage that wraps nothing gaining neither include nor
+member and keeping its old TODO, and the unstated-type note with its remedy. And it **compiles the whole
+scaffolded ramen application's host tests** on this machine, against a stub `esp_dl.hpp`, because a member
+after a public port lambda is exactly the kind of addition that can be right in a string and wrong in C++ —
+`compile_scaffolded_cxx` gained one `-I` (`framework/ramen/include`) so a stage's header can be read by a
+compiler at all, which is what `ramen.hpp` had been missing. The example itself is
+untouched: `esp_dl` is `published`, which `used_components` skips (a managed dependency is not a
+component this scaffold can include), so `INSECT_TRAP`'s stages are unchanged and its gate arms still
+measure what they measured.
+
+**Still not done, and now named where it is.** A stage that `uses` a **driver** gets nothing: a driver is
+reached through a bus handle, and `main/` does not construct stages — it wires ports — so there is no
+call site to hand one over at. That is *"a stage holds the device it reads"*, and closing it moves the
+construction of stages into `main/`, which is a bigger claim than a header's member list.

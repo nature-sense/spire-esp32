@@ -48,7 +48,8 @@ line.
 | --- | --- | --- |
 | in | `prompt` | the whole prompt — one string, already assembled |
 | in | `model` | the profile's name for the model; the device has only one |
-| in | `max_tokens`, `temperature` | the profile's sampling settings |
+| in | `max_tokens` | the profile's ceiling on the answer, in tokens |
+| in | `temperature` | the profile's sampling temperature |
 | out | `text` | the answer |
 | out | `error` | a failure, in words the caller will show |
 
@@ -56,9 +57,16 @@ No `usage` is reported: Foundation Models exposes no tokenizer, so a count would
 invention. The Rust side then leaves `prompt_tokens`/`completion_tokens` at 0 and the
 measurement harness compares **characters** instead of tokens across providers.
 
-`max_tokens` and `temperature` are on the wire but not yet applied — `answer` runs the
-framework's own defaults. Wiring them in is one line (`GenerationOptions(temperature:)`)
-when a profile needs it.
+`max_tokens` and `temperature` both reach the model, as the session's
+`GenerationOptions(temperature:maximumResponseTokens:)`. That is not decoration here:
+Foundation Models answers until its window runs out, so a profile with no ceiling can spend
+the whole context on one reply — and a fill that a *prompt* was supposed to bound would
+instead be bounded by whatever the model felt like writing. A request that omits either
+field, or sends `max_tokens: 0`, keeps the framework's default.
+
+Both are the profile's, not the request's: `spire-core` reads them from `llm-profiles.json`
+and sends them on every call, so the ceiling is set once per role rather than threaded
+through the prompt.
 
 ## Why a process and not FFI
 

@@ -382,7 +382,10 @@ An actor is a message type, the state behind it, a mailbox and a task; a ramen s
 it pushes and the code between — and both are what an ESP-IDF component already is. So the scaffold gives
 each one `components/<unit>/`, leaves `main/` the wiring, the pump and the board facts, and names the units
 in `main/CMakeLists.txt`, which is structural. A unit's own dependencies (the library components it `uses`)
-are then that component's `REQUIRES`, not `main/`'s.
+are then that component's `REQUIRES`, not `main/`'s — and a library component is also a **member of the
+unit's own class** in both frameworks, because the code that would reach it runs once per value: an
+actor's `on_message`, a stage's port lambda. What such code cannot do is keep anything, so the component
+it wraps is declared beside it rather than constructed inside it.
 
 It emits the **whole** component rather than only the manifest, for the reason the library's own components
 arrive whole: a build file names the architecture — which framework, which library components, which fake

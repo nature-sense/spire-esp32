@@ -24,14 +24,19 @@
 //!
 //! [`the_compile_gate_judges_the_filled_source`] is the gold standard, offline: it exercises the gate the
 //! live measurement uses and proves it can say *no* — the scaffold's own source builds and its own test
-//! passes, an invented type (which `cpp_syntax_check` accepts) does not compile, and a source that builds
-//! but aborts when the binary starts does not pass. Without that control, a `compiled=` in the live report
+//! passes, an invented type (which `cpp_syntax_check` accepts) does not compile, a source that builds but
+//! aborts when the binary starts does not pass, and a source that **compiles and passes while
+//! re-declaring the contract** (a second `class AirQuality`, or a `#pragma once` written into the `.cpp`)
+//! implements nothing and is refused for that. Without those controls, a `compiled=` in the live report
 //! would be a claim nothing had earned.
 //!
 //! The live half runs that same gate on every answer: the reply is written where both requests say the code
 //! belongs (`components/<unit>/src/<unit>.cpp`), built with `cmake --build --clean-first` and run with
 //! `ctest`. That is the check `cpp_syntax_check` is only the **floor** of — tree-sitter sees neither a
 //! missing include nor an invented type name, which is precisely how a small model's reply fails a build.
+//! An answer the gate refuses is asked **once more** with the refusal's own sentence appended
+//! ([`retry_prompt`]), so "a second turn fixes it" is measured rather than assumed, and the retry's verdict
+//! is counted apart from the first attempt's.
 //!
 //! ```text
 //! SPIRE_APP_NAME=spire-esp32 cargo test -p spire-esp32 \
@@ -43,7 +48,8 @@
 //! `SPIRE_FILL_PROVIDER` (`apple_foundation_models` runs both arms against the on-device helper,
 //! named by `SPIRE_FILL_URL`, with no key at all — the Stage 3 comparison), and
 //! `SPIRE_FILL_ANSWER_DIR` (keep every reply, the gate's transcript and each refusal's sentence on
-//! disk — the bytes a `compiled=0/6` is a verdict about).
+//! disk — the bytes a `compiled=0/6` is a verdict about; a retry is kept as `*.retry.cpp` beside the
+//! `*.cpp` it was asked to correct).
 
 mod common;
 
@@ -55,8 +61,9 @@ use spire_esp32::build::generic_helpers::{
     cpp_syntax_check, describe_collapse, estimate_tokens, strip_code_block_as_file,
 };
 use spire_esp32::build::idf_projects::{
-    add_component, application_scaffold, build_host_test, library_scaffold, run_host_test_binary,
-    unit_edit_request, unit_fill_request, ComponentKind,
+    add_component, application_scaffold, build_host_test, fold_inline_class, library_scaffold,
+    normalize_filled_cxx, redeclared_contract, run_host_test_binary, unit_edit_request,
+    unit_fill_request, ComponentKind,
 };
 use spire_esp32::build::ScaffoldFile;
 use std::path::{Path, PathBuf};
@@ -111,18 +118,80 @@ fn unit_source_path(app: &Path, unit: &str) -> PathBuf {
         .join(format!("{unit}.cpp"))
 }
 
+/// Where a unit's **contract** lives: `components/<ident>/include/<ident>.hpp`.
+///
+/// The fold reads it, and reads nothing else: the header says which members may appear in the class an
+/// answer declared, so it is the only file that can answer "is this state the unit's or the fill's".
+fn unit_header_path(app: &Path, unit: &str) -> PathBuf {
+    app.join("components")
+        .join(unit)
+        .join("include")
+        .join(format!("{unit}.hpp"))
+}
+
 /// What a unit's own host test said about one answer.
 ///
 /// Three outcomes, not two: the gate has two legs and they fail differently. A source that does not
 /// **compile** never reaches `ctest`, while one that compiles may still fail the unit's test — and
 /// collapsing those into one `bool` is what lets "the build failed" be reported as "the test failed",
 /// the same conflation the two separate entry points exist to prevent.
+///
+/// And a third leg the two do not cover, recorded because Stage 4b found it: an answer that **re-declares
+/// the contract** compiles and passes while implementing nothing. `compiled && passed` is necessary and
+/// not sufficient, so [`redeclared_contract`] says whether the source is the unit at all.
 struct AnswerGate {
     compiled: bool,
     passed: bool,
     seconds: f64,
     /// The compiler's or `ctest`'s own words — the diagnosis a bare `false` throws away.
     output: String,
+    /// Why the source is not the unit's source (`#pragma once`, a re-declared class, no include) — the
+    /// shape its answer cannot be. `None` when it has the scaffold's shape.
+    redeclared: Option<String>,
+    /// Whether the bytes the gate built were **not** the bytes the model sent: the class the answer
+    /// declared inline was folded into out-of-line definitions first
+    /// ([`fold_inline_class`]). Kept beside `implemented` because "the model fills the unit" and "the
+    /// model fills the unit once its class is moved" are different findings, and merging them would
+    /// report a repair as a capability.
+    folded: bool,
+    /// Whether the **seam's own** repair ([`normalize_filled_cxx`]) changed the answer before the gate
+    /// saw it — the unit's own include, `override` off a definition, the namespace around it. Counted
+    /// apart from `folded` for the same reason: a fill that lands through the normalizer is a different
+    /// claim from one that landed on its own, and only this column can say which a number came from.
+    normalised: bool,
+    /// Why the fold could not move the answer — state the header does not declare, a body that is still
+    /// a `TODO`, no class at all. `Some` with `compiled`/`passed` true is the interesting case: the
+    /// answer builds, passes, and implements nothing.
+    fold_refusal: Option<String>,
+}
+
+impl AnswerGate {
+    /// The full verdict: it compiled, its test passed, and the file is the unit rather than a second one.
+    fn ok(&self) -> bool {
+        self.compiled && self.passed && self.redeclared.is_none()
+    }
+
+    /// One line on the fold, for a report that has to say whether a rate came through the repair.
+    fn fold_line(&self) -> String {
+        if self.folded {
+            "folded=yes".to_string()
+        } else if let Some(why) = &self.fold_refusal {
+            format!("folded=refused ({why})")
+        } else {
+            "folded=nothing-to-do".to_string()
+        }
+    }
+
+    /// The same line, with the **seam's** repair beside it when it touched the bytes: an answer that
+    /// compiled only after `normalize_filled_cxx` gave it its own include is not an answer that arrived
+    /// in the shape the unit wanted, and a report that left it out would count a repair as a capability.
+    fn repair_line(&self) -> String {
+        if self.normalised {
+            format!("{} normalised=yes", self.fold_line())
+        } else {
+            self.fold_line()
+        }
+    }
 }
 
 /// Write one answer down as the unit's source and let the unit's own host test judge it.
@@ -131,10 +200,41 @@ struct AnswerGate {
 /// put the bytes where the prompt said they go and build. A failed build is returned with
 /// `compiled: false` rather than as `Err`: an answer failing the gate is the measurement, and a caller
 /// that turned it into a panic would have to catch the panic to report it.
+///
+/// Before it writes, the **fold** runs: an answer that re-declares the contract is moved into
+/// out-of-line definitions when the move is mechanical, and left exactly as it arrived when it is not.
+/// Either way the gate judges *one* tree and reports which — so `implemented=` never quietly includes a
+/// repair without `folded=` beside it.
 async fn gate_answer(app: &Path, unit: &str, answer: &str) -> AnswerGate {
     let started = std::time::Instant::now();
     let source = unit_source_path(app, unit);
-    std::fs::write(&source, answer).expect("write the answer as the unit's source");
+    // **The seam's repairs run first**, because the gate has to judge the bytes the seam would write:
+    // `normalize_filled_cxx` is what a fill passes through on its way to disk (the include path, a
+    // reverted namespace, and — since Stage 7 — the unit's own header, `override` on an out-of-line
+    // definition, and the namespace around definitions that were written outside it). A gate fed the raw
+    // reply measures an answer that never exists in the tree.
+    let replaced = normalize_filled_cxx(&format!("components/{unit}/src/{unit}.cpp"), answer);
+    let normalised = replaced != answer;
+    let answer = replaced.as_str();
+    let (written, folded, fold_refusal) = match std::fs::read_to_string(unit_header_path(app, unit))
+    {
+        Ok(header) => match fold_inline_class(unit, &header, answer) {
+            Ok(folded_source) if folded_source != answer => (folded_source, true, None),
+            Ok(_) => (answer.to_string(), false, None),
+            Err(why) => (answer.to_string(), false, Some(why)),
+        },
+        // The fixture is broken rather than the answer, and the gate still judges the bytes it was
+        // given — with the reason recorded, so a refusal here is not read as the answer's fault.
+        Err(error) => (
+            answer.to_string(),
+            false,
+            Some(format!("its header could not be read: {error}")),
+        ),
+    };
+    std::fs::write(&source, &written).expect("write the answer as the unit's source");
+    // The shape is read here, not after the build: it is a property of the bytes, and a third leg that
+    // only ran on a green build would not be able to say *why* a green build was still not the answer.
+    let redeclared = redeclared_contract(unit, &written);
 
     let build = match build_host_test(app, unit).await {
         Ok(build) => build,
@@ -144,6 +244,10 @@ async fn gate_answer(app: &Path, unit: &str, answer: &str) -> AnswerGate {
                 passed: false,
                 seconds: started.elapsed().as_secs_f64(),
                 output: error,
+                redeclared,
+                folded,
+                normalised,
+                fold_refusal,
             }
         }
     };
@@ -154,6 +258,10 @@ async fn gate_answer(app: &Path, unit: &str, answer: &str) -> AnswerGate {
             passed: false,
             seconds,
             output: build.output,
+            redeclared,
+            folded,
+            normalised,
+            fold_refusal,
         };
     }
     let run = match run_host_test_binary(app, unit).await {
@@ -164,6 +272,10 @@ async fn gate_answer(app: &Path, unit: &str, answer: &str) -> AnswerGate {
                 passed: false,
                 seconds: started.elapsed().as_secs_f64(),
                 output: error,
+                redeclared,
+                folded,
+                normalised,
+                fold_refusal,
             }
         }
     };
@@ -172,6 +284,10 @@ async fn gate_answer(app: &Path, unit: &str, answer: &str) -> AnswerGate {
         passed: run.success,
         seconds: started.elapsed().as_secs_f64(),
         output: run.output,
+        redeclared,
+        folded,
+        normalised,
+        fold_refusal,
     }
 }
 
@@ -213,6 +329,12 @@ const FAILING_FILL: &str = r#"// SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <cstdlib>
 
+namespace air_quality {
+
+void AirQuality::on_message(const messages::Reading& message) { (void)message; }
+
+}  // namespace air_quality
+
 namespace {
 
 struct AbortOnStart {
@@ -222,7 +344,119 @@ struct AbortOnStart {
 }  // namespace
 "#;
 
-/// **The bounded request is smaller and keeps every fact the fill cannot recover.**
+/// A source that **compiles and passes** while implementing nothing — the case that made this gate
+/// necessary, and the one a build cannot refuse on its own.
+///
+/// The two Stage 3 full-request answers that `compiled && passed` both wrote `class AirQuality` at
+/// global scope beside the real include: the compiler built a second, unrelated type, the unit's test
+/// built the header's, and the verdict read green. So this const is that answer's shape, and it must be
+/// refused *after* it builds — which is what says the third leg is the reason.
+///
+/// It also **defines** `on_message`, because since the scaffold moved an actor's body into its source an
+/// answer that defines nothing does not link: the dead-code answer is the one that defines the header's
+/// member *and* re-declares the class, so the definition it wrote to nothing and the definition the
+/// linker found are two different functions that read the same.
+const REDECLARED_FILL: &str = r#"// SPDX-License-Identifier: GPL-3.0-or-later
+#include <air_quality.hpp>
+
+namespace air_quality {
+
+void AirQuality::on_message(const messages::Reading& reading) { (void)reading; }
+
+}  // namespace air_quality
+
+class AirQuality {
+public:
+    void on_message(const messages::Reading& reading) { (void)reading; }
+};
+"#;
+
+/// The same re-declaring shape, **filled in** — and the reason the fold exists.
+///
+/// Stage 5's six bounded answers all kept the class the prompt asked them to drop, and their bodies were
+/// often right. So this is that answer, with a body that does work: the fold must turn it into the unit
+/// and the gate must then accept it in full. If this does not build and pass, the repair is not a repair
+/// — and every `implemented=` the live run reports through the fold would be worth nothing.
+///
+/// The body reaches **`rolling_average_`**, the member the header holds, and declares nothing: that is the
+/// one thing a fill could not write before the scaffold held what it wraps, and the one Stage 6's answers
+/// were refused for. So this control is the whole contract in one file — the class the fold moves, the
+/// member the header declares, and a call the wrapped header's own method satisfies.
+const FOLDABLE_FILL: &str = r#"// SPDX-License-Identifier: GPL-3.0-or-later
+#include <air_quality.hpp>
+
+#include <rolling_average.hpp>
+
+namespace air_quality {
+
+class AirQuality final : public spire::Actor<messages::Reading> {
+public:
+    AirQuality(spire::ActorRef<messages::Report> view) : view_(view) {}
+
+protected:
+    void on_message(const messages::Reading& message) override {
+        (void)message;
+        rolling_average_.run();
+        view_.send(messages::Report{});
+    }
+
+private:
+    spire::ActorRef<messages::Report> view_;
+};
+
+}  // namespace air_quality
+"#;
+
+/// **The Stage 5 shape exactly**: the class declares the state *and* uses it.
+///
+/// Four of six bounded answers wrote this, with one difference — `rollingaverage_` for the header's
+/// `rolling_average_`. With the member in the header, the fold has something to keep: the definition goes
+/// out of line, the member is dropped (the header's stands), and the unit compiles, passes and implements
+/// something. That is the finding Stage 6 could not reach, and the reason the scaffold now holds what it
+/// wraps.
+const HELD_STATE_FILL: &str = r#"// SPDX-License-Identifier: GPL-3.0-or-later
+#include <air_quality.hpp>
+
+#include <rolling_average.hpp>
+
+namespace air_quality {
+
+class AirQuality final : public spire::Actor<messages::Reading> {
+public:
+    AirQuality(spire::ActorRef<messages::Report> view) : view_(view) {}
+
+protected:
+    void on_message(const messages::Reading& message) override {
+        (void)message;
+        rolling_average_.run();
+        view_.send(messages::Report{});
+    }
+
+private:
+    spire::ActorRef<messages::Report> view_;
+    rolling_average::RollingAverage rolling_average_;
+};
+
+}  // namespace air_quality
+"#;
+
+/// **What the live model actually answered** once the header held the component — the file the seam
+/// repairs, byte for byte.
+///
+/// Both Stage 7 samples were this: `AirQuality::on_message` out of line (the class *not* repeated, which
+/// is the prompt's work landing), the member the header declares (`rolling_average_`), the method that
+/// header's class has (`run()`), and its own header missing along with the namespace — while `override`,
+/// a class-body specifier, came along for the ride. Three mechanical defects and no content defect; each
+/// has one answer, so `normalize_filled_cxx` gives it and the unit lands. Without them the same bytes are
+/// `compiled=false`, which is what the first Stage 7 run measured and this control pins.
+const MECHANICAL_FILL: &str = r#"#include <rolling_average.hpp>
+
+void AirQuality::on_message(const messages::Reading& message) override {
+    rolling_average_.run();
+    view_.send(messages::Report());
+}
+"#;
+
 ///
 /// This is the deterministic half of Stage 1: it runs in a plain `cargo test`, spends no network, and
 /// pins the property the live measurement is about — the projection drops *bulk* (the whole composition
@@ -248,13 +482,34 @@ fn the_bounded_request_is_smaller_and_keeps_every_fixed_fact() {
         "the bounded request is not smaller: bounded={bounded_estimate} tok full={full_estimate} tok"
     );
 
-    // Not lossy: everything that decides whether the fill compiles survives the projection.
+    // Not lossy: everything that decides whether the fill compiles survives the projection — including
+    // the three facts Stage 3 proved a header alone does not carry: where the wrapped type lives, that
+    // its methods are reached through an instance, and that an `ActorRef` is sent to rather than posted.
     for needle in [
         "class AirQuality",
         "messages::Reading",
         "`view`",
         "messages::Report",
         "rolling_average",
+        // The qualified type, read from the wrapped header rather than predicted from the id.
+        "rolling_average::RollingAverage",
+        // …and the **member the header holds it in**, quoted from the contract: the source cannot declare
+        // one, and Stage 6 measured what telling a fill to invent one costs (four of six answers declared
+        // the member themselves, inside a class the fold then refused).
+        "rolling_average::RollingAverage rolling_average_",
+        // `ActorRef` is a value with a `send`, and a method is an instance's.
+        "ref.send(message)",
+        "never on the namespace",
+        // The source's shape: bodies only, no second class.
+        "bodies only",
+        "do not re-declare the class",
+        // …and a member list is the header's, not this file's.
+        "cannot declare one",
+        // The **deliverable** is named in the first line and the header is marked read-only: Stage 7's
+        // live run showed what a prompt that never says which file the answer is costs — both answers
+        // returned the header's class, byte for byte, doc comments and all, and the gate refused both.
+        "Write `components/air_quality/src/air_quality.cpp`",
+        "not yours to repeat",
         INSTRUCTION,
         "FRAMEWORK: `actors`",
     ] {
@@ -263,6 +518,10 @@ fn the_bounded_request_is_smaller_and_keeps_every_fixed_fact() {
             "the bounded request lost `{needle}`:\n{bounded}"
         );
     }
+    assert!(
+        bounded.starts_with("Write `components/air_quality/src/air_quality.cpp`"),
+        "the bounded request does not open with the file its answer is:\n{bounded}"
+    );
 
     // …and the bulk it is allowed to drop really is gone: no whole-composition YAML.
     assert!(
@@ -302,6 +561,12 @@ async fn the_compile_gate_judges_the_filled_source() {
         "the scaffold's own host test does not pass, so `test-passed=` would mean nothing:\n{}",
         control.output
     );
+    assert!(
+        control.redeclared.is_none(),
+        "the scaffold's own source is reported as re-declaring its contract — the shape check is wrong \
+         about the one file that is by construction the unit: {:?}",
+        control.redeclared
+    );
 
     // The gap this gate closes, stated rather than assumed: the invented type is *valid C++* to the
     // structural check. If a future parser ever catches it, this assertion says so instead of letting the
@@ -334,6 +599,151 @@ async fn the_compile_gate_judges_the_filled_source() {
         failing.output
     );
 
+    // The third leg, on a source that compiles **and** passes: the global-scope class the two Stage 3
+    // full-request answers wrote. It builds, its test goes green, and it implements nothing — so if this
+    // verdict were `ok`, `compiled && passed` would be reported as "the unit is implemented".
+    let redeclaring = gate_answer(&app, UNIT, REDECLARED_FILL).await;
+    assert!(
+        redeclaring.compiled,
+        "the re-declaring source was expected to compile, so the shape check would be doing the work \
+         of a compiler:\n{}",
+        redeclaring.output
+    );
+    assert!(
+        redeclaring.passed,
+        "the re-declaring source was expected to pass the unit's test — that is the whole reason \
+         `compiled && passed` cannot be the verdict:\n{}",
+        redeclaring.output
+    );
+    assert!(
+        redeclaring.redeclared.is_some(),
+        "the gate did not notice a second `class AirQuality` — an answer that implements nothing would \
+         be reported as one that does"
+    );
+    assert!(
+        !redeclaring.ok(),
+        "the gate accepted a source that re-declares the contract instead of implementing it"
+    );
+    // …and the fold's own refusal is *why*: that answer's only body is `(void)reading;`, so there is no
+    // code to move. A fold that moved it would hand the gate an empty definition and turn the dead-code
+    // answer green, which is the defect the third leg was added for.
+    assert!(
+        !redeclaring.folded,
+        "the empty re-declaring answer was reported as folded — an empty body is not a body to move"
+    );
+    assert!(
+        redeclaring.fold_refusal.is_some(),
+        "the fold gave no reason for leaving the empty answer where it was"
+    );
+
+    // **The repair, end to end**: the same shape with a body that does work. The fold moves it and the
+    // unit's own host test — not the shape check — is what says the move was correct.
+    let folded = gate_answer(&app, UNIT, FOLDABLE_FILL).await;
+    assert!(
+        folded.folded,
+        "the fold did not move an answer that declares the class inline, so the repair is not wired in"
+    );
+    assert!(
+        folded.compiled,
+        "the folded source does not compile, so the fold's output is wrong rather than the answer:\n{}\n{}",
+        folded.output,
+        std::fs::read_to_string(&source).unwrap_or_default()
+    );
+    assert!(
+        folded.passed,
+        "the folded source compiles but its test fails — the bodies did not survive the move:\n{}",
+        folded.output
+    );
+    assert!(
+        folded.redeclared.is_none(),
+        "the folded source is still reported as re-declaring its contract: {:?}",
+        folded.redeclared
+    );
+    assert!(
+        folded.ok(),
+        "the gate refused a folded answer that compiles and passes — the repair is not a repair"
+    );
+
+    // **The Stage 5 shape, answered with the member the header declares.** Four of six bounded answers
+    // wrote this — the class, the state, the call — and the only thing that refused them was a name the
+    // header did not have. With the member in the header, the fold keeps the body, drops the duplicate
+    // member, and the unit lands: this is the control for the scaffold's half of the fix, and if it went
+    // the other way the next live run would still refuse four of six for a reason that is no longer true.
+    let held = gate_answer(&app, UNIT, HELD_STATE_FILL).await;
+    assert!(
+        held.folded,
+        "the fold refused state the header declares — `rolling_average_` is a member of \
+         `include/air_quality.hpp`: {:?}",
+        held.fold_refusal
+    );
+    assert!(
+        held.compiled,
+        "the folded source does not compile:\n{}\n{}",
+        held.output,
+        std::fs::read_to_string(&source).unwrap_or_default()
+    );
+    assert!(
+        held.passed,
+        "the folded source compiles but its test fails:\n{}",
+        held.output
+    );
+    assert!(
+        held.ok(),
+        "a source that holds what the header holds, and calls it, was not accepted: {:?}",
+        held.redeclared
+    );
+    // The member is the header's, so the folded file has exactly one definition — of the behaviour.
+    let written = std::fs::read_to_string(&source).expect("read the folded answer");
+    assert!(
+        written.contains("rolling_average_.run();"),
+        "the body did not survive the fold:\n{written}"
+    );
+    assert!(
+        written.contains("void AirQuality::on_message("),
+        "the behaviour is not defined out of line:\n{written}"
+    );
+
+    // **What the live model wrote, repaired by the seam rather than by the fold.** Stage 7's answers
+    // needed no class moved and no member invented — they were the unit's bodies, out of line, with
+    // three mechanical defects the spine already repairs. This control is the pair: those exact bytes
+    // must compile and pass *through `normalize_filled_cxx`*, and the gate must say so.
+    std::fs::write(&source, &pristine).expect("restore the scaffolded source");
+    let mechanical = gate_answer(&app, UNIT, MECHANICAL_FILL).await;
+    assert!(
+        mechanical.normalised,
+        "the seam did not touch an answer missing its own header and its namespace"
+    );
+    assert!(
+        !mechanical.folded,
+        "nothing had to be folded: the answer declares no class"
+    );
+    assert!(
+        mechanical.compiled,
+        "the repaired source does not compile, so the repair is wrong rather than the answer:\n{}\n{}",
+        mechanical.output,
+        std::fs::read_to_string(&source).unwrap_or_default()
+    );
+    assert!(
+        mechanical.passed,
+        "the repaired source compiles but the unit's test fails:\n{}",
+        mechanical.output
+    );
+    assert!(
+        mechanical.ok(),
+        "a live answer's bodies, repaired at the seam, were still refused: {:?}",
+        mechanical.redeclared
+    );
+    let written = std::fs::read_to_string(&source).expect("read the repaired answer");
+    assert!(
+        written.starts_with("#include <air_quality.hpp>"),
+        "the unit's own header was not put back:\n{written}"
+    );
+    assert!(
+        written.contains("namespace air_quality {")
+            && written.contains("void AirQuality::on_message("),
+        "the definitions were not moved into the unit's namespace:\n{written}"
+    );
+
     // Leave the tree as it arrived: a failure above must not be blamed on the previous case.
     std::fs::write(&source, &pristine).expect("restore the scaffolded source");
 }
@@ -353,6 +763,27 @@ struct Tally {
     gated: usize,
     compiled: usize,
     passed: usize,
+    /// Answers that compiled, passed **and** were the unit rather than a second class — the only count
+    /// that says a fill was implemented. Kept beside `passed` because the gap between them is exactly
+    /// the dead-code answer Stage 3 found.
+    implemented: usize,
+    /// Of the gated answers, how many reached the gate only after the **fold** moved an inline class into
+    /// out-of-line definitions. Reported apart from `implemented` on purpose: a unit filled through a
+    /// mechanical repair is a different claim from one filled outright, and only this column can say
+    /// which of the two a number came from.
+    folded: usize,
+    /// Of the gated answers, how many the **seam** repaired first — its own include, `override` off a
+    /// definition, the namespace around it. Beside `folded` for the same reason.
+    normalised: usize,
+    /// Answers the fold refused to move, and the first reason it gave. This is the *code's* verdict on an
+    /// answer, not the compiler's: state the header does not declare, or a body that is still a `TODO`.
+    fold_refusals: usize,
+    first_fold_refusal: Option<String>,
+    /// Answers refused on the **first** attempt that were asked again with the refusal in the prompt.
+    /// The plan's Stage 4 retry: one cap, so "a second turn fixes it" is measured rather than assumed.
+    retried: usize,
+    /// Of those, how many the gate then accepted in full.
+    retry_implemented: usize,
     /// The first answer the gate refused, in one line. Kept because the rate alone cannot say *how* a fill
     /// failed: an invented type reads differently from a missing include, and that difference is the next
     /// fix to the prompt.
@@ -374,6 +805,13 @@ impl Tally {
             gated: 0,
             compiled: 0,
             passed: 0,
+            implemented: 0,
+            folded: 0,
+            normalised: 0,
+            fold_refusals: 0,
+            first_fold_refusal: None,
+            retried: 0,
+            retry_implemented: 0,
             first_gate_failure: None,
             answers: Vec::new(),
         }
@@ -415,9 +853,26 @@ impl Tally {
         self.gated += 1;
         self.compiled += usize::from(gate.compiled);
         self.passed += usize::from(gate.passed);
-        if (!gate.compiled || !gate.passed) && self.first_gate_failure.is_none() {
+        self.implemented += usize::from(gate.ok());
+        self.folded += usize::from(gate.folded);
+        self.normalised += usize::from(gate.normalised);
+        if let Some(refusal) = &gate.fold_refusal {
+            self.fold_refusals += 1;
+            if self.first_fold_refusal.is_none() {
+                self.first_fold_refusal = Some(refusal.clone());
+            }
+        }
+        if !gate.ok() && self.first_gate_failure.is_none() {
             self.first_gate_failure = Some(summarise_gate(gate));
         }
+    }
+
+    /// The second attempt's verdict. Counted apart, because what a retry is worth is the difference
+    /// between the first pass and the second — merged into one rate, a retry that fixed nothing would
+    /// read like one that fixed everything.
+    fn record_retry(&mut self, gate: &AnswerGate) {
+        self.retried += 1;
+        self.retry_implemented += usize::from(gate.ok());
     }
 
     /// Whether every answer this arm produced was identical. **One answer is not a repeat** — a single
@@ -448,9 +903,24 @@ impl Tally {
         }
         if self.gated > 0 {
             line.push_str(&format!(
-                "\n            gold-standard: compiled={}/{} test-passed={}/{}",
-                self.compiled, self.gated, self.passed, self.gated
+                "\n            gold-standard: compiled={}/{} test-passed={}/{} implemented={}/{}",
+                self.compiled, self.gated, self.passed, self.gated, self.implemented, self.gated
             ));
+            if self.folded > 0 || self.fold_refusals > 0 || self.normalised > 0 {
+                line.push_str(&format!(
+                    "\n            fold: folded={} refused={} normalised={}",
+                    self.folded, self.fold_refusals, self.normalised
+                ));
+                if let Some(refusal) = &self.first_fold_refusal {
+                    line.push_str(&format!("\n            first fold refusal: {refusal}"));
+                }
+            }
+            if self.retried > 0 {
+                line.push_str(&format!(
+                    "\n            retried: {}/{} accepted on the second attempt",
+                    self.retry_implemented, self.retried
+                ));
+            }
             if let Some(failure) = &self.first_gate_failure {
                 line.push_str(&format!("\n            first gate failure: {failure}"));
             }
@@ -528,6 +998,15 @@ fn tail(message: &str) -> String {
 /// the one line that says what was wrong with the fill. The compiler's `error:` line is that line; a
 /// test failure has no such marker, so the first non-empty line of `ctest`'s output stands in.
 fn summarise_gate(gate: &AnswerGate) -> String {
+    // A source that builds and passes but is not the unit: the shape has its own sentence, and the build
+    // transcript has nothing to say about it. When the fold also refused, *its* sentence is the one that
+    // names the member or the empty body, so it leads.
+    if let (true, Some(redeclared)) = (gate.compiled && gate.passed, &gate.redeclared) {
+        return match &gate.fold_refusal {
+            Some(refusal) => format!("not the unit, and cannot be folded: {refusal}"),
+            None => format!("not the unit: {redeclared}"),
+        };
+    }
     let outcome = if gate.compiled {
         "compiled, test failed"
     } else {
@@ -551,7 +1030,53 @@ fn summarise_gate(gate: &AnswerGate) -> String {
     )
 }
 
-/// `SPIRE_FILL_RUNS` samples per arm, floored at one so a zero cannot pass for a clean sample.
+/// The prompt's **second turn**: the same request with the build's own refusal in it.
+///
+/// A small model that mis-scoped a name is not a model that cannot write the unit — it is one that was
+/// not told. So the refusal is *appended* to the request rather than replacing it: what the retry has to
+/// change is one clause, and everything else must stay fixed. The errors are capped, because a C++
+/// template's error trace is longer than the prompt it would be added to, and a source that is not the
+/// unit has no compiler error at all — its shape's sentence is the refusal.
+fn retry_prompt(prompt: &str, unit: &str, gate: &AnswerGate) -> String {
+    let mut refusal = String::new();
+    if let Some(redeclared) = &gate.redeclared {
+        refusal.push_str(redeclared);
+        refusal.push('\n');
+    }
+    // The fold's own reason, when it had one: it names the member or the empty body, which is the one
+    // thing a compiler cannot say about an answer that builds and passes while implementing nothing.
+    if let Some(folded) = &gate.fold_refusal {
+        refusal.push_str(folded);
+        refusal.push('\n');
+    }
+    let mut kept = 0;
+    for line in gate.output.lines() {
+        let trimmed = line.trim();
+        if !trimmed.contains("error:") && !trimmed.starts_with("FAIL") {
+            continue;
+        }
+        refusal.push_str(trimmed);
+        refusal.push('\n');
+        kept += 1;
+        if kept >= 8 {
+            break;
+        }
+    }
+    if refusal.trim().is_empty() {
+        refusal.push_str("the source was not accepted, and the check gave no line for it");
+    }
+    format!(
+        "{prompt}\n\
+         ## The build refused the answer you just wrote\n\n\
+         You wrote `components/{unit}/src/{unit}.cpp` and it was not kept. The check said:\n\n\
+         ```text\n{refusal}```\n\n\
+         Write that file **again, whole, from its first line** — the `#include` of its own header, then \
+         the definitions of what the header declares, and nothing the header already declares. Answer \
+         with the file and nothing else: no explanation, no apology, and no change to anything the \
+         request above fixed.\n"
+    )
+}
+
 fn runs() -> usize {
     std::env::var("SPIRE_FILL_RUNS")
         .ok()
@@ -689,8 +1214,14 @@ async fn the_bounded_request_loses_nothing_on_the_real_model() {
                     dir,
                     &answer_name(tally.name, sample, "gate.txt"),
                     &format!(
-                        "compiled={} test-passed={} seconds={:.1}\n{}",
-                        gate.compiled, gate.passed, gate.seconds, gate.output
+                        "compiled={} test-passed={} implemented={} {} seconds={:.1}\n{}\nshape={:?}",
+                        gate.compiled,
+                        gate.passed,
+                        gate.ok(),
+                        gate.repair_line(),
+                        gate.seconds,
+                        gate.output,
+                        gate.redeclared
                     ),
                 );
             }
@@ -701,8 +1232,12 @@ async fn the_bounded_request_loses_nothing_on_the_real_model() {
                 answer.chars().count(),
                 match &gate {
                     Some(gate) => format!(
-                        " · compiled={} test-passed={} (+{:.1}s)",
-                        gate.compiled, gate.passed, gate.seconds
+                        " · compiled={} test-passed={} implemented={} · {} (+{:.1}s)",
+                        gate.compiled,
+                        gate.passed,
+                        gate.ok(),
+                        gate.repair_line(),
+                        gate.seconds
                     ),
                     None => " · gate: no cmake/ctest".to_string(),
                 }
@@ -711,7 +1246,7 @@ async fn the_bounded_request_loses_nothing_on_the_real_model() {
                 // The rate is not the diagnosis: "invented a header" and "re-declared the class" are
                 // different prompt failures, so the one line that names the refusal is printed here
                 // rather than only for the first one.
-                if !gate.compiled || !gate.passed {
+                if !gate.ok() {
                     eprintln!("    {}", summarise_gate(gate));
                 }
                 tally.record_gate(gate);
@@ -723,6 +1258,60 @@ async fn the_bounded_request_loses_nothing_on_the_real_model() {
                 collapsed,
                 answer,
             );
+            // Stage 4: one capped second turn, only for an answer the gate refused. The retry's usage is
+            // counted apart from the first attempt on purpose — the size claim is about the request the
+            // plan would ship, and folding a follow-up into it would flatter the number it is checked by.
+            let Some(first) = gate else { continue };
+            if first.ok() {
+                continue;
+            }
+            let follow_up = retry_prompt(prompt, UNIT, &first);
+            let retry_started = std::time::Instant::now();
+            let retry = match actor
+                .complete_prompt_with_usage(&follow_up, LlmModelRole::Coding)
+                .await
+            {
+                Ok(completion) => strip_code_block_as_file(&completion.text),
+                Err(error) => {
+                    // The follow-up is longer than the request it repeats, so the on-device window may
+                    // refuse it where the first attempt fitted. Printed, not fatal: it is the retry that
+                    // failed, and the first attempt's verdict is already recorded.
+                    eprintln!("    retry #{sample} refused: {}", tail(&error.to_string()));
+                    continue;
+                }
+            };
+            if let Some(dir) = &answers_dir {
+                keep(dir, &answer_name(tally.name, sample, "retry.cpp"), &retry);
+            }
+            let retry_gate = gate_answer(&app, UNIT, &retry).await;
+            if let Some(dir) = &answers_dir {
+                keep(
+                    dir,
+                    &answer_name(tally.name, sample, "retry.gate.txt"),
+                    &format!(
+                        "compiled={} test-passed={} implemented={} {} seconds={:.1}\n{}\nshape={:?}",
+                        retry_gate.compiled,
+                        retry_gate.passed,
+                        retry_gate.ok(),
+                        retry_gate.repair_line(),
+                        retry_gate.seconds,
+                        retry_gate.output,
+                        retry_gate.redeclared
+                    ),
+                );
+            }
+            eprintln!(
+                "    retry #{sample} in {:.1}s: compiled={} test-passed={} implemented={} (+{:.1}s)",
+                retry_started.elapsed().as_secs_f64(),
+                retry_gate.compiled,
+                retry_gate.passed,
+                retry_gate.ok(),
+                retry_gate.seconds,
+            );
+            if !retry_gate.ok() {
+                eprintln!("      {}", summarise_gate(&retry_gate));
+            }
+            tally.record_retry(&retry_gate);
         }
     }
     eprintln!("{}", full_arm.report());

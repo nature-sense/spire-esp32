@@ -132,6 +132,13 @@ units:
   #
   # A component is framework-agnostic — a driver on a bus, or pure code. It carries no message and no
   # state, which is what keeps it usable under either framework.
+  #
+  # A component's `type` is **the class its own header declares**, namespace-qualified: `rolling_average`
+  # below is held by `air_quality` as a member, and that member needs the class a `#include
+  # <rolling_average.hpp>` brings. It is stated rather than guessed, because the tool's own naming
+  # (`rolling_average` → `RollingAverage`) is not the library's rule — `ble` declares `Peripheral`. A
+  # component with no `type` is held by nothing: a unit that says it `uses` one of those wraps it, but its
+  # header is where the type would have to be named, so the scaffold leaves the member out and says why.
   - id: sps30
     kind: component
     role: driver
@@ -150,6 +157,7 @@ units:
     kind: component
     role: library
     source: existing
+    type: rolling_average::RollingAverage
     provides: a rolling window
 
   # An actor is the application's own composition: a message, the state behind it, and the refs it sends

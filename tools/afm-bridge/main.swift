@@ -12,6 +12,12 @@
 //     ← {"text":"…"}
 //     ← {"error":"…"}                      (also exits 1)
 //
+// `max_tokens` and `temperature` are the profile's, and both are applied: they become the
+// session's `GenerationOptions`. That matters here rather than being a nicety — Foundation
+// Models answers until it runs out of window, so a profile with no ceiling is a completion
+// that can spend the whole context on one reply. `spire-core` always sends the profile's
+// `max_tokens`; a request that omits it keeps the framework's default.
+//
 // No `usage` is reported. Foundation Models exposes no tokenizer, so a count here would be
 // invented; callers compare characters instead (see `docs/small-model-fill-plan.md`), and
 // the Rust side leaves the token fields at 0 when a reply omits them.
@@ -29,10 +35,10 @@ struct Request: Decodable {
     /// model name has no meaning to the system model, which is the only one on the device.
     let model: String?
     let prompt: String
-    /// Accepted and currently unused: this bridge runs the model at the framework's own
-    /// defaults. Wire them into `answer` (`GenerationOptions(temperature:)`) if a profile
-    /// ever needs a temperature — the field is already on the wire.
+    /// The profile's ceiling on the answer, in tokens. Applied as the session's
+    /// `GenerationOptions.maximumResponseTokens`; absent, the framework's own default stands.
     let maxTokens: Int?
+    /// The profile's sampling temperature, applied the same way. Absent, the default stands.
     let temperature: Double?
 
     enum CodingKeys: String, CodingKey {
@@ -68,14 +74,22 @@ func fail(_ message: String) -> Never {
 }
 
 /// One turn of the on-device model.
-func answer(_ prompt: String) async throws -> String {
+///
+/// The profile's `max_tokens` and `temperature` reach the framework through `GenerationOptions`;
+/// nothing else in the request does. A negative or zero ceiling is dropped rather than passed on,
+/// because the framework's window is the model's and a `0` there is a request for an empty answer.
+func answer(_ prompt: String, maxTokens: Int?, temperature: Double?) async throws -> String {
     #if canImport(FoundationModels)
     if #available(macOS 26.0, *) {
         let model = SystemLanguageModel.default
         switch model.availability {
         case .available:
             let session = LanguageModelSession(model: model)
-            let response = try await session.respond(to: prompt)
+            let options = GenerationOptions(
+                temperature: temperature,
+                maximumResponseTokens: maxTokens.flatMap { $0 > 0 ? $0 : nil }
+            )
+            let response = try await session.respond(to: prompt, options: options)
             return response.content
         case .unavailable(let reason):
             throw BridgeError.unavailable("\(reason)")
@@ -100,7 +114,13 @@ var outcome: Result<String, Error> = .failure(BridgeError.unavailable("no attemp
 
 Task {
     do {
-        outcome = .success(try await answer(request.prompt))
+        outcome = .success(
+            try await answer(
+                request.prompt,
+                maxTokens: request.maxTokens,
+                temperature: request.temperature
+            )
+        )
     } catch {
         outcome = .failure(error)
     }

@@ -189,6 +189,19 @@ pub struct Unit {
     /// local name the composition and the wiring speak.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<String>,
+    /// **Components only: the class its own header declares**, namespace-qualified and written exactly as
+    /// a caller writes it (`rolling_average::RollingAverage`).
+    ///
+    /// The tool names the components it scaffolds (`rolling_average` → `RollingAverage`), and a library's
+    /// own component need not follow that — `ble` declares `Peripheral`, and `type_name("ble")` would say
+    /// `Ble`. A unit that wraps a component **holds a member of that class**, and a member the header does
+    /// not declare is state the fill cannot write: the source defines bodies and declares nothing. So the
+    /// design states the type rather than the scaffold predicting it from the id.
+    ///
+    /// Optional because a unit that wraps nothing has nothing to name; [`validate`] refuses it on anything
+    /// that is not a component.
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub type_name: Option<String>,
     /// One line a reviewer reads: what this unit is for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provides: Option<String>,
@@ -1037,8 +1050,31 @@ pub fn validate(spec: &ApplicationSpec) -> Result<(), Vec<String>> {
 
     // 4. A component is framework-agnostic, and its role decides what it may carry.
     for unit in &spec.units {
+        let stated_type = unit.type_name.as_deref().map(str::trim).unwrap_or_default();
         if unit.kind != UnitKind::Component {
+            // A **type** is a component's own name — the class its header declares — so a unit that is not
+            // one states none: an actor is written against the types its design gives it (its message, its
+            // ports), and one that names a class for itself names a class nothing declares.
+            if !stated_type.is_empty() {
+                problems.push(format!(
+                    "'{}' states a `type`, and a type is a component's own — a {} is written against the \
+                     types its design gives it (its `message`, its ports), never one it names for itself",
+                    unit.id,
+                    unit_kind_str(unit.kind)
+                ));
+            }
             continue;
+        }
+        if !stated_type.is_empty()
+            && !(stated_type.contains("::") && stated_type.split("::").all(is_field_name))
+        {
+            problems.push(format!(
+                "'{}' states the type '{stated_type}', which is not a qualified class name — a component's \
+                 `type` is what a caller writes, so it carries its namespace \
+                 (`rolling_average::RollingAverage`): a bare `RollingAverage` names a class that may \
+                 belong to another component entirely",
+                unit.id
+            ));
         }
         if unit.role.is_none() {
             problems.push(format!(
@@ -3327,6 +3363,84 @@ pub fn reconcile_sources(
     corrected
 }
 
+/// One `type` a library **answered**: the component, and the class its header declares.
+///
+/// The design states a component's type when its author knows it (`type: rolling_average::RollingAverage`),
+/// and a composed design usually does not: the model that wrote the decomposition named a component the
+/// library carries, and the class is in the library's own file. So the answer is read from there — the same
+/// "read the header, never predict the id" rule `idf_projects::qualified_types` already follows — and this
+/// is what the report says when it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeSettlement {
+    /// The component, as `uses` and the component directory spell it.
+    pub id: String,
+    /// The class its header declares, namespaced as a caller writes it.
+    pub type_name: String,
+}
+
+impl TypeSettlement {
+    /// The rule in one sentence, in the voice [`SourceCorrection::sentence`] uses: what was missing, what
+    /// the library says, and why the word matters.
+    pub fn sentence(&self) -> String {
+        format!(
+            "`{}` states no `type`, and the library's `{}.hpp` declares `{}` — so it is that. Add \
+             `type: {}` to `{}` in the design: a unit holds the component it wraps as a member of that \
+             class, and a component whose class is not stated is held by nothing, so the actor that \
+             uses it has nowhere to keep it.",
+            self.id, self.id, self.type_name, self.type_name, self.id
+        )
+    }
+}
+
+/// **Set a wrapped component's `type` from the library's own header**, and say what moved.
+///
+/// `type_of` answers "which class does the library's `<id>.hpp` declare" — a closure rather than a path,
+/// for the reason [`component_plan`]'s `has` is one: this is a pure function of the design and one fact
+/// about a tree, so it is testable without a tree.
+///
+/// Only what is *held* is settled: a **library** component that some actor or stage names in `uses`. A
+/// driver is not here — its class reaches the application through a `BusHandle` the device scaffolding
+/// writes, and `rolling_average`-style holding is not its shape. And a component whose type the design
+/// **does** state is left exactly as it is: the design's word wins over the library's file, because a
+/// person who wrote a class name has a reason the scaffold cannot see.
+pub fn reconcile_types(
+    application: &mut ApplicationSpec,
+    type_of: impl Fn(&str) -> Option<String>,
+) -> Vec<TypeSettlement> {
+    let held: BTreeSet<String> = application
+        .units
+        .iter()
+        .filter(|unit| matches!(unit.kind, UnitKind::Actor | UnitKind::Stage))
+        .flat_map(|unit| unit.uses.iter().cloned())
+        .collect();
+    let mut settled = Vec::new();
+    for unit in &mut application.units {
+        if unit.kind != UnitKind::Component
+            || unit.role != Some(ComponentRole::Library)
+            || !held.contains(&unit.id)
+        {
+            continue;
+        }
+        if unit
+            .type_name
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|stated| !stated.is_empty())
+        {
+            continue;
+        }
+        let Some(type_name) = type_of(&unit.id) else {
+            continue;
+        };
+        settled.push(TypeSettlement {
+            id: unit.id.clone(),
+            type_name: type_name.clone(),
+        });
+        unit.type_name = Some(type_name);
+    }
+    settled
+}
+
 /// Reconcile a design's components with the library they belong to.
 ///
 /// `has` answers "does the library already have a component by this name" — a closure rather than a
@@ -3451,7 +3565,7 @@ pub mod examples {
         { "id": "sht20", "kind": "component", "role": "driver", "source": "stub",
           "provides": "temperature and humidity", "bus": "i2c" },
         { "id": "rolling_average", "kind": "component", "role": "library", "source": "existing",
-          "provides": "a rolling window" },
+          "type": "rolling_average::RollingAverage", "provides": "a rolling window" },
         { "id": "sampler", "kind": "actor", "message": "Tick", "state": "reads both sensors",
           "uses": ["sps30", "sht20"], "sends_to": ["air_quality"] },
         { "id": "air_quality", "kind": "actor", "message": "Reading", "state": "the rolling average",
@@ -3927,6 +4041,43 @@ mod tests {
         refused(&problems, "is a library with a bus");
     }
 
+    /// **A component's `type` is the class its header declares**, and it is stated rather than predicted.
+    ///
+    /// A unit that wraps a component holds a member of that class, and the class a header declares is not
+    /// always the one its id predicts — `ble` declares `Peripheral`, and `type_name("ble")` would say
+    /// `Ble`. So the design states it (`rolling_average::RollingAverage`), and the two refusals here are
+    /// what keep it a fact a caller can write: it carries its namespace, and only a component states one.
+    #[test]
+    fn a_components_type_is_qualified_and_only_a_component_states_one() {
+        // The example states it, and states it as a caller writes it.
+        let stated = spec(PM25_METER);
+        let component = stated
+            .unit("rolling_average")
+            .expect("the example names it");
+        assert_eq!(
+            component.type_name.as_deref(),
+            Some("rolling_average::RollingAverage")
+        );
+        validate(&stated).expect("the worked example validates with the type stated");
+
+        // A bare class name names nothing a caller outside the namespace can write.
+        let problems = refusal(
+            PM25_METER,
+            r#""type": "rolling_average::RollingAverage""#,
+            r#""type": "RollingAverage""#,
+        );
+        refused(&problems, "not a qualified class name");
+
+        // An actor is written against the types its design gives it — its message, its ports — and one
+        // that names a class for itself names a class nothing declares.
+        let problems = refusal(
+            PM25_METER,
+            r#""state": "the rolling average""#,
+            r#""state": "the rolling average", "type": "view::Lcd""#,
+        );
+        refused(&problems, "a type is a component's own");
+    }
+
     #[test]
     fn a_component_carrying_composition_is_refused() {
         let problems = refusal(
@@ -4362,6 +4513,99 @@ mod tests {
         assert!(
             sentence.contains("Change its `source` to `existing`")
                 && sentence.contains("never connected"),
+            "{sentence}"
+        );
+    }
+
+    /// **A wrapped component's class comes from the library's own header**, and this is the rule that puts
+    /// it into the design.
+    ///
+    /// A composed design states `uses: [rolling_average]` and nothing else; the actor's header has to hold
+    /// the component as a member, so the class has to be named — and the one honest source is the library's
+    /// file (`idf_projects::qualified_types`), never the id, which predicts `Ble` for a header that declares
+    /// `Peripheral`. Four rules, each a fact about the design rather than a preference:
+    ///
+    /// * only a **held** library component is settled — a driver arrives as a `BusHandle`, and a component
+    ///   nothing uses is not a member anywhere;
+    /// * a type the design **does** state is left alone: a person who wrote a class name has a reason;
+    /// * a component the library does not name stays unstated, so the header says why instead of holding a
+    ///   member nothing declares;
+    /// * it is **idempotent**, which is what lets it run on every read of a design rather than once.
+    #[test]
+    fn a_wrapped_components_type_comes_from_the_library() {
+        let mut design = spec(PM25_METER);
+        // A composed design: the model named the component, not its class.
+        for unit in &mut design.units {
+            unit.type_name = None;
+        }
+
+        let settled = reconcile_types(&mut design, |name| {
+            (name == "rolling_average").then(|| "rolling_average::RollingAverage".to_string())
+        });
+        assert_eq!(
+            settled,
+            vec![TypeSettlement {
+                id: "rolling_average".to_string(),
+                type_name: "rolling_average::RollingAverage".to_string(),
+            }],
+            "the one component an actor holds, and nothing else"
+        );
+        let by_id = |design: &ApplicationSpec, id: &str| {
+            design
+                .units
+                .iter()
+                .find(|unit| unit.id == id)
+                .unwrap()
+                .type_name
+                .clone()
+        };
+        assert_eq!(
+            by_id(&design, "rolling_average").as_deref(),
+            Some("rolling_average::RollingAverage")
+        );
+        // A driver is not held this way, so its class is not settled here even when the library has one.
+        assert_eq!(by_id(&design, "sps30"), None);
+        // …and a component whose type the design states keeps the design's word.
+        let mut stated = spec(PM25_METER);
+        stated.units[2].type_name = Some("bespoke::Average".to_string());
+        let settled = reconcile_types(&mut stated, |_| Some("library::Other".to_string()));
+        assert!(settled.is_empty(), "{settled:?}");
+        assert_eq!(
+            by_id(&stated, "rolling_average").as_deref(),
+            Some("bespoke::Average")
+        );
+
+        // A component nobody uses is not a member anywhere, so its type is not the scaffold's business.
+        let mut unused = spec(PM25_METER);
+        for unit in &mut unused.units {
+            if unit.id == "air_quality" {
+                unit.uses.clear();
+            }
+        }
+        for unit in &mut unused.units {
+            unit.type_name = None;
+        }
+        assert!(reconcile_types(&mut unused, |_| Some(
+            "rolling_average::RollingAverage".to_string()
+        ))
+        .is_empty());
+
+        // Idempotent: the second run has nothing left to settle.
+        assert!(reconcile_types(&mut design, |_| Some(
+            "rolling_average::RollingAverage".to_string()
+        ))
+        .is_empty());
+
+        // The sentence is the report: the component, the class the library declares, the line to add.
+        let sentence = TypeSettlement {
+            id: "rolling_average".to_string(),
+            type_name: "rolling_average::RollingAverage".to_string(),
+        }
+        .sentence();
+        assert!(
+            sentence.contains("`rolling_average`")
+                && sentence.contains("`rolling_average.hpp`")
+                && sentence.contains("`type: rolling_average::RollingAverage`"),
             "{sentence}"
         );
     }
@@ -5783,6 +6027,13 @@ mod tests {
         assert_eq!(
             by_id("air_quality").uses,
             vec!["rolling_average".to_string()]
+        );
+        // The class a wrapped component's header declares is **in the file a person edits**: a unit that
+        // holds it needs the type, and it is not derivable from the id (`ble` declares `Peripheral`).
+        assert_eq!(
+            by_id("rolling_average").type_name.as_deref(),
+            Some("rolling_average::RollingAverage"),
+            "the composition the documentation shows states the wrapped component's type"
         );
         // And the **resources** layer is in the file a person opens, not only in the prompt: the example
         // is what teaches the format, so a layer missing from it is a layer nobody writes.

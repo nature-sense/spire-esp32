@@ -1659,6 +1659,55 @@ pub fn reconcile_sources_with_library(root: &Path, spec: &mut ApplicationSpec) -
     .collect()
 }
 
+/// **A wrapped component's `type`, read from the library's own header** — the other half of what a design
+/// cannot know and the library can.
+///
+/// [`reconcile_sources_with_library`] settles *whether* the library has a component; this settles *what it
+/// is called*. A composed design says `uses: [rolling_average]` and nothing about `RollingAverage`, and the
+/// actor's header holds the component as a member — so the class has to come from somewhere, and the one
+/// honest source is the file: `qualified_types` reads `rolling_average.hpp` rather than predicting the name
+/// from the id (`ble` declares `Peripheral`, and `type_name("ble")` says `Ble`).
+///
+/// `None` for the library is the same non-answer as the `source` pass's: a design is not corrected against
+/// a library nobody can point at, and a machine without it should rewrite nothing.
+pub fn reconcile_types_with_library(root: &Path, spec: &mut ApplicationSpec) -> Vec<String> {
+    let Some(library) = library_dir_of(root) else {
+        return Vec::new();
+    };
+    crate::build::application_spec::reconcile_types(spec, |name| declared_class(&library, name))
+        .iter()
+        .map(crate::build::application_spec::TypeSettlement::sentence)
+        .collect()
+}
+
+/// The class a library component's headers declare — `Some` only when the answer is **unambiguous**.
+///
+/// One class is the answer. Several, and the one **named for the component** wins (`rolling_average` →
+/// `RollingAverage`, read case- and underscore-insensitively because that is how the two spellings relate).
+/// Neither, and the answer is `None`: `ble` declares `Peripheral` and `Uuid`, and a member guessed between
+/// them is a header that does not compile — which is the invention the Stage 4b answers already recorded.
+fn declared_class(library: &Path, name: &str) -> Option<String> {
+    let ident = component_ident(name);
+    let mut types: Vec<String> = Vec::new();
+    for (_, header) in headers_of(library, &ident) {
+        for name in qualified_types(&header) {
+            if !types.contains(&name) {
+                types.push(name);
+            }
+        }
+    }
+    if let [only] = types.as_slice() {
+        return Some(only.clone());
+    }
+    let wanted = ident.replace('_', "").to_ascii_lowercase();
+    types.into_iter().find(|name| {
+        name.rsplit("::")
+            .next()
+            .map(|class| class.to_ascii_lowercase() == wanted)
+            .unwrap_or(false)
+    })
+}
+
 /// **The resolution itself, whether it dropped the caller's copy, and what it had to correct** — the
 /// half [`design_in_force`] and [`design_for_scaffold`] share.
 ///
@@ -1706,7 +1755,14 @@ fn resolve_design(
     // force; when the tree decides, the corrections that matter are the tree's.
     let mut requested = requested;
     let requested_corrections = match requested.as_mut() {
-        Some(requested) => reconcile_sources_with_library(root, requested),
+        Some(requested) => {
+            // The two answers a design cannot give and the library can: *whether* it has a component
+            // (`source`) and *what it is called* (`type`). Both are settled before the comparison below,
+            // so the caller's copy and the tree's are compared as the same kind of statement.
+            let mut corrections = reconcile_sources_with_library(root, requested);
+            corrections.extend(reconcile_types_with_library(root, requested));
+            corrections
+        }
         None => Vec::new(),
     };
     let Some(carried) = read_application(root)? else {
@@ -1716,7 +1772,8 @@ fn resolve_design(
         return Ok((requested, false, requested_corrections, false));
     };
     let mut carried = carried;
-    let corrections = reconcile_sources_with_library(root, &mut carried);
+    let mut corrections = reconcile_sources_with_library(root, &mut carried);
+    corrections.extend(reconcile_types_with_library(root, &mut carried));
     let dropped = requested
         .as_ref()
         .is_some_and(|requested| *requested != carried);
@@ -2208,9 +2265,14 @@ fn rename_closing_namespace_comment(text: &str, id: &str, namespace: &str) -> St
 ///    a fill that wrote the shorter name;
 ///  * **the closing brace of that namespace** — a fill that opens it and forgets the `}`.
 ///
+/// A unit's **source** gets three more, gated on a `components/<id>/src/` path because they are the
+/// opposite of what a header wants: its own header's include, `override` off an out-of-line definition,
+/// and the unit's namespace around definitions that were written outside it ([`repair_unit_source`]).
+/// Stage 7's first live answers had all three, and all three have one answer each.
+///
 /// It changes nothing for an ordinary unit (`sensor` stays `sensor`) and nothing for a file that is
 /// already correct, which is what lets it run over every fill without exception.
-pub(crate) fn normalize_filled_cxx(path: &str, content: &str) -> String {
+pub fn normalize_filled_cxx(path: &str, content: &str) -> String {
     // `spire` is a namespace, not a directory: the framework is included by its own header name,
     // exactly as the library includes it (`actor.hpp` includes `<actor_ref.hpp>`).
     let mut text = content
@@ -2219,6 +2281,12 @@ pub(crate) fn normalize_filled_cxx(path: &str, content: &str) -> String {
         .replace("#include \"spire/", "#include \"");
 
     if let Some(id) = unit_id_of_component_path(path) {
+        // A unit's **source** is one file of includes and bodies, and Stage 7's first live answers got
+        // exactly its three mechanical facts wrong (see [`repair_unit_source`]). Gated on `src/` so a
+        // header — where the class and its member list *do* belong — is never rewritten by them.
+        if path.replace('\\', "/").contains("/src/") {
+            text = repair_unit_source(text, &id);
+        }
         // The file's own unit: its namespace is [`unit_namespace`] of the id, read straight from the
         // id, so a colliding id is set apart here whatever the fill wrote.
         let namespace = unit_namespace(&id);
@@ -2251,6 +2319,131 @@ pub(crate) fn normalize_filled_cxx(path: &str, content: &str) -> String {
     }
 
     text
+}
+
+/// The three mechanical facts a fill gets wrong about a unit's **source** — each with one answer, so
+/// each is repairable without reading the intent:
+///
+///  * **the include** — Stage 7's live answers included the component they *called*
+///    (`<rolling_average.hpp>`) and not the one they were defining. A file cannot define
+///    `AirQuality::on_message` without `<air_quality.hpp>`, and no other include can stand in for it;
+///  * **`override` on an out-of-line definition** — `void AirQuality::on_message(…) override` is not
+///    legal: the specifier belongs to the declaration inside the class, and clang says so
+///    (*"'override' specifier is not allowed outside a class definition"*). A line naming
+///    `Class::method(` is a definition, so the specifier can be dropped without ambiguity;
+///  * **the namespace** — `void AirQuality::on_message(…)` at file scope is *"use of undeclared
+///    identifier 'AirQuality'"*, because the class is `air_quality::AirQuality`. A fill that wrote its
+///    definitions unqualified and opened no namespace gets the unit's.
+///
+/// All three are shape, never content: a call the header does not declare (`rolling_average_.run(message)`
+/// in the same run) is left exactly as written and still fails the gate. That is the line this function
+/// does not cross — it repairs what has one right answer and nothing else.
+fn repair_unit_source(text: String, id: &str) -> String {
+    let namespace = unit_namespace(id);
+    let type_name = type_name(id);
+    let text = strip_definition_specifiers(&text);
+    let text = ensure_own_header_include(text, id);
+    open_namespace_around_definitions(text, &namespace, &type_name)
+}
+
+/// Drop `override`/`final` from lines that **define** a member out of line.
+///
+/// A definition names its class (`void AirQuality::on_message(…)`), a declaration inside the class does
+/// not, so `::` before the first `(` is what tells them apart. The specifier is removed only where it is
+/// a whole word ending the declaration part — followed by `{`, `;`, `=` or end of line — so
+/// `override_thing` and the inside of a string are untouched.
+fn strip_definition_specifiers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let head = line.split(['(', '{']).next().unwrap_or_default();
+        if !head.contains("::") {
+            out.push_str(line);
+            continue;
+        }
+        out.push_str(&remove_specifier(
+            &remove_specifier(line, "override"),
+            "final",
+        ));
+    }
+    out
+}
+
+/// Remove ` word` from `line` when `word` is a whole token followed by `{`, `;`, `=` or a line's end.
+fn remove_specifier(line: &str, word: &str) -> String {
+    let needle = format!(" {word}");
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(at) = rest.find(&needle) {
+        let after = &rest[at + needle.len()..];
+        let next = after.trim_start().chars().next();
+        if matches!(next, Some('{') | Some(';') | Some('=') | None) {
+            out.push_str(&rest[..at]);
+        } else {
+            out.push_str(&rest[..at + needle.len()]);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The unit's **own header**, when a fill included only what it called.
+///
+/// The include the file cannot do without: the class it defines is declared there, and its name is read
+/// from the path's own id, so there is nothing to guess. A `#pragma once` a fill carried over from the
+/// header is dropped with it rather than left to say the source is a header.
+fn ensure_own_header_include(text: String, id: &str) -> String {
+    if text.contains(&format!("<{id}.hpp>")) || text.contains(&format!("\"{id}.hpp\"")) {
+        return text;
+    }
+    let body = match text.trim_start().strip_prefix("#pragma once") {
+        Some(rest) => rest.trim_start(),
+        None => text.trim_start(),
+    };
+    format!("#include <{id}.hpp>\n\n{body}")
+}
+
+/// Wrap **unqualified definitions written outside the unit's namespace** in it.
+///
+/// Only the case with one answer: the file defines `<Type>::<method>` unqualified, opens no namespace of
+/// its own, and does not spell the definition fully qualified either. Then the definitions belong in the
+/// unit's namespace — the one the header's class is declared in — and the closing comment matches the
+/// scaffold's (`}  // namespace <ns>`). A file that already opens the namespace, or that names
+/// `<ns>::<Type>::`, is left alone.
+fn open_namespace_around_definitions(text: String, namespace: &str, type_name: &str) -> String {
+    if text.contains(&format!("namespace {namespace}"))
+        || text.contains(&format!("{namespace}::{type_name}::"))
+        || !text.contains(&format!("{type_name}::"))
+    {
+        return text;
+    }
+    // Where a file's declarations begin: past its leading includes, `#pragma`s, comments and blanks.
+    let mut split = 0;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty()
+            || trimmed.starts_with("#include")
+            || trimmed.starts_with("#pragma")
+            || trimmed.starts_with("//")
+        {
+            split += line.len();
+        } else {
+            break;
+        }
+    }
+    let (head, body) = text.split_at(split);
+    if body.trim().is_empty() {
+        return text;
+    }
+    let sep = if head.is_empty() || head.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    format!(
+        "{head}{sep}namespace {namespace} {{\n\n{body}\n}}  // namespace {namespace}\n",
+        body = body.trim_end()
+    )
 }
 
 /// A template's `__TOKEN__`s filled in — the convention `templates/esp-idf/component/` already uses.
@@ -3163,7 +3356,7 @@ fn unit_ports(unit: &Unit) -> Vec<UnitPort> {
 fn unit_header(application: &ApplicationSpec, unit: &Unit, kind: ComponentKind) -> String {
     match kind {
         ComponentKind::Actor => actor_unit_header(application, unit),
-        ComponentKind::Stage => stage_unit_header(unit),
+        ComponentKind::Stage => stage_unit_header(application, unit),
         // A driver or a library is the **library's**: `unit_component_kind` maps neither to a unit, and
         // `component_files` is what writes those headers. Empty rather than a shape for a directory this
         // module does not emit.
@@ -3334,6 +3527,218 @@ fn unit_devices(application: &ApplicationSpec, unit: &Unit) -> Vec<DeviceHandle>
             })
         })
         .collect()
+}
+
+/// A **component a unit wraps** that is not a device: the framework-agnostic code the actor is the layer
+/// around, held as a member (`rolling_average::RollingAverage rolling_average_`).
+///
+/// This is [`unit_devices`]' other half. A driver arrives through a **bus handle** `main/` opened, so it
+/// is a constructor parameter and a `std::optional` member; a library component knows no bus at all, so it
+/// is constructed in place and is simply state. Both are "hold what you wrap", and only one of them was
+/// ever read as a member — which Stage 6 measured: four of six bounded answers declared
+/// `rolling_average::RollingAverage rollingaverage_;` **inside the class**, because the header declared
+/// nothing to reach, and the fold refused every one of them for state the header did not have.
+struct HeldComponent {
+    /// The design's id (`rolling_average`), for the doc line a person reads.
+    id: String,
+    /// The component's directory and namespace (`rolling_average`) — its include, `<rolling_average.hpp>`.
+    ident: String,
+    /// The class, qualified exactly as its header writes it (`rolling_average::RollingAverage`).
+    type_name: String,
+    /// The member the header declares, in the house style the scaffold already uses for state
+    /// (`<ident>_`, the same rule as [`DeviceHandle::device_member`]).
+    member: String,
+}
+
+/// The `uses` of a unit that name a **component of this project** and are not a device: the candidates to
+/// hold as a member.
+///
+/// Two filters, and each is a fact about the design rather than a preference:
+///
+/// * a **driver** is not here — it is reached through a bus handle, which is [`unit_devices`]' shape, and a
+///   driver constructed with no bus would be a protocol talking to nothing;
+/// * a **`published`** component is not here either — [`used_components`] already drops it, because it is a
+///   managed dependency resolved by the component manager and is C, so there is no `<ns>::Class` to hold.
+fn held_candidates<'a>(application: &'a ApplicationSpec, unit: &'a Unit) -> Vec<&'a Unit> {
+    used_components(application, unit)
+        .into_iter()
+        .filter(|component| component.kind == UnitKind::Component)
+        .filter(|component| component.role == Some(ComponentRole::Library))
+        .collect()
+}
+
+/// The components a unit **holds** — resolved like [`unit_devices`], and for the same reason it reads no
+/// file: the type is the design's to state (`type: rolling_average::RollingAverage`).
+///
+/// It cannot be predicted from the id. The tool names what it scaffolds (`rolling_average` →
+/// `RollingAverage`), and a library's own component does not have to follow that: `ble` declares
+/// `Peripheral`, and the Stage 4b answers that invented `ble::Ble` are what a predicted member would put
+/// in a header that has to compile. So a component whose `type` the design does not state is **not** held
+/// here — [`unit_unnameable_components`] reports it, and the header says why it is absent rather than
+/// guessing a class.
+fn unit_held_components(application: &ApplicationSpec, unit: &Unit) -> Vec<HeldComponent> {
+    let mut held: Vec<HeldComponent> = Vec::new();
+    for component in held_candidates(application, unit) {
+        let ident = component_ident(&component.id);
+        if held.iter().any(|held| held.ident == ident) {
+            continue;
+        }
+        let Some(type_name) = stated_type_name(component) else {
+            continue;
+        };
+        held.push(HeldComponent {
+            id: component.id.clone(),
+            member: format!("{ident}_"),
+            ident,
+            type_name,
+        });
+    }
+    held
+}
+
+/// The wrapped components the header can **not** declare a member for: the design did not state their
+/// type, and this scaffold reads no file to learn it.
+///
+/// Reported rather than silently skipped, because "the actor wraps it" and "the header holds it" are two
+/// claims and only the first is true here. Naming them is what makes the header's own note actionable: a
+/// person states `type:` in the composition, or keeps the component in the handler as a local and accepts
+/// that it forgets between messages.
+fn unit_unnameable_components<'a>(
+    application: &'a ApplicationSpec,
+    unit: &'a Unit,
+) -> Vec<&'a str> {
+    held_candidates(application, unit)
+        .into_iter()
+        .filter(|component| stated_type_name(component).is_none())
+        .map(|component| component.id.as_str())
+        .collect()
+}
+
+/// The include a **held** component adds: its own header, where its class is declared and nowhere else.
+///
+/// Empty for a unit that holds nothing, so nothing is added to its includes — the same shape the
+/// device includes have, and the reason a header that wraps nothing reads as one.
+fn held_includes(held: &[HeldComponent]) -> String {
+    held.iter()
+        .map(|component| format!("\n#include <{}.hpp>", component.ident))
+        .collect()
+}
+
+/// The members a **held** component adds: one member per component, constructed with the unit. No handle
+/// and no `std::optional` — unlike a driver, a library component has nothing to wait for, and an
+/// algorithm that is default-constructed on first use is a window that forgets every reading it saw.
+///
+/// `owner` is the word the doc line uses (`actor`, `stage`), so the member reads as the thing the class
+/// it sits in wraps rather than as a sentence written for the other side of the framework axis.
+fn held_component_members(held: &[HeldComponent], owner: &str, indent: &str) -> String {
+    let mut text = String::new();
+    for component in held {
+        text.push_str(&format!(
+            "{indent}/// The `{id}` this {owner} wraps — **held, not fetched**: one member for the\n\
+             {indent}/// {owner}'s whole life, which is what makes it the state the design's sentence describes.\n\
+             {indent}{type_name} {member};\n",
+            id = component.id,
+            type_name = component.type_name,
+            member = component.member,
+        ));
+    }
+    text
+}
+
+/// The three words in which an actor's `holds` rule and a stage's differ.
+///
+/// The rule itself is one contract on both sides of the framework axis — what a unit wraps is its
+/// **state**, so it is a member of the class and never a local built in the code that runs once per
+/// value. Only the *place* a fill would otherwise put that local and the *value* it would die with are
+/// different, and they are data here rather than a second copy of the sentence: written twice, the two
+/// headers would be free to disagree about the same rule.
+#[derive(Clone, Copy)]
+struct HoldsWording {
+    /// Where a fill would otherwise construct its local: `the handler` (an actor's `on_message`) or
+    /// `a port's body` (a stage's lambda).
+    local_place: &'static str,
+    /// What the member outlives, in the class doc's words: `between messages` / `between pushes`.
+    survives: &'static str,
+    /// The adverb for the local it replaces: `per message` / `per push`.
+    per_value: &'static str,
+}
+
+/// The wording an **actor**'s header uses: `on_message` is the place, and one message is the value.
+const ACTOR_HOLDS: HoldsWording = HoldsWording {
+    local_place: "the handler",
+    survives: "between messages",
+    per_value: "per message",
+};
+
+/// The wording a **stage**'s header uses: a port's lambda is the place, and one pushed value is what
+/// a local constructed there would die with.
+const STAGE_HOLDS: HoldsWording = HoldsWording {
+    local_place: "a port's body",
+    survives: "between pushes",
+    per_value: "per push",
+};
+
+/// The class-doc bullet for the components a unit **holds**, and the note for the ones whose class the
+/// design does not state.
+///
+/// This is the sentence Stage 6's measurement earned: the design says `uses: [rolling_average]` and its
+/// `state` sentence is prose, so the header has to say that a member exists — otherwise a fill that
+/// cannot find one declares its own inside a class it was told not to write, and the fold refuses it
+/// (Stage 7's four refusals out of six). The note for an **unnameable** component is the same
+/// half-measure on purpose: the scaffold reads no file to learn a class, and a name predicted from the
+/// id is a header that does not compile (`ble` declares `Peripheral`, not `Ble`), so the absence is
+/// stated with its remedy rather than left as a silence that reads like "wraps nothing".
+fn holds_bullet(held: &[HeldComponent], unnameable: &[&str], words: HoldsWording) -> String {
+    let mut text = if held.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "///  * it **holds** what it wraps: {members}. A **member of this class**, never a local in\n\
+             ///    {local_place} — the sentence above is about what survives {survives}, and an\n\
+             ///    algorithm constructed {per_value} is not state. The member's own line below names its\n\
+             ///    class, and the calls on it are that class's header's;\n",
+            members = held
+                .iter()
+                .map(|component| format!("`{}`", component.member))
+                .collect::<Vec<_>>()
+                .join(", "),
+            local_place = words.local_place,
+            survives = words.survives,
+            per_value = words.per_value,
+        )
+    };
+    // The `uses` this header cannot name a class for, said where a person reads the class rather than
+    // left as a silence that reads like "wraps nothing". The remedy is one word in the composition, so it
+    // is named.
+    if !unnameable.is_empty() {
+        let names = unnameable
+            .iter()
+            .map(|id| format!("`{id}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        text.push_str(&format!(
+            "///  * it also wraps {names}, and **no member holds {it}**: the design states no `type`, and\n\
+             ///    a class name predicted from the id is a header that does not compile (`ble` declares\n\
+             ///    `Peripheral`, not `Ble`). State it (`type: <namespace>::<Class>`) and the member appears;\n\
+             ///    until then the fill may keep a local in {local_place}, and that local is not state;\n",
+            it = if unnameable.len() == 1 { "it" } else { "them" },
+            local_place = words.local_place,
+        ));
+    }
+    text
+}
+
+/// The class a component's header declares, as the design states it — or `None` when it states none.
+///
+/// Trimmed and refused when it is not a qualified name, which is [`validate`](application_spec::validate)'s
+/// job at the design's door: this is the reader, and it trusts what a validated spec says rather than
+/// second-guessing it into a member list.
+fn stated_type_name(component: &Unit) -> Option<String> {
+    let stated = component.type_name.as_deref().map(str::trim)?;
+    if stated.is_empty() || !stated.contains("::") {
+        return None;
+    }
+    Some(stated.to_string())
 }
 
 /// A device whose bus the scaffold can **open itself** — the board's own wiring states the pins, so
@@ -3683,6 +4088,13 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
     // constructor takes the handle and never an address, so the handle is what `spawn` passes and the
     // driver is built from it. See [`unit_devices`] for why a `published` or bus-less `uses` is not one.
     let devices = unit_devices(application, unit);
+    // The components this unit **holds**, and which are not devices: a library component knows no bus, so
+    // it is not a handle `main/` opens but a member the actor owns for its whole life. See
+    // [`unit_held_components`] — and [`unit_unnameable_components`] for the `uses` this header cannot name
+    // a class for, which are stated rather than dropped, because an absent member reads exactly like an
+    // actor that wraps nothing.
+    let held = unit_held_components(application, unit);
+    let unnameable = unit_unnameable_components(application, unit);
     let device_params = devices
         .iter()
         .map(|device| {
@@ -3929,8 +4341,9 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
             ));
         }
         text.push_str(&device_members("    "));
+        text.push_str(&held_component_members(&held, "actor", "    "));
         text
-    } else if !peers.is_empty() || !devices.is_empty() {
+    } else if !peers.is_empty() || !devices.is_empty() || !held.is_empty() {
         let mut text = String::from("\nprivate:\n");
         for peer in &peers {
             text.push_str(&format!(
@@ -3942,6 +4355,7 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
             ));
         }
         text.push_str(&device_members("    "));
+        text.push_str(&held_component_members(&held, "actor", "    "));
         text
     } else {
         String::new()
@@ -3966,6 +4380,9 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
         text.push_str("\n\n#include <optional>");
         text
     };
+    // A **held** component's own header: its class is declared there and nowhere else, and no `<optional>`
+    // comes with it — the member is the component itself. Empty for a unit that holds nothing.
+    let held_includes = held_includes(&held);
     let todo = if !peer_aware {
         "/// TODO: the state (as members) and what `on_message` does with a message. This actor is on a\n\
          /// **cycle** the design states, so the peer it cannot be constructed with is resolved by name\n\
@@ -4007,6 +4424,25 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
              /// it is trusted), in exactly the terms its own header states.\n"
         )
     };
+    // A unit that **holds** a component is told the same thing a device handle says, because the failure is
+    // the same one: a fill that does not know the member exists constructs a second one inside the handler,
+    // and a rolling average built per message averages one reading. The members are already here, so the
+    // work left is the calls its own header declares.
+    let todo = if held.is_empty() {
+        todo
+    } else {
+        let members = held
+            .iter()
+            .map(|component| format!("`{}`", component.member))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "{todo}/// TODO: the calls on what this actor holds — {members} — so what it is asked\n\
+             /// to do goes in `on_message`, in exactly the terms the component's own header states.\n\
+             /// The member is the unit's **state**, so it survives between messages; constructing a local\n\
+             /// of the same type in the handler is a different object that forgets everything it saw.\n"
+        )
+    };
     // What the class doc says the actor receives. A set is a different promise from a kind: the actor is
     // still one task on one type, but its **senders** post one of the several, so the boundary reads
     // differently and the fill writes `on_message` differently.
@@ -4028,6 +4464,12 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
             first = kinds.first().cloned().unwrap_or_default()
         )
     };
+    // What the class doc says the actor **holds** — the member the fill has to reach, named with its class,
+    // because the design's `state` sentence is prose and "the rolling average" was never a declaration. This
+    // is the gap Stage 6 measured: the header declared no member, so four of six answers declared one
+    // themselves, and the fold refused every one of them. The `uses` this header cannot name a class for
+    // are stated too, beside the remedy — see [`holds_bullet`].
+    let holds = holds_bullet(&held, &unnameable, ACTOR_HOLDS);
     format!(
         r#"// SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 NatureSense
@@ -4036,7 +4478,7 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
 
 #include <actor.hpp>
 {registry_include}
-#include <messages.hpp>{device_includes}
+#include <messages.hpp>{device_includes}{held_includes}
 
 namespace {ns} {{
 
@@ -4049,12 +4491,12 @@ namespace {ns} {{
 ///   `{state}`
 ///
 /// which describes this actor rather than claiming anything about its fields. Everything the actor *does*
-/// is the `on_message` below.
+/// is the `on_message` its source defines.
 ///
 /// What is fixed is the shape, and the shape is the framework's:
 ///
 {receives}
-///  * `on_message` runs on the **actor's own task**: it may take as long as this actor needs and holds
+{holds}///  * `on_message` runs on the **actor's own task**: it may take as long as this actor needs and holds
 ///    nobody else up. That is why a mailbox and a task are worth their cost here, and why a slow actor is
 ///    not a slow system;
 ///  * the component it wraps stays framework-agnostic: it holds a device or an algorithm and knows no
@@ -4075,11 +4517,10 @@ class {type_name} final : public spire::Actor<messages::{message}> {{
 public:
 {ctor}
 protected:
-    void on_message(const messages::{message}& message) override {{
-        // TODO: what this actor does with a message — including the `ActorRef`s it sends to, which are
-        // constructor arguments, and whatever work belongs to the component it holds.
-        (void)message;
-    }}
+    /// The reaction this actor is. **Declared here, defined in `src/{ident}.cpp`**: the header is the
+    /// contract and the source is the code, so the body — the one thing the design has not written yet —
+    /// has one place to go.
+    void on_message(const messages::{message}& message) override;
 {members}}};
 
 }}  // namespace {ns}
@@ -4087,17 +4528,31 @@ protected:
     )
 }
 
-/// A **stage**'s header: one port per edge, typed by the value that crosses it.
+/// A **stage**'s header: one port per edge, typed by the value that crosses it — and, for a component the
+/// design says it `uses`, the **member** that holds it.
 ///
 /// The shape is the framework's: pushing is synchronous and inline, so one task runs the whole chain, the
 /// value arrives at this stage's own behaviour, and the chain is a DAG — never a cycle, which would be
 /// unbounded recursion on one stack.
-fn stage_unit_header(unit: &Unit) -> String {
+///
+/// The member is the actor's rule on the other side of the framework axis, and it is the same claim: what
+/// a unit wraps is its **state**, so it is a member of the class rather than a local inside the lambda the
+/// framework calls. That lambda runs once per pushed value and is gone, so an algorithm constructed in it
+/// starts over every time — which a stage that smooths, filters or counts cannot be. Until this, a stage's
+/// header was ports and nothing else, so such a transform had nowhere to keep anything.
+fn stage_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
     let ident = component_ident(&unit.id);
     let id = unit.id.as_str();
     let type_name = type_name(&ident);
     let ns = unit_namespace(&ident);
     let ports = unit_ports(unit);
+    // The library components this stage **holds** — resolved by the actor's own two functions, because it
+    // is one question in both: which of the design's `uses` names a class this header can declare, and
+    // which it cannot (stated with its remedy, never guessed — see [`holds_bullet`]).
+    let held = unit_held_components(application, unit);
+    let unnameable = unit_unnameable_components(application, unit);
+    let holds = holds_bullet(&held, &unnameable, STAGE_HOLDS);
+    let held_includes = held_includes(&held);
     let edges = if ports.is_empty() {
         "(the design states no port)".to_string()
     } else {
@@ -4121,6 +4576,38 @@ fn stage_unit_header(unit: &Unit) -> String {
              /// what it is not."
         ),
     };
+    // Where the calls on what it holds go. A stage with an **in-port** has the body the work belongs in:
+    // the lambda the framework invokes with the value that arrived. A stage with only an out-port has no
+    // such body — nothing in this class is called by the chain — so the TODO names what *does* call it
+    // rather than pointing at a body that is not there.
+    let behaviour = "/// TODO: the behaviour — what this stage does with what it pulls, and what it pushes on. A stage with only\n\
+                     /// in-ports is where a chain ends; one with only out-ports is where it starts (a pump that reads a device\n\
+                     /// and pushes).\n";
+    let todo = if held.is_empty() {
+        behaviour.to_string()
+    } else {
+        let members = held
+            .iter()
+            .map(|component| format!("`{}`", component.member))
+            .collect::<Vec<_>>()
+            .join(", ");
+        match ports.iter().find(|port| port.incoming) {
+            Some(incoming) => format!(
+                "{behaviour}///\n\
+                 /// The calls on what this stage holds — {members} — go in the **in-port's body**\n\
+                 /// (`{member}`'s lambda), in exactly the terms the component's own header states. The member\n\
+                 /// is the stage's **state**, so it survives between pushes; a local constructed in that lambda\n\
+                 /// is a different object that forgets everything it saw.\n",
+                member = incoming.member,
+            ),
+            None => format!(
+                "{behaviour}///\n\
+                 /// The calls on what this stage holds — {members} — have no in-port to go in: this stage\n\
+                 /// only pushes, so nothing in this class is called by the chain yet. The member is where the\n\
+                 /// work will live, and what calls it is `main/`, which owns whatever drives a source stage.\n",
+            ),
+        }
+    };
     let mut text = format!(
         r#"// SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 NatureSense
@@ -4129,7 +4616,7 @@ fn stage_unit_header(unit: &Unit) -> String {
 
 #include <ramen.hpp>
 
-#include <messages.hpp>
+#include <messages.hpp>{held_includes}
 
 namespace {ns} {{
 
@@ -4153,11 +4640,8 @@ namespace {ns} {{
 ///  * the **out-port is a `ramen::Pusher`** (`out_<value>`): calling it hands the value to everything
 ///    wired to it, before the call returns. The `>>`s are written in `main/`, where the chain is;
 ///  * the component it wraps stays framework-agnostic: a device or an algorithm knows no port.
-///
-/// TODO: the behaviour — what this stage does with what it pulls, and what it pushes on. A stage with only
-/// in-ports is where a chain ends; one with only out-ports is where it starts (a pump that reads a device
-/// and pushes).
-class {type_name} final {{
+{holds}///
+{todo}class {type_name} final {{
 public:
 "#
     );
@@ -4188,6 +4672,13 @@ public:
                 member = port.member,
             ));
         }
+    }
+    // What this stage **holds**, in the same two shapes the actor's header uses: the member (with its
+    // include, above) and the class doc's bullet naming it. A stage that wraps nothing gains neither, so
+    // its header is the ports and nothing else — which is what it was before this.
+    if !held.is_empty() {
+        text.push_str("private:\n");
+        text.push_str(&held_component_members(&held, "stage", "    "));
     }
     text.push_str(&format!("}};\n\n}}  // namespace {ns}\n"));
     text
@@ -5862,13 +6353,38 @@ pub fn component_apis(root: &Path, application: &ApplicationSpec) -> String {
 /// is the same "give the edit the real contract" fix the cycle made for the registry: only the components
 /// `unit.uses` names *and* the library actually carries are included, so a name the design states but the
 /// library does not is left to the scaffold's own refusal rather than fabricated.
-fn unit_uses_apis(root: &Path, unit: &Unit) -> String {
+/// The APIs a unit's `uses` hand it: the headers as prompt text, and the type names they declare.
+///
+/// Two fields rather than one string because the two are used differently. The sections are the whole
+/// header, because a model reads the class through it; [`WrappedApis::types`] is the short list stated
+/// *beside* the header, because a name's **scope** is the one fact a header's prose never puts in a line.
+/// A fill handed `rolling_average.hpp` still called a method on the namespace
+/// (`rolling_average::run()` for `RollingAverage::run`), and one handed `ble.hpp` invented a class for
+/// it — so the names are extracted and stated rather than left to be derived.
+///
+/// Extracted from the **header**, never from the component's id: a stub's id predicts its class
+/// (`rolling_average` → `RollingAverage`) and a hand-written component's does not (`ble` →
+/// `Peripheral`).
+struct WrappedApis {
+    sections: String,
+    /// Every `namespace::Class` the wrapped headers declare, in the order they declare them.
+    types: Vec<String>,
+}
+
+impl WrappedApis {
+    fn is_empty(&self) -> bool {
+        self.sections.trim().is_empty()
+    }
+}
+
+fn unit_uses_apis(root: &Path, unit: &Unit) -> WrappedApis {
     // Generous on purpose: this is one unit's own components, not the whole library, and a header cut
     // before its class declaration is exactly the failure this section exists to prevent — `ble.hpp`
     // puts `class Peripheral` past the first 2 KB of doc comment. The repair is given the API whole.
     const PER_HEADER: usize = 8000;
     let library = component_names(root);
     let mut sections = String::new();
+    let mut types: Vec<String> = Vec::new();
     for used in &unit.uses {
         let ident = used.replace('-', "_");
         if !library.contains(&ident) {
@@ -5880,22 +6396,268 @@ fn unit_uses_apis(root: &Path, unit: &Unit) -> String {
             ));
             sections.push_str(&bounded_header(&header, PER_HEADER));
             sections.push('\n');
+            for name in qualified_types(&header) {
+                if !types.contains(&name) {
+                    types.push(name);
+                }
+            }
         }
     }
-    sections
+    WrappedApis { sections, types }
+}
+/// The `namespace::Class` names a component's header declares.
+///
+/// The header is in the prompt, but reading it is a step a small model skips: both Stage 4b answers that
+/// had the header in hand still missed where a name lives — one called the method on the namespace
+/// (`rolling_average::run()`), the other invented a class for it. A type cannot be mis-scoped when the
+/// sentence states it.
+///
+/// Deliberately shallow: the first `namespace` is the component's own, and a `class`/`struct` whose name
+/// starts uppercase is a type a caller constructs. `enum class` declares an enumerator and is skipped;
+/// an anonymous `struct {` is skipped because the token after the keyword is not an identifier.
+fn qualified_types(header: &str) -> Vec<String> {
+    let text = without_cpp_comments(header);
+    let tokens: Vec<&str> = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|token| !token.is_empty())
+        .collect();
+    let namespace = tokens
+        .windows(2)
+        .find(|pair| pair[0] == "namespace" && pair[1] != "{")
+        .map(|pair| pair[1]);
+    let mut types: Vec<String> = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        if !matches!(*token, "class" | "struct") {
+            continue;
+        }
+        if index > 0 && tokens[index - 1] == "enum" {
+            continue;
+        }
+        let Some(name) = tokens.get(index + 1) else {
+            continue;
+        };
+        if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+            continue;
+        }
+        let qualified = match namespace {
+            Some(namespace) => format!("{namespace}::{name}"),
+            None => (*name).to_string(),
+        };
+        if !types.contains(&qualified) {
+            types.push(qualified);
+        }
+    }
+    types
+}
+
+/// The **data members** a unit's header declares, rendered `Type member` — the only names a fill may use.
+///
+/// Two places ask this one question, and both were guessing before it existed:
+///
+///  * the fill prompt told the model to *declare* an instance (`rolling_average::RollingAverage
+///    rollingaverage;`), which is not something a `.cpp` can do — the class is the header's — and the name
+///    it invented was the name four of Stage 6's six answers wrote inside their class, where the fold
+///    refused it. "The header is the contract" is advice a small model cannot act on unless the contract is
+///    quoted, so the members are quoted;
+///  * the fold's refusal said only that the header declares *no* `x`, which names the answer's mistake and
+///    not the repair. The members it does declare are the repair.
+///
+/// Read with the token scanner, so a member named in the header's doc prose is not a declaration, and only
+/// from the class body — a header's free functions are not state. A specifier (`public:`), a function
+/// (`bool init();`, `void on_message(…) override;`) and a nested type (`class Peer;`, `using Id = int;`) are
+/// not data members: the first has no name, the other two are not the fill's to touch.
+fn data_members(header: &str) -> Vec<String> {
+    let tokens = cpp_tokens(header);
+    let token = |at: usize| &header[tokens[at].0..tokens[at].1];
+    // The class body: `class <Name> … {` through its matching `}`. A unit header declares exactly one.
+    let mut body: Option<(usize, usize)> = None;
+    let mut at = 0;
+    while at + 1 < tokens.len() {
+        if matches!(token(at), "class" | "struct") && is_cpp_identifier(token(at + 1)) {
+            if let Some(open) = (at + 2..tokens.len()).find(|&index| token(index) == "{") {
+                let mut depth = 0i64;
+                for index in open..tokens.len() {
+                    match token(index) {
+                        "{" => depth += 1,
+                        "}" => {
+                            depth -= 1;
+                            if depth == 0 {
+                                body = Some((open, index));
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            break;
+        }
+        at += 1;
+    }
+    let Some((open, close)) = body else {
+        return Vec::new();
+    };
+
+    let mut members: Vec<String> = Vec::new();
+    let mut start = open + 1;
+    let mut depth = 0i64;
+    for index in open + 1..=close {
+        // A region ends at the `;` of a declaration, or at the `}` that closes a braced one (`int x{0};`).
+        let ends = match token(index) {
+            "{" => {
+                depth += 1;
+                false
+            }
+            "}" => {
+                depth -= 1;
+                depth <= 0
+            }
+            ";" if depth == 0 => true,
+            _ => false,
+        };
+        if !ends {
+            continue;
+        }
+        let (mut first, last) = (start, index);
+        start = index + 1;
+        while first + 1 < last
+            && matches!(token(first), "public" | "protected" | "private")
+            && token(first + 1) == ":"
+        {
+            first += 2;
+        }
+        if last <= first + 1 {
+            continue;
+        }
+        // A function or a nested type: `(`, or a keyword that declares something other than a member.
+        if (first..last).any(|index| {
+            matches!(
+                token(index),
+                "(" | "class" | "struct" | "union" | "enum" | "using" | "typedef" | "friend"
+            )
+        }) {
+            continue;
+        }
+        let name_at = last - 1;
+        let name = token(name_at);
+        if !is_cpp_identifier(name) {
+            continue;
+        }
+        // The type is everything between, whitespace collapsed: `spire::ActorRef<messages::Report>` stays
+        // one word because the tokens keep their own text.
+        let type_text = header[tokens[first].0..tokens[name_at].0]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if type_text.is_empty() {
+            continue;
+        }
+        let rendered = format!("{type_text} {name}");
+        if !members.contains(&rendered) {
+            members.push(rendered);
+        }
+    }
+    members
+}
+
+/// C++ source with its `//` and `/* */` comments removed.
+///
+/// The headers are half prose: `__IDENT__.hpp` explains the shape it asks for above the class it
+/// declares, and a scanner that read the prose would take "a library that ships a `run()`" for a
+/// declaration. A newline is kept for a line comment so two tokens never run together.
+fn without_cpp_comments(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '/' {
+            match chars.peek() {
+                Some('/') => {
+                    for next in chars.by_ref() {
+                        if next == '\n' {
+                            out.push('\n');
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Some('*') => {
+                    chars.next();
+                    let mut previous = '\0';
+                    for next in chars.by_ref() {
+                        if previous == '*' && next == '/' {
+                            break;
+                        }
+                        previous = next;
+                    }
+                    out.push(' ');
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// The rendered section that hands a unit's edit prompt the wrapped components' headers — empty when the
 /// unit wraps nothing, so an actor with no `uses` (a clock that keeps its own time) gains no noise.
-fn wrapped_components_section(ident: &str, uses_apis: &str) -> String {
-    if uses_apis.trim().is_empty() {
+fn wrapped_components_section(ident: &str, uses_apis: &WrappedApis, header: &str) -> String {
+    if uses_apis.is_empty() {
         return String::new();
     }
+    // The one fact the header's prose does not put in a line: where a name lives, and that a method is
+    // reached through an object. Both Stage 4b bounded answers that had the header in hand got exactly
+    // this wrong — `rolling_average::run()` for `RollingAverage::run`.
+    let type_rule = match uses_apis.types.first() {
+        Some(first) => {
+            let namespace = first.split("::").next().unwrap_or(first);
+            format!(
+                "\n**The names are these, and no other: {names}.** A method is a member of an \
+                 *instance* of its type — reach that instance through a member the header declares and \
+                 call the header's method on it (`<member>.<the method the header declares>()`), **never \
+                 on the namespace** (`{namespace}::run()` is not a function). And do not invent a class for \
+                 a namespace: `ble`'s is `ble::Peripheral`, not `ble::Ble`.\n",
+                names = uses_apis.types.join(", "),
+                namespace = namespace,
+            )
+        }
+        // A header that declares no type (a framework of free functions) has no name to state; the
+        // header is still the whole of what a call may use.
+        None => String::new(),
+    };
+    // The **members** the unit's own header declares — quoted, because this file cannot declare one.
+    // The sentence here used to be `declare one (\`RollingAverage rollingaverage;\`)`, and Stage 5's six
+    // answers obeyed it: four of them wrote that member inside a class the prompt had just asked them not
+    // to write, and the fold refused all four for state `include/<ident>.hpp` does not declare. A `.cpp`
+    // has no class, so the instances a fill may use are exactly the header's.
+    let members = data_members(header);
+    let member_rule = if members.is_empty() {
+        "**The header declares no data member, and this file declares none** — the source is bodies only. \
+         Keep anything that lives for one message in a local, and anything that has to survive between \
+         messages belongs in the header's member list rather than here.\n"
+            .to_string()
+    } else {
+        format!(
+            "**The members you may name are the header's, and no others: {members}.** A wrapped component \
+             is a **member of the class**, not a local: reach it there (`<member>.<method>()`), and declare \
+             nothing here — a `class` written in this file is a second, unrelated type the unit's test never \
+             builds, so it compiles and contributes nothing.\n",
+            members = members
+                .iter()
+                .map(|member| format!("`{member}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+    };
     format!(
         "## The components this unit wraps — their real headers\n\n\
          The design says `{ident}` uses these library components. A call on one is the header's to \
-         declare — a type like `ble::Peripheral`, never a name you invent — so use exactly these:\n\n\
-         {uses_apis}\n"
+         declare — a type like `ble::Peripheral`, never a name you invent — so use exactly these:\n\
+         {type_rule}\n\
+         {member_rule}\n\
+         {sections}\n",
+        sections = uses_apis.sections.as_str(),
     )
 }
 
@@ -6528,19 +7290,51 @@ fn published_bring_up(registry: &str) -> Option<&'static str> {
     }
 }
 
-/// A unit's **source file**, which may legitimately stay nearly empty.
+/// A unit's **source file**: the behaviour the header declares and does not define.
 ///
-/// A unit's class is a template on the message or the values it carries, so most of it lives in the header,
-/// where it compiles. What belongs here is everything that is **not** a template — a FreeRTOS call, a
-/// deadline, a device handle being opened — because that is the half that keeps the header includable from
-/// a host test.
+/// An **actor** is the case this exists for, and the split is the one the edit request already states —
+/// "the header is the contract and the source is the code". The class is fixed by the design (the message
+/// it receives, the peers `main/` hands it), so the header holds the class, the constructor and the
+/// members; `on_message` is the unit, and it is declared there and **defined here**. The body below is the
+/// scaffold's: a `TODO` that compiles and passes the unit's test, so a freshly scaffolded application
+/// builds — and the one thing a fill replaces.
 ///
-/// The component's manifest compiles every `src/*.cpp` it finds, so a file added here needs no build
-/// change; and this one is also the header's compile check, because a class that does not parse fails
-/// here, by name, rather than three files away.
+/// A **stage** is the exception, and its reason is mechanical: its behaviour is a member lambda
+/// (`in_<value>`), and a lambda's body can only be written where the lambda is — in the class. So a
+/// stage's `TODO` stays in its header and this file stays the header's compile check. (Stage 5 measured
+/// what the actor-only version of this split is worth; before it, an actor's body was a *redefinition* of
+/// the header's and no fill could ever be complete.)
+///
+/// Whether or not it grows a definition, the component's manifest compiles every `src/*.cpp` it finds, so
+/// a file added here needs no build change; and this one is also the header's compile check, because a
+/// class that does not parse fails here, by name, rather than three files away.
 fn unit_source(unit: &Unit) -> String {
     let ident = component_ident(&unit.id);
     let ns = unit_namespace(&ident);
+    let behaviour = match unit.kind {
+        UnitKind::Actor => {
+            let type_name = type_name(&ident);
+            let message = message_type_name(unit.message.as_deref().unwrap_or_default());
+            format!(
+                "/// The reaction this actor is: what it does with a message, and the posts it makes to the\n\
+                 /// peers it was handed. It runs on the actor's own task, so it may take as long as this\n\
+                 /// actor needs and holds nobody else up.\n\
+                 void {type_name}::on_message(const messages::{message}& message) {{\n\
+                 \x20   // TODO: what this actor does with a message — including the `ActorRef`s it sends\n\
+                 \x20   // to, which are constructor arguments, and whatever work belongs to the component it\n\
+                 \x20   // holds.\n\
+                 \x20   (void)message;\n\
+                 }}\n"
+            )
+        }
+        // A stage's behaviour is a member lambda and a component has no class of its own: neither has a
+        // definition to write here, and both are the header's compile check.
+        UnitKind::Stage | UnitKind::Component => {
+            "// TODO: the definitions that are not a template. Until there are any, this file is the header's\n\
+             // compile check — the same translation unit a chip build and the host test beside it both compile.\n"
+                .to_string()
+        }
+    };
     format!(
         r#"// SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 NatureSense
@@ -6549,12 +7343,505 @@ fn unit_source(unit: &Unit) -> String {
 
 namespace {ns} {{
 
-// TODO: the definitions that are not a template. Until there are any, this file is the header's compile
-// check — the same translation unit a chip build and the host test beside it both compile.
-
+{behaviour}
 }}  // namespace {ns}
 "#
     )
+}
+
+/// Whether a fill's source **re-declares** what the contract header already declares.
+///
+/// The gate's two legs answer "does it compile" and "does the test pass", and a Stage 4b answer passed
+/// both while implementing nothing: it wrote `class AirQuality` at global scope beside
+/// `#include "air_quality.hpp"`, so the compiler built a *second* type nothing named, the unit's test
+/// built the header's, and the verdict read green. `compiled && passed` is therefore necessary and not
+/// sufficient — a source that **is** the answer declares nothing the header already has.
+///
+/// Three shapes are refused, each with the line that says why:
+/// * `#pragma once` — a header's line; this file is the source;
+/// * the class/struct itself, at any scope — the header declares it, and a second one is a different
+///   type;
+/// * no `#include <{ident}.hpp>` — the header is the only place the class is declared, so a source that
+///   leaves it out is not the unit even when it compiles.
+///
+/// `None` when the source is the unit's own shape; the scaffold's `src/<ident>.cpp` is the smallest one.
+/// A **shape** check, deliberately: it cannot say the bodies do the right thing, only that the file is
+/// the source rather than a second header.
+pub fn redeclared_contract(ident: &str, source: &str) -> Option<String> {
+    let include = format!("<{ident}.hpp>");
+    let quoted = format!("\"{ident}.hpp\"");
+    if !source.contains(&include) && !source.contains(&quoted) {
+        return Some(format!(
+            "it does not `#include <{ident}.hpp>`, the only place `{ident}`'s class is declared — a \
+             source that leaves the header out is not this unit, however well it compiles"
+        ));
+    }
+    for (number, line) in source.lines().enumerate() {
+        let line = line.trim();
+        if line.starts_with("#pragma") && line.contains("once") {
+            return Some(format!(
+                "line {} is `{line}` — that is a header's line, and this file is the source: it \
+                 includes the header rather than repeating it",
+                number + 1
+            ));
+        }
+    }
+    let text = without_cpp_comments(source);
+    let tokens: Vec<&str> = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|token| !token.is_empty())
+        .collect();
+    for (index, token) in tokens.iter().enumerate() {
+        if !matches!(*token, "class" | "struct") {
+            continue;
+        }
+        if index > 0 && tokens[index - 1] == "enum" {
+            continue;
+        }
+        let Some(name) = tokens.get(index + 1) else {
+            continue;
+        };
+        if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+            continue;
+        }
+        return Some(format!(
+            "it re-declares `{token} {name}`, which `include/{ident}.hpp` already declares — a class in \
+             the source is a second, unrelated type, and the unit's test builds the header's"
+        ));
+    }
+    None
+}
+
+/// The **tokens** of a C++ file — identifiers and the punctuation a declaration is made of — as byte
+/// ranges into it, with comments and string/char literals skipped.
+///
+/// Every structural question the fold asks is a question `str::contains` answers wrongly on these two
+/// files, because both carry prose in comments that names exactly the tokens a scanner is looking for:
+/// a `///` line above a member says "the *view* peer, handed over at *spawn*", and a header explains
+/// `bool run()` in a paragraph. Tokenizing once, and keeping **byte offsets**, is also what lets the
+/// fold carry the code a fill wrote over verbatim: nothing is re-printed from tokens, so formatting,
+/// initializer lists and macro calls survive the move.
+fn cpp_tokens(source: &str) -> Vec<(usize, usize)> {
+    const PUNCTUATION: &[u8] = b"{}();:,*&<>=~[]!+-/%^|?";
+    let bytes = source.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        // A comment is not code: `//` to the end of its line, `/* */` across lines.
+        if byte == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        // Nor is a literal: a `"` may hold a brace and a `'` may hold a paren.
+        if byte == b'"' || byte == b'\'' {
+            let quote = byte;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if byte.is_ascii_alphanumeric() || byte == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push((start, i));
+            continue;
+        }
+        if PUNCTUATION.contains(&byte) {
+            tokens.push((i, i + 1));
+        }
+        i += 1;
+    }
+    tokens
+}
+
+/// Whether a token can be a C++ **identifier** — and so not a brace, not a `:`, and not the literal `0`
+/// of a `= 0`.
+fn is_cpp_identifier(token: &str) -> bool {
+    token.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+}
+
+/// A member's declaration with the words an out-of-line definition may not repeat cut out of it.
+///
+/// `override` and `final` are the **class body's** words: `void A::f() override {}` outside the class
+/// does not compile, so a fold that copied them would trade one build failure for another.
+fn without_member_specifiers(text: &str) -> String {
+    let mut text = text.to_string();
+    for specifier in ["override", "final"] {
+        text = text.replace(&format!(" {specifier}"), "");
+    }
+    text
+}
+
+/// Whether a member's body does **any** work — or is a `TODO` with a semicolon in it.
+///
+/// The case this exists for is `(void)message;`, the placeholder a fill writes when it has understood
+/// the shape and not the behaviour. It is not a call (`message` is followed by `;`, not by `(`) and it
+/// is not a statement keyword, so a body made of one is empty for this purpose — and folding an empty
+/// body would produce a definition that compiles, passes the unit's test and implements nothing, which
+/// is exactly the dead-code answer [`redeclared_contract`] exists to tell apart from a fill.
+fn cpp_body_does_work(body: &str) -> bool {
+    let tokens = cpp_tokens(body);
+    let text = |index: usize| &body[tokens[index].0..tokens[index].1];
+    tokens
+        .iter()
+        .enumerate()
+        .any(|(index, _)| match text(index) {
+            "if" | "for" | "while" | "switch" | "return" | "do" | "throw" => true,
+            token => {
+                is_cpp_identifier(token)
+                    && tokens.get(index + 1).map(|_| text(index + 1)) == Some("(")
+            }
+        })
+}
+
+/// A fill's answer **folded** into the shape its header asks for: the member bodies it wrote inside an
+/// inline `class` re-emitted as out-of-line definitions.
+///
+/// This is the mechanical half of the split Stage 5 measured. A small model, asked to write
+/// `components/<ident>/src/<ident>.cpp`, writes the unit as a *class* — the header's own text with the
+/// bodies filled in — because that is the shape every C++ tutorial shows and the one the header in its
+/// context already has. It is not a failure of understanding: the bodies in those answers are often
+/// right, and the objection to them is purely structural (a class in the source is a second, unrelated
+/// type, so the unit's test builds the header's and the answer contributes nothing). A **move** fixes
+/// what six sentences could not: six of six bounded answers kept the shape the prompt asked them to drop.
+///
+/// What is folded, and what is refused — the line is *mechanical*:
+///
+/// * a **member function with a body** becomes `Ret Type::name(args) { … }` in the unit's namespace,
+///   verbatim but for the `override`/`final` an out-of-line definition may not repeat — unless the
+///   header **defines** it too (the constructor, with its initializer list), in which case the header's
+///   copy stands and the answer's is dropped;
+/// * a **data member** is never moved: state belongs in the header, so it is only *checked* — a member
+///   the header does not declare (`rollingaverage_`, the component a fill added to the class) is a
+///   refusal that names it, because the fold cannot invent the header's member list and a guessed one
+///   is what compiles and lies;
+/// * a body that does **no work** refuses: `(void)message;` is a `TODO`, and turning it into a
+///   definition would pass the gate on an answer that implements nothing;
+/// * a file with no class at all refuses — a `#pragma once` and an include are a deletion to make, not
+///   a body to move, and that answer has no bodies to keep.
+///
+/// `Ok(source)` unchanged when the source is **already** the unit's shape, so a caller may apply this
+/// to every fill the way [`normalize_filled_cxx`] is applied. It is a **shape** repair: it says nothing
+/// about whether the bodies are right, and the gate still has to build them.
+pub fn fold_inline_class(ident: &str, header: &str, source: &str) -> Result<String, String> {
+    // Nothing to fold: the answer is already the source, and a repair that rewrote it would be an edit
+    // nobody asked for.
+    if redeclared_contract(ident, source).is_none() {
+        return Ok(source.to_string());
+    }
+    let target = type_name(ident);
+    let namespace = unit_namespace(ident);
+    let tokens = cpp_tokens(source);
+    let text = |index: usize| &source[tokens[index].0..tokens[index].1];
+
+    // The class the answer declared: where its opening brace and its closing brace are.
+    let mut class = None;
+    // A class that is not the unit's, kept only so a refusal can name what it found instead.
+    let mut other: Option<String> = None;
+    for index in 0..tokens.len() {
+        if !matches!(text(index), "class" | "struct") {
+            continue;
+        }
+        if index > 0 && text(index - 1) == "enum" {
+            continue;
+        }
+        let Some(name_index) = tokens.get(index + 1).map(|_| index + 1) else {
+            continue;
+        };
+        if !text(name_index).starts_with(|c: char| c.is_ascii_uppercase()) {
+            continue;
+        }
+        // Only the **header's** class can be folded. Another type (`struct AbortOnStart`) is a second,
+        // unrelated one, and re-emitting its members as `AirQuality::…` would not be a move — it would be
+        // a rename, which is an edit to what the answer meant.
+        if text(name_index) != target {
+            if other.is_none() {
+                other = Some(format!("{} {}", text(index), text(name_index)));
+            }
+            continue;
+        }
+        // The base clause sits between the name and the body (`: public spire::Actor<messages::Reading>`),
+        // so the brace that opens the body is the next one; a `;` instead is a declaration, and a
+        // declaration has no body to move.
+        let mut open = None;
+        for cursor in name_index + 1..tokens.len() {
+            match text(cursor) {
+                "{" => {
+                    open = Some(cursor);
+                    break;
+                }
+                ";" => break,
+                _ => {}
+            }
+        }
+        let Some(open) = open else { continue };
+        let mut depth = 0i64;
+        let mut close = None;
+        for cursor in open..tokens.len() {
+            match text(cursor) {
+                "{" => depth += 1,
+                "}" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(cursor);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        match close {
+            Some(close) => {
+                class = Some((open, close));
+                break;
+            }
+            None => {
+                return Err(format!(
+                    "it opens `{}` and never closes it, so there is no class body to move out of — the \
+                     class is written and unfinished",
+                    text(name_index)
+                ))
+            }
+        }
+    }
+    let Some((open, close)) = class else {
+        return Err(match other {
+            Some(other) => format!(
+                "it declares `{other}` and this unit's class is `{target}` — a class in the source is a \
+                 second, unrelated type, and a fold cannot rename one into the header's: write \
+                 `{target}`'s members out of line, in `namespace {namespace}`"
+            ),
+            None => format!(
+                "it declares no `class {target}` to fold: the file has a header's shape (`#pragma once`, \
+                 the include) and no bodies, so the repair here is a deletion rather than a move — write \
+                 the definitions `include/{ident}.hpp` declares, out of line, in `namespace {namespace}`"
+            ),
+        });
+    };
+
+    // What the header already declares — the members the fold is allowed to keep, compared as *tokens*
+    // so a name in the header's prose is not mistaken for a declaration.
+    let header_tokens = cpp_tokens(header);
+    let declared = |member: &str| {
+        header_tokens
+            .iter()
+            .any(|&(start, stop)| &header[start..stop] == member)
+    };
+    // Whether the header already **defines** the member — the constructor it writes with an initializer
+    // list, say. A definition cannot be defined twice, so such a member is dropped rather than moved: the
+    // header's version stands. This is what makes the fold's output compile against a real header instead
+    // of trading one redefinition (`AirQuality`) for another (`AirQuality::AirQuality`).
+    let defined_in_header = |member: &str| {
+        for index in 0..header_tokens.len() {
+            if &header[header_tokens[index].0..header_tokens[index].1] != member {
+                continue;
+            }
+            let token = |at: usize| &header[header_tokens[at].0..header_tokens[at].1];
+            // A member's name is followed by its parameter list; anything else (`class AirQuality`) is a
+            // mention, not a definition of this member.
+            if header_tokens.get(index + 1).map(|_| token(index + 1)) != Some("(") {
+                continue;
+            }
+            let mut cursor = index + 1;
+            let mut depth = 0i64;
+            while cursor < header_tokens.len() {
+                match token(cursor) {
+                    "(" => {
+                        depth += 1;
+                        cursor += 1;
+                    }
+                    ")" => {
+                        depth -= 1;
+                        cursor += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => cursor += 1,
+                }
+            }
+            // After the parameter list: a `{` (or a `= default`) is a body, a `;` is a declaration.
+            while cursor < header_tokens.len() {
+                match token(cursor) {
+                    "{" | "=" => return true,
+                    ";" | "}" => break,
+                    _ => cursor += 1,
+                }
+            }
+        }
+        false
+    };
+
+    // The class body, split into members: a region runs to the `;` or to the `}` that ends it, so a
+    // member with a body and one without are told apart by which of the two ended it.
+    let mut regions: Vec<(usize, usize, bool)> = Vec::new();
+    let mut depth = 0i64;
+    let mut start = open + 1;
+    for cursor in open + 1..close {
+        match text(cursor) {
+            "{" => depth += 1,
+            "}" => {
+                depth -= 1;
+                if depth == 0 {
+                    regions.push((start, cursor, true));
+                    start = cursor + 1;
+                }
+            }
+            ";" if depth == 0 => {
+                regions.push((start, cursor, false));
+                start = cursor + 1;
+            }
+            _ => {}
+        }
+    }
+
+    let mut definitions: Vec<String> = Vec::new();
+    for (first, end, has_body) in regions {
+        // An access specifier is the class's own word and has no out-of-line form. It ends at its `:`,
+        // which is not a member boundary, so it leads the region of the member that follows.
+        let mut first = first;
+        while first + 1 < end
+            && matches!(text(first), "public" | "protected" | "private")
+            && text(first + 1) == ":"
+        {
+            first += 2;
+        }
+        if first >= end {
+            continue;
+        }
+        let paren = (first..end).find(|&index| text(index) == "(");
+        if !has_body {
+            if paren.is_some() {
+                // A declaration without a body (`bool run();`): the header's line, not the source's.
+                continue;
+            }
+            // A data member: the header's to declare, so it is checked and never moved.
+            let Some(name) = (first..end)
+                .rev()
+                .find(|&index| is_cpp_identifier(text(index)))
+            else {
+                continue;
+            };
+            let member = text(name);
+            if !declared(member) {
+                // The repair is named, not just the mistake: the members the header *does* declare are what
+                // a body can use, and a fill that wrote `rollingaverage_` for a header's `rolling_average_`
+                // is one word from compiling — so the word is in the refusal, and the retry prompt that
+                // carries it can act.
+                let known = data_members(header);
+                let known = if known.is_empty() {
+                    "and it declares no data member at all".to_string()
+                } else {
+                    format!(
+                        "the members it does declare are {}",
+                        known
+                            .iter()
+                            .map(|member| format!("`{member}`"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                return Err(format!(
+                    "it declares the state `{member}` inside the class, and `include/{ident}.hpp` declares \
+                     no `{member}` — a member the body needs belongs in the header, which the scaffold \
+                     already wrote, so there is nothing here to fold into it: the header is the contract \
+                     and this file is the code; {known}"
+                ));
+            }
+            continue;
+        }
+        let Some(paren) = paren else { continue };
+        let Some(name) = (first..paren)
+            .rev()
+            .find(|&index| is_cpp_identifier(text(index)))
+        else {
+            continue;
+        };
+        let Some(opening) = (name..=end).find(|&index| text(index) == "{") else {
+            continue;
+        };
+        // The header defines it already (the constructor, with the initializer list `main/` calls): its
+        // version stands, and moving a second copy would be the redefinition this fold exists to avoid.
+        if defined_in_header(text(name)) {
+            continue;
+        }
+        // A constructor's empty body is its own — the work is the initializer list, which is carried
+        // whole; any other empty body is a `TODO`.
+        if text(name) != target && !cpp_body_does_work(&source[tokens[opening].1..tokens[end].0]) {
+            return Err(format!(
+                "`{}`'s body is still a `TODO`: the class can be folded, but there is no code in that \
+                 body to fold, and an out-of-line definition of an empty body would pass the unit's test \
+                 while implementing nothing",
+                text(name)
+            ));
+        }
+        let returns = source[tokens[first].0..tokens[name].0].trim();
+        let middle = without_member_specifiers(&source[tokens[name].0..tokens[opening].0]);
+        let middle = middle.trim_end();
+        let printed = &source[tokens[opening].0..tokens[end].1];
+        let mut definition = String::new();
+        if !returns.is_empty() {
+            definition.push_str(returns);
+            definition.push(' ');
+        }
+        definition.push_str(&format!("{target}::{middle} {printed}"));
+        definitions.push(definition);
+    }
+    if definitions.is_empty() {
+        return Err(format!(
+            "the class it declares has no member body to move: every member is a declaration, and the \
+             declarations are `include/{ident}.hpp`'s — this file is where their bodies go"
+        ));
+    }
+
+    // The answer's own includes, less its own header — which is written here in the one form the tree
+    // uses — so a wrapped component's header is not lost along with the class it was included for.
+    let own = format!("<{ident}.hpp>");
+    let quoted = format!("\"{ident}.hpp\"");
+    let mut includes: Vec<&str> = Vec::new();
+    for line in source.lines() {
+        let line = line.trim();
+        if !line.starts_with("#include") || line.contains(&own) || line.contains(&quoted) {
+            continue;
+        }
+        if !includes.contains(&line) {
+            includes.push(line);
+        }
+    }
+    let mut folded = String::from(
+        "// SPDX-License-Identifier: GPL-3.0-or-later\n// Copyright (c) 2026 NatureSense\n\n",
+    );
+    folded.push_str(&format!("#include {own}\n"));
+    for line in &includes {
+        folded.push_str(line);
+        folded.push('\n');
+    }
+    folded.push_str(&format!("\nnamespace {namespace} {{\n\n"));
+    folded.push_str(&definitions.join("\n\n"));
+    folded.push_str(&format!("\n\n}}  // namespace {namespace}\n"));
+    Ok(folded)
 }
 
 /// The `EXTRA_COMPONENT_DIRS` block, or the comment that says why there is none.
@@ -8425,7 +9712,8 @@ pub fn unit_edit_request(
     // `uses` one calls the API in *that* component's `include/`. Empty when the unit wraps nothing or
     // the library is not reachable from here.
     let library_root = library_dir_of(root).unwrap_or_else(|| root.to_path_buf());
-    let uses_apis = wrapped_components_section(ident, &unit_uses_apis(&library_root, unit));
+    let wrapped = unit_uses_apis(&library_root, unit);
+    let uses_apis = wrapped_components_section(ident, &wrapped, &header);
 
     Ok(match kind {
         ComponentKind::Actor => actor_unit_edit_request(
@@ -8516,7 +9804,8 @@ pub fn unit_fill_request(
     // The wrapped components' real headers, read from the library the application points at — the
     // same source the full request uses, and the only part of this context that is not a `Unit` field.
     let library_root = library_dir_of(root).unwrap_or_else(|| root.to_path_buf());
-    let component_apis = wrapped_components_section(ident, &unit_uses_apis(&library_root, unit));
+    let wrapped = unit_uses_apis(&library_root, unit);
+    let component_apis = wrapped_components_section(ident, &wrapped, &header);
     Ok(UnitFillContext::of(&design, unit, kind, header, component_apis, instruction).render(root))
 }
 
@@ -8525,14 +9814,21 @@ pub fn unit_fill_request(
 /// that caches the static tier holds it in the system prompt; the per-unit payload is everything above.
 const ACTOR_FILL_RULES: &str = "\
 * the message type is the design's, never one you invent: a sender elsewhere holds `ActorRef` of that \
-same type and posts it, so the declaration is a boundary this edit keeps;
+same type and sends it, so the declaration is a boundary this edit keeps;
 * `on_message` is a **reaction, not a loop**: the framework gives this class its mailbox and its task;
 * the component it wraps stays **framework-agnostic**: it holds a device or an algorithm and knows no \
 task, no mailbox and no framework;
 * the constructor's parameters are fixed by `main/` — do not add, remove, reorder or retype one, and do \
 not swap a peer ref for a registry lookup;
-* the source may name only the members the header declares: a member the body needs belongs in the \
-header in the same change;
+* **the source is bodies only**: it includes its own header and defines what that header declares — no \
+`#pragma once`, no re-declared `class`/`struct`, no member list, nothing the header already says. A \
+class written in the source is a *second, unrelated* type: the unit's test builds the one in the header, \
+so the source's would compile and contribute nothing;
+* an `spire::ActorRef<M>` is a **value**, and its method is **`send`**: `ref.send(message)` — never \
+`ref->send(...)`, and never a `post` the header does not declare;
+* the source may name only the members the header declares, and it **cannot declare one**: the class is \
+the header's, so state the unit keeps between messages belongs in the header's member list (the members it \
+has are stated with the header, above) and a local in the handler is the only thing this file may add;
 * when it writes a fixed-size record, serialise field by field at explicit offsets (little-endian, \
 `std::memcpy` for `float`/`double`) — never by struct layout, whose padding differs host-to-chip;
 * it reports a refusal by returning `false`, not by logging;
@@ -8547,8 +9843,10 @@ them;
 * it names **no task, no mailbox and no framework type**, and a library component it wraps stays \
 framework-agnostic;
 * the signatures are fixed — keep every declaration and move only the bodies to the source;
-* the source may name only the members the header declares: a member the body needs belongs in the \
-header in the same change;
+* **the source is bodies only**: it includes its own header and defines what that header declares — no \
+`#pragma once`, no re-declared `class`/`struct`, no member list;
+* the source may name only the members the header declares, and it **cannot declare one**: the ports and \
+the state a stage keeps are the header's, so a local in the body is the only thing this file may add;
 * it reports failure by returning `false` (or a status value), never by logging;
 * delete a `TODO` you have answered; leave one you have not, saying what is missing.";
 
@@ -8659,7 +9957,9 @@ impl UnitFillContext {
             ComponentKind::Driver | ComponentKind::Library => "",
         };
         format!(
-            r#"Write `{ident}`, the **{kind}** `{type_name}`, one unit of the ESP-IDF application at {root}.
+            r#"Write `components/{ident}/src/{ident}.cpp` — the **bodies** of the {kind} `{type_name}`, one unit of the ESP-IDF application at {root}.
+
+Your answer is **that one file**. `components/{ident}/include/{ident}.hpp` is already written and is below only to be read: it is not yours to repeat, extend or edit. So the answer is `#include`s plus the definitions the header declares — never a `class`, never a declaration, never the header's doc comments again.
 
 FRAMEWORK: `{framework}` — already chosen and reviewed. Do not choose again and do not mix.
 
@@ -8667,7 +9967,7 @@ FRAMEWORK: `{framework}` — already chosen and reviewed. Do not choose again an
 
 {design_slice}
 {device_section}{cycle_note}
-## The contract header (the scaffold wrote it — keep its declarations exactly)
+## The contract header (already written — read its declarations, do not repeat or edit them)
 
 `components/{ident}/include/{ident}.hpp`:
 
@@ -8687,10 +9987,13 @@ FRAMEWORK: `{framework}` — already chosen and reviewed. Do not choose again an
 ## How this will be checked
 
 `components/{ident}/test/{ident}_test.cpp` is built and run on this machine by CMake and ctest. The
-change is kept only if the component compiles and that test passes; otherwise every file is restored
-byte-for-byte. The **header is the contract and the source is the code**: declarations stay in
-`include/{ident}.hpp`, and every definition belongs in `components/{ident}/src/{ident}.cpp`, which
-`#include`s the header. Do not edit the `CMakeLists.txt` beside either, and do not re-decide anything
+change is kept only if the component compiles **and** that test passes **and** the source is the unit
+itself; otherwise every file is restored byte-for-byte. The **header is the contract and the source is
+the code**: declarations stay in `include/{ident}.hpp`, and every definition belongs in
+`components/{ident}/src/{ident}.cpp`, which `#include`s the header and starts there — **do not write
+`#pragma once`, and do not re-declare the class**: a class in the source is a second, unrelated type,
+and the test builds the one in the header, so an answer that re-declares it compiles, passes, and
+contributes nothing. Do not edit the `CMakeLists.txt` beside either, and do not re-decide anything
 the design above fixed."#,
             root = root.display(),
             ident = self.ident.as_str(),
@@ -8777,14 +10080,14 @@ fn unit_design_block(design: &ApplicationSpec, unit: &Unit, kind: ComponentKind)
                         lines.push(format!(
                             "- **sends to** `{peer}`, which receives the set `messages::{peer_message}` \
                              (a `std::variant` of {kinds}) — so this actor holds \
-                             `spire::ActorRef<messages::{peer_message}>` and posts **one of those kinds**, \
-                             never the set"
+                             `spire::ActorRef<messages::{peer_message}>` and sends **one of those kinds** \
+                             with `ref.send(...)`, never the set"
                         ));
                     }
                     None => lines.push(format!(
                         "- **sends to** `{peer}`, which takes `messages::{peer_message}` — so this actor \
-                         holds `spire::ActorRef<messages::{peer_message}>` and posts a \
-                         `messages::{peer_message}`"
+                         holds `spire::ActorRef<messages::{peer_message}>` and sends a \
+                         `messages::{peer_message}` with `ref.send(message)`"
                     )),
                 }
             }
@@ -10475,6 +11778,7 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
             stub,
             framework.join("actors/include"),
             framework.join("actors/test"),
+            framework.join("ramen/include"),
             framework.join("toolkit/include"),
         ] {
             command.arg("-I").arg(dir);
@@ -10546,6 +11850,24 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
         compile_scaffolded_cxx(tmp.path(), libraries, &sources)
     }
 
+    /// A wrapped component's header, for the tests that compile an application **alone**.
+    ///
+    /// `air_quality` holds `rolling_average::RollingAverage`, so its header includes
+    /// `<rolling_average.hpp>` — the file the **library** publishes. An application tree carries the
+    /// components it *is*, not the ones it uses, and the worked example names a library (`../sensors`) that
+    /// these fixtures do not write. So the class is written out here: exactly what `library_files` emits for
+    /// a stub, which is the shape the example's own `source: existing` describes.
+    fn wrapped_component_include() -> Option<tempfile::TempDir> {
+        let dir = tempfile::tempdir().ok()?;
+        std::fs::write(
+            dir.path().join("rolling_average.hpp"),
+            "#pragma once\n\nnamespace rolling_average {\n\nclass RollingAverage {\npublic:\n    \
+             bool run();\n};\n\n}  // namespace rolling_average\n",
+        )
+        .ok()?;
+        Some(dir)
+    }
+
     /// The scaffold's files, on disk, under `root`.
     fn write_files(root: &Path, out: &ScaffoldOutput) -> Option<()> {
         for file in &out.files {
@@ -10613,7 +11935,11 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
         // Nothing here is resolved by name: the example states no cycle.
         assert!(!main.contains("registry()"), "{main}");
 
-        if let Some(result) = write_and_compile(&out, &[]) {
+        // The library the example names is not on disk here, and `air_quality`'s header includes the
+        // component it wraps — so the class is written where the compiler can see it.
+        let wrapped = wrapped_component_include();
+        let libraries: Vec<PathBuf> = wrapped.iter().map(|dir| dir.path().to_path_buf()).collect();
+        if let Some(result) = write_and_compile(&out, &libraries) {
             result.unwrap_or_else(|errors| {
                 panic!(
                     "the scaffolded `main.cpp` does not compile against its own headers:\n{errors}"
@@ -10623,7 +11949,7 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
         // And so does the **host test** of every unit — the harness a fill's first case is written into,
         // and the gate every later edit passes through. A double counting into a member of its own would
         // compile here and still leave the fill nothing to read; a ref asked for `view.seen` would not.
-        if let Some(result) = write_and_compile_host_tests(&out, &[]) {
+        if let Some(result) = write_and_compile_host_tests(&out, &libraries) {
             result.unwrap_or_else(|errors| {
                 panic!("a scaffolded host test does not compile against its own unit:\n{errors}")
             });
@@ -10645,7 +11971,9 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
         let spec = parse_spec(examples::PM25_METER).expect("the worked example parses");
         let out = scaffold_with_a_fill_case(&spec, "view_seen.load() == 1");
 
-        if let Some(result) = write_and_compile_host_tests(&out, &[]) {
+        let wrapped = wrapped_component_include();
+        let libraries: Vec<PathBuf> = wrapped.iter().map(|dir| dir.path().to_path_buf()).collect();
+        if let Some(result) = write_and_compile_host_tests(&out, &libraries) {
             result.unwrap_or_else(|errors| {
                 panic!("the fill's own kind of case does not compile in its own harness:\n{errors}")
             });
@@ -10662,7 +11990,9 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
         let spec = parse_spec(examples::PM25_METER).expect("the worked example parses");
         let out = scaffold_with_a_fill_case(&spec, "view.seen == 1");
 
-        if let Some(result) = write_and_compile_host_tests(&out, &[]) {
+        let wrapped = wrapped_component_include();
+        let libraries: Vec<PathBuf> = wrapped.iter().map(|dir| dir.path().to_path_buf()).collect();
+        if let Some(result) = write_and_compile_host_tests(&out, &libraries) {
             let errors = result.expect_err("a ref has no `seen` to read");
             assert!(
                 errors.contains("seen"),
@@ -15295,7 +16625,86 @@ extern \"C\" void app_main() {
             good
         );
     }
-    /// A `uses` that names a `published` component (`radio` → `espressif/esp_hosted`) is **not** a
+
+    /// **A unit's source gets its own three repairs** — and they are the shape Stage 7's first live
+    /// answers had, byte for byte: the wrapped component's include instead of the unit's, `override`
+    /// carried onto an out-of-line definition, and no `namespace air_quality` around it. Each has one
+    /// right answer, so [`normalize_filled_cxx`] gives it; the *content* of the answer is left exactly as
+    /// written, which the second fixture here is the witness of.
+    #[test]
+    fn the_source_a_fill_writes_is_repaired_to_the_scaffolds_shape() {
+        let answer = "\
+#include <rolling_average.hpp>
+
+void AirQuality::on_message(const messages::Reading& message) override {
+    rolling_average_.run();
+    view_.send(messages::Report());
+}
+";
+        let repaired = normalize_filled_cxx("components/air_quality/src/air_quality.cpp", answer);
+        assert!(
+            repaired.starts_with("#include <air_quality.hpp>\n"),
+            "the unit's own header is the include the file cannot do without:\n{repaired}"
+        );
+        assert!(
+            repaired.contains("#include <rolling_average.hpp>"),
+            "and the component it calls is kept, not replaced:\n{repaired}"
+        );
+        assert!(
+            repaired.contains("void AirQuality::on_message(const messages::Reading& message) {"),
+            "`override` belongs to the declaration in the class, not to the definition:\n{repaired}"
+        );
+        assert!(
+            !repaired.contains(" override"),
+            "no `override` survives an out-of-line definition:\n{repaired}"
+        );
+        assert!(
+            repaired.contains("namespace air_quality {"),
+            "the definitions sit in the namespace the class is declared in:\n{repaired}"
+        );
+        assert!(
+            repaired.trim_end().ends_with("}  // namespace air_quality"),
+            "and the namespace is closed the way the scaffold closes one:\n{repaired}"
+        );
+        // The body is untouched: `run()`, the member the header holds, and the peer it sends to.
+        assert!(
+            repaired.contains("    rolling_average_.run();\n    view_.send(messages::Report());"),
+            "{repaired}"
+        );
+        // …and it is a fixpoint: the same bytes a second time are left alone.
+        assert_eq!(
+            normalize_filled_cxx("components/air_quality/src/air_quality.cpp", &repaired),
+            repaired
+        );
+
+        // **Shape, never content.** The retry in the same run called `run(message)` — the header's
+        // `RollingAverage::run()` takes nothing — and that is the fill's mistake to keep: the gate must
+        // still refuse it, so the repair must not touch it.
+        let wrong_call = "\
+#include <air_quality.hpp>
+
+namespace air_quality {
+
+void AirQuality::on_message(const messages::Reading& message) override {
+    rolling_average_.run(message);
+}
+
+}  // namespace air_quality
+";
+        let repaired =
+            normalize_filled_cxx("components/air_quality/src/air_quality.cpp", wrong_call);
+        assert!(
+            repaired.contains("rolling_average_.run(message);"),
+            "a call the header does not declare is not the normalizer's to fix:\n{repaired}"
+        );
+        assert!(!repaired.contains(" override"), "{repaired}");
+        assert_eq!(
+            repaired.matches("namespace air_quality").count(),
+            2,
+            "the namespace it already opened is neither duplicated nor moved:\n{repaired}"
+        );
+    }
+
     /// `REQUIRES` — its build name is namespaced and injected by `main/idf_component.yml` — and it is C,
     /// so there is no `<radio.hpp>` to include. The manifest says so, because the live SEN66 fill reached
     /// for exactly that header and stopped the build at `radio.hpp: No such file or directory`.
@@ -17631,5 +19040,696 @@ FAIL the service is advertised
             "cmake: command not found"
         );
         assert_eq!(first_failure_line(""), "");
+    }
+
+    /// The **names a wrapped header declares**, extracted rather than predicted from the id.
+    ///
+    /// A stub's id predicts its class and a hand-written component's does not, which is why this reads
+    /// the header: `ble`'s type is `Peripheral`, and `type_name("ble")` would have said `Ble` — the
+    /// exact invention the Stage 4b answers recorded.
+    #[test]
+    fn the_qualified_types_are_read_from_the_header_not_the_id() {
+        let stub = "\
+#pragma once
+
+#include <cstdint>
+
+namespace rolling_average {
+
+/// TODO: what this is for. A library that ships a `run()` it never implements is worse than nothing.
+class RollingAverage {
+public:
+    bool run();
+};
+
+}  // namespace rolling_average";
+        assert_eq!(
+            qualified_types(stub),
+            vec!["rolling_average::RollingAverage".to_string()],
+            "the stub's one class, qualified by its namespace"
+        );
+
+        // The id `ble` says nothing about the class: the header does, and a comment saying `class` is
+        // not a declaration.
+        let written = "\
+namespace ble {
+
+// class Ble would be the invention; the type is Peripheral.
+class Peripheral final : public spire::Actor<messages::Inbox> {
+public:
+    bool init() override;
+};
+
+struct Uuid;
+
+}  // namespace ble";
+        assert_eq!(
+            qualified_types(written),
+            vec!["ble::Peripheral".to_string(), "ble::Uuid".to_string()],
+            "a comment mentioning `class` is not a declaration, and a forward declaration is"
+        );
+
+        // An `enum class` declares an enumerator, not a type a caller constructs.
+        let enums = "namespace hub {\nenum class State : unsigned { idle };\n}";
+        assert!(
+            qualified_types(enums).is_empty(),
+            "`enum class` is not a class: {:?}",
+            qualified_types(enums)
+        );
+    }
+
+    /// **An actor's unit is split where its prompt says it is**: the header declares the behaviour, the
+    /// source defines it.
+    ///
+    /// This is the line Stage 6 found, and it is worth a test because the opposite — a header that
+    /// *defines* `on_message` — is not a bug you notice: the project builds, the unit's host test passes,
+    /// and the fill has nowhere to go. The header defined it until an out-of-line definition of the same
+    /// member came back as `error: redefinition of 'AirQuality'`. So the two facts asserted here are the
+    /// two halves of one claim: `on_message` has a `;` in the header and a `{` in the source, and the
+    /// scaffolded pair still compiles (which the gate test proves on a real `cmake` build).
+    #[test]
+    fn an_actors_behaviour_is_declared_in_its_header_and_defined_in_its_source() {
+        use crate::build::application_spec::{examples, parse_spec};
+        let application = parse_spec(examples::PM25_METER).expect("the worked example parses");
+        let unit = application
+            .units
+            .iter()
+            .find(|unit| unit.id == "air_quality")
+            .expect("the example has the unit this split was measured on");
+
+        let header = actor_unit_header(&application, unit);
+        let source = unit_source(unit);
+
+        // The contract: a declaration, so a second definition is not a redefinition of this one.
+        assert!(
+            header.contains("void on_message(const messages::Reading& message) override;"),
+            "the header must declare `on_message`, not define it:\n{header}"
+        );
+        assert!(
+            !header.contains("void on_message(const messages::Reading& message) override {"),
+            "the header defines `on_message`, so no fill can: an out-of-line definition is a \
+             redefinition of it:\n{header}"
+        );
+
+        // The code: the one definition, in the unit's own namespace, with the stub body a fill replaces.
+        assert!(
+            source.contains("void AirQuality::on_message(const messages::Reading& message) {"),
+            "the source must define `on_message`:\n{source}"
+        );
+        assert!(
+            source.contains("namespace air_quality {")
+                && source.contains("#include <air_quality.hpp>"),
+            "the definition belongs in the unit's namespace, after its own include:\n{source}"
+        );
+        // …and the source is still the unit's *source*, so the shape check accepts it and the fold has
+        // nothing to do with it.
+        assert_eq!(
+            redeclared_contract("air_quality", &source),
+            None,
+            "{source}"
+        );
+
+        // A stage is not moved, and the test says why rather than leaving it to be discovered: a stage's
+        // behaviour is a lambda's body, and a lambda's body can only be written in the class.
+        let stage = application
+            .units
+            .iter()
+            .find(|unit| unit.kind == UnitKind::Stage);
+        if let Some(stage) = stage {
+            let source = unit_source(stage);
+            assert!(
+                !source.contains("::"),
+                "a stage has no out-of-line definition to write, so its source stays a compile check: \
+                 {source}"
+            );
+        }
+    }
+
+    /// **An actor holds what it wraps**, and its header is where that is written down.
+    ///
+    /// This is the gap Stage 6 measured and could not fill from the fold's side: `include/air_quality.hpp`
+    /// declared the peer ref and nothing for `rolling_average`, so four of six bounded answers declared
+    /// `rolling_average::RollingAverage rollingaverage_;` **inside the class** — state the header did not
+    /// have — and every one of them was refused for it. The member belongs where the class is, and the
+    /// **type** is the design's to state (`type: rolling_average::RollingAverage`): the tool cannot predict
+    /// it, because `ble` declares `Peripheral` and a guessed `ble::Ble` member is a header that does not
+    /// compile. A component whose type the design does not state therefore gets no member, and the header
+    /// says so with the remedy instead of leaving a fill to invent one.
+    #[test]
+    fn an_actor_holds_the_component_it_wraps() {
+        use crate::build::application_spec::{examples, parse_spec};
+
+        let application = parse_spec(examples::PM25_METER).expect("the worked example parses");
+        let unit = application
+            .units
+            .iter()
+            .find(|unit| unit.id == "air_quality")
+            .expect("the example has the actor that wraps a library component");
+        let header = actor_unit_header(&application, unit);
+
+        // The component's own header, the member, and a doc that names it — all three, because a member a
+        // fill cannot find in the class's own words is a member it declares for itself.
+        assert!(
+            header.contains("#include <rolling_average.hpp>"),
+            "the wrapped component's header must be included:\n{header}"
+        );
+        assert!(
+            header.contains("rolling_average::RollingAverage rolling_average_;"),
+            "the header must hold what the actor wraps:\n{header}"
+        );
+        assert!(
+            header.contains("it **holds** what it wraps: `rolling_average_`"),
+            "the class doc must name the member:\n{header}"
+        );
+        assert!(
+            header.contains("the calls on what this actor holds — `rolling_average_`"),
+            "the TODO must say where the calls go:\n{header}"
+        );
+        // The members are the header's, and this is the reader the prompt and the fold's refusal share.
+        assert_eq!(
+            data_members(&header),
+            vec![
+                "spire::ActorRef<messages::Report> view_".to_string(),
+                "rolling_average::RollingAverage rolling_average_".to_string(),
+            ],
+            "the header's data members, read rather than predicted"
+        );
+
+        // A design that states no `type`: no member, and a note that names the remedy. Predicting
+        // `rolling_average::RollingAverage` here would be right and still be a guess — `ble` is the
+        // counter-example — so the scaffold declines to make it.
+        let mut unstated = application.clone();
+        for unit in unstated.units.iter_mut() {
+            if unit.id == "rolling_average" {
+                unit.type_name = None;
+            }
+        }
+        let unit = unstated
+            .units
+            .iter()
+            .find(|unit| unit.id == "air_quality")
+            .expect("the actor is still there");
+        let header = actor_unit_header(&unstated, unit);
+        assert!(!header.contains("rolling_average_"), "{header}");
+        assert!(
+            header.contains("no member holds"),
+            "an absent member must be explained, not silent:\n{header}"
+        );
+        assert!(
+            header.contains("type: <namespace>::<Class>"),
+            "the note must name the remedy:\n{header}"
+        );
+
+        // A unit that wraps nothing gains neither an include nor a member — an actor with no `uses` is
+        // still a header with no member list at all.
+        let bare = unstated
+            .units
+            .iter()
+            .find(|unit| unit.id == "view")
+            .expect("the example has an actor that wraps nothing");
+        let header = actor_unit_header(&unstated, bare);
+        assert!(!header.contains("rolling_average"), "{header}");
+        assert!(!header.contains("private:"), "{header}");
+    }
+
+    /// **A stage holds what it wraps**, on the same rule the actor's header follows.
+    ///
+    /// The other side of the axis Stage 7 closed for actors, and the half a stage's header was missing by
+    /// omission: its class was ports and nothing else, so a transform that needs state — a rolling window, a
+    /// filter's history, a counter — had nowhere to put it. A fill handed that header can only build one
+    /// inside the port's lambda, and that lambda is created and destroyed once per pushed value, so the
+    /// "average" averages exactly one reading. The member is declared here, named in the class doc, and the
+    /// TODO says which body its calls belong in: the in-port's lambda — and, for a stage with no in-port, the
+    /// fact that nothing in the class is called yet, rather than a pointer at a body that is not there.
+    #[test]
+    fn a_stage_holds_the_component_it_wraps() {
+        use crate::build::application_spec::{examples, parse_spec};
+
+        // The worked ramen example with its inference runtime stated the way a design states a library it
+        // already has — `published` → `existing` plus the class, which is the one thing a member needs — and
+        // `capture` wrapping it, so the source stage (an out-port and no in-port) is covered too.
+        let stated = examples::INSECT_TRAP
+            .replace(
+                r#""role": "library", "source": "published""#,
+                r#""role": "library", "source": "existing", "type": "esp_dl::Inference""#,
+            )
+            .replace(
+                r#"{ "id": "capture", "kind": "stage", "pushes": "frames" }"#,
+                r#"{ "id": "capture", "kind": "stage", "uses": ["esp_dl"], "pushes": "frames" }"#,
+            );
+        let application = parse_spec(&stated).expect("the design with a stated type parses");
+        let unit = |id: &str| {
+            application
+                .units
+                .iter()
+                .find(|unit| unit.id == id)
+                .unwrap_or_else(|| panic!("the example has the stage `{id}`"))
+        };
+
+        // A transform with an in-port: the include, the member, the doc that names it, and the body its
+        // calls go in — all four, because a member a fill cannot find in the class's own words is a member
+        // it declares for itself, and the fold refuses that.
+        let header = stage_unit_header(&application, unit("detector"));
+        assert!(
+            header.contains("#include <esp_dl.hpp>"),
+            "the wrapped component's header must be included:\n{header}"
+        );
+        assert!(
+            header.contains("esp_dl::Inference esp_dl_;"),
+            "the header must hold what the stage wraps:\n{header}"
+        );
+        assert!(
+            header.contains("it **holds** what it wraps: `esp_dl_`"),
+            "the class doc must name the member:\n{header}"
+        );
+        assert!(
+            header.contains("(`in_tensors`'s lambda)"),
+            "the TODO must name the body the calls belong in:\n{header}"
+        );
+        assert!(
+            header.contains("private:"),
+            "the member belongs in the class the header declares:\n{header}"
+        );
+        assert!(
+            data_members(&header).contains(&"esp_dl::Inference esp_dl_".to_string()),
+            "the member is the header's, so the prompt and the fold can both read it: {:?}",
+            data_members(&header)
+        );
+
+        // The rule is stated in the **stage's** words. A header that borrowed the actor's would tell a fill
+        // about `on_message` and messages in a class that has neither.
+        assert!(
+            header.contains("between pushes") && header.contains("a port's body"),
+            "the holds rule must be the stage's:\n{header}"
+        );
+        assert!(
+            !header.contains("between messages") && !header.contains("on_message"),
+            "a stage's header must not borrow the actor's words:\n{header}"
+        );
+
+        // A **source** stage has an out-port and no in-port: the member is still the state, but there is no
+        // lambda to write its calls in, and the TODO says so instead of pointing at one.
+        let header = stage_unit_header(&application, unit("capture"));
+        assert!(
+            header.contains("esp_dl::Inference esp_dl_;"),
+            "a source stage holds what it wraps too:\n{header}"
+        );
+        assert!(
+            header.contains("have no in-port to go in"),
+            "the TODO must admit there is no body yet:\n{header}"
+        );
+        assert!(
+            header.contains("`main/`, which owns whatever drives a source stage"),
+            "…and name what does call it:\n{header}"
+        );
+
+        // A stage that wraps nothing gains neither an include nor a member, and its TODO is the one it had.
+        let header = stage_unit_header(&application, unit("classifier"));
+        assert!(!header.contains("esp_dl"), "{header}");
+        assert!(!header.contains("private:"), "{header}");
+        assert!(
+            header.contains("/// and pushes).\nclass Classifier final {"),
+            "a stage with no wrapped component keeps the TODO it had:\n{header}"
+        );
+
+        // A design that states no `type`: no member, and the note with its remedy — the same half-measure the
+        // actor's header makes, for the same reason (`ble` declares `Peripheral`, not `Ble`).
+        let unstated = parse_spec(&examples::INSECT_TRAP.replace(
+            r#""role": "library", "source": "published""#,
+            r#""role": "library", "source": "existing""#,
+        ))
+        .expect("the design without a type parses");
+        let detector = unstated
+            .units
+            .iter()
+            .find(|unit| unit.id == "detector")
+            .expect("the stage that wraps it");
+        let header = stage_unit_header(&unstated, detector);
+        assert!(!header.contains("esp_dl_"), "{header}");
+        assert!(
+            header.contains("no member holds"),
+            "an absent member must be explained, not silent:\n{header}"
+        );
+        assert!(
+            header.contains("type: <namespace>::<Class>"),
+            "the note must name the remedy:\n{header}"
+        );
+        assert!(
+            header.contains("a local in a port's body"),
+            "…in the stage's words, not the actor's:\n{header}"
+        );
+
+        // And it **compiles**: the ports' lambdas, the `private:` member after them, and the host test
+        // beside it. A shape only this test believes in is not a shape, and the member is exactly the kind of
+        // addition that can be right in a string and wrong in C++ (a member after a public lambda is fine;
+        // a member the class cannot default-construct is not — which is why the design states a class).
+        let out = application_scaffold("insect-trap", &[], "../library", Some(&application))
+            .expect("the ramen application scaffolds");
+        let library = tempfile::tempdir().expect("a temporary library");
+        std::fs::write(
+            library.path().join("esp_dl.hpp"),
+            "#pragma once\n\nnamespace esp_dl {\n\nclass Inference {\npublic:\n    \
+             bool run();\n};\n\n}  // namespace esp_dl\n",
+        )
+        .expect("the wrapped component's header");
+        if let Some(result) = write_and_compile_host_tests(&out, &[library.path().to_path_buf()]) {
+            result.unwrap_or_else(|errors| {
+                panic!(
+                    "a scaffolded stage does not compile against the component it holds:\n{errors}"
+                )
+            });
+        }
+    }
+
+    /// **The library's own file is what names the wrapped class**, and nothing else is.
+    ///
+    /// The other half of Stage 7: a *composed* design says `uses: [rolling_average]` and nothing about
+    /// `RollingAverage`, so the member the actor's header declares has no class to write until the library
+    /// says one. The answer is read through the same `set(SPIRE_LIBRARY_DIR …)` line `cmake` resolves, and
+    /// only when it is unambiguous: `ble` declares two classes and neither is named for the component, so a
+    /// member guessed between them is refused rather than written — the invention the Stage 4b answers
+    /// recorded (`ble::Ble` for `ble::Peripheral`).
+    #[test]
+    fn the_wrapped_components_class_is_read_from_the_library() {
+        use crate::build::application_spec::{examples, parse_spec};
+
+        let tmp = tempfile::tempdir().expect("a temporary root");
+        let app = tmp.path().join("pm25-meter");
+        let library = tmp.path().join("sensors");
+        std::fs::create_dir_all(&app).expect("the application directory");
+        // The one line that names the library, exactly as the scaffold writes it.
+        std::fs::write(
+            app.join("CMakeLists.txt"),
+            "set(SPIRE_LIBRARY_DIR \"../sensors\")\n",
+        )
+        .expect("the application's CMakeLists");
+        let write_component = |ident: &str, header: &str| {
+            let include = library.join("components").join(ident).join("include");
+            std::fs::create_dir_all(&include).expect("the component's include directory");
+            std::fs::write(include.join(format!("{ident}.hpp")), header).expect("the header");
+        };
+        write_component(
+            "rolling_average",
+            "#pragma once\n\nnamespace rolling_average {\n\nclass RollingAverage {\npublic:\n    \
+             bool run();\n};\n\n}  // namespace rolling_average\n",
+        );
+        write_component(
+            "ble",
+            "#pragma once\n\nnamespace ble {\n\nclass Peripheral final : public Base {\n};\n\n\
+             struct Uuid;\n\n}  // namespace ble\n",
+        );
+
+        // The design a compose phase writes: the component's id, not its class.
+        let mut design = parse_spec(examples::PM25_METER).expect("the worked example parses");
+        for unit in &mut design.units {
+            unit.type_name = None;
+        }
+        let settled = reconcile_types_with_library(&app, &mut design);
+        assert_eq!(settled.len(), 1, "{settled:?}");
+        assert!(
+            settled[0].contains("`rolling_average::RollingAverage`"),
+            "the report must name the class the library declares: {settled:?}"
+        );
+        assert_eq!(
+            design
+                .units
+                .iter()
+                .find(|unit| unit.id == "rolling_average")
+                .and_then(|unit| unit.type_name.clone())
+                .as_deref(),
+            Some("rolling_average::RollingAverage"),
+            "the design carries the class, so the header can hold the component"
+        );
+        // …and the second run has nothing left to settle, which is what lets it run on every read.
+        assert!(reconcile_types_with_library(&app, &mut design).is_empty());
+
+        // The reading itself, on the three answers that matter: one class, several with a match, several
+        // with none.
+        assert_eq!(
+            declared_class(&library, "rolling_average"),
+            Some("rolling_average::RollingAverage".to_string())
+        );
+        assert_eq!(
+            declared_class(&library, "ble"),
+            None,
+            "two classes and neither named for the component is an ambiguity, not a guess"
+        );
+        assert_eq!(declared_class(&library, "not_a_component"), None);
+    }
+
+    /// The gate's **third leg**: an answer that compiles and passes while implementing nothing.
+    ///
+    /// The three shapes are the Stage 4b answers that produced them, in the order they were recorded: a
+    /// header written into the `.cpp` (a `#pragma once` and a re-declared class), a global-scope class
+    /// beside the real include, and a source that never includes its own header. The scaffold's own
+    /// source is the control — the smallest shape that *is* the unit.
+    #[test]
+    fn a_source_that_redeclares_the_contract_is_not_the_unit() {
+        let pristine = "\
+#include <air_quality.hpp>
+
+namespace air_quality {
+
+// TODO: the definitions that are not a template.
+
+}  // namespace air_quality
+";
+        assert_eq!(redeclared_contract("air_quality", pristine), None);
+
+        // A header, written into the source: `#pragma once` at the top.
+        let as_header = "\
+#pragma once
+
+#include <air_quality.hpp>
+
+namespace air_quality {
+class AirQuality final {};
+}
+";
+        let refused = redeclared_contract("air_quality", as_header).expect("a header is refused");
+        assert!(refused.contains("#pragma once"), "{refused}");
+
+        // The two full-request answers: a class at **global** scope beside the real include, so the
+        // compiler builds a second type and the test builds the header's.
+        let global = "\
+#include \"air_quality.hpp\"
+
+class AirQuality {
+public:
+    void on_message(const messages::Reading& reading);
+};
+";
+        let refused =
+            redeclared_contract("air_quality", global).expect("a second class is refused");
+        assert!(refused.contains("class AirQuality"), "{refused}");
+        assert!(refused.contains("include/air_quality.hpp"), "{refused}");
+
+        // The bounded answers: no class, but no include either — a translation unit of its own that
+        // compiles and contributes nothing.
+        let standalone = "namespace air_quality {\nvoid drain() {}\n}\n";
+        let refused =
+            redeclared_contract("air_quality", standalone).expect("a foreign unit is refused");
+        assert!(
+            refused.contains("does not `#include <air_quality.hpp>`"),
+            "{refused}"
+        );
+
+        // A definition of the header's own member is the shape the gate wants.
+        let filled = "\
+#include <air_quality.hpp>
+
+namespace air_quality {
+
+void AirQuality::on_message(const messages::Reading& reading) { (void)reading; }
+
+}  // namespace air_quality
+";
+        assert_eq!(redeclared_contract("air_quality", filled), None);
+    }
+
+    /// The contract header the scaffold writes for `air_quality`: the constructor `main/` calls, the
+    /// `on_message` override, and the one member the design gave it (the peer ref). It is the file a
+    /// fold has to land on, and it is written here rather than scaffolded because the fold reads
+    /// nothing else.
+    const AIR_QUALITY_HEADER: &str = "\
+#pragma once
+
+#include <actor.hpp>
+
+namespace air_quality {
+
+class AirQuality final : public spire::Actor<messages::Reading> {
+public:
+    AirQuality(spire::ActorRef<messages::Report> view);
+protected:
+    void on_message(const messages::Reading& message) override;
+private:
+    spire::ActorRef<messages::Report> view_;
+};
+
+}  // namespace air_quality
+";
+
+    /// **The fold**: the shape six of six bounded answers kept, moved into the shape the gate wants.
+    ///
+    /// Stage 5's measurement found the split this test is the mechanical half of: a sentence about what
+    /// the code *does* lands, and a sentence about what the file *looks like* does not. So the file's
+    /// shape is not asked for a seventh time — it is moved. What the fold must not lose on the way is
+    /// the point of the assertions: the bodies whole (initializer list, the call, the ref it posts
+    /// through), the include of the wrapped component, and the `override` an out-of-line definition may
+    /// not repeat.
+    #[test]
+    fn the_fold_turns_an_inline_class_into_out_of_line_definitions() {
+        let answer = "\
+#include <air_quality.hpp>
+
+#include <rolling_average.hpp>
+
+namespace air_quality {
+
+class AirQuality final : public spire::Actor<messages::Reading> {
+public:
+    AirQuality(spire::ActorRef<messages::Report> view) : view_(view) {}
+
+protected:
+    void on_message(const messages::Reading& message) override {
+        (void)message;
+        view_.send(messages::Report{});
+    }
+
+private:
+    spire::ActorRef<messages::Report> view_;
+};
+
+}  // namespace air_quality
+";
+        assert!(
+            redeclared_contract("air_quality", answer).is_some(),
+            "the fixture must be the shape the fold exists for"
+        );
+
+        let folded =
+            fold_inline_class("air_quality", AIR_QUALITY_HEADER, answer).expect("the class folds");
+
+        // The shape the gate wants: the header, then definitions, in the unit's own namespace.
+        assert!(folded.contains("#include <air_quality.hpp>"), "{folded}");
+        assert!(!folded.contains("class AirQuality"), "{folded}");
+        assert!(!folded.contains("#pragma once"), "{folded}");
+        assert!(folded.contains("namespace air_quality {"), "{folded}");
+        assert!(folded.contains("}  // namespace air_quality"), "{folded}");
+        assert_eq!(
+            redeclared_contract("air_quality", &folded),
+            None,
+            "{folded}"
+        );
+
+        // The bodies moved whole — and the specifier a definition outside the class may not repeat is
+        // gone, because `void A::f() override {}` is the same build failure in a new place.
+        assert!(
+            folded.contains(
+                "AirQuality::AirQuality(spire::ActorRef<messages::Report> view) : view_(view) {}"
+            ),
+            "{folded}"
+        );
+        assert!(
+            folded.contains("void AirQuality::on_message(const messages::Reading& message) {"),
+            "{folded}"
+        );
+        assert!(
+            folded.contains("view_.send(messages::Report{});"),
+            "{folded}"
+        );
+        assert!(!folded.contains(" override"), "{folded}");
+
+        // The wrapped component's header came with it: the class was not the only thing in that file.
+        assert!(
+            folded.contains("#include <rolling_average.hpp>"),
+            "{folded}"
+        );
+
+        // …and folding its own output is a no-op, so a caller may run this over every fill the way
+        // `normalize_filled_cxx` is run.
+        assert_eq!(
+            fold_inline_class("air_quality", AIR_QUALITY_HEADER, &folded),
+            Ok(folded.clone())
+        );
+    }
+
+    /// **The fold's refusals**: the three answers it must not "repair", each for a reason that is about
+    /// the code and not about the file.
+    ///
+    /// A fold that moved everything would be worse than no fold at all: it would turn an answer that
+    /// implements nothing into one that compiles and passes, which is the dead-code verdict the gate's
+    /// third leg exists to refuse. So each refusal names what is missing, and the member it is about.
+    #[test]
+    fn the_fold_refuses_what_only_a_header_can_answer() {
+        // State the header does not declare — the component the fill added to the class. The fold can
+        // move a body; it cannot invent a member list, and a guessed one compiles and lies.
+        let state = "\
+#include <air_quality.hpp>
+
+namespace air_quality {
+
+class AirQuality final : public spire::Actor<messages::Reading> {
+public:
+    AirQuality(spire::ActorRef<messages::Report> view) : view_(view) {}
+protected:
+    void on_message(const messages::Reading& message) override {
+        rollingaverage_.run();
+        view_.send(messages::Report{});
+    }
+    spire::ActorRef<messages::Report> view_;
+    rolling_average::RollingAverage rollingaverage_;
+};
+
+}  // namespace air_quality
+";
+        let refused = fold_inline_class("air_quality", AIR_QUALITY_HEADER, state)
+            .expect_err("a member the header lacks is refused");
+        assert!(refused.contains("rollingaverage_"), "{refused}");
+        assert!(refused.contains("include/air_quality.hpp"), "{refused}");
+
+        // A body that is a `TODO` with a semicolon in it: `(void)message;` is not a call and not a
+        // statement, so there is nothing in the body to fold — and folding it anyway would report an
+        // empty answer as an implemented unit.
+        let todo = "\
+#include <air_quality.hpp>
+
+class AirQuality {
+public:
+    void on_message(const messages::Reading& reading) override { (void)reading; }
+};
+";
+        let refused = fold_inline_class("air_quality", AIR_QUALITY_HEADER, todo)
+            .expect_err("an empty body is not folded");
+        assert!(refused.contains("`on_message`"), "{refused}");
+        assert!(refused.contains("TODO"), "{refused}");
+
+        // A header written into the source: `#pragma once` and an include, no class, so there is
+        // nothing to move. The repair there is a deletion, and a fold that silently deleted would
+        // report the empty answer as the unit.
+        let as_header = "#pragma once\n\n#include <air_quality.hpp>\n";
+        let refused = fold_inline_class("air_quality", AIR_QUALITY_HEADER, as_header)
+            .expect_err("a header has no body to fold");
+        assert!(refused.contains("no `class AirQuality`"), "{refused}");
+
+        // Another type entirely — the `struct AbortOnStart` a test fixture writes. Re-emitting its
+        // members as `AirQuality::…` would be a rename, not a move, so the fold names both classes and
+        // declines; the answer is left as it arrived for the compiler to judge.
+        let foreign = "\
+#include <air_quality.hpp>
+
+namespace {
+
+struct AbortOnStart {
+    AbortOnStart() { std::abort(); }
+} abort_on_start;
+
+}  // namespace
+";
+        let refused = fold_inline_class("air_quality", AIR_QUALITY_HEADER, foreign)
+            .expect_err("another class is not the unit's");
+        assert!(refused.contains("`struct AbortOnStart`"), "{refused}");
+        assert!(refused.contains("`AirQuality`"), "{refused}");
     }
 }
