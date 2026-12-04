@@ -61,9 +61,9 @@ use spire_esp32::build::generic_helpers::{
     cpp_syntax_check, describe_collapse, estimate_tokens, strip_code_block_as_file,
 };
 use spire_esp32::build::idf_projects::{
-    add_component, application_scaffold, build_host_test, fold_inline_class, library_scaffold,
-    normalize_filled_cxx, redeclared_contract, run_host_test_binary, unit_edit_request,
-    unit_fill_request, ComponentKind,
+    add_component, application_scaffold, build_host_test, component_edit_request,
+    fold_inline_class, library_scaffold, normalize_filled_cxx, redeclared_contract,
+    run_host_test_binary, unit_edit_request, unit_fill_request, ComponentKind,
 };
 use spire_esp32::build::ScaffoldFile;
 use std::path::{Path, PathBuf};
@@ -104,6 +104,198 @@ fn write_files(root: &Path, files: &[ScaffoldFile]) {
         std::fs::create_dir_all(path.parent().expect("a path has a parent")).expect("create dir");
         std::fs::write(&path, &file.content).expect("write file");
     }
+}
+
+/// The **stage** under test: the source stage of the ramen chain — the unit `main/`'s pump calls.
+const STAGE: &str = "read";
+
+/// A believable instruction for the stage — the one thing the design cannot supply.
+const STAGE_INSTRUCTION: &str =
+    "Read the temperature once per pass and push it on the readings port.";
+
+/// Scaffold the ramen chain beside a library that carries the driver its source stage wraps.
+///
+/// The stage arm's counterpart of [`fixture`]: `read` is a **source** stage (it wraps `sen66` and
+/// pushes `readings`), and `show` is its consumer. The library holds the driver because the stage's
+/// header carries its handle — and the driver's own host test is what stands a fake bus in for the
+/// device that is not there.
+fn stage_fixture() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().expect("temp root");
+    let root = tmp.path().to_path_buf();
+
+    let sensors = root.join("sensors");
+    let library = library_scaffold("sensors", &[]).expect("the library scaffolds");
+    write_files(&sensors, &library.files);
+    add_component(&sensors, "sen66", ComponentKind::Driver, "i2c")
+        .expect("the library gains the driver the stage wraps");
+
+    let spec = parse_spec(examples::RAMEN_STAGE_CHAIN).expect("the stage chain parses");
+    let application = application_scaffold("logger", &[], "../sensors", Some(&spec))
+        .expect("the application scaffolds");
+    let app = root.join("logger");
+    write_files(&app, &application.files);
+    (tmp, app)
+}
+
+/// The **filled** `rolling_average`, written as a fill would leave it — a real window mean, not the
+/// `bool run()` stub `add_component` starts from. It is what a unit's edit is written against in a
+/// project whose library has actually been filled.
+const ROLLING_AVERAGE_HEADER: &str = r#"// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 NatureSense
+
+#pragma once
+
+#include <cstddef>
+
+namespace rolling_average {
+
+/// A fixed-window mean over the last samples the caller pushes.
+class RollingAverage {
+public:
+    explicit RollingAverage(std::size_t window = 8);
+
+    /// Add one sample; an older one leaves the window as it fills.
+    void push(float sample);
+
+    /// The mean of the samples in the window; `0.0f` until one is pushed.
+    float average() const;
+
+    /// How many samples the window currently holds (at most its size).
+    std::size_t count() const;
+
+private:
+    static constexpr std::size_t kMaxWindow = 32;
+    float samples_[kMaxWindow]{};
+    std::size_t window_ = 8;
+    std::size_t next_ = 0;
+    std::size_t count_ = 0;
+};
+
+}  // namespace rolling_average
+"#;
+
+const ROLLING_AVERAGE_SOURCE: &str = r#"// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 NatureSense
+
+#include "rolling_average.hpp"
+
+namespace rolling_average {
+
+RollingAverage::RollingAverage(std::size_t window)
+    : window_(window == 0 ? 1 : (window > kMaxWindow ? kMaxWindow : window)) {}
+
+void RollingAverage::push(float sample) {
+    samples_[next_] = sample;
+    next_ = (next_ + 1) % window_;
+    if (count_ < window_) {
+        ++count_;
+    }
+}
+
+float RollingAverage::average() const {
+    if (count_ == 0) {
+        return 0.0f;
+    }
+    float total = 0.0f;
+    for (std::size_t i = 0; i < count_; ++i) {
+        total += samples_[i];
+    }
+    return total / static_cast<float>(count_);
+}
+
+std::size_t RollingAverage::count() const { return count_; }
+
+}  // namespace rolling_average
+"#;
+
+const ROLLING_AVERAGE_TEST: &str = r#"// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 NatureSense
+
+#include "rolling_average.hpp"
+
+#include <cstdio>
+
+namespace {
+
+int failures = 0;
+
+void expect(bool ok, const char* what) {
+    if (!ok) {
+        std::printf("FAIL %s\n", what);
+        ++failures;
+    }
+}
+
+}  // namespace
+
+int main() {
+    rolling_average::RollingAverage mean(2);
+    expect(mean.count() == 0, "an empty window holds nothing");
+    expect(mean.average() == 0.0f, "and reports no average it does not have");
+
+    mean.push(2.0f);
+    mean.push(4.0f);
+    expect(mean.count() == 2, "two samples fill a two-sample window");
+    expect(mean.average() == 3.0f, "the mean is the mean of what it holds");
+
+    mean.push(6.0f);
+    expect(mean.count() == 2, "a third sample does not grow the window");
+    expect(mean.average() == 5.0f, "the oldest sample left");
+
+    if (failures != 0) {
+        std::printf("%d case(s) failed\n", failures);
+        return 1;
+    }
+    std::printf("ok\n");
+    return 0;
+}
+"#;
+
+/// Write one file under `root`, creating its directory.
+fn write_file(root: &Path, relative: &str, content: &str) {
+    let path = root.join(relative);
+    std::fs::create_dir_all(path.parent().expect("a path has a parent")).expect("create dir");
+    std::fs::write(&path, content).expect("write file");
+}
+
+/// The **deep** fixture: the same application as [`fixture`], with the two things the shallow one
+/// leaves out — a library component that really computes (a window mean over `push`/`average`) and a
+/// design that **declares its message fields** (`Reading.pm_2_5`, `Report.average`).
+///
+/// The shallow fixture proves a unit's *shape*; this one is what asks whether a fill can carry a value
+/// through it. Kept alongside rather than replacing it: a rate from one is only comparable with the
+/// other if both fixtures still exist.
+fn deep_fixture() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().expect("temp root");
+    let root = tmp.path().to_path_buf();
+
+    let sensors = root.join("sensors");
+    let library = library_scaffold("sensors", &[]).expect("the library scaffolds");
+    write_files(&sensors, &library.files);
+    add_component(&sensors, "rolling_average", ComponentKind::Library, "")
+        .expect("the library gains the component the unit uses");
+    write_file(
+        &sensors,
+        "components/rolling_average/include/rolling_average.hpp",
+        ROLLING_AVERAGE_HEADER,
+    );
+    write_file(
+        &sensors,
+        "components/rolling_average/src/rolling_average.cpp",
+        ROLLING_AVERAGE_SOURCE,
+    );
+    write_file(
+        &sensors,
+        "components/rolling_average/test/rolling_average_test.cpp",
+        ROLLING_AVERAGE_TEST,
+    );
+
+    let spec = parse_spec(examples::PM25_METER_DEEP).expect("the deep example parses");
+    let application = application_scaffold("pm25-meter", &[], "../sensors", Some(&spec))
+        .expect("the application scaffolds");
+    let app = root.join("pm25-meter");
+    write_files(&app, &application.files);
+    (tmp, app)
 }
 
 /// Where a unit's answer belongs: the source `components/<ident>/src/<ident>.cpp`.
@@ -471,6 +663,17 @@ fn the_bounded_request_is_smaller_and_keeps_every_fixed_fact() {
     let bounded = unit_fill_request(&app, UNIT, ComponentKind::Actor, INSTRUCTION)
         .expect("the bounded request builds");
 
+    // **The product's door, byte for byte.** `component_edit_request` is what `idf_component_edit`
+    // calls; for a unit it returns `unit_fill_request` (Stage 7h). The live arm below is built through
+    // this door rather than the builder, so what it sends is the *shipped* prompt — and this line is
+    // what keeps the two from drifting apart without a live run to notice.
+    let product = component_edit_request(&app, UNIT, INSTRUCTION, "", &[])
+        .expect("the product's request builds");
+    assert_eq!(
+        product, bounded,
+        "the product's door and the bounded builder disagree about a unit's request"
+    );
+
     let full_estimate = estimate_tokens(&full);
     let bounded_estimate = estimate_tokens(&bounded);
     eprintln!(
@@ -746,6 +949,158 @@ async fn the_compile_gate_judges_the_filled_source() {
 
     // Leave the tree as it arrived: a failure above must not be blamed on the previous case.
     std::fs::write(&source, &pristine).expect("restore the scaffolded source");
+}
+
+/// **The gate applies to a stage, and its third leg is the same one.**
+///
+/// The actor arm measures `air_quality`; a stage is the other half of a composition and the one a chain
+/// is pumped through, so the measurement has to be able to judge it. The control here is the fixture
+/// itself: the scaffold's own stage source passes all three legs. The fold is recorded rather than
+/// required — a stage's class is a pair of port lambdas declared in its header, so its source may have
+/// nothing to move, and `folded=false` with no refusal is the honest answer for the scaffold's source.
+#[tokio::test]
+async fn the_stage_gate_judges_the_scaffolds_own_source() {
+    if !gate_is_runnable() {
+        eprintln!("no cmake/ctest — the stage gate cannot run, so this is skipped");
+        return;
+    }
+    let (_tmp, app) = stage_fixture();
+    let source = unit_source_path(&app, STAGE);
+    let pristine = std::fs::read_to_string(&source).expect("read the scaffolded source");
+
+    let control = gate_answer(&app, STAGE, &pristine).await;
+    assert!(
+        control.compiled,
+        "the scaffold's own stage source does not compile, so no stage verdict could be about a fill:\n{}",
+        control.output
+    );
+    assert!(
+        control.passed,
+        "the scaffold's own stage host test does not pass, so `test-passed=` would mean nothing:\n{}",
+        control.output
+    );
+    assert!(
+        control.redeclared.is_none(),
+        "the scaffold's own stage source is reported as not being the unit: {:?}",
+        control.redeclared
+    );
+    // The fold is the leg that **may not apply**: a stage's class is its port lambdas, declared in the
+    // header, so the scaffold's source has no class to move. Recorded as nothing-to-do, not as a refusal.
+    assert!(
+        !control.folded,
+        "the fold moved the scaffold's own stage source, so something in it is not the unit"
+    );
+    assert!(
+        control.fold_refusal.is_none(),
+        "the fold refused the scaffold's own stage source: {:?}",
+        control.fold_refusal
+    );
+    assert!(
+        control.ok(),
+        "the scaffold's own stage source fails the gate: {:?}",
+        control.redeclared
+    );
+
+    // The third leg is a property of the bytes, so it reaches a stage without a build: a source that
+    // repeats what the header declares is refused by name.
+    let as_header = format!("#pragma once\n\n#include <{STAGE}.hpp>\n");
+    assert!(
+        redeclared_contract(STAGE, &as_header).is_some(),
+        "a header written into a stage's source was not refused"
+    );
+}
+
+/// **The deep fixture, and the limit it found.**
+///
+/// The wrapped component is real — `push`/`average`/`count` — so both requests name the methods a fill
+/// can call rather than a `run()` the library no longer has. The design also declares its message
+/// fields, and that is where the two requests part: the **full** request carries them inside the
+/// composition it renders (`- name: pm_2_5`), and the **bounded** request — the product's since Stage
+/// 7h — drops the composition and states the unit's slice, its header and the wrapped APIs, but not the
+/// declarations. So a fill sent by the product knows `messages::Report` by name and not `average`.
+///
+/// The absence is pinned rather than hidden. Carrying the declarations in the bounded request is a
+/// prompt-size trade (the window is what Stage 7h was about), so it is a **known limit** here: this
+/// test fails by name when someone closes it, and the fix is to bring
+/// `declared_message_types`' lines into `UnitFillContext` and re-measure the prompt.
+#[test]
+fn the_deep_fixture_shows_what_the_bounded_request_leaves_out() {
+    let (_tmp, app) = deep_fixture();
+    let full = unit_edit_request(&app, UNIT, ComponentKind::Actor, INSTRUCTION)
+        .expect("the full request builds");
+    let bounded = component_edit_request(&app, UNIT, INSTRUCTION, "", &[])
+        .expect("the product's request builds");
+
+    // The real library reached both requests: the methods about to be called are the header's.
+    for (label, request) in [("full", &full), ("bounded", &bounded)] {
+        assert!(
+            request.contains("void push(float sample);")
+                && request.contains("float average() const;"),
+            "the {label} request does not carry the filled component's methods:\n{request}"
+        );
+        assert!(
+            !request.contains("bool run();"),
+            "the shallow stub is still the library in the {label} request:\n{request}"
+        );
+    }
+
+    // The scaffold **did** write the declared fields — the design reaches the tree.
+    let messages = std::fs::read_to_string(app.join("components/messages/include/messages.hpp"))
+        .expect("read the shared types header");
+    assert!(
+        messages.contains("float pm_2_5;") && messages.contains("float average;"),
+        "the scaffold did not carry the design's declared fields:\n{messages}"
+    );
+
+    // The full request carries them, because it renders the composition as YAML.
+    assert!(
+        full.contains("- name: pm_2_5"),
+        "the full request no longer carries the declared fields in its composition:\n{full}"
+    );
+    // …and the bounded one does not. When this starts failing, the limit has been closed: flip these
+    // assertions and re-measure the prompt's size before shipping the change.
+    assert!(
+        !bounded.contains("pm_2_5"),
+        "the bounded request now carries the declared fields — update the known limit:\n{bounded}"
+    );
+}
+
+/// **The deep fixture's gate**: the unit's own source still compiles and passes when the library it
+/// wraps really computes and the messages it sends really have fields.
+///
+/// The scaffold's source is the control: an empty `Report` and a `bool run()` would let this pass for
+/// the wrong reason, so the fixture that this builds against is the one the assertions above describe.
+#[tokio::test]
+async fn the_deep_fixture_gate_judges_the_scaffolds_own_source() {
+    if !gate_is_runnable() {
+        eprintln!("no cmake/ctest — the deep gate cannot run, so this is skipped");
+        return;
+    }
+    let (_tmp, app) = deep_fixture();
+    let source = unit_source_path(&app, UNIT);
+    let pristine = std::fs::read_to_string(&source).expect("read the scaffolded source");
+
+    let control = gate_answer(&app, UNIT, &pristine).await;
+    assert!(
+        control.compiled,
+        "the deep fixture's own source does not compile, so no deep verdict is about a fill:\n{}",
+        control.output
+    );
+    assert!(
+        control.passed,
+        "the deep fixture's own host test does not pass, so `test-passed=` would mean nothing:\n{}",
+        control.output
+    );
+    assert!(
+        control.redeclared.is_none(),
+        "the deep fixture's own source is reported as not being the unit: {:?}",
+        control.redeclared
+    );
+    assert!(
+        control.ok(),
+        "the deep fixture's own source fails the gate: {:?}",
+        control.redeclared
+    );
 }
 
 /// One arm's running totals over a live sample.
@@ -1085,24 +1440,16 @@ fn runs() -> usize {
         .unwrap_or(2)
 }
 
-/// **The bounded request loses nothing on the real model.**
+/// The live model, from the environment — the resolution both live arms share.
 ///
-/// Sends arm A and arm B to the configured model `SPIRE_FILL_RUNS` times each and reports, per arm: the
-/// provider's own token counts, the first-attempt `cpp_syntax_check` verdict, whether a reply collapsed,
-/// and whether the same prompt was answered identically every time. Where `cmake` and `ctest` are present
-/// it also runs the **gold standard** on every answer — staged as the unit's source, built, and run
-/// through the unit's own host test — and reports `compiled=`/`test-passed=` rather than asserting a rate,
-/// because a small model's reply failing to compile is a result and not a harness fault. The assertions
-/// are the Stage 1 claims: the bounded prompt is genuinely smaller on the provider's count, and it does not
-/// cost first-attempt structural validity.
-#[ignore = "live model: sends real completions — run explicitly with `--ignored`"]
-#[tokio::test]
-async fn the_bounded_request_loses_nothing_on_the_real_model() {
+/// `SPIRE_FILL_PROVIDER=apple_foundation_models` runs against the on-device helper instead of an HTTP
+/// endpoint — the Stage 3 comparison, and the reason the backend exists. It is keyless by design, so
+/// the key skip is the HTTP provider's question only (see `LlmProvider::needs_api_key`).
+///
+/// `None` means "there is no model to ask", with the reason printed: a caller returns rather than
+/// failing, because an unconfigured machine is not a failed measurement.
+fn live_configs() -> Option<spire_core::subsystems::llm::llm::LlmRoleConfigs> {
     let mut configs = spire_core::config::resolve_llm_configs();
-    // `SPIRE_FILL_PROVIDER=apple_foundation_models` runs both arms against the on-device
-    // helper instead of an HTTP endpoint — the Stage 3 comparison, and the reason the
-    // backend exists. It is keyless by design, so the key skip below is the HTTP provider's
-    // question only (see `LlmProvider::needs_api_key`).
     if let Ok(name) = std::env::var("SPIRE_FILL_PROVIDER") {
         let name = name.trim();
         if !name.is_empty() {
@@ -1119,7 +1466,7 @@ async fn the_bounded_request_loses_nothing_on_the_real_model() {
              config dir)",
             spire_core::config::llm_profiles_path().display()
         );
-        return;
+        return None;
     }
     if let Ok(url) = std::env::var("SPIRE_FILL_URL") {
         let url = url.trim();
@@ -1135,12 +1482,38 @@ async fn the_bounded_request_loses_nothing_on_the_real_model() {
             configs.coding.model = model.to_string();
         }
     }
+    Some(configs)
+}
+
+/// **The bounded request loses nothing on the real model.**
+///
+/// Sends arm A and arm B to the configured model `SPIRE_FILL_RUNS` times each and reports, per arm: the
+/// provider's own token counts, the first-attempt `cpp_syntax_check` verdict, whether a reply collapsed,
+/// and whether the same prompt was answered identically every time. Arm B is built through
+/// **`component_edit_request`** — the door `idf_component_edit` takes — so the number describes the
+/// prompt the product ships, not a function only the harness calls. Where `cmake` and `ctest` are present
+/// it also runs the **gold standard** on every answer — staged as the unit's source, built, and run
+/// through the unit's own host test — and reports `compiled=`/`test-passed=` rather than asserting a rate,
+/// because a small model's reply failing to compile is a result and not a harness fault. The assertions
+/// are the Stage 1 claims: the bounded prompt is genuinely smaller on the provider's count, and it does not
+/// cost first-attempt structural validity.
+#[ignore = "live model: sends real completions — run explicitly with `--ignored`"]
+#[tokio::test]
+async fn the_bounded_request_loses_nothing_on_the_real_model() {
+    let Some(configs) = live_configs() else {
+        return;
+    };
 
     let (_tmp, app) = fixture();
     let full = unit_edit_request(&app, UNIT, ComponentKind::Actor, INSTRUCTION)
         .expect("the full request builds");
-    let bounded = unit_fill_request(&app, UNIT, ComponentKind::Actor, INSTRUCTION)
-        .expect("the bounded request builds");
+    // Arm B is the **product's** request, not the bounded builder: `component_edit_request` is what
+    // `idf_component_edit` calls, and its unit branch returns `unit_fill_request` (Stage 7h). Built
+    // through the door, the arm measures the prompt the product ships — and if a later change routed a
+    // unit somewhere else, this arm would follow it instead of keeping a function nobody calls from the
+    // product measurable. The two are byte-identical today; the control above says so offline.
+    let bounded = component_edit_request(&app, UNIT, INSTRUCTION, "", &[])
+        .expect("the product's request builds");
 
     eprintln!(
         "live endpoint: {} ({})\n  fixture {UNIT} · estimate full {} tok · bounded {} tok",
@@ -1383,4 +1756,183 @@ async fn the_bounded_request_loses_nothing_on_the_real_model() {
         bounded_arm.collapsed,
         bounded_arm.last_preview(),
     );
+}
+
+/// **The first live measurement of a *stage*.** The actor arm measured `air_quality`; a stage is the
+/// other half of a composition, and until now its fill had never been run against a device.
+///
+/// The request is the product's (`component_edit_request`), the gate is the one the actor arm uses
+/// (compile, the stage's own host test, `redeclared_contract`), and the fold's behaviour is recorded
+/// rather than required: a stage's class is a pair of port lambdas in its header, so an answer may have
+/// nothing to move — `folded=` / `folded=refused (...)` says which. The rate is reported, not asserted:
+/// a small model failing this is a result, and the point of the run is the number.
+///
+/// ```text
+/// SPIRE_FILL_PROVIDER=apple_foundation_models SPIRE_FILL_URL=$PWD/tools/afm-bridge/spire-afm-bridge \
+/// SPIRE_FILL_ANSWER_DIR=/tmp/spire-fill-answers SPIRE_FILL_RUNS=3 \
+///   cargo test -p spire-esp32 --test small_model_fill_live_measurement \
+///   the_stage_fill_lands_on_the_real_model -- --ignored --nocapture
+/// ```
+#[ignore = "live model: sends real completions — run explicitly with `--ignored`"]
+#[tokio::test]
+async fn the_stage_fill_lands_on_the_real_model() {
+    let Some(configs) = live_configs() else {
+        return;
+    };
+    let (_tmp, app) = stage_fixture();
+    let request = component_edit_request(&app, STAGE, STAGE_INSTRUCTION, "", &[])
+        .expect("the product's request builds for a stage");
+    eprintln!(
+        "live endpoint: {} ({})\n  fixture {STAGE} (ramen, source stage) · estimate {} tok",
+        configs.coding.api_url,
+        configs.coding.model,
+        estimate_tokens(&request),
+    );
+
+    let gate_runnable = gate_is_runnable();
+    if gate_runnable {
+        eprintln!(
+            "gold standard: every answer is written to components/{STAGE}/src/{STAGE}.cpp, built with \
+             `cmake --build --clean-first`, then run with ctest"
+        );
+    } else {
+        eprintln!("gold standard: skipped — cmake/ctest are not on PATH");
+    }
+
+    let actor = LlmActor::new(configs);
+    let mut tally = Tally::new("C/stage");
+    let answers_dir = answer_dir();
+    for sample in 1..=runs() {
+        let started = std::time::Instant::now();
+        let completion = match actor
+            .complete_prompt_with_usage(&request, LlmModelRole::Coding)
+            .await
+        {
+            Ok(completion) => completion,
+            Err(error) => {
+                let message = error.to_string();
+                eprintln!("  {} #{sample} refused: {}", tally.name, tail(&message));
+                if let Some(dir) = &answers_dir {
+                    keep(
+                        dir,
+                        &answer_name(tally.name, sample, "refused.txt"),
+                        &message,
+                    );
+                }
+                tally.record_refusal(&message);
+                continue;
+            }
+        };
+        let answer = strip_code_block_as_file(&completion.text);
+        if let Some(dir) = &answers_dir {
+            keep(dir, &answer_name(tally.name, sample, "cpp"), &answer);
+        }
+        let collapsed = describe_collapse(&answer).is_some();
+        let syntax_ok = cpp_syntax_check(&answer).ok;
+        let gate = if gate_runnable {
+            Some(gate_answer(&app, STAGE, &answer).await)
+        } else {
+            None
+        };
+
+        if let (Some(dir), Some(gate)) = (&answers_dir, &gate) {
+            keep(
+                dir,
+                &answer_name(tally.name, sample, "gate.txt"),
+                &format!(
+                    "compiled={} test-passed={} implemented={} {} seconds={:.1}\n{}\nshape={:?}",
+                    gate.compiled,
+                    gate.passed,
+                    gate.ok(),
+                    gate.repair_line(),
+                    gate.seconds,
+                    gate.output,
+                    gate.redeclared
+                ),
+            );
+        }
+        eprintln!(
+            "  {} #{sample} answered in {:.1}s: {} chars · syntax_ok={syntax_ok} collapsed={collapsed}{}",
+            tally.name,
+            started.elapsed().as_secs_f64(),
+            answer.chars().count(),
+            match &gate {
+                Some(gate) => format!(
+                    " · compiled={} test-passed={} implemented={} · {} (+{:.1}s)",
+                    gate.compiled,
+                    gate.passed,
+                    gate.ok(),
+                    gate.repair_line(),
+                    gate.seconds
+                ),
+                None => " · gate: no cmake/ctest".to_string(),
+            }
+        );
+        if let Some(gate) = &gate {
+            if !gate.ok() {
+                eprintln!("    {}", summarise_gate(gate));
+            }
+            tally.record_gate(gate);
+        }
+        tally.record(
+            completion.usage.prompt_tokens,
+            completion.usage.completion_tokens,
+            syntax_ok,
+            collapsed,
+            answer,
+        );
+
+        // The same capped second turn the actor arm uses: a refusal is fed back, not re-rolled.
+        let Some(first) = gate else { continue };
+        if first.ok() {
+            continue;
+        }
+        let follow_up = retry_prompt(&request, STAGE, &first);
+        let retry = match actor
+            .complete_prompt_with_usage(&follow_up, LlmModelRole::Coding)
+            .await
+        {
+            Ok(completion) => strip_code_block_as_file(&completion.text),
+            Err(error) => {
+                eprintln!("    retry #{sample} refused: {}", tail(&error.to_string()));
+                continue;
+            }
+        };
+        if let Some(dir) = &answers_dir {
+            keep(dir, &answer_name(tally.name, sample, "retry.cpp"), &retry);
+        }
+        let retry_gate = gate_answer(&app, STAGE, &retry).await;
+        if let Some(dir) = &answers_dir {
+            keep(
+                dir,
+                &answer_name(tally.name, sample, "retry.gate.txt"),
+                &format!(
+                    "compiled={} test-passed={} implemented={} {} seconds={:.1}\n{}\nshape={:?}",
+                    retry_gate.compiled,
+                    retry_gate.passed,
+                    retry_gate.ok(),
+                    retry_gate.repair_line(),
+                    retry_gate.seconds,
+                    retry_gate.output,
+                    retry_gate.redeclared
+                ),
+            );
+        }
+        if !retry_gate.ok() {
+            eprintln!("      {}", summarise_gate(&retry_gate));
+        }
+        tally.record_retry(&retry_gate);
+    }
+    eprintln!("{}", tally.report());
+
+    // Same rule as the actor arm: a `compiled=` column that skipped a sample would be the check that
+    // cannot fail. The rate itself is the result, so it is printed rather than asserted.
+    if gate_runnable {
+        assert!(
+            tally.gated == tally.answers.len(),
+            "the compile gate judged {} of the stage arm's {} answer(s)",
+            tally.gated,
+            tally.answers.len()
+        );
+    }
 }

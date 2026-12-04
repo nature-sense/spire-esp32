@@ -3662,6 +3662,60 @@ pub mod examples {
     }
     "#;
 
+    /// **The PM2.5 meter with data flow**: the same decomposition as [`PM25_METER`], with the two
+    /// messages its own path carries **declared** — `Reading` has the particulate value the sampler
+    /// sends, and `Report` has the average the meter computes.
+    ///
+    /// It is the fill measurement's **deep** fixture: the shallow one proves a unit's shape, and this
+    /// one is what asks whether a fill can carry a value through it. Kept beside the shallow example
+    /// rather than replacing it, because a rate from one is only comparable with the other if both
+    /// still exist.
+    pub const PM25_METER_DEEP: &str = r#"
+    {
+      "framework": "actors",
+      "justification": "a touch UI, a reading a second and a battery gauge — interactive, human timescale",
+      "board": { "board": "m5stack-core-s3", "chip": "esp32s3", "bsp": "m5stack_core_s3", "hal": "m5unified" },
+      "resources": [
+        { "name": "sps30", "role": "sensing.particulate", "via": "library",
+          "bus": "grove.a", "address": "0x69" },
+        { "name": "sht20", "role": "sensing.temperature", "via": "library",
+          "bus": "grove.a", "address": "0x40" }
+      ],
+      "messages": [
+        { "id": "Reading", "description": "one particulate sample on its way to the verdict",
+          "fields": [
+            { "name": "pm_2_5", "type": "float", "description": "the PM2.5 concentration, µg/m³" }
+          ] },
+        { "id": "Report", "description": "the verdict the screen shows",
+          "fields": [
+            { "name": "average", "type": "float", "description": "the rolling average the meter computed" }
+          ] }
+      ],
+      "units": [
+        { "id": "sps30", "kind": "component", "role": "driver", "source": "stub",
+          "provides": "PM1/2.5/4/10 readings", "bus": "i2c" },
+        { "id": "sht20", "kind": "component", "role": "driver", "source": "stub",
+          "provides": "temperature and humidity", "bus": "i2c" },
+        { "id": "rolling_average", "kind": "component", "role": "library", "source": "existing",
+          "type": "rolling_average::RollingAverage", "provides": "a rolling window" },
+        { "id": "sampler", "kind": "actor", "message": "Tick", "state": "reads both sensors",
+          "uses": ["sps30", "sht20"], "sends_to": ["air_quality"] },
+        { "id": "air_quality", "kind": "actor", "message": "Reading", "state": "the rolling average",
+          "uses": ["rolling_average"], "sends_to": ["view"] },
+        { "id": "view", "kind": "actor", "message": "Report", "state": "the LVGL screen",
+          "sends_to": [] },
+        { "id": "touch", "kind": "actor", "message": "Gesture", "state": "menu and calibration",
+          "sends_to": ["view", "sampler"] },
+        { "id": "power", "kind": "actor", "message": "Tick", "state": "the battery gauge",
+          "sends_to": ["view"] }
+      ],
+      "wiring": [
+        "sampler -> air_quality", "air_quality -> view", "touch -> view",
+        "touch -> sampler", "power -> view"
+      ]
+    }
+    "#;
+
     /// **The third application**: an AI insect trap on an ESP32-P4-NANO — **a video/AI pipeline only**:
     /// a camera, a YOLOv8n detector through ESP-DL, the stages between them, and a last one that
     /// **saves an image** of each detection. There is no actuator and no GPIO: the pipeline's product is
@@ -3707,6 +3761,30 @@ pub mod examples {
       ]
     }
     "#;
+    /// **The canonical *ramen* chain a stage's fill is measured on**: a source stage `read` that wraps a
+    /// driver, and one consumer `show`. It is the fixture the stage half of the fill measurement builds —
+    /// the actor arm uses [`PM25_METER`] — so it lives here, beside the worked examples, rather than
+    /// being copied into each test that needs a chain.
+    ///
+    /// The driver is `existing` (the library the application names must hold it) and the board is stated
+    /// the way every worked example states one, because a request is assembled from the design **on
+    /// disk**, through `read_application`, and that reads a design `validate` accepts.
+    pub const RAMEN_STAGE_CHAIN: &str = r#"{
+      "framework": "ramen",
+      "board": { "board": "m5stack-core-s3", "chip": "esp32s3", "bsp": "m5stack_core_s3", "hal": "m5unified" },
+      "resources": [
+        { "name": "sen66", "role": "sensing.temperature", "via": "library",
+          "bus": "grove.a", "address": "0x6B" }
+      ],
+      "units": [
+        { "id": "sen66", "kind": "component", "role": "driver", "source": "existing",
+          "bus": "i2c" },
+        { "id": "read", "kind": "stage", "uses": ["sen66"], "pushes": "readings" },
+        { "id": "show", "kind": "stage", "pulls": "readings" }
+      ],
+      "wiring": ["read -> show"]
+    }"#;
+
     /// **The PM2.5 meter's brief**: the same application as [`PM25_METER`], read out of the description
     /// *before* the board and the decomposition are chosen. It names the capabilities the application
     /// needs, the units it expects, and the description **read against each of the six points** — five

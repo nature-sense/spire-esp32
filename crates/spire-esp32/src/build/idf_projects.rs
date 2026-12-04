@@ -21474,41 +21474,22 @@ struct AbortOnStart {
     /// the *fill* reads it. That is the difference that matters: the header is the contract, and this is
     /// the request whose answer has to keep it.
     ///
-    /// The chain above is a **fixture for the scaffold**, read as a parsed design rather than as a file:
-    /// two stages `use` the same part and no board is named, which the scaffold answers (one shared
-    /// handle) and `validate` refuses (a resource has one owner, and a resource without a board is
-    /// resolved against nothing). A request is assembled from the design **on disk**, through
-    /// [`read_application`], so it needs a design that holds together: `smooth` is a transformer that
-    /// reads the part too, and here it is simply not declared, and the board is named the way every
-    /// worked example names one.
+    /// The chain is [`examples::RAMEN_STAGE_CHAIN`] — the same fixture the fill measurement builds: a
+    /// **source** stage `read` that wraps the driver `sen66`, and one consumer `show`. It is read from
+    /// the design **on disk**, through [`read_application`], the way the product reads it, so what is
+    /// asserted here is the request the product ships rather than a function's private idea of one.
     ///
     /// Stage 7i's `pump()` is the newest of those facts, and the one a fill cannot discover for itself:
     /// `main/` calls it and nothing in the chain does, so the request has to say so — where the entry
     /// point is declared, what it is for, and (when the design states one) how often it is called. Read
     /// through this door rather than through the header on disk, because this is the prompt the product
     /// ships.
-    const RAMEN_STAGE_CHAIN: &str = r#"{
-      "framework": "ramen",
-      "board": { "board": "m5stack-core-s3", "chip": "esp32s3", "bsp": "m5stack_core_s3", "hal": "m5unified" },
-      "resources": [
-        { "name": "sen66", "role": "sensing.temperature", "via": "library",
-          "bus": "grove.a", "address": "0x6B" }
-      ],
-      "units": [
-        { "id": "sen66", "kind": "component", "role": "driver", "source": "existing",
-          "bus": "i2c" },
-        { "id": "read", "kind": "stage", "uses": ["sen66"], "pushes": "readings" },
-        { "id": "show", "kind": "stage", "pulls": "readings" }
-      ],
-      "wiring": ["read -> show"]
-    }"#;
-
     #[test]
     fn a_stages_fill_request_keeps_the_facts_the_gate_checks() {
-        use crate::build::application_spec::parse_spec;
+        use crate::build::application_spec::{examples, parse_spec};
 
-        let application =
-            parse_spec(RAMEN_STAGE_CHAIN).expect("the stage chain parses and holds together");
+        let application = parse_spec(examples::RAMEN_STAGE_CHAIN)
+            .expect("the stage chain parses and holds together");
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         write_scaffold(
@@ -21600,7 +21581,7 @@ struct AbortOnStart {
         // a fill cannot recover from the code it is given, so it has to reach the prompt that writes the
         // code. Both phrasings are checked, because both are what a model reads: the class doc's bullet
         // beside the method, and the method's own doc.
-        let paced = parse_spec(&RAMEN_STAGE_CHAIN.replace(
+        let paced = parse_spec(&examples::RAMEN_STAGE_CHAIN.replace(
             r#""id": "read", "kind": "stage""#,
             r#""id": "read", "kind": "stage", "every_ms": 120000"#,
         ))
@@ -21626,7 +21607,7 @@ struct AbortOnStart {
         // A driver the library has **not** written reaches the same request as a section, not a handle:
         // Stage 7d's sentence, read here through the public door rather than the private assembler.
         let stub = parse_spec(
-            &RAMEN_STAGE_CHAIN.replace(r#""source": "existing""#, r#""source": "stub""#),
+            &examples::RAMEN_STAGE_CHAIN.replace(r#""source": "existing""#, r#""source": "stub""#),
         )
         .expect("the chain with an unwritten driver parses");
         let tmp = tempfile::tempdir().unwrap();
@@ -21675,10 +21656,10 @@ struct AbortOnStart {
     /// from the device's own protocol, and still refuses the framework before it asks anything.
     #[test]
     fn the_product_asks_a_unit_for_the_bounded_request() {
-        use crate::build::application_spec::parse_spec;
+        use crate::build::application_spec::{examples, parse_spec};
 
-        let application =
-            parse_spec(RAMEN_STAGE_CHAIN).expect("the stage chain parses and holds together");
+        let application = parse_spec(examples::RAMEN_STAGE_CHAIN)
+            .expect("the stage chain parses and holds together");
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         // The library `../sensors` the chain reads its driver from, carrying `sen66` — so the device half

@@ -29,7 +29,12 @@ does take, which no test had ever driven at all. Stage 7h takes the decision 7f 
 the product now sends the **bounded** request, and `unit_edit_request` stays as the measurement's arm A and
 the assembler the projection comes from. Stage 7i gives a ramen chain a **clock**: `every_ms` on the source
 stage is the period `main/`'s pump keeps, the stage declares `pump()`, and `main/` runs the one `spire::Task`
-that calls it — so a scaffolded chain runs rather than describes.
+that calls it — so a scaffolded chain runs rather than describes. Stage 7j makes the gate's third leg the
+**product's** verdict: a source that is not the unit is rolled back by the spine, not only counted by the
+harness. Stage 7k measures a **stage** through the product's own door (`component_edit_request`), and 7l
+deepens the fixture — a library that computes and a design that declares its message fields — and pins the
+one fact the bounded request cannot carry: a declared field is in `messages.hpp` and in the full request's
+composition, and not in the bounded request a fill is sent.
 **Key idea:** use a small on-device model (Apple Foundation Models, ~3B) for the
 *per-unit fill* step by making its context a **deterministic projection of the
 spec**, not a search — so a small window stops being a capacity problem.
@@ -1363,7 +1368,64 @@ refusal reaches both the report's caveats and `summary()`. On the repair side,
 runs it through `repair_filled_file`, and asserts the result passes `redeclared_contract` — with the
 control that the same answer *without* a header is left re-declaring, which is the driver/library case.
 
-**What is still not measured.** The shipped path itself: this is a code change with offline controls,
-and the live arm still points at `unit_fill_request` rather than `component_edit_request` (Stage 7f's
-correction, Stage 7h's flip). The run that would say what the *product's* gate accepts is the next
-measurement, not a claim in this section.
+**What is still not measured.** The shipped path itself: this is a code change with offline controls.
+The arm now asks the product's door (Stage 7k), so the run that would say what the product's gate accepts
+is a command away rather than a code change — but it has not been run, and this section does not claim it
+was.
+
+### Stage 7k, built (2026-04-12) — the arm asks the product's door, and a stage is measured at all
+
+**Arm B now asks the door the product asks.** `the_bounded_request_loses_nothing_on_the_real_model` built
+its bounded arm with `unit_fill_request` directly — a function the product happens to call, not the call
+itself. Stage 7h made `component_edit_request` return that projection for a unit, so the arm is now built
+through `component_edit_request`, and the number describes the prompt the product ships. The control that
+keeps the two from drifting is offline:
+`the_bounded_request_is_smaller_and_keeps_every_fixed_fact` asserts the product's door returns the bounded
+request byte for byte, beside the size claim it already made.
+
+**A stage is now a measured unit.** Every live number before this was an actor (`air_quality`); a stage is
+the other half of a composition and the one `main/`'s pump calls, and it had never been run. The chain is
+`examples::RAMEN_STAGE_CHAIN` — promoted out of a test-local const so the request control and the harness
+build **one** chain — a source stage `read` wrapping the driver `sen66`, and one consumer `show`.
+
+`stage_fixture()` scaffolds it with the library the stage's header needs. The control is the fixture
+itself: `the_stage_gate_judges_the_scaffolds_own_source` asserts the scaffold's own source compiles, passes
+its host test and is the unit (`redeclared_contract`), which is what makes a stage verdict about a fill
+rather than about a broken tree. The **fold** is recorded, not required — a stage's class is a pair of port
+lambdas declared in its header, so its source has no class to move: the control pins `folded=false` with no
+refusal, and a stage answer that *does* re-declare is still refused by the third leg (asserted on the bytes,
+without a build).
+
+The live arm is `the_stage_fill_lands_on_the_real_model`: arm `C/stage`, the product's request, the same
+tally (`compiled`/`test-passed`/`implemented`, fold and repair columns, the capped retry) and the same
+hand-off command as the actor arm. **It has not been run yet** — that is the next measurement, not a claim
+in this section.
+
+### Stage 7l, built (2026-04-12) — the deep fixture, and the value the bounded request cannot carry
+
+**The shallow fixture's degeneracy, made explicit.** `rolling_average` was a `bool run()` stub and
+`messages::Report` was empty, so a unit could only prove its *shape*: it could call `run()` and send
+nothing, and both were "implemented". The deep fixture is the same application with the two things that
+make a value real:
+
+- a **library component that computes** — `rolling_average` is written as a fill would leave it:
+  `push(float)`, `average() const`, `count() const`, a fixed window, and the same table-of-cases test. The
+  shallow fixture stays beside it, because a rate from one is only comparable with the other if both exist;
+- a **design that declares its message fields** — `examples::PM25_METER_DEEP`, where `Reading.pm_2_5` and
+  `Report.average` are stated rather than left to the fill.
+
+`the_deep_fixture_gate_judges_the_scaffolds_own_source` proves the deep tree is real: the unit's own
+source compiles and passes with the computing library and the declared fields.
+
+**The limit it found.** The declared fields reach `messages.hpp` (the scaffold writes them) and the **full**
+request carries them inside the composition it renders (`- name: pm_2_5`). The **bounded** request — the
+product's since Stage 7h — drops the composition and states the unit's slice, its header and the wrapped
+APIs, but not the declarations. So a fill the product sends knows `messages::Report` by name and not
+`average`: it can send the type, not the value. The full request's YAML was the only place the field was
+stated, and the projection was built to drop exactly that bulk.
+
+`the_deep_fixture_shows_what_the_bounded_request_leaves_out` pins all three halves — the real methods in
+both requests, the fields in the tree and the full request, their absence from the bounded one. The fix is
+to bring `declared_message_types`' lines into `UnitFillContext` and **re-measure the prompt**: the
+declarations are small, but the window is what Stage 7h was about, so it is not a line to slip in. Until
+then this is a known limit, stated where a change that closes it fails by name.
