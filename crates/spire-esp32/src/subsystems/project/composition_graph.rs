@@ -175,6 +175,9 @@ const P_STATE: &str = "state";
 const P_SENDS_TO: &str = "sends_to";
 const P_PULLS: &str = "pulls";
 const P_PUSHES: &str = "pushes";
+/// **How often `main/` pumps a ramen chain's source stage**, in milliseconds (`every_ms`) — the one
+/// number a pump's loop needs, and a property of the stage rather than of the composition.
+const P_EVERY_MS: &str = "every_ms";
 const P_SLEEPS: &str = "sleeps";
 const P_WAKE: &str = "wake";
 const P_STORAGE_ROLE: &str = "storage_role";
@@ -469,6 +472,11 @@ pub fn decompose(spec: &ApplicationSpec) -> CompositionGraph {
                 n = n.with(key, json!(v));
             }
         }
+        // The pump's period is a **number**, so it is written beside the scalars above rather than in the
+        // list of optional strings — a design that states none keeps the node it always had.
+        if let Some(v) = u.every_ms {
+            n = n.with(P_EVERY_MS, json!(v));
+        }
         g.nodes.push(n);
 
         g.edges.push(edge(edge::HAS_UNIT, ROOT, &u.id));
@@ -661,6 +669,7 @@ pub fn reconstruct(g: &CompositionGraph) -> Result<ApplicationSpec, String> {
             sends_to: prop_list(n, P_SENDS_TO),
             pulls: prop_str(n, P_PULLS),
             pushes: prop_str(n, P_PUSHES),
+            every_ms: prop_u32(n, P_EVERY_MS),
             sleeps: prop_bool(n, P_SLEEPS),
             wake: prop_str(n, P_WAKE),
             storage_role: prop_str(n, P_STORAGE_ROLE),

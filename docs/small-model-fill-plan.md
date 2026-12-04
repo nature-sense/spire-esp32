@@ -25,7 +25,11 @@ the request a **stage**'s fill is actually sent — through `unit_fill_request`,
 test had called — and pins the facts 7b–7e put in the header and in `main/` where the model reads
 them; it also corrects one word Stage 7 wrote, because the request the harness measures is not yet
 the one the product sends. Stage 7g pins the **other** side of that sentence: the branch the product
-does take, which no test had ever driven at all.
+does take, which no test had ever driven at all. Stage 7h takes the decision 7f measured and 7g pinned —
+the product now sends the **bounded** request, and `unit_edit_request` stays as the measurement's arm A and
+the assembler the projection comes from. Stage 7i gives a ramen chain a **clock**: `every_ms` on the source
+stage is the period `main/`'s pump keeps, the stage declares `pump()`, and `main/` runs the one `spire::Task`
+that calls it — so a scaffolded chain runs rather than describes.
 **Key idea:** use a small on-device model (Apple Foundation Models, ~3B) for the
 *per-unit fill* step by making its context a **deterministic projection of the
 spec**, not a search — so a small window stops being a capacity problem.
@@ -917,8 +921,9 @@ unmodified — which is the same claim Stage 7b made for `holds`.
 model is the one file that is *purely* the design's: every stage it constructs comes from `units`, every
 argument from that stage's `uses`, every line of the chain from `wiring`. `ramen_main` writes it — the
 includes (the shared types, each stage's header, each driver's, `board.hpp` when a board fact is stated,
-no FreeRTOS at all), the board facts with their call site named `the stage constructions below`, one
-construction per stage in the design's order, and then one `>>` per edge, in the design's order:
+no FreeRTOS at all — until Stage 7i added `<task.hpp>` for the pump), the board facts with their call site
+named `the stage constructions below`, one construction per stage in the design's order, and then one `>>`
+per edge, in the design's order:
 
 ```cpp
     // **The stages.** One object per stage, constructed before anything is wired: `>>` links two
@@ -954,7 +959,10 @@ of the device — is the fill's. So `app_main` ends at the wiring, and returns: 
 task would have to stay alive for. (A design with no source stage gets the other sentence: *"no stage here
 is a source, so every value enters from outside this function"*.) The template's paragraph about **spawns**
 is likewise rewritten to the chain's — a stage is not spawned, and a sentence that says it is would be a
-false sentence in a file the fill reads as the truth about its own shape.
+false sentence in a file the fill reads as the truth about its own shape. *(Stage 7i replaced this
+paragraph with the pump itself — a design that states a period, or a source stage at all, now gets a loop
+`main/` runs, and `app_main` parks instead of returning. The sample above is what 7c wrote, kept because it
+is what 7e and 7i were measured against.)*
 
 **The controls.** `a_stage_holds_the_device_it_reads` reads the header the chain's `read` stage gets: the
 driver's include, `<optional>`, the constructor with its handle parameter and its member initialiser, the
@@ -1044,7 +1052,8 @@ this.
 
 **Still not done.** The gap is *named*, not closed: a stage that reads a driver the library has not written
 still cannot hold it, so the fill's calls on the part have nowhere to go until the driver exists and the
-composition says so. And the pump is still the fill's — see Stage 7c.
+composition says so. And the pump is still the fill's — see Stage 7c. *(Stage 7i, below, closes it: the
+pump is `main/`'s and the design states its period.)*
 
 ### Stage 7e, built (2026-04-12) — the pump the file asks for is one the build can include
 
@@ -1090,7 +1099,9 @@ gets the other paragraph there, and a `toolkit` required for a pump that cannot 
 nobody asked for. Last, `PM25_METER` — an actors design — keeps `toolkit` once, for its own reason. (The
 control's first version used `INSECT_TRAP` and failed: the insect trap is a ramen chain, so `toolkit`
 appeared for the pump. That is the control doing its job, and it is why the actor case is a fixture that
-states `framework: actors` rather than one assumed to.)
+states `framework: actors` rather than one assumed to.) *(Stage 7i is the loop this requirement was for: the
+paragraph is gone, `main/` writes the pump, and this control now asserts the `spire::Task` start call rather
+than a sentence asking for one.)*
 
 **Still not done.** The pump itself. The scaffold names the seam and does not write the loop: the period,
 the stack size and whether the source reads on the task it pushes from are the design's — or the fill's —
@@ -1194,3 +1205,104 @@ facts the alternative would have to carry.
 **Still not done.** The routing itself, and the pump — both decisions about the product rather than repairs
 to it: one about what every provider is sent, one about where a ramen chain's clock comes from. Neither is
 taken here, and neither is cheaper for having been described.
+
+### Stage 7h, taken (2026-04-12) — the product sends the bounded request
+
+**The decision 7f made measurable and 7g made visible.** 7g's control asserted what the product *did* send
+— `unit_edit_request`, the full request — on purpose, so the routing change would fail one control by name.
+This is that change, and that control now says the opposite: `the_product_asks_a_unit_for_the_bounded_request`
+(fn renamed with its claim) reads
+
+- `component_edit_request(root, "read", …)` equals `unit_fill_request(root, "read", Stage, …)` byte for byte;
+- and is **not** the full request, whose `yaml` fence the bounded one does not carry — with the size
+  difference asserted too, because "smaller" is the whole point and not a side effect;
+- a unit is still not a device (a reference corpus and spec invariants change nothing, and neither sentence
+  appears), the same door still gives a driver *"A register read is `bus_write_read`"* with no fence, and the
+  framework is still refused before the kind is asked. The half of 7g that was about the **branch's shape**
+  is unchanged; only the answer it returns is.
+
+**Why it is the right answer, in one line.** The full request is the prompt the on-device model refused
+twice out of two while the cloud carried it; the bounded one lands on the same tree, twice. A request the
+target device cannot hold is not a prompt — it is a fallback for hardware the product is not running on.
+
+**`unit_edit_request` stays, and stays exactly as it is.** It is no longer anything the product sends, but
+it is two things the tree needs: **arm A** of the measurement (`tests/small_model_fill_live_measurement.rs`
+assembles both arms from one tree, and a comparison needs both), and the assembler the bounded request is a
+*projection of* — so the two cannot drift into two accounts of one unit. Its doc comment says both, and says
+that nothing in the product calls it.
+
+**What this cost downstream.** Three controls had pinned sentences only the **full** prompt carries — the
+cycle rule's long form, *"never the initialiser alone"*, the host-test-shape rules — and one had pinned the
+composition's `yaml` fence for a *unit*. All four now assert the bounded prompt's own words for the same
+claims (the projection states the cycle, the member rule and the check in its own sentences), plus the new
+fact that the composition as a whole is **not** in a unit's prompt while the **edges that unit is on** are.
+That distinction was worth getting wrong once: the first draft asserted the wiring was absent, and the test
+said otherwise — `unit_design_block` carries `**wiring** this unit is on`, which is exactly the slice a
+stage needs.
+
+**Still not done.** The pump. Everything above is prompt bytes; a chain still runs nowhere.
+
+### Stage 7i, built (2026-04-12) — the pump, and the design states the clock
+
+**The gap, stated as a fact about the file.** 7c's `main/` ends at the wiring with a paragraph saying the
+design states no clock, and 7e made the include that paragraph names resolvable. Both were honest, and both
+left the product unable to run a ramen chain: a scaffold whose `main/` never calls anything is a
+description of a program, not one. What was missing was not code — it was a **field**. A chain is pumped
+from outside it, and "how often" is a product decision (a two-minute sample, a frame at camera rate) that
+lives in the design or nowhere.
+
+**So `every_ms` is a `Unit` field**, on the **source** stage — the one the chain starts from:
+
+- optional, `skip_serializing_if = "Option::is_none"`, so every existing composition file reads and writes
+  byte-identically (`composition_persist`'s round trips say so);
+- mapped through the composition graph both ways (`P_EVERY_MS`), because a field a UI can set and the file
+  then drops is a field nobody can trust;
+- **refused** by `validate` on a stage that also states a `pulls` (that stage is called by whatever pushes
+  into it — a clock of its own is a second source of control), on any unit that is not a stage, on
+  `every_ms: 0` (a pump with no period runs flat out, and that is what stating **no** period says), and on
+  two units at once (one chain, one pump);
+- stated in the design prompt's rules, so a model writing a design can produce one, and in
+  `docs/composition-format.md`, so a person can.
+
+**`ramen_chain_source` is the one answer, and `every_ms` narrows it.** The stage a chain starts from is the
+stage that *states a period* when one does, and the first source otherwise — one function, read by
+`stage_unit_header` (which stage declares `pump()`), `unit_source` (which one gets a definition),
+`ramen_main` (which stage the loop drives, and at what rate) and `requires_block` (`toolkit`, only when
+there is something to pump). Written four times, those could disagree; written once, they cannot.
+
+**Three files, one call.** For the stage the pump drives:
+
+- `include/<id>.hpp` declares `bool pump();` — the entry point, **and the one method the chain never
+  calls**, which is why it is a declaration there and a definition in the source, the split every other
+  body of a unit follows. The class doc gains the bullet, the TODO now names `pump()` as the body the
+  device calls go in (it used to say "nothing in this class is called by the chain yet"), and the period is
+  named where the fill reads it: *"called once per pass, 120000 ms apart as the design states"*;
+- `src/<id>.cpp` defines it, with the port to push on named: `out_readings(...)`;
+- `main/main.cpp` gets the loop: a `PumpArgs { spire::Task*; <ns>::<Type>*; }`, a **free function** body
+  (`void pump_body(void* raw)` — `start` takes a function pointer and a `void*`, never a lambda) looping
+  `while (task->should_run()) { if (!stage->pump()) ESP_LOGW(...); vTaskDelay(...); }`, and the three
+  numbers the design does not state as `constexpr`s that say **whose** they are: `kPumpStackBytes = 4096`
+  (one task runs the whole chain, so the stack holds every stage downstream), `kPumpPriority = 4`,
+  `kPumpCore = tskNO_AFFINITY`. `app_main` starts it, then **parks** on `vTaskDelay(portMAX_DELAY)` rather
+  than returning: the stages are its locals and the pump holds their addresses, and FreeRTOS deletes
+  `app_main`'s task when it returns.
+
+**A design that states no period is not a gap.** The loop then keeps none — `vTaskDelay(1)`, one tick —
+and the file says why: a loop with no delay at all starves every task below it, and a pump driven by what
+it reads (the insect trap's `capture`, at camera rate) genuinely has no period to keep. That is the case
+the worked example states, deliberately: `every_ms` is for a **paced** product, and stating a period for a
+camera would be inventing a cadence the hardware already sets.
+
+**The controls.** `a_period_the_design_states_is_the_loop_the_pump_keeps` pins the field end to end: it is
+read back from the design, it reaches `main/` as `kPumpEveryMs` beside the sentence naming the design as its
+source, the loop keeps it with `pdMS_TO_TICKS`, the header declares `pump()` and names the period, the
+source defines it and names the port, the scaffold's own source is still the source (`redeclared_contract`),
+and a period on a stage that pulls is refused with its reason.
+`the_pump_the_chain_asks_for_is_one_the_build_can_include` now reads the loop rather than a paragraph, and
+`a_ramen_chain_is_wired_the_way_the_design_states_it` asserts the pump's start call, the free function, the
+scaffold's numbers saying whose they are, `vTaskDelay(1)` with no `kPumpEveryMs` in sight, and the parking
+`app_main` — and still compiles the file, which is what makes the claim about the call sites real.
+
+**Still not done.** Nothing in this stage. What remains in the plan is measurement rather than scaffolding:
+the bounded request has to be *run* against the device now that it is the one the product sends, and that is
+a live-run question rather than a code one.

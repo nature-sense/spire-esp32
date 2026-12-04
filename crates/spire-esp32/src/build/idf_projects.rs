@@ -971,6 +971,11 @@ fn ramen_main(
     for stage in &stages {
         includes.push_str(&format!("#include <{}.hpp>\n", component_ident(&stage.id)));
     }
+    // A chain **is pumped**, so `main/` is where a task lives: `toolkit` is in this component's `REQUIRES`
+    // for exactly this include (`requires_block` names it from the same function the pump is written from).
+    if ramen_chain_source(application).is_some() {
+        includes.push_str("\n#include <task.hpp>\n");
+    }
     if !devices.is_empty() {
         includes.push('\n');
         for device in &devices {
@@ -1067,30 +1072,59 @@ fn ramen_main(
     }
     body.push('\n');
     body.push_str(&chain);
-    // The one thing the scaffold cannot write: what pushes into the chain. A **source** stage — one with an
-    // out-port and no in-port — is where a chain starts, and the design says nothing about the clock, the
-    // task or the read behind it.
+    // **What pushes into the chain.** A source stage — one with an out-port and no in-port — is where a
+    // chain begins, and `main/` is the only file that can drive it: a task of its own, on a stack of its
+    // own, with a period the design may or may not state. This is the pump, written rather than described:
+    // one `spire::Task` per chain (one task runs the whole chain inline), one call per pass.
     let source = ramen_chain_source(application);
+    // The period, when the design states one: the one number the loop needs, and the one thing a pump
+    // cannot invent. No period is a real answer — a pump driven by what it reads runs as fast as it can.
+    let every = source.as_deref().and_then(|ident| {
+        application
+            .units
+            .iter()
+            .find(|unit| component_ident(&unit.id) == ident)
+            .and_then(|unit| unit.every_ms)
+    });
+    let pace = match every {
+        Some(ms) => format!("every {ms} ms"),
+        None => "as fast as the chain runs".to_string(),
+    };
     body.push('\n');
     let driven = match source.as_deref() {
+        // A chain with a source: the loop, and the call it makes.
         Some(ident) => format!(
-            "    // **Nothing drives the chain yet.** What pushes into the chain is the one thing the design does\n\
-             \x20   // not state: a task or a timer belongs in this function, driving the source stage (`{ident}`).\n\
-             \x20   // A task is `spire::Task` — `#include <task.hpp>`, and `toolkit` is in this component's\n\
-             \x20   // `REQUIRES` for exactly that — and one task is enough, because it runs the whole chain, so its\n\
-             \x20   // stack needs room for every stage downstream. A timer is FreeRTOS's (`freertos/timers.h`).\n"
+            "    // **The pump.** One task runs the whole chain: a pass calls `{ident}`'s `pump()`, and every\n\
+             \x20   // stage wired downstream of it runs **inline on this task's stack** before the call returns —\n\
+             \x20   // which is why the stack constant above has to hold all of them, not one. `pump()` reports a\n\
+             \x20   // failed read; the loop logs it and pumps again.\n\
+             \x20   spire::Task pump;\n\
+             \x20   PumpArgs pump_args{{&pump, &{ident}}};\n\
+             \x20   if (!pump.start(\"{ident}\", kPumpStackBytes, kPumpPriority, kPumpCore, pump_body, &pump_args)) {{\n\
+             \x20       ESP_LOGE(kTag, \"{ident}: no room for the pump's task — nothing drives the chain\");\n\
+             \x20       return;\n\
+             \x20   }}\n\
+             \x20   ESP_LOGI(kTag, \"the chain is wired; `{ident}` is pumped {pace}\");\n\
+             \x20   // `app_main` **waits here rather than returning**: the stages above are this frame's locals and\n\
+             \x20   // the pump holds their addresses. FreeRTOS deletes `app_main`'s task when it returns, and a task\n\
+             \x20   // reading a frame that has been popped is a task reading freed memory.\n\
+             \x20   for (;;) {{\n\
+             \x20       vTaskDelay(portMAX_DELAY);\n\
+             \x20   }}\n\
+             }}\n"
         ),
-        None => "    // **Nothing drives the chain yet.** What pushes into the chain is the one thing the design does\n\
-                 \x20   // not state: no stage here is a source, so every value enters from outside this function.\n"
-            .to_string(),
+        None => concat!(
+            "    // **Nothing drives the chain.** No stage here is a source — every one of them pulls — so no\n",
+            "    // value enters this chain from inside this function. A design that starts its chain in a stage\n",
+            "    // hands `main/` the pump it needs; this one has no such stage.\n",
+            "    //\n",
+            "    // Pushing is synchronous: by the time the call returns, every stage downstream has run.\n",
+            "    ESP_LOGI(kTag, \"the chain is wired and nothing drives it yet\");\n",
+            "}\n",
+        )
+        .to_string(),
     };
     body.push_str(&driven);
-    body.push_str(concat!(
-        "    //\n",
-        "    // Pushing is synchronous: by the time the call returns, every stage downstream has run.\n",
-        "    ESP_LOGI(kTag, \"the chain is wired and nothing drives it yet\");\n",
-        "}\n",
-    ));
     // `main.cpp` is a template whose head is the composition's own prose; the wiring replaces the body, and
     // the includes go under `<esp_log.h>`. The **spawns** paragraph is the actors' and would be a false
     // sentence in a chain — a ramen stage is not spawned — so it is rewritten for this file.
@@ -1108,6 +1142,66 @@ fn ramen_main(
 // chain inline. Every constructor argument matches the constructor its header declares, one parameter at\n\
 // a time, which is what makes the two agree.";
     let split = text.find(MAIN_MARKER)?;
+    // The pump's file-scope half, written into the template's anonymous namespace beside `kTag`: the numbers
+    // the design does not state, the context a `void (*)(void*)` body can be handed, and the loop itself. A
+    // `spire::Task` body is a **free function and a `void*`** — never a lambda — because a function pointer
+    // is what `start` takes, and one context struct is what lets the loop reach both the task it polls and
+    // the stage it drives.
+    let pump_helpers = match source.as_deref() {
+        Some(ident) => {
+            let stage_type = format!("{}::{}", unit_namespace(ident), type_name(ident));
+            let (period, delay, pace_comment) = match every {
+                Some(ms) => (
+                    format!(
+                        "\n// The design states `every_ms: {ms}` for `{ident}`: the period this loop keeps.\n\
+                         constexpr std::uint32_t kPumpEveryMs = {ms};"
+                    ),
+                    "pdMS_TO_TICKS(kPumpEveryMs)".to_string(),
+                    format!("The design's period: one pass every {ms} ms."),
+                ),
+                None => (
+                    "\n// The design states no period for it, so there is none to keep here.".to_string(),
+                    "1".to_string(),
+                    "One tick between passes: no period is stated, and a loop with no delay starves the \
+                     tasks below it."
+                        .to_string(),
+                ),
+            };
+            format!(
+                "\n\
+                 // **The pump's numbers, and they are the scaffold's rather than the design's.** The design\n\
+                 // states how often the chain is pumped, never how much room that takes: one task runs the whole\n\
+                 // chain inline, so this stack holds every stage downstream of the source — raise it when a stage\n\
+                 // parses a frame. Priority 4 is above `app_main`'s own and below a driver's, and an unpinned task\n\
+                 // lets the scheduler place it.\n\
+                 constexpr std::uint32_t kPumpStackBytes = 4096;\n\
+                 constexpr UBaseType_t kPumpPriority = 4;\n\
+                 constexpr BaseType_t kPumpCore = tskNO_AFFINITY;{period}\n\
+                 \n\
+                 /// What the pump's loop is handed: the task it polls so `stop()` can end it, and the stage it\n\
+                 /// drives — the chain's source, which is where a chain starts.\n\
+                 struct PumpArgs {{\n\
+                 \x20   spire::Task* task;\n\
+                 \x20   {stage_type}* stage;\n\
+                 }};\n\
+                 \n\
+                 /// One pass of the chain: read through the source stage and push what it read. Every stage wired\n\
+                 /// downstream runs **inline, on this task's stack**, before `pump()` returns — which is why that\n\
+                 /// stack has to hold all of them. `pump()` reports a failed read; the loop logs it and goes on.\n\
+                 void pump_body(void* raw) {{\n\
+                 \x20   auto& args = *static_cast<PumpArgs*>(raw);\n\
+                 \x20   while (args.task->should_run()) {{\n\
+                 \x20       if (!args.stage->pump()) {{\n\
+                 \x20           ESP_LOGW(kTag, \"{ident}: a pass reported a failed read\");\n\
+                 \x20       }}\n\
+                 \x20       // {pace_comment}\n\
+                 \x20       vTaskDelay({delay});\n\
+                 \x20   }}\n\
+                 }}\n"
+            )
+        }
+        None => String::new(),
+    };
     // `text[..split]` ends with the template's blank line before `namespace {`, so `includes` is written
     // without its own trailing newline — one blank line between the last include and the namespace, as the
     // template has it.
@@ -1116,7 +1210,14 @@ fn ramen_main(
             "#include <esp_log.h>",
             &format!("#include <esp_log.h>\n\n{}", includes.trim_end()),
         )
-        .replace(SPAWNS_PARAGRAPH, CHAIN_PARAGRAPH);
+        .replace(SPAWNS_PARAGRAPH, CHAIN_PARAGRAPH)
+        // The helper block goes **inside** the template's anonymous namespace, after `kTag`: the name is the
+        // template's (`kTag` is rewritten with the application's own), so the namespace's closing line is the
+        // anchor that survives that rewrite.
+        .replace(
+            "}  // namespace",
+            &format!("{pump_helpers}\n}}  // namespace"),
+        );
     Some(format!("{head}{MAIN_MARKER}\n{body}"))
 }
 
@@ -1130,18 +1231,27 @@ fn ramen_main(
 ///
 /// `None` for a design that is not a chain, or states no such stage: a chain whose every stage pulls is one
 /// nothing inside `main/` can start, and the file says that instead of inventing a source.
+///
+/// A design that states a **period** answers it outright: `every_ms` is on the stage it means to pump, so
+/// that stage is the answer even when the design declares more than one source. Without one, the first
+/// source in the design's order is where the chain starts.
 fn ramen_chain_source(application: &ApplicationSpec) -> Option<String> {
     if application.framework != ApplicationFramework::Ramen {
         return None;
     }
-    application
-        .units
-        .iter()
-        .filter(|unit| unit.kind == UnitKind::Stage)
-        .find(|stage| {
-            let ports = unit_ports(stage);
-            !ports.iter().any(|port| port.incoming) && ports.iter().any(|port| !port.incoming)
-        })
+    let sources = || {
+        application
+            .units
+            .iter()
+            .filter(|unit| unit.kind == UnitKind::Stage)
+            .filter(|stage| {
+                let ports = unit_ports(stage);
+                !ports.iter().any(|port| port.incoming) && ports.iter().any(|port| !port.incoming)
+            })
+    };
+    sources()
+        .find(|stage| stage.every_ms.is_some())
+        .or_else(|| sources().next())
         .map(|stage| component_ident(&stage.id))
 }
 
@@ -2199,11 +2309,11 @@ fn requires_block(application: Option<&ApplicationSpec>) -> String {
         .collect();
     // A **chain is pumped from `main/`**, and a pump is a task: `spire::Task` in `toolkit` is the one seam
     // both frameworks share, and `main/` is the only file a pump can live in. `ramen` does not require
-    // `toolkit` — neither framework requires the other — so without this line the file's own `TODO` would
-    // name an include the build cannot resolve: told what to write, and handed a build that refuses it, with
-    // the failure at an include in the one file it may edit and the repair in a file that is structural.
+    // `toolkit` — neither framework requires the other — so without this line the pump `ramen_main` writes
+    // would name an include the build cannot resolve, with the failure at an include in the one file a
+    // person may edit and the repair in a file that is structural.
     // Named only when there is a **source stage** to drive ([`ramen_chain_source`], the same function the
-    // paragraph is written from), so a design with nothing to pump is not given a task seam it cannot use.
+    // loop is written from), so a design with nothing to pump is not given a task seam it cannot use.
     // A ramen application is the only one that reaches this: an actor's `main/` already has `toolkit`, for a
     // different reason.
     let pumps = ramen_chain_source(application).is_some();
@@ -3042,7 +3152,7 @@ fn unit_component_files(application: Option<&ApplicationSpec>, library: &str) ->
         ));
         files.push(unit_file(
             &format!("src/{ident}.cpp"),
-            unit_source(unit),
+            unit_source(application, unit),
             false,
         ));
         // The harness: structural, because a unit's test build names the framework, the library and the fakes
@@ -5038,6 +5148,11 @@ fn stage_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
     let type_name = type_name(&ident);
     let ns = unit_namespace(&ident);
     let ports = unit_ports(unit);
+    // **Is this the stage `main/` pumps?** A chain starts somewhere, and that place is a source stage
+    // with nothing above it: `ramen_chain_source` is the one function that answers which, and `main/`
+    // asks the same one when it writes the loop. So this header declares `pump()` exactly when some
+    // caller exists to call it — a method nothing calls is a claim the file cannot keep.
+    let pumped = ramen_chain_source(application).as_deref() == Some(ident.as_str());
     // The library components this stage **holds** — resolved by the actor's own two functions, because it
     // is one question in both: which of the design's `uses` names a class this header can declare, and
     // which it cannot (stated with its remedy, never guessed — see [`holds_bullet`]).
@@ -5083,11 +5198,19 @@ fn stage_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
     };
     // Where the calls on what it holds go. A stage with an **in-port** has the body the work belongs in:
     // the lambda the framework invokes with the value that arrived. A stage with only an out-port has no
-    // such body — nothing in this class is called by the chain — so the TODO names what *does* call it
-    // rather than pointing at a body that is not there.
+    // such body — the chain never calls it — so the TODO names what *does* call it rather than pointing at
+    // a body that is not there: `pump()`, which `main/`'s loop calls, or `main/` itself when this stage is
+    // not the one the loop pumps.
     let behaviour = "/// TODO: the behaviour — what this stage does with what it pulls, and what it pushes on. A stage with only\n\
                      /// in-ports is where a chain ends; one with only out-ports is where it starts (a pump that reads a device\n\
                      /// and pushes).\n";
+    // The body a source stage's calls go in. Named once, because two sections below ask the same question
+    // and a stage whose `pump()` is declared but never mentioned is a member the fill has to discover.
+    let source_body = if pumped {
+        "the **`pump()` body** — the entry point `main/`'s loop calls once per pass"
+    } else {
+        "`main/`, which owns whatever drives a source stage"
+    };
     let todo = if held.is_empty() {
         behaviour.to_string()
     } else {
@@ -5107,9 +5230,9 @@ fn stage_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
             ),
             None => format!(
                 "{behaviour}///\n\
-                 /// The calls on what this stage holds — {members} — have no in-port to go in: this stage\n\
-                 /// only pushes, so nothing in this class is called by the chain yet. The member is where the\n\
-                 /// work will live, and what calls it is `main/`, which owns whatever drives a source stage.\n",
+                 /// The calls on what this stage holds — {members} — go in {source_body}. The member is the\n\
+                 /// stage's **state**, so it survives between passes; a local constructed in that body is a\n\
+                 /// different object that forgets everything it saw.\n",
             ),
         }
     };
@@ -5117,7 +5240,7 @@ fn stage_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
     // already built from the handle `main/` handed its constructor, so the work left is the calls the
     // driver's own header declares — never a second driver, and never a protocol written here. Which body
     // those calls go in is the same question the held components answer, and the same answer: the in-port's
-    // lambda, or nothing at all for a source stage.
+    // lambda, or `pump()` for the stage a pump drives.
     let todo = if devices.is_empty() {
         todo
     } else {
@@ -5139,9 +5262,9 @@ fn stage_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
             None => format!(
                 "{todo}///\n\
                  /// The calls on the device this stage reads — {named} {built_from} —\n\
-                 /// have no in-port to go in: this stage only pushes, so nothing in this class is called by the\n\
-                 /// chain yet. The driver is where the work will live, and what calls it is `main/`, which owns\n\
-                 /// whatever drives a source stage.\n",
+                 /// go in {source_body}, in exactly the terms the driver's own header states. The driver is\n\
+                 /// the stage's **state**: it was opened once, in `main/`, so every pass reads through the same\n\
+                 /// object.\n",
                 built_from = device_built_from(&devices),
             ),
         }
@@ -5182,6 +5305,39 @@ fn stage_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
         )
     };
     let unheld_bullet = unheld_device_bullets(&unheld, STAGE_DEVICES);
+    // The class doc's bullet for the **one method the chain never calls**: `main/`'s loop does. It belongs
+    // in the shape list because that list is what a fill reads to learn what is fixed about this class, and
+    // a `pump()` declared with no mention of it is a member the fill has to discover. Only for the stage the
+    // pump drives: a `pump()` nothing calls would be a claim this file cannot keep.
+    let out_port = ports
+        .iter()
+        .find(|port| !port.incoming)
+        .map(|port| port.member.as_str())
+        .unwrap_or("out_<value>");
+    // Two phrasings of the same fact, because the two places it is written wrap differently: the class
+    // doc's bullet is hand-wrapped around it, and `pump()`'s own doc has room for a sentence.
+    let (period_brief, period_sentence) = match unit.every_ms {
+        Some(ms) => (
+            format!(", every {ms} ms"),
+            format!("    /// One pass every {ms} ms — the period the design states."),
+        ),
+        // No period stated is not a missing number: the loop runs as fast as the chain does, which is what a
+        // pump driven by what it reads wants.
+        None => (
+            ", as fast as the chain runs".to_string(),
+            "    /// As fast as the chain runs — the design states no period.".to_string(),
+        ),
+    };
+    let pump_bullet = if pumped {
+        format!(
+            "\n///  * **the pump is `pump()`**, and `main/` is what calls it: a source stage is where the chain\n\
+             ///    starts, so nothing in the chain calls this class — `main/`'s loop calls `pump()` once per\n\
+             ///    pass{period_brief}. Read through what the stage holds, then push on `{out_port}`; a read\n\
+             ///    that failed is `false`, which is how a stage reports one."
+        )
+    } else {
+        String::new()
+    };
     let mut text = format!(
         r#"// SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 NatureSense
@@ -5213,7 +5369,7 @@ namespace {ns} {{
 ///    fetched;
 ///  * the **out-port is a `ramen::Pusher`** (`out_<value>`): calling it hands the value to everything
 ///    wired to it, before the call returns. The `>>`s are written in `main/`, where the chain is;
-///  * the component it wraps stays framework-agnostic: a device or an algorithm knows no port.
+///  * the component it wraps stays framework-agnostic: a device or an algorithm knows no port.{pump_bullet}
 {holds}{device_bullet}{unheld_bullet}///
 {todo}class {type_name} final {{
 public:
@@ -5246,6 +5402,22 @@ public:
                 member = port.member,
             ));
         }
+    }
+    // The entry point `main/`'s loop calls. **Declared here, defined in the source** — the split every
+    // other body of a unit follows, and the one a port lambda cannot (a lambda member is initialised in the
+    // header, so its body is the header's). A scaffold that inlined this body would leave the fill with
+    // nothing to write where the prompt says the answer goes.
+    if pumped {
+        text.push_str(&format!(
+            "    /// **The entry point `main/` calls** — the one method here the chain never invokes, because a\n\
+             \x20   /// source stage is where a chain starts and what starts it is a task in `main/`.\n\
+             {period_sentence}\n\
+             \x20   ///\n\
+             \x20   /// Read through what the stage holds, then push what you read on `{out_port}`, which runs\n\
+             \x20   /// every stage wired downstream before it returns. Return `false` when the read failed: the\n\
+             \x20   /// loop logs it and pumps again on the next pass.\n\
+             \x20   bool pump();\n\n"
+        ));
     }
     // What this stage **holds**, in the same shapes the actor's header uses: the device (with its handle,
     // its include above and the driver built from it) and the library components — the member, and the class
@@ -5608,6 +5780,19 @@ int main() {{
             value_type = outgoing.value_type(),
             value = ident_of(&outgoing.value),
             member = outgoing.member,
+        ));
+    }
+    // The **entry point `main/`'s loop calls**, claimed by its shape and never by a call: calling it here
+    // would run the stub's body, and once a fill writes it, a read against a handle this test has no bus
+    // for. That the signature is `bool ()` is the whole fact — it is what keeps this header and the loop in
+    // `main/` agreeing.
+    if ramen_chain_source(application).as_deref() == Some(ident.as_str()) {
+        text.push_str(&format!(
+            "\n    // `main/` pumps this stage: one call per pass, `false` for a read that failed.\n\
+             \x20   expect(std::is_same_v<decltype(&{ns}::{type_name}::pump), bool ({ns}::{type_name}::*)()>,\n\
+             \x20          \"`pump` is the entry point `main/` calls: no arguments, a `bool` back\");\n",
+            type_name = type_name.as_str(),
+            ns = ns.as_str(),
         ));
     }
     text.push_str(
@@ -7934,9 +8119,22 @@ fn published_bring_up(registry: &str) -> Option<&'static str> {
 /// Whether or not it grows a definition, the component's manifest compiles every `src/*.cpp` it finds, so
 /// a file added here needs no build change; and this one is also the header's compile check, because a
 /// class that does not parse fails here, by name, rather than three files away.
-fn unit_source(unit: &Unit) -> String {
+fn unit_source(application: &ApplicationSpec, unit: &Unit) -> String {
     let ident = component_ident(&unit.id);
     let ns = unit_namespace(&ident);
+    // A **source stage is pumped from `main/`**, and `pump()` is the one member whose body the scaffold
+    // leaves to this file rather than to the header: the signature is a declaration like any other, and the
+    // file the fill is told to write is where every body belongs.
+    let pumped = ramen_chain_source(application).as_deref() == Some(ident.as_str());
+    let out_port = unit_ports(unit)
+        .into_iter()
+        .find(|port| !port.incoming)
+        .map(|port| port.member)
+        .unwrap_or_else(|| "out_<value>".to_string());
+    let period = match unit.every_ms {
+        Some(ms) => format!(" {ms} ms apart, as the design states"),
+        None => " as fast as the chain runs — the design states no period".to_string(),
+    };
     let behaviour = match unit.kind {
         UnitKind::Actor => {
             let type_name = type_name(&ident);
@@ -7953,6 +8151,18 @@ fn unit_source(unit: &Unit) -> String {
                  }}\n"
             )
         }
+        // The stage `main/` **pumps** is the exception to "a stage has no definition to write": its entry
+        // point is declared in the header like any other method, so its body is written here.
+        UnitKind::Stage if pumped => format!(
+            "/// The pump's entry point, as `{ident}.hpp` declares it: one pass of the chain. `main/`'s loop\n\
+             /// calls it{period}.\n\
+             bool {type_name}::pump() {{\n\
+             \x20   // TODO: the work — read through what this stage holds, then push what you read, as\n\
+             \x20   // `{out_port}(...)`. Return `false` when the read failed.\n\
+             \x20   return true;\n\
+             }}\n",
+            type_name = type_name(&ident),
+        ),
         // A stage's behaviour is a member lambda and a component has no class of its own: neither has a
         // definition to write here, and both are the header's compile check.
         UnitKind::Stage | UnitKind::Component => {
@@ -9877,7 +10087,7 @@ fn component_header_relpath(_kind: ComponentKind, ident: &str) -> String {
 /// the **seam** and the register read, a library about purity and edge cases. What does not differ is
 /// the frame around them and the gate at the end — which is the point of the kinds sharing one path. A
 /// third kind of component exists — an application's **unit**, an actor or a stage — and it takes a
-/// different route out of this function ([`unit_edit_request`]), because what it is written from is a
+/// different route out of this function ([`unit_fill_request`]), because what it is written from is a
 /// *design* rather than a datasheet.
 ///
 /// It deliberately does **not** carry the source or the test: `modify_code_prompt` supplies those
@@ -9910,15 +10120,20 @@ pub fn component_edit_request(
     // An application's **unit** — an actor, a ramen stage — is written from the **reviewed design** the
     // application carries, not from a device's datasheet: its message (or the values on its edges), its
     // state and the peers it names are all in the composition, and the types it shares with the rest of
-    // the composition are shared because the edge owns them. So it is answered by [`unit_edit_request`]
+    // the composition are shared because the edge owns them. So it is answered by [`unit_fill_request`]
     // and never reaches the device-shaped request below — `library_hints` is a *library's* architecture,
     // and a unit's architecture is the design. This is the same distinction `add_component` draws, made
     // for a *different* question: a unit is not installed by hand, but it **is** editable.
     if matches!(kind, ComponentKind::Actor | ComponentKind::Stage) {
-        // The routing this line performs is pinned by
-        // `the_product_still_asks_a_unit_for_the_full_request`: what a unit's fill is sent is a decision
-        // about the shipped prompt, and one no test read before that control existed.
-        return unit_edit_request(root, &ident, kind, instruction);
+        // **The bounded request is the one a unit's fill is sent** (Stage 7h). It was
+        // [`unit_edit_request`] — the whole composition as YAML, the framework's rules in full prose and
+        // every invariant — and that is the prompt the on-device model refused twice out of two while the
+        // cloud carried it: measured on the device, not argued about. Which one this line sends is a
+        // decision about the shipped prompt, so it is pinned by
+        // `the_product_asks_a_unit_for_the_bounded_request`, and a later change here fails that control by
+        // name rather than passing silently. `unit_edit_request` is still what the measurement's arm A
+        // assembles, which is how the two are compared at all.
+        return unit_fill_request(root, &ident, kind, instruction);
     }
 
     let what_the_library_says = match library_hints(root) {
@@ -10289,6 +10504,15 @@ fn component_kind_for_prompt(root: &Path, ident: &str) -> ComponentKind {
 /// message type nothing declares, so a tree that states no design is refused by name rather than written
 /// into — the same refusal [`unit_component_refusal`] gives the paths that would *install* one, made here
 /// for the one path that *edits* one.
+///
+/// **This is no longer the request the product sends.** It was, until Stage 7h: what a unit's fill is
+/// sent is the **bounded** request [`unit_fill_request`] projects from this one, because this is the
+/// prompt the on-device model refused twice out of two. It stays public and stays exactly as it is, for
+/// the two jobs that need it: it is **arm A** of the measurement that compares the two
+/// (`tests/small_model_fill_live_measurement.rs` assembles both from one tree), and it is the assembler
+/// the bounded request is a projection *of* — so the two cannot drift apart into two accounts of one
+/// unit. Nothing in the product calls it; `the_product_asks_a_unit_for_the_bounded_request` is what says
+/// so.
 pub fn unit_edit_request(
     root: &Path,
     ident: &str,
@@ -12394,7 +12618,8 @@ mod tests {
             stub.join("esp_log.h"),
             "#pragma once\n\
              #define ESP_LOGE(tag, fmt, ...) ((void)(tag))\n\
-             #define ESP_LOGI(tag, fmt, ...) ((void)(tag))\n",
+             #define ESP_LOGI(tag, fmt, ...) ((void)(tag))\n\
+             #define ESP_LOGW(tag, fmt, ...) ((void)(tag))\n",
         )
         .ok()?;
         std::fs::write(
@@ -13922,14 +14147,15 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
         );
     }
     /// A **unit** of an application — an actor — is written from the **reviewed design**, and the
-    /// request says so: the composition, the framework's rules, this one unit's slice of the design, and
-    /// its header as it stands.
+    /// request says so: this one unit's slice of the design, the framework's rules it keeps, its header as
+    /// it stands, and what the user says.
     ///
     /// This is the request `component_edit_request` builds for a kind it used to refuse outright. A
     /// driver's request is written from a datasheet; an actor's can only be written from the design, so
-    /// what has to be pinned is that the design *reaches* it — the composition, the peers it sends to
-    /// **with the receiver's message type**, and the framework's own rules — and that nothing a library's
-    /// request would carry (its `SPIRE.md`, its two device corpora) leaks in.
+    /// what has to be pinned is that the design *reaches* it — the message it receives, the peers it sends
+    /// to **with the receiver's message type**, and the rules that keep an edit from re-deciding the
+    /// framework — and that nothing a library's request would carry (its `SPIRE.md`, its two device
+    /// corpora, and since Stage 7h the composition as a whole) leaks in.
     #[test]
     fn an_actor_unit_is_written_from_the_design() {
         use crate::build::application_spec::{examples, parse_spec};
@@ -13947,15 +14173,26 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
             component_edit_request(root, "air_quality", "Average the PM2.5 readings.", "", &[])
                 .expect("a unit of an application is editable");
 
-        // The **framework's rules** — the same block the fill was given, so an edit re-decides nothing.
+        // The **framework's rules** the bounded request keeps, so an edit re-decides nothing: the
+        // framework is named, and the sender-posts-the-receiver's-type rule is stated in the unit's slice
+        // below rather than in the prose the projection dropped.
         assert!(request.contains("FRAMEWORK: `actors`"), "{request}");
         assert!(
-            request.contains("the receiver's message, not the sender's"),
+            request.contains("the message type is the design's, never one you invent")
+                && request.contains("`ref.send(message)`"),
             "{request}"
         );
-        // The **composition itself**, so the peers and the wiring are stated rather than guessed.
-        assert!(request.contains("```yaml"), "{request}");
-        assert!(request.contains("touch -> view"), "{request}");
+        // **Not** the whole composition: that is the other units' business, and the projection drops it —
+        // what stays is this unit's slice, including the edges it is actually on.
+        assert!(
+            !request.contains("```yaml"),
+            "the composition is not this unit's prompt:\n{request}"
+        );
+        assert!(
+            request.contains("**wiring** this unit is on")
+                && request.contains("air_quality -> view"),
+            "{request}"
+        );
         // This unit's slice: the message it receives, and — the fact that makes an edge compile — the
         // type its peer takes. `air_quality -> view`, and `view` takes `Report`.
         assert!(
@@ -13974,34 +14211,29 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
         // The header as it stands — the contract the source and the test have to match.
         assert!(request.contains("class AirQuality"), "{request}");
         // The constructor's signature is pinned to `main/`'s call — this edit may move its *body* to the
-        // source, never its parameters — and the scaffold test's double per peer is named as the shape
-        // that has to stay. This is the failure the build gate used to catch only at compile time.
+        // source, never its parameters. The scaffold test's own shape is not restated in the bounded
+        // prompt: the test **is** the gate, and the request says what the gate is.
         assert!(
-            request.contains("the constructor's parameters are already fixed by `main/`"),
+            request.contains("the constructor's parameters are fixed by `main/`"),
             "{request}"
         );
+        // What a case may and may not do once the actor has peers belongs to the **test's** own turn, not
+        // to this request: the host test is the gate, and the bounded prompt says so rather than
+        // restating the harness. What it does keep is the ref's own shape — a value, and `send`.
         assert!(
-            request.contains("already spawns a recording double for every peer"),
+            request.contains("is a **value**, and its method is **`send`**"),
             "{request}"
         );
-        // What a case may and may not do once the actor has peers: `ActorRef` has no accessor into the
-        // actor, the effect lands on another thread so a case polls, and nothing in a case calls FreeRTOS.
-        // These are the three mistakes the host test build caught only after the fact.
-        assert!(
-            request.contains("no accessor into the actor (no `.ptr`"),
-            "{request}"
-        );
-        assert!(
-            request.contains("do not check straight after `send`"),
-            "{request}"
-        );
-        assert!(request.contains("no `vTaskDelay`"), "{request}");
         // What the user says, and how it will be checked.
         assert!(request.contains("Average the PM2.5 readings."), "{request}");
         assert!(request.contains("CMake and ctest"), "{request}");
         assert!(request.contains("restored byte-for-byte"), "{request}");
-        // Its own kind's invariants, not a library's and not a driver's.
-        assert!(request.contains("actor's own task"), "{request}");
+        // Its own kind's invariants, not a library's and not a driver's: an actor reacts on the task the
+        // framework gives it, and never becomes a loop.
+        assert!(
+            request.contains("the framework gives this class its mailbox and its task"),
+            "{request}"
+        );
         // A library's request carries `SPIRE.md` and the device corpora; a unit has neither.
         assert!(
             !request.contains("## Reference material retrieved"),
@@ -14116,19 +14348,28 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
         .expect("a stage of an application is editable");
 
         assert!(request.contains("FRAMEWORK: `ramen`"), "{request}");
+        // A stage's own rule, which is what a stage written under an actor's rules never keeps: it is
+        // called inline, on whoever pushed into it.
         assert!(
-            request.contains("Pushing is **synchronous and inline**"),
+            request.contains("a stage is called **inline, on the producer's own stack**"),
             "{request}"
         );
         // The edges: what it pulls and what it pushes, which is what a stage *is*.
-        assert!(request.contains("pulls**: tensors"), "{request}");
-        assert!(request.contains("pushes**: detections"), "{request}");
+        assert!(request.contains("**pulls**: tensors"), "{request}");
+        assert!(request.contains("**pushes**: detections"), "{request}");
         // The component it wraps: named by the design, already linked into this stage's own test build.
         assert!(
             request.contains("wraps** (the components it `uses`") && request.contains("): esp_dl"),
             "{request}"
         );
-        assert!(request.contains("detector -> classifier"), "{request}");
+        // The **wiring this unit is on** is part of its slice — the two edges it sits between, which is
+        // how a stage knows its neighbours without the whole composition.
+        assert!(
+            request.contains(
+                "**wiring** this unit is on: preprocess -> detector; detector -> classifier"
+            ),
+            "{request}"
+        );
         // The header as it stands — the class the scaffold wrote for this stage.
         assert!(request.contains("class Detector"), "{request}");
         assert!(
@@ -14253,9 +14494,12 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
             "the rule, in the actor's own request:\n{request}"
         );
         // The rule is worth little without the case behind it: a peer kept between messages is a
-        // declaration **and** an initialiser, which is exactly the half that went missing.
+        // declaration **and** an initialiser, which is exactly the half that went missing. The bounded
+        // prompt states the same rule in the terms of the file it constrains: the source cannot declare a
+        // member at all, so the state a unit keeps belongs in the header's member list.
         assert!(
-            request.contains("never the initialiser alone"),
+            request.contains("it **cannot declare one**")
+                && request.contains("belongs in the header's member list"),
             "and the shape the failure took:\n{request}"
         );
     }
@@ -16026,7 +16270,8 @@ gmake[2]: *** [CMakeFiles/sps30_test.dir/all] Error 2
 
     /// The **edit** prompt for a cyclic actor says the opposite of the off-cycle rule: keep the
     /// `Registry` constructor and resolve peers by name in `init()` — never "this actor is not on a
-    /// cycle". An off-cycle actor's prompt still carries the off-cycle rule.
+    /// cycle". An off-cycle actor's prompt says nothing about cycles at all: the bounded request states
+    /// what the design fixed, and an actor off every cycle has no such fact to state.
     #[test]
     fn a_cyclic_actor_edit_is_told_its_constructor_takes_the_registry() {
         use crate::build::application_spec::{examples, parse_spec};
@@ -16046,14 +16291,15 @@ gmake[2]: *** [CMakeFiles/sps30_test.dir/all] Error 2
 
         let request =
             component_edit_request(root, "sampler", "count two ticks", "", &[]).expect("built");
+        // The cycle note the bounded request keeps: the constructor the design fixed, and the one repair
+        // it forbids. The rest of the cycle story (which peer, and how a test spawns it) is the header's
+        // and the test's own turn.
         assert!(
-            request.contains(
-                "this actor is on a cycle, so its constructor takes the scheduler's `Registry`"
-            ),
+            request.contains("is **on a cycle**: its constructor takes the scheduler's `Registry`"),
             "the cycle rule, not the off-cycle one:\n{request}"
         );
         assert!(
-            request.contains("do **not** add a peer-ref parameter"),
+            request.contains("Do not add a peer-ref parameter"),
             "and it forbids a peer ref the cycle cannot carry:\n{request}"
         );
         assert!(
@@ -16061,17 +16307,14 @@ gmake[2]: *** [CMakeFiles/sps30_test.dir/all] Error 2
             "the off-cycle rule must not leak onto a cycle:\n{request}"
         );
         assert!(
-            request.contains("then spawns this actor with `*scheduler.registry()`"),
-            "and the test shape says how a cyclic actor is spawned:\n{request}"
+            request.contains("explicit Sampler(const spire::Registry&"),
+            "and the constructor the header declares is in the prompt to be kept:\n{request}"
         );
 
-        // An off-cycle actor's request still carries the off-cycle rule.
+        // An off-cycle actor's request says nothing about cycles at all: the projection states what the
+        // design fixed, and an actor off every cycle has no such fact to state.
         let off = component_edit_request(root, "air_quality", "", "", &[]).expect("built");
-        assert!(off.contains("this actor is not on a cycle"), "{off}");
-        assert!(
-            off.contains("already spawns a recording double for every peer"),
-            "{off}"
-        );
+        assert!(!off.contains("on a cycle"), "{off}");
     }
     /// A unit that **wraps a library component** is handed that component's real header in its
     /// **repair** prompt, not only in the fill's.
@@ -19790,7 +20033,7 @@ struct Uuid;
             .expect("the example has the unit this split was measured on");
 
         let header = actor_unit_header(&application, unit);
-        let source = unit_source(unit);
+        let source = unit_source(&application, unit);
 
         // The contract: a declaration, so a second definition is not a redefinition of this one.
         assert!(
@@ -19822,13 +20065,15 @@ struct Uuid;
         );
 
         // A stage is not moved, and the test says why rather than leaving it to be discovered: a stage's
-        // behaviour is a lambda's body, and a lambda's body can only be written in the class.
+        // behaviour is a lambda's body, and a lambda's body can only be written in the class. The one
+        // exception is the stage `main/` pumps, whose `pump()` body is a definition like any other — a
+        // worked example with no chain has no such stage, so this block only guards the claim.
         let stage = application
             .units
             .iter()
             .find(|unit| unit.kind == UnitKind::Stage);
         if let Some(stage) = stage {
-            let source = unit_source(stage);
+            let source = unit_source(&application, stage);
             assert!(
                 !source.contains("::"),
                 "a stage has no out-of-line definition to write, so its source stays a compile check: \
@@ -19999,20 +20244,22 @@ struct Uuid;
             "a stage's header must not borrow the actor's words:\n{header}"
         );
 
-        // A **source** stage has an out-port and no in-port: the member is still the state, but there is no
-        // lambda to write its calls in, and the TODO says so instead of pointing at one.
+        // A **source** stage has an out-port and no in-port: the member is still the state, and the body its
+        // calls go in is `pump()` — the entry point `main/`'s loop calls, which is what a source stage has
+        // instead of a lambda.
         let header = stage_unit_header(&application, unit("capture"));
         assert!(
             header.contains("esp_dl::Inference esp_dl_;"),
             "a source stage holds what it wraps too:\n{header}"
         );
         assert!(
-            header.contains("have no in-port to go in"),
-            "the TODO must admit there is no body yet:\n{header}"
+            header.contains("go in the **`pump()` body**")
+                && header.contains("`main/`'s loop calls once per pass"),
+            "the TODO must name the body the calls go in:\n{header}"
         );
         assert!(
-            header.contains("`main/`, which owns whatever drives a source stage"),
-            "…and name what does call it:\n{header}"
+            header.contains("bool pump();"),
+            "…and the body has to be declared for `main/` to call it:\n{header}"
         );
 
         // A stage that wraps nothing gains neither an include nor a member, and its TODO is the one it had.
@@ -20469,7 +20716,8 @@ struct AbortOnStart {
         };
 
         // A **source** stage that reads a device: the include, the handle parameter, the driver built from
-        // it, the class doc's bullet, and the TODO admitting there is no in-port to make the calls in.
+        // it, the class doc's bullet, and the `pump()` those calls go in — the entry point `main/`'s loop
+        // calls, which is what a source stage has instead of an in-port.
         let read = stage_unit_header(&application, unit("read"));
         assert!(
             read.contains("#include <sen66.hpp>"),
@@ -20492,8 +20740,16 @@ struct AbortOnStart {
             "the class doc must name the member:\n{read}"
         );
         assert!(
-            read.contains("have no in-port to go in"),
-            "a source stage has no lambda for the calls, and the TODO says so:\n{read}"
+            read.contains("go in the **`pump()` body**"),
+            "a source stage has no lambda for the calls, and the TODO names the body they do go in:\n{read}"
+        );
+        assert!(
+            read.contains("bool pump();"),
+            "the entry point is declared, so `main/` has something to call:\n{read}"
+        );
+        assert!(
+            read.contains("the pump is `pump()`"),
+            "and the class doc's shape list says what it is for:\n{read}"
         );
         assert!(
             read.contains("board::kSen66Address"),
@@ -20568,13 +20824,14 @@ struct AbortOnStart {
             .expect("the chain scaffolds");
         let main = &out.source_content;
 
-        // What it includes: the shared values, each stage it constructs, and the driver whose handle it
-        // declares.
+        // What it includes: the shared values, each stage it constructs, the task the pump runs on, and the
+        // driver whose handle it declares.
         for header in [
             "<messages.hpp>",
             "<read.hpp>",
             "<smooth.hpp>",
             "<show.hpp>",
+            "<task.hpp>",
             "<sen66.hpp>",
         ] {
             assert!(
@@ -20617,11 +20874,34 @@ struct AbortOnStart {
         assert!(!main.contains("The spawns below"), "{main}");
         assert!(main.contains("The chain below"), "{main}");
 
-        // What is left is the one thing the design does not state, and it is named: what pushes into it.
+        // What is left is **the pump**: one task, one pass, and the source stage's own entry point — and
+        // the numbers the design does not state are the scaffold's, stated as such.
         assert!(
-            main.contains("What pushes into the chain is the one thing the design does")
-                && main.contains("source stage (`read`)"),
-            "the tail names what the design leaves open, and which stage it drives:\n{main}"
+            main.contains("spire::Task pump;")
+                && main.contains("pump_args{&pump, &read};")
+                && main.contains("pump.start(\"read\", kPumpStackBytes, kPumpPriority, kPumpCore, pump_body, &pump_args)"),
+            "the pump is started on the stage the chain starts from:\n{main}"
+        );
+        assert!(
+            main.contains("void pump_body(void* raw)") && main.contains("args.stage->pump()"),
+            "one pass calls the source stage's `pump()`, which is what `main/` is for:\n{main}"
+        );
+        assert!(
+            main.contains("constexpr std::uint32_t kPumpStackBytes")
+                && main.contains("they are the scaffold's rather than the design's"),
+            "the numbers the design does not state say whose they are:\n{main}"
+        );
+        // The design states no period here, so the loop keeps none — one tick between passes, which is the
+        // difference between a free-running pump and a task that starves everything below it.
+        assert!(
+            main.contains("vTaskDelay(1);") && !main.contains("kPumpEveryMs"),
+            "{main}"
+        );
+        // `app_main` waits rather than returning: the stages are its locals and the pump holds their
+        // addresses.
+        assert!(
+            main.contains("vTaskDelay(portMAX_DELAY);"),
+            "a returning `app_main` would leave the pump reading a popped frame:\n{main}"
         );
 
         // Which compiles — every construction against the constructor beside it, and every `>>` against the
@@ -20705,17 +20985,17 @@ struct AbortOnStart {
             "the edge that does express is still wired:\n{main}"
         );
     }
-    /// **The pump the chain's file asks for is one the build can include** — `main/`'s `REQUIRES` names
-    /// `toolkit`, and the paragraph asking for a pump names the seam that resolves.
+    /// **The pump the chain's file writes is one the build can include** — `main/`'s `REQUIRES` names
+    /// `toolkit`, and the file the loop is written in names the seam that resolves.
     ///
-    /// `ramen_main` ends at the wiring and says so, because a chain runs on whoever pushes into it and the
-    /// design states no clock. The library's own answer to that is `spire::Task` — one loop, on a task of its
-    /// own, with a stated stack, `#include <task.hpp>` from `toolkit`. But `ramen` does not require `toolkit`
-    /// (neither framework requires the other), and `main/CMakeLists.txt` is **structural**: a scaffold that
-    /// named only the framework asked the fill for a task and handed it a build that could not resolve one,
-    /// with the failure at an include in the one file it may edit and the repair in a file it may not. So the
-    /// manifest is written from the same function the paragraph is, and only when a **source stage** exists
-    /// to drive: a chain with nothing to pump is not handed a task seam it cannot use.
+    /// Stage 7e added the requirement; Stage 7i writes the loop it is for. `spire::Task` is `toolkit`'s —
+    /// one loop, on a task of its own, with a stated stack, `#include <task.hpp>`. But `ramen` does not
+    /// require `toolkit` (neither framework requires the other), and `main/CMakeLists.txt` is
+    /// **structural**: a scaffold that named only the framework would hand the pump an include the build
+    /// could not resolve, with the failure at an include in the one file a person may edit and the repair
+    /// in a file they may not. So the manifest and the loop are written from the same function, and only
+    /// when a **source stage** exists to drive: a chain with nothing to pump is not handed a task seam it
+    /// cannot use.
     #[test]
     fn the_pump_the_chain_asks_for_is_one_the_build_can_include() {
         let own_manifest = |out: &ScaffoldOutput| {
@@ -20744,17 +21024,16 @@ struct AbortOnStart {
             "the name carries its reason where it is read:\n{own}"
         );
 
-        // And the paragraph that asks for one names that seam, so the file and the manifest are the same
-        // answer rather than two that happen to be near each other.
+        // And the file names the seam, and the requirement beside it, so the two are one answer rather
+        // than two that happen to sit near each other.
         let main = &out.source_content;
         assert!(
-            main.contains("A task is `spire::Task` — `#include <task.hpp>`")
-                && main.contains("`toolkit` is in this component's"),
-            "the TODO names the include the manifest makes resolvable:\n{main}"
+            main.contains("#include <task.hpp>") && main.contains("spire::Task pump;"),
+            "the loop includes the seam the manifest makes resolvable:\n{main}"
         );
 
         // A chain where every stage **pulls** has nothing inside this function that could start it, so the
-        // paragraph says that instead — and nothing names a task seam for a pump that cannot exist.
+        // file says that instead — and nothing names a task seam for a pump that cannot exist.
         let mut headless = application.clone();
         headless.units.retain(|unit| unit.id != "read");
         headless.wiring.retain(|edge| !edge.starts_with("read ->"));
@@ -20766,7 +21045,7 @@ struct AbortOnStart {
             own_manifest(&out)
         );
         assert!(
-            out.source_content.contains("no stage here is a source"),
+            out.source_content.contains("Nothing drives the chain"),
             "and the file says so:\n{}",
             out.source_content
         );
@@ -20784,6 +21063,92 @@ struct AbortOnStart {
                 && own.matches("toolkit").count() == 1
                 && !own.contains("for the **pump**"),
             "an actor's `REQUIRES` keeps its own reason, and says it once:\n{own}"
+        );
+    }
+
+    /// **A period the design states is a loop `main/` keeps** — the one number a pump cannot invent.
+    ///
+    /// Until Stage 7i the pump was a paragraph: `main/` said the design states no clock and left a `TODO`
+    /// for whoever wrote one. That was honest about the *scaffold* and false about the product — a sensor
+    /// chain has a cadence, and a cadence belongs in the design rather than in whoever happens to write
+    /// `main/`. So `every_ms` is a `Unit` field, the loop is written from it, and a stage that states none
+    /// keeps the free-running loop a camera wants. The whole change is pinned here: the field's reach (the
+    /// design), the three files it touches (the stage's header, its source, `main/`), and the one place it
+    /// must not be read from (a stage with an in-port).
+    #[test]
+    fn a_period_the_design_states_is_the_loop_the_pump_keeps() {
+        use crate::build::application_spec::parse_spec;
+
+        let paced = parse_spec(&RAMEN_CHAIN.replace(
+            r#""id": "read", "kind": "stage""#,
+            r#""id": "read", "kind": "stage", "every_ms": 120000"#,
+        ))
+        .expect("the paced chain parses and holds together");
+        let read = paced
+            .units
+            .iter()
+            .find(|unit| unit.id == "read")
+            .expect("the chain states its source");
+        assert_eq!(
+            read.every_ms,
+            Some(120_000),
+            "the design's period is read back from its own field"
+        );
+
+        let out = application_scaffold("logger", &[], "../sensors", Some(&paced))
+            .expect("the paced chain scaffolds");
+        let main = &out.source_content;
+
+        // The number reaches `main/` as a **named constant** with the design as its source, and the loop
+        // keeps it: `pdMS_TO_TICKS` of it, not a literal nobody can find.
+        assert!(
+            main.contains("// The design states `every_ms: 120000` for `read`")
+                && main.contains("constexpr std::uint32_t kPumpEveryMs = 120000;"),
+            "the period is written where the loop reads it, and says where it came from:\n{main}"
+        );
+        assert!(
+            main.contains("vTaskDelay(pdMS_TO_TICKS(kPumpEveryMs));"),
+            "and the loop keeps it:\n{main}"
+        );
+        assert!(
+            main.contains("`read` is pumped every 120000 ms"),
+            "the log line says the cadence the product runs at:\n{main}"
+        );
+
+        // The stage's **header** declares the entry point and names the period, so the fill writing the
+        // body is told how often it will be called; the source defines it, where every body belongs.
+        let header = stage_unit_header(&paced, read);
+        assert!(header.contains("bool pump();"), "{header}");
+        assert!(
+            header.contains("One pass every 120000 ms — the period the design states."),
+            "the header states the cadence the loop calls it at:\n{header}"
+        );
+        let source = unit_source(&paced, read);
+        assert!(
+            source.contains("bool Read::pump() {"),
+            "the entry point is a declaration in the header and a definition in the source:\n{source}"
+        );
+        assert!(
+            source.contains("out_readings(...)"),
+            "and the stub names the port the pass pushes on:\n{source}"
+        );
+        // The scaffold's own source is still the unit's source: no `#pragma once`, no second class.
+        assert_eq!(redeclared_contract("read", &source), None, "{source}");
+
+        // A stage with an **in-port** keeps no period: it is called by what pushes into it, and the design
+        // refuses one there rather than generating a clock nothing honours.
+        let pulled = parse_spec(&RAMEN_CHAIN.replace(
+            r#""id": "smooth", "kind": "stage""#,
+            r#""id": "smooth", "kind": "stage", "every_ms": 1000"#,
+        ))
+        .expect("the JSON still parses: the period is a well-formed field");
+        let problems = crate::build::application_spec::validate(&pulled)
+            .expect_err("a period on a stage that pulls is refused");
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("states `every_ms` and a `pulls`")),
+            "{problems:?}"
         );
     }
 
@@ -21136,24 +21501,26 @@ struct AbortOnStart {
         assert!(err.contains("is a driver, not a unit"), "{err}");
     }
 
-    /// The **branch** the product actually takes, pinned where it is taken.
+    /// The **branch** the product actually takes, pinned where it is taken — and it now takes the
+    /// bounded one.
     ///
-    /// `component_edit_request` is the door a project fill goes through, and its unit branch hands the
+    /// `component_edit_request` is the door a project fill goes through, and its unit branch handed the
     /// work to [`unit_edit_request`]. Nothing in the tree asserted that: arm A of the measurement harness
     /// and every assertion on the full request's own words call `unit_edit_request` **directly**, so the
     /// *routing* — which of the two per-unit requests a fill is actually sent — was unread by anything.
-    /// Stage 7f measured the bounded request and found the product does not send it; this control says
-    /// what it **does** send, as it is rather than as it ought to be, so the day the routing changes it
-    /// changes in a diff instead of in silence. Which request the product *should* send is a decision
-    /// about the shipped prompt, and one this test deliberately does not take: it pins today's answer,
-    /// and Stage 7f's control pins what the other answer would have to carry.
+    /// Stage 7g added this control to say what the product **did** send, deliberately pinning that
+    /// behaviour so a routing change would fail one control by name instead of passing silently. Stage
+    /// 7h is that change, taken on the measurement: the full request is the prompt the on-device model
+    /// refused twice out of two, and the bounded projection is the one it can afford. So the control now
+    /// says the product sends the **bounded** request, and `unit_edit_request` — the far side of the
+    /// measurement — stays reachable and tested as arm A.
     ///
     /// The branch is decided by the **kind**, not by the name, and that is the second half: a reference
     /// corpus and a spec's invariants handed to this door are *dropped* for a unit — what a unit needs is
     /// the design, and there is no datasheet to quote at it — while the same door still answers a driver
     /// from the device's own protocol, and still refuses the framework before it asks anything.
     #[test]
-    fn the_product_still_asks_a_unit_for_the_full_request() {
+    fn the_product_asks_a_unit_for_the_bounded_request() {
         use crate::build::application_spec::parse_spec;
 
         let application =
@@ -21175,29 +21542,36 @@ struct AbortOnStart {
                 .expect("the chain scaffolds"),
         );
 
-        // The routing, byte for byte: a stage is answered by the full per-unit request.
+        // The routing, byte for byte: a stage is answered by the **bounded** per-unit request.
         let product = component_edit_request(root, "read", "Read the part once.", "", &[])
             .expect("a stage is a component to edit");
-        let full = unit_edit_request(root, "read", ComponentKind::Stage, "Read the part once.")
-            .expect("the source stage is a unit of the design");
-        assert_eq!(
-            product, full,
-            "the unit branch is `unit_edit_request` and nothing else"
-        );
-
-        // And it is **not** the bounded one, which is the finding Stage 7f wrote down: the two differ by
-        // the composition as YAML and the framework's rules in prose — the bulk the projection drops.
         let bounded = unit_fill_request(root, "read", ComponentKind::Stage, "Read the part once.")
             .expect("the source stage is a unit of the design");
-        assert_ne!(
+        assert_eq!(
             product, bounded,
-            "today the product does not send the bounded request"
+            "the unit branch is `unit_fill_request` and nothing else"
+        );
+
+        // And it is **not** the full one: the two differ by the composition as YAML, the framework's
+        // rules in prose and the invariant sentences — the bulk the projection drops, and the reason the
+        // device could not carry the prompt at all.
+        let full = unit_edit_request(root, "read", ComponentKind::Stage, "Read the part once.")
+            .expect("the source stage is a unit of the design");
+        assert_ne!(
+            product, full,
+            "the product no longer sends the full request"
+        );
+        assert!(full.contains("```yaml"), "{full}");
+        assert!(
+            !product.contains("```yaml"),
+            "the whole composition is the other units' business:\n{product}"
         );
         assert!(
-            product.contains("```yaml"),
-            "the full request states the whole composition:\n{product}"
+            product.len() < full.len(),
+            "bounded is smaller — {} against {}",
+            product.len(),
+            full.len()
         );
-        assert!(!bounded.contains("```yaml"), "{bounded}");
 
         // A unit is not a device. Reference material and a spec's invariants are what a *driver's*
         // request is about, so handing them to this door for a stage changes nothing at all — the branch

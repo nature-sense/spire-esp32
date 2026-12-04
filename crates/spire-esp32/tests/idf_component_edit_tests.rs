@@ -797,9 +797,16 @@ async fn an_application_unit_is_edited_from_the_design() {
     // The request is the same in every ask; the facts are read off the first.
     let prompt = &bodies[0];
     assert!(prompt.contains("FRAMEWORK: `actors`"), "{prompt}");
+    // The design reaches the prompt as **this unit's slice**, not as the whole composition: since Stage 7h
+    // the shipped request is the bounded one, so the `yaml` fence is what a project fill must *not* see.
     assert!(
-        prompt.contains("```yaml"),
-        "the composition never reached the prompt: {prompt}"
+        !prompt.contains("```yaml"),
+        "the whole composition is not a unit's context: {prompt}"
+    );
+    assert!(
+        prompt.contains("**wiring** this unit is on: sampler -> air_quality; air_quality -> view"),
+        "the edges this unit is on — which is the part of the design that is its own — are not \
+         stated: {prompt}"
     );
     assert!(
         prompt.contains("sends to** `view`, which takes `messages::Report`"),

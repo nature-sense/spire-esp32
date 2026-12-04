@@ -232,6 +232,24 @@ pub struct Unit {
     /// Stages only: the port it pushes to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pushes: Option<String>,
+    /// **Stages only: how often `main/` pumps this stage**, in milliseconds.
+    ///
+    /// A ramen chain is pumped from outside it, and the pump is a loop `main/` writes: it calls the
+    /// source stage's `pump()` once per pass, and a pass runs the whole chain inline before it returns.
+    /// The one number such a loop needs is its period — a reading once a second and a frame as fast as
+    /// the camera delivers are two different products, not two different code paths — and the design is
+    /// where a period belongs.
+    ///
+    /// It is stated on the stage the chain **starts** from (a stage with no `pulls` — `ramen_chain_source`
+    /// in `crate::build::idf_projects` is the one function that answers which), and [`validate`] refuses
+    /// it anywhere else: a stage with an in-port is called by whatever pushes into it, so a clock of its
+    /// own is a second source of control contradicting the first.
+    ///
+    /// **Stating nothing is not a gap.** A pump with no period runs as fast as the chain does, which is
+    /// exactly what a camera pump wants: `capture` in the worked insect-trap example has no period
+    /// because the frames arrive at the camera's rate. `every_ms` is the number a *paced* product states.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every_ms: Option<u32>,
     /// **Power facet**: the unit may sleep between messages, which is what makes a budget reachable.
     /// A unit that sleeps is woken by its [`wake`](Unit::wake); an always-on unit that sends to it is
     /// a composition that cannot run, which is a rule [`validate`] will hold.
@@ -832,9 +850,63 @@ pub fn validate(spec: &ApplicationSpec) -> Result<(), Vec<String>> {
                         unit.id
                     ));
                 }
+                // A **period is the pump's**, and the pump drives the stage the chain starts from: a
+                // stage with an in-port is called by whatever pushes into it, on the producer's own
+                // stack, so a clock of its own is a second source of control that contradicts the first.
+                // Refused rather than ignored — an ignored `every_ms` is a number somebody meant.
+                if unit.every_ms.is_some() && has_pull {
+                    problems.push(format!(
+                        "'{}' states `every_ms` and a `pulls` — a stage with an in-port is called by \
+                         what pushes into it, so a period there is a clock the chain cannot honour. \
+                         State `every_ms` on the stage the chain starts from (the one with only a \
+                         `pushes`)",
+                        unit.id
+                    ));
+                }
+                // A pump with **no** period runs flat out, which is what a camera wants; `0` is the
+                // number that means that, said twice and less clearly.
+                if unit.every_ms == Some(0) {
+                    problems.push(format!(
+                        "'{}' states `every_ms: 0` — a pump with no period runs as fast as the chain \
+                         does, and that is what stating **no** `every_ms` says. Zero is not a period",
+                        unit.id
+                    ));
+                }
             }
             UnitKind::Component => {}
         }
+    }
+
+    // 2b. **`every_ms` is the pump's**, and a pump is one loop: a period stated by something that is not
+    // a stage is a period nothing reads, and two periods are two answers to one question ("how often is
+    // the chain pumped?") — the design has to give one, on the stage it means to pump.
+    let pumped: Vec<&Unit> = spec
+        .units
+        .iter()
+        .filter(|unit| unit.every_ms.is_some())
+        .collect();
+    for unit in &pumped {
+        if unit.kind != UnitKind::Stage {
+            problems.push(format!(
+                "'{}' states `every_ms` and is a {} — a period is the pump's: it is how often `main/`'s \
+                 loop calls the stage a ramen chain starts from, and no other kind of unit is called by \
+                 a clock",
+                unit.id,
+                unit_kind_str(unit.kind)
+            ));
+        }
+    }
+    if pumped.len() > 1 {
+        problems.push(format!(
+            "{} units state `every_ms` ({}) — one chain is pumped by one loop, so there is one period: \
+             keep it on the stage the chain starts from",
+            pumped.len(),
+            pumped
+                .iter()
+                .map(|unit| unit.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
     }
 
     // The messages a design declares, held together: one id, a shape that is **one** of the two — a set
@@ -2737,7 +2809,13 @@ The rules the checks hold it to:
 - Every unit's `kind` is the framework's: `actors` has `actor` and `component` units, `ramen` has
   `stage` and `component` units. Never a mixed application.
 - Every `actor` states a `message`; every `stage` states a `pulls` or a `pushes` (a source has only
-  `pushes`, a sink only `pulls`).
+  `pushes`, a sink only `pulls`). A stage that `pulls` is called by whatever pushes into it, so it
+  states no clock of its own.
+- A **source** stage — the one the chain starts from — may state `every_ms`: the period, in
+  milliseconds, that `main/`'s pump calls it at. State it where the product has a cadence a person
+  would recognise (`120000` for a two-minute sample); leave it out where the stage is driven by what it
+  reads (a camera delivering frames) and the chain runs as fast as it can. At most one stage states it:
+  one chain is pumped by one loop.
 - `wiring` states every edge as `"from -> to"` by unit id, and an actor's `sends_to` agrees with it.
 - A `component` is **used, never wired**: it holds a device or an algorithm, and has no ports and no
   mailbox — so it states no `message`, no `state`, no `pulls`/`pushes`, no `sends_to` and no `uses`,
@@ -3593,6 +3671,12 @@ pub mod examples {
     /// chain is a DAG. Note the two ends — `capture` has only `pushes` because a frame pump reads a
     /// device rather than being handed a value, and `save_image` has only `pulls` because the verdicts
     /// are where the flow ends.
+    ///
+    /// **`capture` states no `every_ms`, and that is the design's answer rather than a gap.** A period is
+    /// how often `main/`'s pump calls the chain's source stage, and this chain's cadence is the camera's:
+    /// one pass per frame delivered, so the pump runs as fast as the chain allows and the design states no
+    /// clock. A two-minute air-quality meter is the other case — it says `every_ms: 120000` and gets a
+    /// loop that keeps it.
     ///
     /// **The camera is the board's**, and that is why it is not written down: the BSP carries the
     /// MIPI-CSI camera along with the pins, the display and the dependency set, so by the board

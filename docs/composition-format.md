@@ -389,8 +389,9 @@ The rules a component is held to:
 - **`registry` and `source` agree** — a `published` component *must* carry the registry name it is
   resolved by, and an `existing`/`stub` one must not (a registry name promises a dependency that is not
   one);
-- **no composition** — a component carrying `message`, `state`, `uses`, `sends_to`, `pulls` or `pushes`
-  is refused. A component holds a device or an algorithm; *how it is driven* is the application's.
+- **no composition** — a component carrying `message`, `state`, `uses`, `sends_to`, `pulls`, `pushes` or
+  `every_ms` is refused. A component holds a device or an algorithm; *how it is driven* is the
+  application's.
 
 A `published` component is a **managed dependency** of the application, not a component of the library:
 the scaffold writes it into the application's `main/idf_component.yml`, and the `id` stays the local
@@ -470,6 +471,7 @@ A dataflow stage: what it pulls and what it pushes.
 | --- | --- | --- |
 | `pulls` | one of the two | the port it pulls from |
 | `pushes` | one of the two | the port it pushes to |
+| `every_ms` | no | the period, in milliseconds, that `main/`'s pump calls this stage at — a **source** stage only |
 | `uses` | no | the components it wraps |
 
 A stage needs **at least one** port: a *source* stage (a frame pump reading a camera) has only `pushes`,
@@ -477,6 +479,15 @@ a *sink* stage has only `pulls`, and a stage with neither is not a stage but a u
 the chain. A `ramen` application also refuses a **cycle** in the wiring — ramen pushes synchronously, so
 a cycle is unbounded recursion on one stack rather than a loop, which is what the actor framework is
 for.
+
+`every_ms` is how a chain gets its **clock**, because a chain does not have one of its own: it is pumped
+from outside, and `main/` is the file that pumps it — one task, calling the source stage's `pump()` once
+per pass. Stated, that pass happens every *n* milliseconds (`every_ms: 120000` is a two-minute sample);
+**left out, the loop runs as fast as the chain does**, which is what a camera delivering frames wants and
+why the worked insect-trap example states no period at all. It is refused on a stage that also states a
+`pulls` — that stage is called by whatever pushes into it, so a clock of its own would be a second source
+of control contradicting the first — and on anything that is not a stage, and at most one stage in a
+composition may state it: one chain is pumped by one loop.
 
 `uses` (on an actor or a stage) is **the relationship a composition unit has to the framework-agnostic
 parts it wraps** — an actor sampling `sps30`, a stage reading `camera`. It is stated rather than implied
@@ -719,7 +730,9 @@ The precondition and the seven rules:
    *shape*: a fill-phase decision this rule never sees — unless the shape is declared, in which case the
    [`messages`](#messages) section is held to its own rules (a non-empty, unique id; at least two distinct
    kinds; and an id that does not collide with another declared name). See
-   [An `actor`](#an-actor--the-actors-framework).
+   [An `actor`](#an-actor--the-actors-framework). An `every_ms` on the same stage as a `pulls`, on any
+   other kind of unit, or on two units at once, is refused with its reason: a period is the pump's, and
+   one chain has one pump.
 3. **Every reference resolves, and a `ramen` dataflow has no cycle.** Each `wiring` edge must be
    `from -> to` and must name two units that exist (neither a component); each `sends_to` must name a
    unit; each `uses` must name a `component` in this spec or a **declared resource** — anything else is

@@ -328,7 +328,8 @@ unit, which is carried into the generated headers as documentation rather than r
 `validate` checks the six rules, each one a failure that would otherwise reach the compiler or a board:
 
 1. one framework, and one unit per id;
-2. every actor states a `message`, and every ramen stage a `pulls`/`pushes`;
+2. every actor states a `message`, and every ramen stage a `pulls`/`pushes` — plus the **pump's** period
+   (`every_ms`), which only the stage a chain starts from may state;
 3. every reference resolves, and a dataflow has no cycle;
 4. every component is framework-agnostic — it knows no pins, address, task, mailbox or framework;
 5. every driver has a `library`/`published` resource of its own name — where its bus and address live;
@@ -386,6 +387,15 @@ are then that component's `REQUIRES`, not `main/`'s — and a library component 
 unit's own class** in both frameworks, because the code that would reach it runs once per value: an
 actor's `on_message`, a stage's port lambda. What such code cannot do is keep anything, so the component
 it wraps is declared beside it rather than constructed inside it.
+
+**A chain's pump is written too.** A ramen chain is pumped from outside it, so `main/` is where the loop
+lives: `ramen_chain_source` names the stage the chain starts from (the stage that states `every_ms`, or the
+first source), that stage's header declares `bool pump()`, and `main/` runs one `spire::Task` calling it —
+paced by the period the design states, or flat out (one tick between passes) when it states none. One task
+runs the whole chain, because pushing is synchronous: the stack it is given has to hold every stage
+downstream, which is exactly the number the design does not state and the scaffold therefore does, saying
+whose number it is. `app_main` parks afterwards rather than returning — the stages are its locals and the
+pump holds their addresses.
 
 It emits the **whole** component rather than only the manifest, for the reason the library's own components
 arrive whole: a build file names the architecture — which framework, which library components, which fake
