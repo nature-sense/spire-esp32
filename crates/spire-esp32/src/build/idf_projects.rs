@@ -10389,6 +10389,12 @@ pub fn unit_edit_request(
 /// [`actor_unit_header`] / [`stage_unit_header`] wrote the header, [`unit_devices`] resolved the
 /// handles. Nothing is retrieved, which is the point: a small model is handed the facts rather than
 /// asked to find them.
+///
+/// Two controls read it, one per side of the framework axis: the measurement harness
+/// (`tests/small_model_fill_live_measurement.rs`) measures an **actor**'s against the full request and
+/// against the model, and `a_stages_fill_request_keeps_the_facts_the_gate_checks` pins a **stage**'s
+/// through this entry point — the handle its constructor takes, the sentence naming a driver the library
+/// has not written, and the stage's own rules — rather than through the private assembler.
 pub fn unit_fill_request(
     root: &Path,
     ident: &str,
@@ -20986,5 +20992,144 @@ struct AbortOnStart {
             "{prompt}"
         );
         assert!(!prompt.contains("no member holds"), "{prompt}");
+    }
+
+    /// The **bounded** request a **stage**'s fill is sent, read through its own door.
+    ///
+    /// `unit_fill_request` is the entry point, and nothing had ever called it for a stage: the measurement
+    /// harness fills an *actor* (`air_quality`), and the two controls above reach the stage's context
+    /// through the private assembler. So every fact Stages 7b–7e put in a stage's header and in `main/` —
+    /// the handle its constructor takes, the driver that driver is built from, the sentence naming a
+    /// driver the library has not written — has been pinned where the *scaffold* writes it and never where
+    /// the *fill* reads it. That is the difference that matters: the header is the contract, and this is
+    /// the request whose answer has to keep it.
+    ///
+    /// The chain above is a **fixture for the scaffold**, read as a parsed design rather than as a file:
+    /// two stages `use` the same part and no board is named, which the scaffold answers (one shared
+    /// handle) and `validate` refuses (a resource has one owner, and a resource without a board is
+    /// resolved against nothing). A request is assembled from the design **on disk**, through
+    /// [`read_application`], so it needs a design that holds together: `smooth` is a transformer that
+    /// reads the part too, and here it is simply not declared, and the board is named the way every
+    /// worked example names one.
+    const RAMEN_STAGE_CHAIN: &str = r#"{
+      "framework": "ramen",
+      "board": { "board": "m5stack-core-s3", "chip": "esp32s3", "bsp": "m5stack_core_s3", "hal": "m5unified" },
+      "resources": [
+        { "name": "sen66", "role": "sensing.temperature", "via": "library",
+          "bus": "grove.a", "address": "0x6B" }
+      ],
+      "units": [
+        { "id": "sen66", "kind": "component", "role": "driver", "source": "existing",
+          "bus": "i2c" },
+        { "id": "read", "kind": "stage", "uses": ["sen66"], "pushes": "readings" },
+        { "id": "show", "kind": "stage", "pulls": "readings" }
+      ],
+      "wiring": ["read -> show"]
+    }"#;
+
+    #[test]
+    fn a_stages_fill_request_keeps_the_facts_the_gate_checks() {
+        use crate::build::application_spec::parse_spec;
+
+        let application =
+            parse_spec(RAMEN_STAGE_CHAIN).expect("the stage chain parses and holds together");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_scaffold(
+            root,
+            &application_scaffold("logger", &[], "../sensors", Some(&application))
+                .expect("the chain scaffolds"),
+        );
+
+        let full = unit_edit_request(root, "read", ComponentKind::Stage, "Read the part once.")
+            .expect("the source stage is a unit of the design");
+        let bounded = unit_fill_request(root, "read", ComponentKind::Stage, "Read the part once.")
+            .expect("the source stage is a unit of the design");
+
+        // Smaller, and smaller for the reason the plan gives: the whole composition as YAML and the
+        // framework's rules in prose are not this unit's facts.
+        assert!(
+            bounded.len() < full.len(),
+            "the bounded request is smaller — {} against {}",
+            bounded.len(),
+            full.len()
+        );
+        assert!(
+            !bounded.contains("```yaml"),
+            "the composition as a whole is the other units' business:\n{bounded}"
+        );
+
+        // Where the answer goes, and which framework it is written under — without the first an answer is
+        // a class in a header, and without the second a stage written with an actor's rules.
+        assert!(
+            bounded.contains("Write `components/read/src/read.cpp`"),
+            "{bounded}"
+        );
+        assert!(bounded.contains("FRAMEWORK: `ramen`"), "{bounded}");
+        assert!(
+            !bounded.contains("on_message"),
+            "an actor's rules would give a stage a mailbox and a handler:\n{bounded}"
+        );
+        assert!(
+            bounded.contains("inline, on the producer's own stack"),
+            "the stage's own rule is the one that reaches it:\n{bounded}"
+        );
+
+        // The design's reading of this stage: it is a **source** — it pushes and pulls nothing — and it
+        // wraps the driver the design declares.
+        assert!(bounded.contains("pushes**: readings"), "{bounded}");
+        assert!(!bounded.contains("pulls**"), "{bounded}");
+        assert!(
+            bounded.contains("wraps** (the components it `uses`") && bounded.contains(": sen66"),
+            "{bounded}"
+        );
+
+        // The contract header, with the two facts Stage 7c made it hold: the handle is the constructor's
+        // parameter and the driver is built from it there, so a body that wanted a device has one.
+        assert!(bounded.contains("class Read"), "{bounded}");
+        assert!(
+            bounded.contains("sen66::BusHandle sen66_handle")
+                && bounded.contains("sen66_.emplace("),
+            "{bounded}"
+        );
+
+        // And the handle is stated as handed in, beside the header that declares it — Stage 7c's device
+        // section, in the prompt where a fill looks for the names it may call.
+        assert!(
+            bounded.contains("## The device handles `main/` passes")
+                && bounded.contains("`sen66` arrives as `sen66::BusHandle sen66_handle`"),
+            "{bounded}"
+        );
+
+        // A driver the library has **not** written reaches the same request as a section, not a handle:
+        // Stage 7d's sentence, read here through the public door rather than the private assembler.
+        let stub = parse_spec(
+            &RAMEN_STAGE_CHAIN.replace(r#""source": "existing""#, r#""source": "stub""#),
+        )
+        .expect("the chain with an unwritten driver parses");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_scaffold(
+            root,
+            &application_scaffold("logger", &[], "../sensors", Some(&stub))
+                .expect("the chain scaffolds"),
+        );
+        let bounded = unit_fill_request(root, "read", ComponentKind::Stage, "")
+            .expect("the source stage is a unit of the design");
+        assert!(
+            bounded.contains("## The devices this unit reads and **no member holds**")
+                && bounded.contains("`sen66` — this unit reads it, and **no member holds it**"),
+            "{bounded}"
+        );
+        assert!(
+            !bounded.contains("BusHandle"),
+            "no handle type is predicted for a driver that does not exist yet:\n{bounded}"
+        );
+
+        // A driver is not a unit of a design: the request refuses by name rather than writing one from a
+        // slice of the composition it does not have.
+        let err = unit_fill_request(root, "sen66", ComponentKind::Driver, "")
+            .expect_err("a driver is not a unit");
+        assert!(err.contains("is a driver, not a unit"), "{err}");
     }
 }

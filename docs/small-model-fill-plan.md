@@ -20,7 +20,11 @@ design states transcribed as one `>>`. Stage 7d closes the silence 7c left in th
 a unit that `uses` a driver the library has **not** written is told so, with the one repair, in its
 header and in its fill's prompt, instead of reading as a unit that wraps nothing. Stage 7e makes the
 pump 7c's `main/main.cpp` asks for one the build can accept: `main/` names `toolkit`, so the
-`spire::Task` that paragraph tells the fill to write is an include that resolves.
+`spire::Task` that paragraph tells the fill to write is an include that resolves. Stage 7f reads
+the request a **stage**'s fill is actually sent — through `unit_fill_request`, the entry point no
+test had called — and pins the facts 7b–7e put in the header and in `main/` where the model reads
+them; it also corrects one word Stage 7 wrote, because the request the harness measures is not yet
+the one the product sends.
 **Key idea:** use a small on-device model (Apple Foundation Models, ~3B) for the
 *per-unit fill* step by making its context a **deterministic projection of the
 spec**, not a search — so a small window stops being a capacity problem.
@@ -763,8 +767,11 @@ the fold is: an answer that lands through a repair is not an answer that arrived
 refused **2/2** — 8193 tokens against an 8192 window — where Stage 5's full arm answered. The header
 grew by the held member, its include, and the class-doc bullet that explains them, and that is the last
 few dozen tokens of a request already at the edge. The bounded request is 2858 estimated tokens and does
-not come close. So on this model the *shipped* request is the only one that can be asked at all, which
-is the Stage 1 claim arriving as a fact rather than a preference.
+not come close. So on this model the bounded request is the only one that can be asked at all, which is
+the Stage 1 claim arriving as a fact rather than a preference — though *shipped* was the wrong word for
+it, and Stage 7f is the correction: the **harness** sends `unit_fill_request`, and the **product** sends
+`unit_edit_request` (`component_edit_request`'s unit branch), so what the device refuses is still what a
+project fill is asked for.
 
 **Not done, on purpose.** The fixture stays shallow (`bool run()`), for the comparability reason Stage 6
 gives, and the `value()` failure in `b-bounded-1` is still the fixture's, not the model's. The stage's
@@ -1089,3 +1096,51 @@ the stack size and whether the source reads on the task it pushes from are the d
 and inventing them would be inventing an architecture. A ramen application compiles and links and runs
 nothing until that one function is written; what changed is that writing it is now possible in the
 library's idiom rather than against its build.
+
+### Stage 7f, built (2026-04-12) — the stage's fill request, read through its own door
+
+**What no test had reached.** Stages 7b–7e all changed what a **stage**'s contract says: the handle its
+constructor takes (7c), the class-doc bullet naming a driver the library has not written (7d), the pump its
+`main/` names and the manifest that permits it (7e). Every one of them was pinned where the *scaffold*
+writes it (`stage_unit_header`, `main/main.cpp`) — and the **request**, the one artefact a model actually
+reads, was exercised on an **actor** fixture only. The harness's unit is `air_quality`; the two stage
+controls above reach `UnitFillContext` through the private assembler, handing it an empty header and an
+empty API section. `unit_fill_request` — the entry point Part A is about — had **no caller in the crate at
+all** outside the harness, and had never been asked for a stage.
+
+**The fixture had to be a design that holds together.** `RAMEN_CHAIN` is a scaffold fixture, not a design
+`read_application` accepts: two stages `use` the same part (which the scaffold answers with one shared
+handle, and `validate` refuses — a resource has one owner) and no board is named (and a resource with no
+board is resolved against nothing). A request is assembled from the design **on disk**, so the control
+declares `RAMEN_STAGE_CHAIN` — `read` and `show`, one owner for `sen66`, a named board — and the sizes it
+measures are **10 353 characters full against 6 814 bounded, 34% smaller** (≈2 588 against ≈1 704
+estimated tokens). A smaller ratio than the actor's 69%, for a reason worth writing down: a stage's full
+request carries no peer refs, no recording doubles and no registry branch, so there is less prose for the
+bounded projection to leave out. The saving is the composition-as-YAML and the framework's rules — the two
+things Stage 1 said are not this unit's facts — and nothing else.
+
+**The controls.** `a_stages_fill_request_keeps_the_facts_the_gate_checks` takes the request a stage's fill
+is actually sent and pins, in the place the model reads them: where the answer goes
+(`Write components/read/src/read.cpp`), the framework (`FRAMEWORK: ramen`), that the **stage**'s rules
+reached it and the actor's did not (no `on_message`), the design's reading of this stage (*"pushes:
+readings"*, no `pulls`, `uses` → `sen66`), the header with the two facts 7c made it hold —
+`sen66::BusHandle sen66_handle` as the constructor's parameter and `sen66_.emplace(` in it — and 7c's
+device section beside the header (`sen66` **arrives as** `sen66::BusHandle sen66_handle`). Then the same
+chain with `source: stub`, through the same door: 7d's section names the part and forbids declaring one,
+and the request holds no `BusHandle` anywhere — the prediction that bullet deliberately does not make. Last,
+`unit_fill_request(root, "sen66", Driver, …)` refuses a driver by name, so the door does not answer a
+component from a design slice it does not have.
+
+**One word Stage 7 got wrong, said here rather than fixed.** Stage 7's verdict reads *"on this model the
+shipped request is the only one that can be asked at all"*. The measurement is right and the word is not:
+the harness sends `unit_fill_request`, and the product sends `unit_edit_request` — the unit branch of
+`component_edit_request` — so the on-device model, as shipped, is still asked the 8193-token request it
+refuses 2/2. Routing the product through the bounded assembler is a **decision about the shipped prompt**,
+not a repair: it changes what every provider is sent, and it retires controls that pin the full request's
+own words (the composition as YAML, the framework's rules in prose, *"the constructor's parameters are
+already fixed by `main/`"*). So Stage 7's sentence is corrected to say what the tree does, and this stage
+makes the bounded request's **stage** half a claim with a test behind it — the half a stage's fill would be
+sent the day that decision is taken.
+
+**Still not done.** The pump, unchanged — see Stages 7c and 7e. And the routing above: measured request and
+shipped request are two different requests, and only one of them has been to the model.
