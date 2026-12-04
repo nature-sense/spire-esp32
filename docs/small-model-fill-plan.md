@@ -824,10 +824,9 @@ member and keeping its old TODO, and the unstated-type note with its remedy. And
 scaffolded ramen application's host tests** on this machine, against a stub `esp_dl.hpp`, because a member
 after a public port lambda is exactly the kind of addition that can be right in a string and wrong in C++ —
 `compile_scaffolded_cxx` gained one `-I` (`framework/ramen/include`) so a stage's header can be read by a
-compiler at all, which is what `ramen.hpp` had been missing. The example itself is
-untouched: `esp_dl` is `published`, which `used_components` skips (a managed dependency is not a
-component this scaffold can include), so `INSECT_TRAP`'s stages are unchanged and its gate arms still
-measure what they measured.
+compiler at all, which is what `ramen.hpp` had been missing. The example itself is untouched: `esp_dl` is
+`published`, which `used_components` skips (a managed dependency is not a component this scaffold can
+include), so `INSECT_TRAP`'s stages are unchanged and its gate arms still measure what they measured.
 
 **Still not done, and now named where it is.** A stage that `uses` a **driver** gets nothing: a driver is
 reached through a bus handle, and `main/` does not construct stages — it wires ports — so there is no
