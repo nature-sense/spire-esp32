@@ -21379,6 +21379,12 @@ struct AbortOnStart {
     /// [`read_application`], so it needs a design that holds together: `smooth` is a transformer that
     /// reads the part too, and here it is simply not declared, and the board is named the way every
     /// worked example names one.
+    ///
+    /// Stage 7i's `pump()` is the newest of those facts, and the one a fill cannot discover for itself:
+    /// `main/` calls it and nothing in the chain does, so the request has to say so — where the entry
+    /// point is declared, what it is for, and (when the design states one) how often it is called. Read
+    /// through this door rather than through the header on disk, because this is the prompt the product
+    /// ships.
     const RAMEN_STAGE_CHAIN: &str = r#"{
       "framework": "ramen",
       "board": { "board": "m5stack-core-s3", "chip": "esp32s3", "bsp": "m5stack_core_s3", "hal": "m5unified" },
@@ -21467,6 +21473,52 @@ struct AbortOnStart {
             bounded.contains("## The device handles `main/` passes")
                 && bounded.contains("`sen66` arrives as `sen66::BusHandle sen66_handle`"),
             "{bounded}"
+        );
+
+        // **The pump is a fact this request carries** — the newest of them, and the only one a fill could
+        // not infer: nothing in the chain calls `pump()`, so a request that stayed silent about it would
+        // have the model write a stage whose entry point nobody mentioned. The header the request quotes
+        // declares it, the class doc says who calls it, and with no period stated the request says *that*
+        // rather than leaving a blank somebody would fill with an invented number.
+        assert!(bounded.contains("bool pump();"), "{bounded}");
+        assert!(
+            bounded.contains("**the pump is `pump()`**"),
+            "the class doc names the one method the chain never calls:\n{bounded}"
+        );
+        assert!(
+            bounded.contains("As fast as the chain runs — the design states no period."),
+            "a design that states no period says so:\n{bounded}"
+        );
+        assert!(
+            bounded.contains("push on `out_readings`"),
+            "the pass is told the port it pushes on:\n{bounded}"
+        );
+
+        // And when the design **does** state a period, the request carries the number — it is the one fact
+        // a fill cannot recover from the code it is given, so it has to reach the prompt that writes the
+        // code. Both phrasings are checked, because both are what a model reads: the class doc's bullet
+        // beside the method, and the method's own doc.
+        let paced = parse_spec(&RAMEN_STAGE_CHAIN.replace(
+            r#""id": "read", "kind": "stage""#,
+            r#""id": "read", "kind": "stage", "every_ms": 120000"#,
+        ))
+        .expect("the paced chain parses and holds together");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_scaffold(
+            root,
+            &application_scaffold("logger", &[], "../sensors", Some(&paced))
+                .expect("the paced chain scaffolds"),
+        );
+        let paced_request = unit_fill_request(root, "read", ComponentKind::Stage, "")
+            .expect("the source stage is a unit of the design");
+        assert!(
+            paced_request.contains("pass, every 120000 ms."),
+            "the class doc states the cadence beside the method that keeps it:\n{paced_request}"
+        );
+        assert!(
+            paced_request.contains("One pass every 120000 ms — the period the design states."),
+            "and `pump()`'s own doc says it outright:\n{paced_request}"
         );
 
         // A driver the library has **not** written reaches the same request as a section, not a handle:

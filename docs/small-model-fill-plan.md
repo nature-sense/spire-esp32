@@ -1303,6 +1303,14 @@ and a period on a stage that pulls is refused with its reason.
 scaffold's numbers saying whose they are, `vTaskDelay(1)` with no `kPumpEveryMs` in sight, and the parking
 `app_main` — and still compiles the file, which is what makes the claim about the call sites real.
 
+The request a stage's fill is **sent** carries the same facts, and that is the door it is now read through:
+`a_stages_fill_request_keeps_the_facts_the_gate_checks` — the control 7f added for the bounded request 7h
+made the product's — asserts `bool pump();` in the header it quotes, the class doc's bullet naming `main/`
+as the caller, `out_readings` as the port a pass pushes on, and, for a design that states **no** period, the
+sentence that says so rather than a blank somebody would fill with an invented number. Then the same chain
+with `every_ms: 120000`, where both phrasings of the period are asserted. A `pump()` that reached the header
+on disk but not the prompt would be a body no fill was ever told to write.
+
 **And the review reads it.** The wizard's review is a second reader of the same design
 (`ApplicationDesign.Unit` in `ui/swift`), so a field that reader does not decode is a fact the reviewer
 cannot check: a chain paced to two minutes and a chain that runs at camera rate review identically
