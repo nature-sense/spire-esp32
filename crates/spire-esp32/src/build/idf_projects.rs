@@ -2709,7 +2709,48 @@ pub fn normalize_filled_cxx(path: &str, content: &str) -> String {
     text
 }
 
-/// The three mechanical facts a fill gets wrong about a unit's **source** — each with one answer, so
+/// The repairs a **planned rewrite** passes through before an edit writes it.
+///
+/// The scaffold path runs [`normalize_filled_cxx`] over every filled C++ file
+/// (`project_creation`), and the measurement harness folds an inline class into the unit before it
+/// judges. The edit path did neither — it wrote the model's raw reply — so an edit could keep a
+/// source that re-declared its class whenever that happened to build. This is the missing step, as
+/// one function, in the order the harness runs it:
+///
+/// 1. **normalise** — the framework include path, the `_unit` namespace, the closing brace, and the
+///    three mechanical source facts [`repair_unit_source`] knows (the unit's own include, no
+///    `override` on an out-of-line definition, the unit's namespace);
+/// 2. **fold** — a source that re-declared the unit's class is turned into out-of-line definitions
+///    when the move is mechanical ([`fold_inline_class`]). `header` is the header the fold moves
+///    them to; `None` skips the fold, which is right for a driver or a library component (no class
+///    of that shape) and for a header or a test (nothing to move).
+///
+/// A fold that cannot be done mechanically leaves the source exactly as normalised, so the gate's
+/// third leg ([`redeclared_contract`]) refuses it **with the reason** rather than keeping a shape
+/// that only looks like the unit.
+pub fn repair_filled_file(file: &str, content: &str, ident: &str, header: Option<&str>) -> String {
+    let lowered = file.to_ascii_lowercase();
+    if !(lowered.ends_with(".hpp")
+        || lowered.ends_with(".h")
+        || lowered.ends_with(".cpp")
+        || lowered.ends_with(".cc"))
+    {
+        return content.to_string();
+    }
+    let mut text = normalize_filled_cxx(file, content);
+    if let Some(header) = header {
+        if file
+            .replace('\\', "/")
+            .ends_with(&format!("src/{ident}.cpp"))
+        {
+            if let Ok(folded) = fold_inline_class(ident, header, &text) {
+                text = folded;
+            }
+        }
+    }
+    text
+}
+
 /// each is repairable without reading the intent:
 ///
 ///  * **the include** — Stage 7's live answers included the component they *called*
@@ -20571,6 +20612,67 @@ private:
         assert_eq!(
             fold_inline_class("air_quality", AIR_QUALITY_HEADER, &folded),
             Ok(folded.clone())
+        );
+    }
+
+    /// **The production repair**, end to end: a rewrite that arrives as an inline class leaves the
+    /// function as *the unit* — the header included, the bodies whole, nothing re-declared — so the
+    /// gate's third leg has nothing to refuse. This is the path an edit takes now; before it, the
+    /// model's raw reply was written and a re-declaring answer was kept whenever it happened to
+    /// build.
+    #[test]
+    fn a_planned_rewrite_is_repaired_into_the_unit_before_it_is_written() {
+        let file = "components/air_quality/src/air_quality.cpp";
+        let answer = "\
+#include <air_quality.hpp>
+
+#include <rolling_average.hpp>
+
+namespace air_quality {
+
+class AirQuality final : public spire::Actor<messages::Reading> {
+public:
+    AirQuality(spire::ActorRef<messages::Report> view) : view_(view) {}
+
+protected:
+    void on_message(const messages::Reading& message) override {
+        (void)message;
+        view_.send(messages::Report{});
+    }
+
+private:
+    spire::ActorRef<messages::Report> view_;
+};
+
+}  // namespace air_quality
+";
+        assert!(
+            redeclared_contract("air_quality", answer).is_some(),
+            "the fixture must be the shape the repair exists for"
+        );
+
+        let repaired = repair_filled_file(file, answer, "air_quality", Some(AIR_QUALITY_HEADER));
+        assert_eq!(
+            redeclared_contract("air_quality", &repaired),
+            None,
+            "the repaired source is the unit: {repaired}"
+        );
+        assert!(
+            repaired.contains("void AirQuality::on_message(const messages::Reading& message) {"),
+            "{repaired}"
+        );
+        assert!(
+            repaired.contains("view_.send(messages::Report{});"),
+            "{repaired}"
+        );
+
+        // Without a header there is nothing to fold into, so the answer is left as it arrived and the
+        // gate refuses it. That is the driver/library case, and the reason the fold is not attempted
+        // for a kind that has no such class.
+        let unrepaired = repair_filled_file(file, answer, "air_quality", None);
+        assert!(
+            redeclared_contract("air_quality", &unrepaired).is_some(),
+            "with no header the shape is unchanged: {unrepaired}"
         );
     }
 

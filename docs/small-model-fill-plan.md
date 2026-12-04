@@ -456,13 +456,12 @@ that **compiles and passes** while declaring `class AirQuality` at global scope,
 `AnswerGate::ok()` is **false** for it: `compiled && passed` is reported as necessary and not
 sufficient, and `implemented=` is the column that means "the answer is the unit".
 
-**It is not yet in the shipping gate.** `redeclared_contract` lives in the harness's
-`AnswerGate`, not in `CoordinatorComponentModify::host_tests`, which is where the modify spine
-decides a change is kept. Wiring it there is one call and one `Diagnostic` — but it also decides
-what a *user's* component edit is allowed to look like, and that is a change with its own tests
-(and its own rollback), so it is stated here rather than slipped in under a measurement. Until
-then, `implemented=` measures a check the product does not yet enforce: the harness knows more
-about an answer than the spine that would accept it.
+**It was not in the shipping gate when this was written; it is now.** `redeclared_contract` lived in
+the harness's `AnswerGate`, not in `CoordinatorComponentModify::host_tests`, which is where the modify
+spine decides a change is kept. Stage 7j below wires it there — as a third signal in `CodeObs`, folded
+into `reject_round`'s "is it worse" test, so a source that stops being the unit is rolled back and the
+refusal sentence is what the retry is given. What that changes for a *user's* edit is stated there,
+with its own controls.
 
 Stage 5 was built with offline controls only; the run that says whether the fixes help is the
 same command as Stage 3, and its numbers are in **Stage 5, measured** below:
@@ -1323,3 +1322,48 @@ hole in the review rather than a field that could have been dropped on save.
 **Still not done.** Nothing in this stage. What remains in the plan is measurement rather than scaffolding:
 the bounded request has to be *run* against the device now that it is the one the product sends, and that is
 a live-run question rather than a code one.
+
+### Stage 7j, built (2026-04-12) — the gate's third leg becomes the product's verdict
+
+**The gap this closes is the one the whole plan was pointed at.** `implemented=` had been a column the
+**harness** could read and the **product** could not: a fill that compiled and passed while implementing
+nothing was measured as a failure by `AnswerGate::ok()` and kept by the spine that would accept it.
+Stage 5 said so in as many words ("it is not yet in the shipping gate") and left it there deliberately,
+because enforcing it decides what a user's component edit is allowed to look like.
+
+**What changed, in the spine.** `CodeObs` gained a third signal, `redeclared: Option<String>` — the
+gate's own sentence when the source on disk is not the unit, `None` when it is. `CodeModifyBackend`
+gained `redeclared_contract()`, defaulting to `None`, so the free-text `modify/code` driver (which has
+no single unit to ask about) is unchanged. `CodeObs::is_clean()` now requires it to be `None`, and
+`reject_round` treats `None → Some` as a regression — the same rule it already applies to a build or a
+test that got worse — so a re-declaring answer is rolled back with the project restored byte-for-byte.
+
+**`CoordinatorComponentModify` is the one backend that implements it**, and only for a **unit** (actor
+or stage): a driver's source is written from a datasheet and a library component's from its protocol,
+and neither is a class that could be re-declared beside its header's. It reads
+`components/<id>/src/<id>.cpp` after the build and the tests, so it judges the bytes the test judged.
+The first refusal writes `failed_shape_output`, cleared by `begin_attempt` exactly like the build and
+test outputs — which is what lets the retry be re-asked **with the refusal's own words** instead of a
+build error it does not have.
+
+**The repair runs before the verdict, not instead of it.** The edit path wrote the model's raw reply:
+the normalizer ran only in `project_creation`, and the fold only in the harness. Both are now
+`repair_filled_file(file, content, ident, header)` in `idf_projects`, called from the component
+backend's `plan()`, so the bytes the spine writes are the bytes the gate measures — the same function,
+in the same order (`normalize_filled_cxx`, then `fold_inline_class`), that the harness already used.
+A shape that can be repaired mechanically is repaired; only an answer that is *still* not the unit
+after that is refused.
+
+**The behavior change, stated as one.** A user's component edit can now be rolled back for something
+the compiler did not object to. That is deliberate — the alternative is keeping dead code — but it is
+new rollback semantics, so it has its own control: `rolls_back_an_answer_that_is_not_the_unit` scripts
+a green build and a passing test with a re-declared contract and asserts the bytes are restored and the
+refusal reaches both the report's caveats and `summary()`. On the repair side,
+`a_planned_rewrite_is_repaired_into_the_unit_before_it_is_written` takes the Stage 5 inline-class answer,
+runs it through `repair_filled_file`, and asserts the result passes `redeclared_contract` — with the
+control that the same answer *without* a header is left re-declaring, which is the driver/library case.
+
+**What is still not measured.** The shipped path itself: this is a code change with offline controls,
+and the live arm still points at `unit_fill_request` rather than `component_edit_request` (Stage 7f's
+correction, Stage 7h's flip). The run that would say what the *product's* gate accepts is the next
+measurement, not a claim in this section.

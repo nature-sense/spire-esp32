@@ -2074,10 +2074,20 @@ impl CoordinatorActor {
             scope: crate::build::idf_projects::component_scope(&root, &name),
             root,
             name,
+            // The gate's third leg is a question about a **unit** — an actor or a stage, whose
+            // source is definitions against a header that declares its class. A driver's source is
+            // written from a datasheet and a library component's from its protocol; neither is a
+            // second copy of a class, so neither is asked.
+            unit: matches!(
+                spec.kind,
+                crate::build::idf_projects::ComponentKind::Actor
+                    | crate::build::idf_projects::ComponentKind::Stage
+            ),
             platform,
             compiled: std::sync::Mutex::new(None),
             failed_build_output: std::sync::Mutex::new(None),
             failed_test_output: std::sync::Mutex::new(None),
+            failed_shape_output: std::sync::Mutex::new(None),
         };
         // A plan is one intent, but a rejection is not always the end of the run. The failures that
         // recur here are *mechanical* — a record laid out as a struct and `static_assert`ed against a
@@ -2094,7 +2104,8 @@ impl CoordinatorActor {
             || {
                 let failure = backend
                     .failed_build_output()
-                    .or_else(|| backend.failed_test_output());
+                    .or_else(|| backend.failed_test_output())
+                    .or_else(|| backend.failed_shape_output());
                 // The retry is only reached here, so the pane can say what is about to happen
                 // instead of the user watching a second build appear for no stated reason.
                 if failure.is_some() {
@@ -2103,7 +2114,7 @@ impl CoordinatorActor {
                         "plan",
                         "warning",
                         format!(
-                            "↻ {}: the gate rejected that attempt — re-asking with the compiler's own words",
+                            "↻ {}: the gate rejected that attempt — re-asking with the rejection's own words",
                             backend.name
                         ),
                         None,
@@ -2302,6 +2313,10 @@ impl CoordinatorActor {
             // `ctest`'s own text, when the round was caught by the *test* rather than the build: the
             // case that failed and what it expected. A bare "host tests failed" is not a diagnosis.
             "test_output": backend.failed_test_output(),
+            // The gate's third leg, when the round was caught by the *shape* rather than the build or
+            // the test: why the source was not the unit. A green build and a green test say the
+            // second class works; only this says the first was never implemented.
+            "shape_output": backend.failed_shape_output(),
             // What was asked of this component **before** this run, newest first — the visible half
             // of the record, so a caller can see that a request is a repeat, and that the history is
             // accumulating rather than being claimed. Empty is honest: nothing recorded yet.
@@ -2716,6 +2731,10 @@ struct CoordinatorComponentModify<'a> {
     root: std::path::PathBuf,
     /// The component, by the name the caller used.
     name: String,
+    /// Whether this component is a **unit** — an actor or a stage — the only kind the gate's third
+    /// leg asks about. A driver is written from a datasheet and a library component from its own
+    /// protocol; neither is judged by whether its source could be a second copy of its class.
+    unit: bool,
     /// The chip to build for, when the caller named one.
     platform: Option<String>,
     /// Whether the last compile succeeded. `build` records it and `host_tests` reads it, so `ctest`
@@ -2734,6 +2753,11 @@ struct CoordinatorComponentModify<'a> {
     /// rule as the build output above: only a failure writes here, so the clean re-measure after a
     /// rollback cannot overwrite the run whose output explains why the change was not kept.
     failed_test_output: std::sync::Mutex<Option<String>>,
+    /// The gate's third leg when it **refused** the last attempt: why the source on disk was not the
+    /// unit — a re-declared class, a header written into the source, or no include of its own header.
+    /// Same rule as the two above: only a refusal writes here, so the clean re-measure taken after the
+    /// rollback cannot overwrite the answer whose shape explains the rejection.
+    failed_shape_output: std::sync::Mutex<Option<String>>,
 }
 
 #[async_trait]
@@ -2744,8 +2768,13 @@ impl crate::build::modify_code::CodeModifyBackend for CoordinatorComponentModify
         scope: &[std::path::PathBuf],
     ) -> Result<Option<Vec<crate::build::modify_code::PlannedChange>>, String> {
         // A component's header, source and test are one contract in three files, so every one of them
-        // is rewritten — the model does not get to pick a subset that cannot agree with itself.
-        self.coord.plan_rewrites(prompt, scope, true).await
+        // is rewritten — the model does not get to pick a subset that cannot agree with itself. The
+        // plan is then put through the same repairs a scaffolded fill gets, so what the spine writes
+        // is what the gate measures.
+        let Some(changes) = self.coord.plan_rewrites(prompt, scope, true).await? else {
+            return Ok(None);
+        };
+        Ok(Some(self.repaired(changes)))
     }
 
     async fn build(&self) -> crate::build::autofix::ErrorsByFile {
@@ -2972,13 +3001,26 @@ impl crate::build::modify_code::CodeModifyBackend for CoordinatorComponentModify
         passed
     }
 
+    /// The gate's **third leg**: whether the source on disk is still the unit, in
+    /// [`redeclared_contract`](crate::build::idf_projects::redeclared_contract)'s own words.
+    ///
+    /// Read *after* the build and the tests, from the bytes they built, so the normalizer and the
+    /// fold (see [`Self::repaired`]) have already run — this judges what the test judged. A **unit**
+    /// is the only kind asked about: a driver's source is written from a datasheet and a library
+    /// component's from its protocol, and neither is a class that could be re-declared beside its
+    /// header's.
+    fn redeclared_contract(&self) -> Option<String> {
+        self.shape_refusal()
+    }
+
     fn begin_attempt(&self) {
-        // A retry must diagnose *its own* attempt. `build` and `host_tests` each write their field
-        // only when they fail, so a clean re-measure leaves the previous failure standing — which is
-        // what keeps the text alive across a rollback, and also what would hand a later attempt the
-        // wrong error if it were not cleared here first.
+        // A retry must diagnose *its own* attempt. `build`, `host_tests` and `redeclared_contract`
+        // each write their field only when they fail, so a clean re-measure leaves the previous
+        // failure standing — which is what keeps the text alive across a rollback, and also what
+        // would hand a later attempt the wrong error if it were not cleared here first.
         *self.failed_build_output.lock().unwrap() = None;
         *self.failed_test_output.lock().unwrap() = None;
+        *self.failed_shape_output.lock().unwrap() = None;
     }
 }
 
@@ -2996,6 +3038,100 @@ impl CoordinatorComponentModify<'_> {
     fn failed_test_output(&self) -> Option<String> {
         self.failed_test_output.lock().unwrap().clone()
     }
+
+    /// Why the last **refused** answer was not the unit, in the gate's own words. Read after the run
+    /// the way the build and test outputs are, so a rejection the compiler cannot explain — a source
+    /// that compiled and passed while implementing nothing — still names what is wrong.
+    fn failed_shape_output(&self) -> Option<String> {
+        self.failed_shape_output.lock().unwrap().clone()
+    }
+
+    /// The gate's third leg, measured from the tree: `None` when the source is the unit, `Some` with
+    /// the reason when it is not.
+    ///
+    /// **Only a refusal writes** [`Self::failed_shape_output`], exactly as the build and test fields
+    /// do: the clean re-measure taken after a rollback restores the unit's own source and must not
+    /// overwrite the answer whose shape explains why the round was not kept.
+    fn shape_refusal(&self) -> Option<String> {
+        if !self.unit {
+            return None;
+        }
+        let ident = crate::build::idf_projects::ident_of(&self.name);
+        let source = self
+            .root
+            .join("components")
+            .join(&ident)
+            .join("src")
+            .join(format!("{ident}.cpp"));
+        let Ok(text) = std::fs::read_to_string(&source) else {
+            return None;
+        };
+        let refused = crate::build::idf_projects::redeclared_contract(&ident, &text);
+        if let Some(why) = &refused {
+            *self.failed_shape_output.lock().unwrap() = Some(why.clone());
+        }
+        refused
+    }
+
+    /// The repairs a fill passes through on its way to disk.
+    ///
+    /// The scaffold path normalises every filled C++ file before it is written (`project_creation`),
+    /// and the measurement harness folds an inline class into the unit before it judges. An *edit*
+    /// did neither: the bytes a component edit wrote were the model's raw reply, so the three
+    /// mechanical facts Stage 7 measured (the unit's own include, `override` off an out-of-line
+    /// definition, the namespace) were left to the compiler, and a source that re-declared its class
+    /// was kept whenever it happened to build. This is that missing step, over the **planned** files
+    /// rather than the disk, so what the gate measures is what was repaired.
+    ///
+    /// The fold runs before the gate's third leg reads the source ([`Self::shape_refusal`]): a shape
+    /// that can be repaired mechanically is repaired here, and only an answer that is *still* not
+    /// the unit after that reaches the verdict. Both halves are
+    /// [`repair_filled_file`](crate::build::idf_projects::repair_filled_file), the one function the
+    /// scaffold path and the harness already agree on.
+    fn repaired(
+        &self,
+        changes: Vec<crate::build::modify_code::PlannedChange>,
+    ) -> Vec<crate::build::modify_code::PlannedChange> {
+        use crate::build::idf_projects as idf;
+
+        // The header the fold moves an inline class to: the one this plan rewrites when it does, the
+        // on-disk one when it does not. Folding against a stale header would move members the new
+        // contract does not declare — a different unit again.
+        let planned: std::collections::BTreeMap<String, String> = changes
+            .iter()
+            .map(|change| (change.file.clone(), change.content.clone()))
+            .collect();
+        let header_path = self
+            .scope
+            .iter()
+            .find(|path| is_cxx_header(&path.to_string_lossy()))
+            .cloned();
+        let header = header_path.and_then(|path| {
+            planned
+                .get(&path.to_string_lossy().to_string())
+                .cloned()
+                .or_else(|| std::fs::read_to_string(path).ok())
+        });
+        let ident = idf::ident_of(&self.name);
+        // A driver or a library component has no class of this shape, so its source is normalised
+        // but never folded; a unit's is folded against the header above.
+        let header = if self.unit { header.as_deref() } else { None };
+
+        changes
+            .into_iter()
+            .map(|mut change| {
+                change.content =
+                    idf::repair_filled_file(&change.file, &change.content, &ident, header);
+                change
+            })
+            .collect()
+    }
+}
+
+/// A C++ **header**: the only file a fold can move an inline class into.
+fn is_cxx_header(path: &str) -> bool {
+    let lowered = path.to_ascii_lowercase();
+    lowered.ends_with(".hpp") || lowered.ends_with(".h")
 }
 
 /// How many times `idf_component_edit` re-asks the model after the gate rejects its code.

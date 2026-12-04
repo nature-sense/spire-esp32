@@ -91,6 +91,18 @@ pub trait CodeModifyBackend: Send + Sync {
     /// for the selected platform, which is what makes verification host-only.
     async fn target_tests(&self) -> Option<bool>;
 
+    /// Why the code on disk is **not the unit it claims to be** — the gate's third leg.
+    ///
+    /// A build and a test cannot tell a unit from a second, unrelated class the same source declares
+    /// beside it: the compiler builds the second, the unit's test builds the header's, and the verdict
+    /// reads green while nothing was implemented (Stage 4b). Only reading the source's shape can say
+    /// so, which is what `idf_projects::redeclared_contract` does. `None` when the source has the
+    /// scaffold's shape, and for a backend with no single unit to ask about — a free-text change
+    /// rewrites whatever files the model chose.
+    fn redeclared_contract(&self) -> Option<String> {
+        None
+    }
+
     /// Start a fresh attempt: forget anything the *previous* attempt recorded about why it failed.
     ///
     /// [`run_code_modify_with_retry`] calls this before **every** attempt, so the compiler output it
@@ -116,6 +128,10 @@ struct CodeObs {
     host_tests_passed: Option<bool>,
     /// Target tests: `None` when no board was connected, so they never ran.
     target_tests_passed: Option<bool>,
+    /// Why the code on disk is not the unit it claims to be, in the gate's own words (`None` when it
+    /// is). The third leg the two above cannot cover: a re-declared contract compiles and passes while
+    /// implementing nothing, so a green build and a green test are necessary and not sufficient.
+    redeclared: Option<String>,
 }
 
 impl Observation for CodeObs {
@@ -123,6 +139,7 @@ impl Observation for CodeObs {
         total(&self.build_errors) == 0
             && self.host_tests_passed != Some(false)
             && self.target_tests_passed != Some(false)
+            && self.redeclared.is_none()
     }
 }
 
@@ -366,6 +383,14 @@ impl CodeDriver<'_> {
                 .caveats
                 .push("no host tests to run for this project".to_string());
         }
+        // The third leg says **why** a green build was still not the answer, in the gate's own words.
+        // `caveats` is what `summary()` and the edit record carry, so a rejection the compiler cannot
+        // explain does not read as a shrug.
+        if let Some(why) = &judged.redeclared {
+            report
+                .caveats
+                .push(format!("the answer was not this unit: {why}"));
+        }
 
         // `success` means "the change the user asked for landed", not merely "the project is
         // healthy": a rolled-back change leaves a healthy project and did NOT do what was
@@ -555,6 +580,10 @@ impl ModifyDriver for CodeDriver<'_> {
             build_errors: self.backend.build().await,
             host_tests_passed: self.backend.host_tests().await,
             target_tests_passed: self.backend.target_tests().await,
+            // Read **after** the build and the tests, from the bytes they built: the normalizer and
+            // the fold have already run by the time a fill reaches disk, so this judges what the test
+            // judged rather than the model's raw reply.
+            redeclared: self.backend.redeclared_contract(),
         };
         {
             let mut before = self.before.lock().unwrap();
@@ -580,11 +609,18 @@ impl ModifyDriver for CodeDriver<'_> {
         let build_worse = total(&after.build_errors) > total(&before.build_errors);
         let host_worse = worse(before.host_tests_passed, after.host_tests_passed);
         let target_worse = worse(before.target_tests_passed, after.target_tests_passed);
+        // The **third leg**: a source that turns the unit into a second, unrelated class compiles and
+        // passes while implementing nothing (Stage 4b). A green build is therefore not the question —
+        // `is it still the unit?` is, and an answer that stopped being one is worse however well it
+        // compiles. The fold runs before this is measured (see the component backend), so a shape that
+        // could be repaired mechanically is repaired; only an answer that is *still* not the unit
+        // reaches here.
+        let shape_worse = before.redeclared.is_none() && after.redeclared.is_some();
         // Remember what this round ended on, before a rollback restores the files. The report is
         // written from here, so "build 0 → 2 error(s)" — and the messages behind it — survive the
         // revert that removes the broken code from the disk.
         *self.judged.lock().unwrap() = Some(after.clone());
-        if !(build_worse || host_worse || target_worse) {
+        if !(build_worse || host_worse || target_worse || shape_worse) {
             return false;
         }
         let mut report = self.report.lock().unwrap();
@@ -597,6 +633,15 @@ impl ModifyDriver for CodeDriver<'_> {
             show(before.target_tests_passed),
             show(after.target_tests_passed),
         ));
+        if shape_worse {
+            report.log.push(format!(
+                "rolled back: the answer was not the unit — {}",
+                after
+                    .redeclared
+                    .as_deref()
+                    .unwrap_or("it re-declares the contract")
+            ));
+        }
         true
     }
 
@@ -751,9 +796,10 @@ pub fn retry_prompt(request: &str, failure: &str) -> String {
     format!(
         "{request}\n\n## The previous attempt was rejected\n\n\
          This is the same request again: the previous attempt was written to the files and then \
-         rejected by the gate, because it did not compile or its test failed. Below are the build's \
-         and the test's own words — they name what is wrong. Rewrite the file(s) so they compile and \
-         their test passes, keeping everything else about this unit as the request above says.\n\n\
+         rejected by the gate, because it did not pass it — it did not compile, its test failed, or \
+         it was not this unit. Below are the gate's own words: they name what is wrong. Rewrite the \
+         file(s) so they compile, their test passes, and they stay this unit, keeping everything else \
+         about this unit as the request above says.\n\n\
          ```\n{failure}\n```\n"
     )
 }
@@ -820,6 +866,9 @@ mod tests {
         builds: Mutex<Vec<ErrorsByFile>>,
         host: Mutex<Vec<Option<bool>>>,
         target: Mutex<Vec<Option<bool>>>,
+        /// What the gate's third leg says on each measurement: `None` is the unit's own shape, `Some`
+        /// is the refusal. Empty means "always the unit", which is what most tests want.
+        redeclared: Mutex<Vec<Option<String>>>,
         build_calls: Mutex<usize>,
     }
 
@@ -839,6 +888,7 @@ mod tests {
                 builds: Mutex::new(builds),
                 host: Mutex::new(Vec::new()),
                 target: Mutex::new(Vec::new()),
+                redeclared: Mutex::new(Vec::new()),
                 build_calls: Mutex::new(0),
             }
         }
@@ -871,6 +921,12 @@ mod tests {
             self
         }
 
+        /// Script the gate's third leg, one entry per measurement.
+        fn declaring(self, redeclared: Vec<Option<String>>) -> Self {
+            *self.redeclared.lock().unwrap() = redeclared;
+            self
+        }
+
         fn build_calls(&self) -> usize {
             *self.build_calls.lock().unwrap()
         }
@@ -897,6 +953,10 @@ mod tests {
 
         async fn target_tests(&self) -> Option<bool> {
             step(&self.target)
+        }
+
+        fn redeclared_contract(&self) -> Option<String> {
+            step(&self.redeclared)
         }
     }
 
@@ -976,6 +1036,52 @@ mod tests {
             std::fs::read_to_string(&file).unwrap(),
             "int original;\n",
             "the original bytes are restored"
+        );
+    }
+
+    /// The gate's **third leg**, proven on the spine: an answer that compiles and passes while it is
+    /// not the unit is rolled back. This is Stage 4b's shape — a source that re-declares its own
+    /// class beside the header's — and before this leg it was *kept*: the build was clean and the
+    /// test passed because both were the second class's, and nothing was implemented.
+    #[tokio::test]
+    async fn rolls_back_an_answer_that_is_not_the_unit() {
+        let (tmp, file, name) = project("int original;\n");
+        let refusal =
+            "it re-declares `class AirQuality`, which `include/air_quality.hpp` already declares";
+
+        // before: the unit's own shape · after: the answer re-declared it · after the rollback: the
+        // restored bytes are the unit's again.
+        let backend = Fake::new(vec![errs(&[]), errs(&[]), errs(&[])])
+            .planning(vec![(
+                name.clone(),
+                "class AirQuality final {};\n".to_string(),
+            )])
+            .hosting(vec![Some(true), Some(true), Some(true)])
+            .targeting(vec![None, None, None])
+            .declaring(vec![None, Some(refusal.to_string()), None]);
+        let report =
+            run_code_modify(&backend, "implement it", &[tmp.path().to_path_buf()], 3).await;
+
+        assert!(
+            !report.success,
+            "a green build is not the question: {report:?}"
+        );
+        assert_eq!(report.files_reverted, vec![name]);
+        assert!(report.files_changed.is_empty(), "{report:?}");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "int original;\n",
+            "the answer that was not the unit is rolled back"
+        );
+        assert!(
+            report.caveats.iter().any(|c| c.contains(refusal)),
+            "the refusal sentence reaches the report: {:?}",
+            report.caveats
+        );
+        assert!(
+            report.summary().contains(refusal),
+            "and the user's summary: {}",
+            report.summary()
         );
     }
 
