@@ -2997,6 +2997,28 @@ fn declared_message_types(application: &ApplicationSpec) -> Vec<String> {
         .collect()
 }
 
+/// The **declared-message-types block** a prompt carries — the heading, then the design's own lines — or
+/// the empty string when the design declared no type.
+///
+/// One function because the block is a fact about the design and not about the prompt that happens to
+/// render it: [`composition_block`] states it today, and Stage 7l found the bounded request a fill is
+/// sent does not. Measuring what carrying it there would **cost** is only a measurement of the real text
+/// if both read it from here, which is why the heading moved out of the caller.
+fn declared_message_types_block(application: &ApplicationSpec) -> String {
+    let declared = declared_message_types(application);
+    if declared.is_empty() {
+        return String::new();
+    }
+    let mut text = String::from(
+        "\nMessage types the design **declared** (the members are already written in `messages.hpp` — \
+         keep each name and `type` as the design wrote it, and add only what it left unsaid):\n",
+    );
+    for line in declared {
+        text.push_str(&line);
+    }
+    text
+}
+
 /// The **message-sets a design declares**, normalised: the derived alias name, its kinds, the actors that
 /// receive the set, and the person's own sentence about it when the design gave one.
 ///
@@ -7890,17 +7912,7 @@ pub fn composition_block(application: &ApplicationSpec) -> String {
     // know: it would treat a stated field as its own to invent, and rename or reshape what the rest of the
     // composition is compiled against. The sentence about the fields in the layout below then reads as one
     // rule with one exception rather than as two.
-    let declared = declared_message_types(application);
-    if !declared.is_empty() {
-        text.push_str(
-            "\nMessage types the design **declared** (the members are already written in \
-             `messages.hpp` — keep each name and `type` as the design wrote it, and add only what it left \
-             unsaid):\n",
-        );
-        for line in declared {
-            text.push_str(&line);
-        }
-    }
+    text.push_str(&declared_message_types_block(application));
 
     // The **message-sets** — an inbox that takes more than one kind of message. Stated for the same
     // reason the devices are: the set is a shape the scaffold *derived* (a `std::variant` of its kinds),
@@ -21747,6 +21759,64 @@ struct AbortOnStart {
         assert!(
             refusal.contains("is this library's **framework**"),
             "{refusal}"
+        );
+    }
+
+    /// **What the declared fields would cost the bounded request — the figure Stage 7l's decision needs.**
+    ///
+    /// Stage 7l found the one fact the bounded request cannot carry: a design's declared message fields are
+    /// in `messages.hpp` and in the full request's composition, and not in the projection the product sends
+    /// since Stage 7h. Carrying them is not free — the window is exactly what 7h was about — so the
+    /// decision needs a figure rather than the adjective "small", and the figure is the block itself.
+    ///
+    /// It is measured **offline**, and that is the point: the block is a function of the design alone, so
+    /// one measurement settles the cost for every fill of every unit in that design. The assertions are the
+    /// text (the design's own names and types, byte for byte, because this is what would be pasted) and the
+    /// share of the window (small enough that the trade is a sentence in the prompt rather than a decision
+    /// about the window).
+    #[test]
+    fn the_declared_fields_a_bounded_request_drops_cost_this_many_tokens() {
+        use crate::build::application_spec::{examples, parse_spec};
+
+        let application = parse_spec(examples::PM25_METER_DEEP).expect("the deep example parses");
+        let block = declared_message_types_block(&application);
+
+        let expected = concat!(
+            "\nMessage types the design **declared** (the members are already written in `messages.hpp` — ",
+            "keep each name and `type` as the design wrote it, and add only what it left unsaid):\n",
+            "- `Reading` — `float pm_2_5`\n",
+            "- `Report` — `float average`\n",
+        );
+        assert_eq!(
+            block, expected,
+            "the block stopped being the design's declared fields exactly as the design wrote them"
+        );
+
+        // An undeclaring design pays nothing, and pays it as an absence rather than as an empty heading:
+        // the shallow example has no `messages`, so this is also the case a design without any type gets.
+        let shallow = parse_spec(examples::PM25_METER).expect("the shallow example parses");
+        assert_eq!(
+            declared_message_types_block(&shallow),
+            "",
+            "an undeclaring design gained a heading"
+        );
+
+        // Characters over four — the same estimate the live harness prints beside the provider's count.
+        let cost = crate::build::generic_helpers::estimate_tokens(&block);
+        let fields: usize = application
+            .messages
+            .iter()
+            .map(|declaration| declaration.fields.len())
+            .sum();
+        let share = cost as f64 / 8192.0 * 100.0;
+        eprintln!(
+            "declared block: ~{cost} tokens for {fields} declared field(s) — {share:.1}% of an \
+             8192-token window"
+        );
+        assert!(
+            share < 1.5,
+            "carrying the declared fields now costs {share:.1}% of the window (~{cost} tokens) — the \
+             trade Stage 7h made has to be re-decided, not assumed"
         );
     }
 }

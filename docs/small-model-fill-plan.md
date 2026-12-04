@@ -34,7 +34,9 @@ that calls it — so a scaffolded chain runs rather than describes. Stage 7j mak
 harness. Stage 7k measures a **stage** through the product's own door (`component_edit_request`), and 7l
 deepens the fixture — a library that computes and a design that declares its message fields — and pins the
 one fact the bounded request cannot carry: a declared field is in `messages.hpp` and in the full request's
-composition, and not in the bounded request a fill is sent.
+composition, and not in the bounded request a fill is sent. Stage 7m wires the **deep** arm — the one that
+asks whether an answer calls the library it was handed — and measures the declared block at ~59 tokens
+(0.7% of the window), so 7l's limit becomes a priced decision rather than an open one.
 **Key idea:** use a small on-device model (Apple Foundation Models, ~3B) for the
 *per-unit fill* step by making its context a **deterministic projection of the
 spec**, not a search — so a small window stops being a capacity problem.
@@ -1426,6 +1428,30 @@ stated, and the projection was built to drop exactly that bulk.
 
 `the_deep_fixture_shows_what_the_bounded_request_leaves_out` pins all three halves — the real methods in
 both requests, the fields in the tree and the full request, their absence from the bounded one. The fix is
-to bring `declared_message_types`' lines into `UnitFillContext` and **re-measure the prompt**: the
-declarations are small, but the window is what Stage 7h was about, so it is not a line to slip in. Until
-then this is a known limit, stated where a change that closes it fails by name.
+to bring `declared_message_types`' lines into `UnitFillContext`, and Stage 7m measures what that costs
+(~59 tokens, 0.7% of the window) so the trade is made on a figure rather than on the adjective "small".
+Until then this is a known limit, stated where a change that closes it fails by name.
+
+### Stage 7m, built (2026-04-12) — the deep arm, and the declared fields' price measured
+
+**The deep fixture's arm is wired.** `the_deep_fill_lands_on_the_real_model` is arm `D/deep`: the deep
+fixture, the product's request, the same gate and the same capped retry as the other three. What it adds is
+the question the shallow fixture cannot ask — whether an answer **calls the library it was handed**. Its
+report carries the gate's verdicts plus one counted line: `calls the library's push()/average() in X/N`,
+and `names the declared field pm_2_5 in Y/N`. The second is counted and never asserted: the bounded request
+does not state the field, so an answer that omits it has done nothing wrong, and the count is what turns
+Stage 7l's limit from a claim about the prompt into a measurement of what a fill does without it. Like the
+stage arm it is **wired and not run**; the hand-off command is in its doc comment.
+
+**The price of closing 7l's limit is 0.7% of the window.** 7l left the fix as "bring
+`declared_message_types`' lines into `UnitFillContext`" and the cost as "small" — which is not a figure a
+window trade can be made on. The block is now one function, `declared_message_types_block`, rendered by the
+composition prompt and measurable offline, because it is a function of the design alone: one measurement
+settles it for every fill of every unit in that design.
+`the_declared_fields_a_bounded_request_drops_cost_this_many_tokens` pins the text byte for byte and
+measures it: **~59 tokens for the deep fixture's two fields — 0.7% of the 8192-token window**, the one-time
+heading being the larger part and each further field about eight. The test fails above 1.5%, so a design
+that declares dozens of fields re-opens the decision instead of quietly spending what Stage 7h bought.
+
+So both halves of 7l are now in place before either is decided: the cost is a number, and the answer that
+would use the fields is a measurement waiting on a device. What the limit no longer is, is an unknown.

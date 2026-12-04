@@ -1022,7 +1022,9 @@ async fn the_stage_gate_judges_the_scaffolds_own_source() {
 /// The absence is pinned rather than hidden. Carrying the declarations in the bounded request is a
 /// prompt-size trade (the window is what Stage 7h was about), so it is a **known limit** here: this
 /// test fails by name when someone closes it, and the fix is to bring
-/// `declared_message_types`' lines into `UnitFillContext` and re-measure the prompt.
+/// `declared_message_types`' lines into `UnitFillContext`. The price is measured rather than assumed —
+/// `the_declared_fields_a_bounded_request_drops_cost_this_many_tokens` pins the block at ~59 tokens,
+/// 0.7% of the 8192-token window, for this design's two fields.
 #[test]
 fn the_deep_fixture_shows_what_the_bounded_request_leaves_out() {
     let (_tmp, app) = deep_fixture();
@@ -1931,6 +1933,215 @@ async fn the_stage_fill_lands_on_the_real_model() {
         assert!(
             tally.gated == tally.answers.len(),
             "the compile gate judged {} of the stage arm's {} answer(s)",
+            tally.gated,
+            tally.answers.len()
+        );
+    }
+}
+
+/// **The deep arm.** `air_quality` filled on a tree where the library really computes and the design
+/// really declares its fields — the fixture Stage 7l built and did not run.
+///
+/// The other arms measure a fill's *shape*. The shallow fixture's library is a `bool run()` stub and its
+/// messages are empty, so an answer that compiles, passes and is the unit has proved only that it kept
+/// the contract. Here the contract has something to carry: the member is a `RollingAverage` with
+/// `push(float)` and `average() const`, and `messages::Report` really has `average`.
+///
+/// So beside the gate's verdict the arm reports two counts the shallow arms cannot ask — whether an
+/// answer **calls the library it was given** (`push(`/`average()`, rather than a stub of its own), and
+/// whether it names the declared field the bounded request leaves out (`pm_2_5`). The second is reported
+/// and never asserted: the bounded request states neither the field nor its type (Stage 7l's known
+/// limit), so an answer that does not name it has not failed — the count is what turns that limit from a
+/// claim about the prompt into a measurement of what a fill did without it.
+///
+/// ```text
+/// SPIRE_FILL_PROVIDER=apple_foundation_models SPIRE_FILL_URL=$PWD/tools/afm-bridge/spire-afm-bridge \
+/// SPIRE_FILL_ANSWER_DIR=/tmp/spire-fill-answers SPIRE_FILL_RUNS=3 \
+///   cargo test -p spire-esp32 --test small_model_fill_live_measurement \
+///   the_deep_fill_lands_on_the_real_model -- --ignored --nocapture
+/// ```
+#[ignore = "live model: sends real completions — run explicitly with `--ignored`"]
+#[tokio::test]
+async fn the_deep_fill_lands_on_the_real_model() {
+    let Some(configs) = live_configs() else {
+        return;
+    };
+
+    let (_tmp, app) = deep_fixture();
+    // The product's door, as for every other arm: the prompt measured is the one `idf_component_edit`
+    // sends, not a function only this harness calls.
+    let request = component_edit_request(&app, UNIT, INSTRUCTION, "", &[])
+        .expect("the product's request builds");
+
+    eprintln!(
+        "live endpoint: {} ({})\n  fixture {UNIT} (pm25 deep: a computing library, declared fields) · \
+         estimate {} tok",
+        configs.coding.api_url,
+        configs.coding.model,
+        estimate_tokens(&request),
+    );
+
+    let gate_runnable = gate_is_runnable();
+    if gate_runnable {
+        eprintln!(
+            "gold standard: every answer is written to components/{UNIT}/src/{UNIT}.cpp, built with \
+             `cmake --build --clean-first`, then run with ctest"
+        );
+    } else {
+        eprintln!("gold standard: skipped — cmake/ctest are not on PATH");
+    }
+
+    let actor = LlmActor::new(configs);
+    let mut tally = Tally::new("D/deep");
+    let answers_dir = answer_dir();
+    for sample in 1..=runs() {
+        let started = std::time::Instant::now();
+        let completion = match actor
+            .complete_prompt_with_usage(&request, LlmModelRole::Coding)
+            .await
+        {
+            Ok(completion) => completion,
+            Err(error) => {
+                let message = error.to_string();
+                eprintln!("  {} #{sample} refused: {}", tally.name, tail(&message));
+                if let Some(dir) = &answers_dir {
+                    keep(
+                        dir,
+                        &answer_name(tally.name, sample, "refused.txt"),
+                        &message,
+                    );
+                }
+                tally.record_refusal(&message);
+                continue;
+            }
+        };
+        let answer = strip_code_block_as_file(&completion.text);
+        if let Some(dir) = &answers_dir {
+            keep(dir, &answer_name(tally.name, sample, "cpp"), &answer);
+        }
+        let collapsed = describe_collapse(&answer).is_some();
+        let syntax_ok = cpp_syntax_check(&answer).ok;
+        let gate = if gate_runnable {
+            Some(gate_answer(&app, UNIT, &answer).await)
+        } else {
+            None
+        };
+
+        if let (Some(dir), Some(gate)) = (&answers_dir, &gate) {
+            keep(
+                dir,
+                &answer_name(tally.name, sample, "gate.txt"),
+                &format!(
+                    "compiled={} test-passed={} implemented={} {} seconds={:.1}\n{}\nshape={:?}",
+                    gate.compiled,
+                    gate.passed,
+                    gate.ok(),
+                    gate.repair_line(),
+                    gate.seconds,
+                    gate.output,
+                    gate.redeclared
+                ),
+            );
+        }
+        eprintln!(
+            "  {} #{sample} answered in {:.1}s: {} chars · syntax_ok={syntax_ok} collapsed={collapsed}{}",
+            tally.name,
+            started.elapsed().as_secs_f64(),
+            answer.chars().count(),
+            match &gate {
+                Some(gate) => format!(
+                    " · compiled={} test-passed={} implemented={} · {} (+{:.1}s)",
+                    gate.compiled,
+                    gate.passed,
+                    gate.ok(),
+                    gate.repair_line(),
+                    gate.seconds
+                ),
+                None => " · gate: no cmake/ctest".to_string(),
+            }
+        );
+        if let Some(gate) = &gate {
+            if !gate.ok() {
+                eprintln!("    {}", summarise_gate(gate));
+            }
+            tally.record_gate(gate);
+        }
+        tally.record(
+            completion.usage.prompt_tokens,
+            completion.usage.completion_tokens,
+            syntax_ok,
+            collapsed,
+            answer,
+        );
+
+        // The same capped second turn every arm uses: a refusal is fed back, not re-rolled.
+        let Some(first) = gate else { continue };
+        if first.ok() {
+            continue;
+        }
+        let follow_up = retry_prompt(&request, UNIT, &first);
+        let retry = match actor
+            .complete_prompt_with_usage(&follow_up, LlmModelRole::Coding)
+            .await
+        {
+            Ok(completion) => strip_code_block_as_file(&completion.text),
+            Err(error) => {
+                eprintln!("    retry #{sample} refused: {}", tail(&error.to_string()));
+                continue;
+            }
+        };
+        if let Some(dir) = &answers_dir {
+            keep(dir, &answer_name(tally.name, sample, "retry.cpp"), &retry);
+        }
+        let retry_gate = gate_answer(&app, UNIT, &retry).await;
+        if let Some(dir) = &answers_dir {
+            keep(
+                dir,
+                &answer_name(tally.name, sample, "retry.gate.txt"),
+                &format!(
+                    "compiled={} test-passed={} implemented={} {} seconds={:.1}\n{}\nshape={:?}",
+                    retry_gate.compiled,
+                    retry_gate.passed,
+                    retry_gate.ok(),
+                    retry_gate.repair_line(),
+                    retry_gate.seconds,
+                    retry_gate.output,
+                    retry_gate.redeclared
+                ),
+            );
+        }
+        if !retry_gate.ok() {
+            eprintln!("      {}", summarise_gate(&retry_gate));
+        }
+        tally.record_retry(&retry_gate);
+    }
+    eprintln!("{}", tally.report());
+
+    // What the shallow fixture cannot ask, counted from the answers the arm kept — a property of what the
+    // model wrote rather than of what the prompt said. Neither count is asserted: the rate is the result.
+    let answers = tally.answers.len();
+    let uses_library = tally
+        .answers
+        .iter()
+        .filter(|answer| answer.contains("push(") && answer.contains("average()"))
+        .count();
+    let names_field = tally
+        .answers
+        .iter()
+        .filter(|answer| answer.contains("pm_2_5"))
+        .count();
+    eprintln!(
+        "  carried: calls the library's `push()`/`average()` in {uses_library}/{answers} answer(s) · \
+         names the declared field `pm_2_5` in {names_field}/{answers} (the bounded request states neither \
+         the field nor its type — Stage 7l)"
+    );
+
+    // Same rule as the other arms: a `compiled=` column that skipped a sample would be the check that
+    // cannot fail.
+    if gate_runnable {
+        assert!(
+            tally.gated == tally.answers.len(),
+            "the compile gate judged {} of the deep arm's {} answer(s)",
             tally.gated,
             tally.answers.len()
         );
