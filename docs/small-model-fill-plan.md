@@ -36,7 +36,11 @@ deepens the fixture — a library that computes and a design that declares its m
 one fact the bounded request cannot carry: a declared field is in `messages.hpp` and in the full request's
 composition, and not in the bounded request a fill is sent. Stage 7m wires the **deep** arm — the one that
 asks whether an answer calls the library it was handed — and measures the declared block at ~59 tokens
-(0.7% of the window), so 7l's limit becomes a priced decision rather than an open one.
+(0.7% of the window), so 7l's limit becomes a priced decision rather than an open one. The arms were then
+**run** on-device (2026-04-12): the bounded request filled **2/3** of the actor fixture against the full
+request's **0/1** (refused 2/3 for exceeding the window), and the deep arm's answers called the library
+3/3 but named the declared field **0/3** — so 7l's hole is measured, and the bounded request is not the
+weaker prompt.
 **Key idea:** use a small on-device model (Apple Foundation Models, ~3B) for the
 *per-unit fill* step by making its context a **deterministic projection of the
 spec**, not a search — so a small window stops being a capacity problem.
@@ -1432,7 +1436,7 @@ to bring `declared_message_types`' lines into `UnitFillContext`, and Stage 7m me
 (~59 tokens, 0.7% of the window) so the trade is made on a figure rather than on the adjective "small".
 Until then this is a known limit, stated where a change that closes it fails by name.
 
-### Stage 7m, built (2026-04-12) — the deep arm, and the declared fields' price measured
+### Stage 7m, built and run (2026-04-12) — the deep arm, the declared fields' price, and what the model did with them
 
 **The deep fixture's arm is wired.** `the_deep_fill_lands_on_the_real_model` is arm `D/deep`: the deep
 fixture, the product's request, the same gate and the same capped retry as the other three. What it adds is
@@ -1440,8 +1444,8 @@ the question the shallow fixture cannot ask — whether an answer **calls the li
 report carries the gate's verdicts plus one counted line: `calls the library's push()/average() in X/N`,
 and `names the declared field pm_2_5 in Y/N`. The second is counted and never asserted: the bounded request
 does not state the field, so an answer that omits it has done nothing wrong, and the count is what turns
-Stage 7l's limit from a claim about the prompt into a measurement of what a fill does without it. Like the
-stage arm it is **wired and not run**; the hand-off command is in its doc comment.
+Stage 7l's limit from a claim about the prompt into a measurement of what a fill does without it. It was
+**run** on 2026-04-12 (the numbers are below); the hand-off command is in its doc comment.
 
 **The price of closing 7l's limit is 0.7% of the window.** 7l left the fix as "bring
 `declared_message_types`' lines into `UnitFillContext`" and the cost as "small" — which is not a figure a
@@ -1453,5 +1457,49 @@ measures it: **~59 tokens for the deep fixture's two fields — 0.7% of the 8192
 heading being the larger part and each further field about eight. The test fails above 1.5%, so a design
 that declares dozens of fields re-opens the decision instead of quietly spending what Stage 7h bought.
 
-So both halves of 7l are now in place before either is decided: the cost is a number, and the answer that
-would use the fields is a measurement waiting on a device. What the limit no longer is, is an unknown.
+So both halves of 7l were in place before either was decided: the cost was a number, and the answer that
+would use the fields was a measurement waiting on a device. Then the device answered.
+
+**The run (2026-04-12, arm64 macOS 27.2.1, `spire-afm-bridge`).** Three answers per arm, the product's
+request, the real gate. The prompt estimates: full **7201** tokens, bounded **2858** (60% smaller), the
+deep fixture **2642**, the stage **3401**.
+
+| Arm | answered | refused | compiled | implemented |
+| --- | --- | --- | --- | --- |
+| A/full | 1/3 | 2/3 — 8193 and 8195 tokens against 8192 | 0/1 | 0/1 |
+| B/bounded | 3/3 | 0 | 2/3 | **2/3** |
+| C/stage | 3/3 | 0 | 1/3 | 1/3 |
+| D/deep | 3/3 | 0 | 0/3 | 0/3 |
+
+**The bounded request does not cost accuracy — on this sample it buys it.** The full request was refused
+outright twice for exceeding the window, and the one answer that got through failed to link: `0/1`. The
+bounded request answered every time and filled **2/3**. So Stage 7h's shrink did not trade reachability
+for correctness — it delivered both, and `A`'s `implemented=0/1` is the strongest statement the shrink has.
+
+**The 7l hole is real, and it is a wrong answer, not a missing one.** All three deep answers call the
+library they were handed — `rolling_average_.push(…)`, `rolling_average_.average()` — so the bounded
+request *does* carry the library's API. But all three guess **`pm25` for the declared `pm_2_5`**, and none
+gets it right (`names the declared field pm_2_5 in 0/3`). 7l stated the limit as "the field is absent"; the
+measurement says what the absence does: the model invents a field name, and the answer does not compile.
+
+**But the field block is necessary, not sufficient.** Two of the three deep answers also got the include
+wrong (`<spire.hpp>`, `components/air_quality/include/air_quality.hpp`) — a second gap the declared block
+does not address; only `d-deep-2`'s include (`<air_quality.hpp>`) was right, and its sole error was the
+field. So closing 7l would unblock the field error in all three and plausibly compile `d-deep-2`, but the
+deep fixture would still fail 2/3 on the include. The honest reading: **carry the fields, and then state
+the include set the same way** — one fact further along the same discipline.
+
+**The stage arm is the weakest (1/3).** Its failures are device-API guesses (`sen66_.value_->probe()`,
+`Readings::read(…)`) — the model does not know `sen66::Sen66`'s surface or the `optional` wrapper it is
+held in. The header carries the device; its call shape should too.
+
+**The caveats, stated as they bound the claim.** One 3-answer sample per arm on one machine; the model is
+non-deterministic (`repeatable=false` at temperature 0.2), so `B` at 2/3 could be 1/3 or 3/3 on another
+draw; AFM reports no tokens, so the sizes are `estimate_tokens`; and `A`'s 0/1 is one answer, not a rate —
+it was mostly *refused*, which is the point. None of these weakens the two facts that matter: the full
+request cannot be sent, and the bounded one does not state the field the answer needs.
+
+The two deferred decisions are settled on figures. Does shrinking cost accuracy? **No — here it gained it**
+(`B` 2/3 against `A` 0/1). Is 0.7% of the window worth carrying the fields for? **Yes, but it is a first
+step:** the block removes a field error that was 3/3, and the run showed the include set is the next fact
+the bounded request owes the model.
