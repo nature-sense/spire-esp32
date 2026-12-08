@@ -1374,10 +1374,11 @@ refusal reaches both the report's caveats and `summary()`. On the repair side,
 runs it through `repair_filled_file`, and asserts the result passes `redeclared_contract` — with the
 control that the same answer *without* a header is left re-declaring, which is the driver/library case.
 
-**What is still not measured.** The shipped path itself: this is a code change with offline controls.
-The arm now asks the product's door (Stage 7k), so the run that would say what the product's gate accepts
-is a command away rather than a code change — but it has not been run, and this section does not claim it
-was.
+**What was still not measured at this stage.** The shipped path itself: this is a code change with offline
+controls. The arm now asks the product's door (Stage 7k), so the run that would say what the product's gate
+accepts is a command away rather than a code change — and it has since been run: the big-window A/B and the
+deep arm both go through `component_edit_request` and the real gate (7n), so what the product's gate accepts
+is measured now, not claimed here.
 
 ### Stage 7k, built (2026-04-12) — the arm asks the product's door, and a stage is measured at all
 
@@ -1390,7 +1391,8 @@ keeps the two from drifting is offline:
 request byte for byte, beside the size claim it already made.
 
 **A stage is now a measured unit.** Every live number before this was an actor (`air_quality`); a stage is
-the other half of a composition and the one `main/`'s pump calls, and it had never been run. The chain is
+the other half of a composition and the one `main/`'s pump calls, and it had never been run — the arm that
+runs it is below. The chain is
 `examples::RAMEN_STAGE_CHAIN` — promoted out of a test-local const so the request control and the harness
 build **one** chain — a source stage `read` wrapping the driver `sen66`, and one consumer `show`.
 
@@ -1400,12 +1402,17 @@ its host test and is the unit (`redeclared_contract`), which is what makes a sta
 rather than about a broken tree. The **fold** is recorded, not required — a stage's class is a pair of port
 lambdas declared in its header, so its source has no class to move: the control pins `folded=false` with no
 refusal, and a stage answer that *does* re-declare is still refused by the third leg (asserted on the bytes,
-without a build).
+without a build). Its counterpart `deep_stage_fixture()` — the same chain with `Readings.temperature` declared and a
+filled `sen66` — is what closed the stage arm's `pushes-a-built-value`; see Stage 7n's close-out below.
 
 The live arm is `the_stage_fill_lands_on_the_real_model`: arm `C/stage`, the product's request, the same
 tally (`compiled`/`test-passed`/`implemented`, fold and repair columns, the capped retry) and the same
-hand-off command as the actor arm. **It has not been run yet** — that is the next measurement, not a claim
-in this section.
+hand-off command as the actor arm. It has since been run — on `deepseek-chat`, three answers, the real gate:
+**compiled · test-passed · implemented 3/3 · 3/3 · 3/3, all first pass**, `folded=nothing-to-do` (as expected —
+a stage's class is a pair of port lambdas in its header, so there is nothing to move), all three answers
+byte-identical, at 3,533 prompt tokens per call. The answer was a guarded `Read::pump()` that null-checks
+`sen66_`, probes it, and emits `messages::Readings` on the port. On AFM the same request was 1/3 compiled;
+the request and the gate did not change between the two, only the model and its window.
 
 ### Stage 7l, built (2026-04-12) — the deep fixture, and the value the bounded request cannot carry
 
@@ -1430,11 +1437,12 @@ APIs, but not the declarations. So a fill the product sends knows `messages::Rep
 `average`: it can send the type, not the value. The full request's YAML was the only place the field was
 stated, and the projection was built to drop exactly that bulk.
 
-`the_deep_fixture_shows_what_the_bounded_request_leaves_out` pins all three halves — the real methods in
-both requests, the fields in the tree and the full request, their absence from the bounded one. The fix is
-to bring `declared_message_types`' lines into `UnitFillContext`, and Stage 7m measures what that costs
-(~59 tokens, 0.7% of the window) so the trade is made on a figure rather than on the adjective "small".
-Until then this is a known limit, stated where a change that closes it fails by name.
+`the_deep_fixture_shows_what_the_bounded_request_keeps` pins the real methods in both requests and the
+fields in the tree and the full request; before Stage 7n's fix it pinned their *absence* from the bounded
+one, and a change that carried them failed it by name. Stage 7m measured what carrying them costs
+(~59 tokens, 0.7% of the window) so the trade was made on a figure rather than on the adjective "small".
+**The limit was closed in Stage 7n** (below): `declared_message_types`' lines are in `UnitFillContext`, and
+the test now pins their presence.
 
 ### Stage 7m, built and run (2026-04-12) — the deep arm, the declared fields' price, and what the model did with them
 
@@ -1452,7 +1460,7 @@ Stage 7l's limit from a claim about the prompt into a measurement of what a fill
 window trade can be made on. The block is now one function, `declared_message_types_block`, rendered by the
 composition prompt and measurable offline, because it is a function of the design alone: one measurement
 settles it for every fill of every unit in that design.
-`the_declared_fields_a_bounded_request_drops_cost_this_many_tokens` pins the text byte for byte and
+`the_declared_fields_the_bounded_request_carries_cost_this_many_tokens` pins the text byte for byte and
 measures it: **~59 tokens for the deep fixture's two fields — 0.7% of the 8192-token window**, the one-time
 heading being the larger part and each further field about eight. The test fails above 1.5%, so a design
 that declares dozens of fields re-opens the decision instead of quietly spending what Stage 7h bought.
@@ -1503,3 +1511,87 @@ The two deferred decisions are settled on figures. Does shrinking cost accuracy?
 (`B` 2/3 against `A` 0/1). Is 0.7% of the window worth carrying the fields for? **Yes, but it is a first
 step:** the block removes a field error that was 3/3, and the run showed the include set is the next fact
 the bounded request owes the model.
+
+### Stage 7n, applied (2026-05-12) — the fields carried, and the pivot off AFM
+
+The run above settled the two decisions the plan had been holding open, and both are now applied.
+
+**The declared fields are carried.** `UnitFillContext` gained a `declared_message_types` field, populated
+from `declared_message_types_block(design)` and rendered right after the unit's slice. So the bounded
+request — the product's since Stage 7h — now states the field names and types the design declares, the
+~0.7% of the window Stage 7m priced, and the deep arm no longer has to guess `pm_2_5`.
+`the_deep_fixture_shows_what_the_bounded_request_keeps` pins the block's presence, and
+`the_declared_fields_the_bounded_request_carries_cost_this_many_tokens` keeps its price on a figure rather
+than an adjective.
+
+**AFM is retired as the target.** The 8192-token window and a text-only API with no tokenizer were the whole
+problem — not the fact that the model was local. Generation is meant to move to a local model on the Mac Mini,
+where the window is no longer the constraint, through the provider abstraction that already exists: re-point
+the `coding` role (and leave `base`), which is a config edit rather than a code change. That is **deferred
+until the Mac Mini is reachable**, and nothing in the change above depends on it — the declared fields are
+ordinary prompt content and are carried whichever model answers. The AFM bridge stays as an isolated optional
+provider instead of being deleted, so the measurement machinery is not lost.
+
+**What the run proved, and what it did not.** It proved the field discipline (state the fact and a fill uses
+it; leave it out and the fill invents it, 3/3), the price of the block (0.7%), and that the verifier — compile
+and host test, fold, repair, capped retry — is the part worth keeping regardless of which model generates.
+It did **not** prove that shrinking gained accuracy: `B`'s 2/3 over `A`'s 0/1 is a window artifact (`A` was
+refused, not answered).
+
+The big-window A/B has since been run, on `deepseek-chat` (3 answers per arm, shallow `air_quality` fixture,
+real gate), and it **falsified the "shrinking should hurt" prediction**: bounded was 38% of full's prompt
+tokens and still better on structure — first-pass syntax 3/3 vs 0/3, and 3/3 vs 0/3 correct after one retry.
+A's failures were task shape (one answer came back as DeepSeek tool-call syntax, the others as malformed C++),
+not window pressure. The shallow fixture declares no message fields, so this run did **not** exercise the
+`{declared_message_types}` carry.
+
+**The deep arm has since closed that.** On `deepseek-chat` with the block carried, the deep fixture
+(`Reading.pm_2_5`, `Report.average`, a computing `rolling_average`) answered compiled · test-passed ·
+implemented **3/3 · 3/3 · 3/3 first pass**, used the library's `push()/average()` **3/3**, and named the declared
+field `pm_2_5` **3/3** — the count that was **0/3** when the block was missing — byte-identically across all
+three runs. Stage 7l's hole is closed against a real model. Numbers and reading:
+`docs/small-model-fill-lessons.md`.
+
+**And the confound in that 0/3 → 3/3 has since been retired.** Those two runs differed in both model and block.
+Re-running the same AFM model on the same deep fixture *with* the block, three answers: compiled · test-passed ·
+implemented **2/3 · 2/3 · 2/3 first pass** (3/3 after the capped retry), `pm_2_5` named **2/3** where it had been
+0/3 — with the block as the only change. The one failure was shape, not naming: the answer re-declared the class
+in the source, the build said `redefinition of 'AirQuality'`, and the retry returned the bodies-only file. So on
+the 8K target the field problem is closed, and what remains is a shape problem the request names and the retry
+repairs. n=3 at temperature 0.2, so the direction is the claim, not the rate.
+
+**The A/B has since been run where the facts are equal on both sides.** The shallow run could not reach the
+carry — its design declares no fields — so the comparison was repeated on the **deep fixture**, where both arms
+carry `pm_2_5` and only size and shape differ. On `deepseek-chat`: full **22,302** prompt tokens → first-pass
+syntax **0/3**, every failure the same shape (`<｜｜DSML｜｜ invoke name="bash">` reaching for `find` instead of
+writing the file); bounded **8,208** (**37%**) → **3/3** first pass, **3/3** implemented, and 3/3 for full only
+after the capped retry. On `apple_foundation_models`, the same pair against the 8,192-token window: full
+**refused 2/3** with `Content contains 8193 tokens, which exceeds the maximum allowed context size of 8192` — one
+token over — while bounded answered, compiled **3/3** first pass, and implemented 1/3 → **3/3** after the retry
+(the two failures the familiar `redefinition of 'AirQuality'` shape). The same pair says the same thing from both
+ends: on the device the full request cannot be sent at all, and on a model with room to spare it is answered
+worse. Either way the bounded request is the one to send, and it is not for the reason Stage 7h gave.
+
+**And the stage arm's `implemented=3/3` measured less than it looked.** The ramen stage answered 3/3, compiled and
+passed — with a body that built nothing: `messages::Readings readings{};` and then `out_readings(readings)`, the
+message pushed as the zeroes it was declared with. The gate could not say so, because a stage's scaffolded host
+test claims the **shape** — every port the design named, the `>>` links, `pump`'s signature — and leaves the value
+cases as a `TODO` for the fill. The harness now reports a column of its own, `pushes-a-built-value`
+(`pushes_a_built_value`), and the measured answer scores **0/3**: `compiled=3/3 test-passed=3/3 implemented=3/3`
+and nothing read. That is not a fact about the model — it is what a verifier built out of shape claims can and
+cannot prove, which is why the stage's value cases are the next thing the fill should be asked for.
+
+**And that `0/3` was half the fixture.** `RAMEN_STAGE_CHAIN` declares no `messages` and its `sen66` is a
+`probe()`-only stub, so a fill had no field to assign and no accessor to assign from — `messages::Readings
+readings{}` was the only answer the tree allowed. The measurement was repeated on `RAMEN_STAGE_CHAIN_DEEP`, which
+declares `Readings.temperature`, ships a filled `sen66` with `float temperature() const`, and adds one stage rule
+("a value it pushes is one it builds … one assignment per line"). On the same `deepseek-chat`, three answers:
+`compiled=3/3 test-passed=3/3 implemented=3/3`, **`pushes-a-built-value: 3/3`**, prompt estimate 3,303 tokens
+(shallow 3,401), 10,296 provider prompt tokens over the three calls. Each body is
+`readings.temperature = sen66_->temperature();` before the push; `repeatable=false` only because one answer has an
+extra blank line. The same request machinery, the shallow `0/3` and the deep `3/3` with the two facts as the only
+change: the fill builds a value when it is given something to build from. `SPIRE_FILL_FIXTURE=deep` selects it
+(the knob the actor arms already read); `the_deep_stage_fixture_shows_what_the_bounded_request_keeps` and
+`the_deep_stage_gate_judges_the_scaffolds_own_source` keep it honest offline. The gate is still a shape claim — a
+body that pushes the zeroes still reports `implemented` — so making the stage's host test assert a value case per
+declared field remains the open change. Numbers and reading: `docs/small-model-fill-lessons.md`.

@@ -46,7 +46,11 @@
 //! Knobs: `SPIRE_FILL_RUNS` (samples per arm, default 2), `SPIRE_FILL_URL` and `SPIRE_FILL_MODEL`
 //! (override the configured endpoint/model — what points this at a local 27B),
 //! `SPIRE_FILL_PROVIDER` (`apple_foundation_models` runs both arms against the on-device helper,
-//! named by `SPIRE_FILL_URL`, with no key at all — the Stage 3 comparison), and
+//! named by `SPIRE_FILL_URL`, with no key at all — the Stage 3 comparison),
+//! `SPIRE_FILL_FIXTURE=deep` (run the **A/B** arm on the deep fixture instead of the shallow one: the
+//! design declares `pm_2_5`, so both requests carry it and size and shape are the only variables left —
+//! the control the shallow fixture cannot be; the **stage** arm reads the same knob and switches to
+//! [`deep_stage_fixture`], where `Readings.temperature` is declared and the driver returns one), and
 //! `SPIRE_FILL_ANSWER_DIR` (keep every reply, the gate's transcript and each refusal's sentence on
 //! disk — the bytes a `compiled=0/6` is a verdict about; a retry is kept as `*.retry.cpp` beside the
 //! `*.cpp` it was asked to correct).
@@ -294,6 +298,159 @@ fn deep_fixture() -> (tempfile::TempDir, PathBuf) {
     let application = application_scaffold("pm25-meter", &[], "../sensors", Some(&spec))
         .expect("the application scaffolds");
     let app = root.join("pm25-meter");
+    write_files(&app, &application.files);
+    (tmp, app)
+}
+
+/// The **filled** `sen66` driver, written as a fill would leave it — one accessor the stage's `pump()`
+/// can assign from, not the `probe()`-only stub `add_component` starts from. It keeps the stub's
+/// constructor and `probe()` so the stage header and `main/` still build the driver unchanged, and it
+/// reaches the bus only through the seam's three calls.
+const SEN66_HEADER: &str = r#"// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 NatureSense
+
+#pragma once
+
+#include <sen66_bus.hpp>
+
+#include <cstdint>
+
+namespace sen66 {
+
+/// The Sensirion SEN66's temperature, as one exchange with the device returns it.
+///
+/// This is the filled counterpart of `add_component`'s stub: the constructor still takes the handle
+/// `main/` opened, `probe()` still answers only if the part is really there, and `temperature()` is the
+/// one value the `read` stage assigns a reading from.
+class Sen66 {
+public:
+    explicit Sen66(BusHandle device);
+
+    Sen66(const Sen66&) = delete;
+    Sen66& operator=(const Sen66&) = delete;
+
+    /// Ask the device for its temperature; `false` when it did not answer.
+    bool probe();
+
+    /// The temperature in °C from the last successful `probe()`.
+    float temperature() const;
+
+private:
+    BusHandle device_;
+    float temperature_ = 0.0f;
+};
+
+}  // namespace sen66
+"#;
+
+const SEN66_SOURCE: &str = r#"// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 NatureSense
+
+#include "sen66.hpp"
+
+#include <sen66_bus.hpp>
+
+namespace sen66 {
+
+namespace {
+
+// The one register this stage reads: the SEN66's temperature, as a signed milli-degree word.
+constexpr std::uint8_t kTemperatureRegister = 0x00;
+
+}  // namespace
+
+Sen66::Sen66(BusHandle device) : device_(device) {}
+
+bool Sen66::probe() {
+    // One exchange: ask for the temperature, keep what a full answer carries. A short or absent reply
+    // is the device saying it is not there — not a reading worth trusting.
+    std::uint8_t reply[2] = {0, 0};
+    const std::uint8_t request = kTemperatureRegister;
+    if (!bus_write_read(device_, &request, 1, reply, sizeof reply)) {
+        return false;
+    }
+    const std::int16_t milli = static_cast<std::int16_t>((reply[0] << 8) | reply[1]);
+    temperature_ = static_cast<float>(milli) / 1000.0f;
+    return true;
+}
+
+float Sen66::temperature() const { return temperature_; }
+
+}  // namespace sen66
+"#;
+
+const SEN66_TEST: &str = r#"// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 NatureSense
+
+#include <sen66_bus.hpp>
+#include "sen66.hpp"
+
+#include <cstdio>
+#include <vector>
+
+namespace {
+
+int failures = 0;
+
+void expect(bool ok, const char* what) {
+    if (!ok) {
+        std::printf("FAIL %s\n", what);
+        ++failures;
+    }
+}
+
+}  // namespace
+
+int main() {
+    sen66::fake_reset();
+
+    // The value the stage builds a reading from: one exchange, one temperature.
+    sen66::Sen66 device(nullptr);
+    sen66::fake_answer({0x09, 0xC4});  // 2500 milli-degrees → 2.5 °C
+    expect(device.probe(), "probe() accepts a full answer");
+    expect(device.temperature() == 2.5f, "the temperature is the one the device replied with");
+    expect(sen66::fake_written() == std::vector<uint8_t>{0x00},
+           "it asked for the temperature register");
+
+    // A device that does not answer is not a device that reads 0 °C.
+    sen66::fake_reset();
+    sen66::Sen66 absent(nullptr);
+    expect(!absent.probe(), "probe() reports a device that said nothing");
+    expect(absent.temperature() == 0.0f, "and holds no value it did not read");
+
+    if (failures != 0) {
+        std::printf("%d case(s) failed\n", failures);
+        return 1;
+    }
+    std::printf("ok\n");
+    return 0;
+}
+"#;
+
+/// The **deep stage** fixture: the ramen chain with the two things the shallow one leaves out — a
+/// driver that really returns a value (`float temperature() const`) and a design that **declares the
+/// message field** it carries (`Readings.temperature`).
+///
+/// The shallow fixture proves a stage's *shape* and measured `pushes-a-built-value: 0/3` because it has
+/// nothing to build a value from. This one gives the fill both facts and asks whether it builds one.
+/// Kept alongside the shallow chain rather than replacing it, for the same reason [`deep_fixture`] is.
+fn deep_stage_fixture() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().expect("temp root");
+    let root = tmp.path().to_path_buf();
+
+    let sensors = root.join("sensors");
+    let library = library_scaffold("sensors", &[]).expect("the library scaffolds");
+    write_files(&sensors, &library.files);
+    add_component(&sensors, "sen66", ComponentKind::Driver, "i2c")
+        .expect("the library gains the driver the stage wraps");
+    write_file(&sensors, "components/sen66/include/sen66.hpp", SEN66_HEADER);
+    write_file(&sensors, "components/sen66/src/sen66.cpp", SEN66_SOURCE);
+    write_file(&sensors, "components/sen66/test/sen66_test.cpp", SEN66_TEST);
+
+    let spec = parse_spec(examples::RAMEN_STAGE_CHAIN_DEEP).expect("the deep stage chain parses");
+    let application = application_scaffold("logger", &[], "../sensors", Some(&spec))
+        .expect("the application scaffolds");
+    let app = root.join("logger");
     write_files(&app, &application.files);
     (tmp, app)
 }
@@ -1010,23 +1167,22 @@ async fn the_stage_gate_judges_the_scaffolds_own_source() {
     );
 }
 
-/// **The deep fixture, and the limit it found.**
+/// **The deep fixture, and the limit it closed.**
 ///
 /// The wrapped component is real — `push`/`average`/`count` — so both requests name the methods a fill
 /// can call rather than a `run()` the library no longer has. The design also declares its message
-/// fields, and that is where the two requests part: the **full** request carries them inside the
-/// composition it renders (`- name: pm_2_5`), and the **bounded** request — the product's since Stage
-/// 7h — drops the composition and states the unit's slice, its header and the wrapped APIs, but not the
-/// declarations. So a fill sent by the product knows `messages::Report` by name and not `average`.
+/// fields, and both requests now carry them: the **full** request renders them inside the composition
+/// (`- name: pm_2_5`), and the **bounded** request — the product's since Stage 7h — states them in the
+/// declared-message-types block `UnitFillContext` gained when Stage 7l's limit was closed. So a fill
+/// sent by the product knows `messages::Report` by name and `average` as its field.
 ///
-/// The absence is pinned rather than hidden. Carrying the declarations in the bounded request is a
-/// prompt-size trade (the window is what Stage 7h was about), so it is a **known limit** here: this
-/// test fails by name when someone closes it, and the fix is to bring
-/// `declared_message_types`' lines into `UnitFillContext`. The price is measured rather than assumed —
-/// `the_declared_fields_a_bounded_request_drops_cost_this_many_tokens` pins the block at ~59 tokens,
-/// 0.7% of the 8192-token window, for this design's two fields.
+/// The presence is pinned by name. Stage 7l found this fixture's bounded request dropped the fields and
+/// the deep arm measured what that cost — denied `pm_2_5`, a fill wrote `pm25` three times out of three
+/// — so the block is carried now and this test fails if a later change drops it again. The price is
+/// measured rather than assumed: `the_declared_fields_the_bounded_request_carries_cost_this_many_tokens`
+/// pins the block at ~59 tokens, 0.7% of the 8192-token window, for this design's two fields.
 #[test]
-fn the_deep_fixture_shows_what_the_bounded_request_leaves_out() {
+fn the_deep_fixture_shows_what_the_bounded_request_keeps() {
     let (_tmp, app) = deep_fixture();
     let full = unit_edit_request(&app, UNIT, ComponentKind::Actor, INSTRUCTION)
         .expect("the full request builds");
@@ -1059,11 +1215,14 @@ fn the_deep_fixture_shows_what_the_bounded_request_leaves_out() {
         full.contains("- name: pm_2_5"),
         "the full request no longer carries the declared fields in its composition:\n{full}"
     );
-    // …and the bounded one does not. When this starts failing, the limit has been closed: flip these
-    // assertions and re-measure the prompt's size before shipping the change.
+    // …and the bounded one does too, in the declared-message-types block Stage 7l's limit was closed
+    // with. If this starts failing the fact has been dropped from the projection again — and a fill
+    // denied the field name invents a plausible wrong one, which the deep arm measured at three out of
+    // three.
     assert!(
-        !bounded.contains("pm_2_5"),
-        "the bounded request now carries the declared fields — update the known limit:\n{bounded}"
+        bounded.contains("pm_2_5"),
+        "the bounded request dropped the design's declared fields — restore them to `UnitFillContext`:\n\
+         {bounded}"
     );
 }
 
@@ -1101,6 +1260,119 @@ async fn the_deep_fixture_gate_judges_the_scaffolds_own_source() {
     assert!(
         control.ok(),
         "the deep fixture's own source fails the gate: {:?}",
+        control.redeclared
+    );
+}
+
+/// **The deep stage fixture, and the facts it carries.**
+///
+/// The shallow chain declares no message fields and wraps a `probe()`-only stub, so the stage arm's fill
+/// had no field to assign and no accessor to assign from — and measured `pushes-a-built-value: 0/3`.
+/// This fixture states both facts: `Readings.temperature` is declared, and the `sen66` driver returns
+/// one. The bounded request — the product's since Stage 7h — must carry them, and the rules must say to
+/// turn them into a value.
+///
+/// Every presence is pinned by name, the way the actor's deep test pins `pm_2_5`: Stage 7l showed a
+/// smaller request that drops a fact costs a fill its answer, so a later change that drops one here fails
+/// this test rather than the live run. The shallow chain is the control — neither fact is there, which is
+/// why it measured `0/3`.
+#[test]
+fn the_deep_stage_fixture_shows_what_the_bounded_request_keeps() {
+    let (_tmp, app) = deep_stage_fixture();
+    let full = unit_edit_request(&app, STAGE, ComponentKind::Stage, STAGE_INSTRUCTION)
+        .expect("the full request builds for a stage");
+    let bounded = component_edit_request(&app, STAGE, STAGE_INSTRUCTION, "", &[])
+        .expect("the product's request builds for a stage");
+
+    // The real driver reached both requests: the accessor the stage assigns from is the header's, and the
+    // stub's `probe()`-only shape is gone. The qualified type is named by the stage's own header member.
+    for (label, request) in [("full", &full), ("bounded", &bounded)] {
+        assert!(
+            request.contains("float temperature() const;"),
+            "the {label} request does not carry the driver's accessor:\n{request}"
+        );
+        assert!(
+            request.contains("sen66::Sen66"),
+            "the {label} request does not name the driver's qualified type:\n{request}"
+        );
+    }
+
+    // The scaffold **did** write the declared field — the design reaches the tree.
+    let messages = std::fs::read_to_string(app.join("components/messages/include/messages.hpp"))
+        .expect("read the shared types header");
+    assert!(
+        messages.contains("float temperature;"),
+        "the scaffold did not carry the design's declared field:\n{messages}"
+    );
+
+    // The full request renders the composition as YAML; the bounded one states the same field in the
+    // declared-message-types block the actor arm's deep test pins.
+    assert!(
+        full.contains("- name: temperature"),
+        "the full request no longer carries the declared field in its composition:\n{full}"
+    );
+    assert!(
+        bounded.contains("`float temperature`"),
+        "the bounded request dropped the design's declared field:\n{bounded}"
+    );
+
+    // …and the rule that turns a declared field into a value is stated, because the field alone is a name
+    // with nothing that says to assign it. The shallow arm measured what a shape-only prompt yields:
+    // `messages::Readings readings{}` pushed unchanged, three times out of three.
+    assert!(
+        bounded.contains("a value it pushes is one it builds"),
+        "the bounded stage request lost the rule that asks for a built value:\n{bounded}"
+    );
+
+    // The control: the shallow chain declares no type and its driver returns nothing, which is the half of
+    // the `0/3` that was the fixture's rather than the model's.
+    let (_shallow_tmp, shallow_app) = stage_fixture();
+    let shallow = component_edit_request(&shallow_app, STAGE, STAGE_INSTRUCTION, "", &[])
+        .expect("the shallow product's request builds");
+    assert!(
+        !shallow.contains("float temperature() const;"),
+        "the shallow request unexpectedly carries the deep driver's accessor:\n{shallow}"
+    );
+    assert!(
+        !shallow.contains("Message types the design **declared**"),
+        "the shallow request unexpectedly declares a message type:\n{shallow}"
+    );
+}
+
+/// **The deep stage fixture's gate**: the stage's own source still compiles and passes when the driver it
+/// wraps really returns a value and the message it pushes really has a field.
+///
+/// The scaffold's source is the control: an empty `Readings` and a `probe()`-only stub would let the deep
+/// arm's gate pass for the wrong reason, so the fixture the live run measures against is asserted here.
+#[tokio::test]
+async fn the_deep_stage_gate_judges_the_scaffolds_own_source() {
+    if !gate_is_runnable() {
+        eprintln!("no cmake/ctest — the deep stage gate cannot run, so this is skipped");
+        return;
+    }
+    let (_tmp, app) = deep_stage_fixture();
+    let source = unit_source_path(&app, STAGE);
+    let pristine = std::fs::read_to_string(&source).expect("read the scaffolded source");
+
+    let control = gate_answer(&app, STAGE, &pristine).await;
+    assert!(
+        control.compiled,
+        "the deep stage fixture's own source does not compile, so no deep verdict is about a fill:\n{}",
+        control.output
+    );
+    assert!(
+        control.passed,
+        "the deep stage fixture's own host test does not pass, so `test-passed=` would mean nothing:\n{}",
+        control.output
+    );
+    assert!(
+        control.redeclared.is_none(),
+        "the deep stage fixture's own source is reported as not being the unit: {:?}",
+        control.redeclared
+    );
+    assert!(
+        control.ok(),
+        "the deep stage fixture's own source fails the gate: {:?}",
         control.redeclared
     );
 }
@@ -1145,6 +1417,12 @@ struct Tally {
     /// failed: an invented type reads differently from a missing include, and that difference is the next
     /// fix to the prompt.
     first_gate_failure: Option<String>,
+    /// Of the answers a stage arm read for *meaning* — whether the value it pushes is one it built — how
+    /// many were. Kept apart from `implemented` because the two disagree: the gate claims the stage's
+    /// **shape** (the ports, the `>>` links, `pump`'s signature), and an answer that builds nothing and
+    /// pushes a value-initialised message passes it. Only an arm that sets `built_judged` reports the column.
+    built: usize,
+    built_judged: usize,
     answers: Vec<String>,
 }
 
@@ -1170,6 +1448,8 @@ impl Tally {
             retried: 0,
             retry_implemented: 0,
             first_gate_failure: None,
+            built: 0,
+            built_judged: 0,
             answers: Vec::new(),
         }
     }
@@ -1232,6 +1512,14 @@ impl Tally {
         self.retry_implemented += usize::from(gate.ok());
     }
 
+    /// Whether an answer pushes a value it built, for the arms that can ask — see
+    /// [`pushes_a_built_value`]. Reported, not asserted: the stage's measured 0/3 is the finding, and a
+    /// harness that refused the number would have thrown it away.
+    fn record_built(&mut self, built: bool) {
+        self.built_judged += 1;
+        self.built += usize::from(built);
+    }
+
     /// Whether every answer this arm produced was identical. **One answer is not a repeat** — a single
     /// sample says nothing about determinism, and reporting it as repeatable would flatter the arm that
     /// the provider refused twice.
@@ -1281,6 +1569,12 @@ impl Tally {
             if let Some(failure) = &self.first_gate_failure {
                 line.push_str(&format!("\n            first gate failure: {failure}"));
             }
+        }
+        if self.built_judged > 0 {
+            line.push_str(&format!(
+                "\n            pushes-a-built-value: {}/{} (the gate claims the shape; this is the meaning)",
+                self.built, self.built_judged
+            ));
         }
         line
     }
@@ -1343,10 +1637,155 @@ fn preview(answer: &str) -> String {
 
 /// The **end** of a message, collapsed to one line: a provider's refusal states the limit last, and the
 /// first 120 characters of it are only the helper's path.
+///
+/// The cut lands on a **word boundary** and is marked with an ellipsis. Cutting at exactly 160 characters
+/// split the helper's path in the AFM refusal and the report read
+/// `pire/spire-esp32/tools/afm-bridge/spire-afm-bridge` exited exit status: 1:` — a fragment of a
+/// path that a reader takes for the path, with nothing saying a word was lost.
 fn tail(message: &str) -> String {
     let collapsed = message.split_whitespace().collect::<Vec<_>>().join(" ");
-    let skip = collapsed.chars().count().saturating_sub(160);
-    collapsed.chars().skip(skip).collect()
+    const KEEP: usize = 160;
+    let length = collapsed.chars().count();
+    if length <= KEEP {
+        return collapsed;
+    }
+    let mut kept: String = collapsed.chars().skip(length - KEEP).collect();
+    if let Some(space) = kept.find(' ') {
+        kept.drain(..=space);
+    }
+    format!("…{kept}")
+}
+
+/// Whether a stage's answer pushes a value it **built**, rather than a value-initialised message.
+///
+/// The gold standard cannot answer this and never claimed to. A stage's scaffolded host test asserts the
+/// **shape** — every port the design named is declared, the `>>` links compile in the direction the value
+/// travels, `pump` has the signature `main/` calls — and leaves the value cases as a `TODO`, because only
+/// the fill knows what the stage makes of a value. So `messages::Readings readings{}; out_readings(readings);`
+/// compiles, passes ctest and pushes an **empty** message. That is what all three deepseek answers on the
+/// ramen fixture did, and it is why the stage arm needs a column the gate does not have.
+///
+/// The rule is the one a text check can state without a compiler: a message declared with `{}` has every
+/// field zeroed, so it must have a field **assigned** before it is pushed. A message built any other way —
+/// aggregate-initialised with values, declared uninitialised and then filled, or taken from the driver
+/// outright — is a built value and passes. The check is deliberately narrow: it reads whole lines, so a
+/// fill that assigns inside a one-line `if` body is not credited.
+fn pushes_a_built_value(answer: &str) -> bool {
+    for line in answer.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("messages::") else {
+            continue;
+        };
+        // `messages::Readings readings{};` — value-initialised. `{` with anything inside it is a value.
+        if !rest.contains("{};") {
+            continue;
+        }
+        let declaration = rest.split('{').next().unwrap_or("").trim();
+        let mut parts = declaration.split_whitespace();
+        let (Some(_type_name), Some(variable)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let variable = variable.trim_end_matches(';').trim();
+        if variable.is_empty() {
+            continue;
+        }
+        let assigned = format!("{variable}.");
+        // `readings.pm_2_5 = …` is a fill; `readings.pm_2_5 == 0.0f` is a question about the zeroes.
+        let built = answer.lines().any(|other| {
+            let other = other.trim();
+            let Some(tail) = other.strip_prefix(&assigned) else {
+                return false;
+            };
+            tail.contains('=')
+                && !tail.contains("==")
+                && !tail.contains("!=")
+                && !tail.contains("<=")
+                && !tail.contains(">=")
+        });
+        if !built {
+            return false;
+        }
+    }
+    true
+}
+
+/// The control for [`pushes_a_built_value`]: the exact answer the stage arm measured says **no**, and the
+/// shapes that do build a value say **yes**. Without this pair the column could be a check that cannot
+/// fail — the failure mode `host_test_gaps` exists to catch, one level up in the harness itself.
+#[test]
+fn an_empty_message_pushed_onward_is_not_a_fill() {
+    let measured = r#"// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <read.hpp>
+
+namespace read {
+
+bool Read::pump() {
+    if (!sen66_) {
+        return false;
+    }
+    if (!sen66_->probe()) {
+        return false;
+    }
+    messages::Readings readings{};
+    out_readings(readings);
+    return true;
+}
+
+}  // namespace read
+"#;
+    assert!(
+        !pushes_a_built_value(measured),
+        "the answer the stage arm measured pushes an empty message and must not read as a fill"
+    );
+
+    let filled = measured.replace(
+        "    out_readings(readings);",
+        "    readings.pm_2_5 = sen66_->pm_2_5();\n    out_readings(readings);",
+    );
+    assert!(
+        pushes_a_built_value(&filled),
+        "an assigned field is a built value"
+    );
+
+    // The **deep stage fixture's** answer, which is the one the column is meant to reward: the field is
+    // `temperature`, the accessor is `temperature()`, and the assignment is on its own line — what the
+    // stage rules ask for in as many words. The shallow fixture could not produce this answer, because it
+    // declared neither the field nor the accessor.
+    let deep = measured.replace(
+        "    out_readings(readings);",
+        "    readings.temperature = sen66_->temperature();\n    out_readings(readings);",
+    );
+    assert!(
+        pushes_a_built_value(&deep),
+        "an answer that assigns the deep fixture's declared field is a built value"
+    );
+    // …and the shallow answer on the deep fixture — no assignment, only the zeroes — is still not one.
+    assert!(
+        !pushes_a_built_value(measured),
+        "the empty message does not become a fill because the fixture gained a field"
+    );
+
+    // A message built two other ways, both legitimate: aggregate-initialised with values, and one taken
+    // from the driver whole.
+    assert!(pushes_a_built_value(
+        "    messages::Readings readings{sen66_->pm_2_5(), 0.0f};\n    out_readings(readings);\n"
+    ));
+    assert!(pushes_a_built_value(
+        "    out_readings(sen66_->readings());\n"
+    ));
+    // Declared uninitialised and then filled is a built value too.
+    assert!(pushes_a_built_value(
+        "    messages::Readings readings;\n    readings.average = 0.0f;\n    out_readings(readings);\n"
+    ));
+    // A **comparison** against the zeroes is not an assignment: the message is still empty when it goes.
+    assert!(
+        !pushes_a_built_value(
+            "    messages::Readings readings{};\n    readings.pm_2_5 == 0.0f ? out_readings(readings) : \
+             out_readings(readings);\n"
+        ),
+        "`==` asks about the zeroes rather than replacing them"
+    );
 }
 
 /// One line naming *how* the gate refused an answer.
@@ -1487,6 +1926,65 @@ fn live_configs() -> Option<spire_core::subsystems::llm::llm::LlmRoleConfigs> {
     Some(configs)
 }
 
+/// The fixture the A/B arm builds from: the shallow `air_quality` by default, the **deep** one with
+/// `SPIRE_FILL_FIXTURE=deep`.
+///
+/// The shallow tree declares no message fields, so the A/B run cannot exercise the
+/// `{declared_message_types}` block at all — arm A carries the fields inside the composition it renders,
+/// arm B carries them in Stage 7l's block, and a design that declares none gives both nothing to carry.
+/// `deep` holds the facts **equal on both sides** and leaves size and shape as the only variables, which
+/// is the control for "does shrinking help" that the shallow run could not be. The premise needs no
+/// separate test: `the_deep_fixture_shows_what_the_bounded_request_keeps` already asserts that both
+/// requests carry `pm_2_5`.
+fn ab_fixture() -> (&'static str, tempfile::TempDir, PathBuf) {
+    match std::env::var("SPIRE_FILL_FIXTURE").ok().as_deref() {
+        Some("deep") => {
+            let (tmp, app) = deep_fixture();
+            (
+                "air_quality · deep (a computing library, declared fields)",
+                tmp,
+                app,
+            )
+        }
+        _ => {
+            let (tmp, app) = fixture();
+            (
+                "air_quality · shallow (`bool run()` stub, no message fields)",
+                tmp,
+                app,
+            )
+        }
+    }
+}
+
+/// The stage arm's fixture, selected by the same `SPIRE_FILL_FIXTURE=deep` knob the A/B arm uses.
+///
+/// The shallow chain states the ports and nothing about what crosses them, so `pushes_a_built_value`
+/// measured `0/3` on it — a fill had no field to assign and no accessor to assign from. The deep chain
+/// declares `Readings.temperature` and a filled `sen66` with `float temperature() const`, so the same
+/// column asks whether a fill builds the value it pushes rather than only that it keeps the shape. A
+/// rate from one is compared only with the other, which is why both fixtures still exist.
+fn stage_arm_fixture() -> (&'static str, tempfile::TempDir, PathBuf) {
+    match std::env::var("SPIRE_FILL_FIXTURE").ok().as_deref() {
+        Some("deep") => {
+            let (tmp, app) = deep_stage_fixture();
+            (
+                "read · deep (a returning driver, declared fields)",
+                tmp,
+                app,
+            )
+        }
+        _ => {
+            let (tmp, app) = stage_fixture();
+            (
+                "read · shallow (a `probe()`-only stub, no message fields)",
+                tmp,
+                app,
+            )
+        }
+    }
+}
+
 /// **The bounded request loses nothing on the real model.**
 ///
 /// Sends arm A and arm B to the configured model `SPIRE_FILL_RUNS` times each and reports, per arm: the
@@ -1499,6 +1997,11 @@ fn live_configs() -> Option<spire_core::subsystems::llm::llm::LlmRoleConfigs> {
 /// because a small model's reply failing to compile is a result and not a harness fault. The assertions
 /// are the Stage 1 claims: the bounded prompt is genuinely smaller on the provider's count, and it does not
 /// cost first-attempt structural validity.
+///
+/// `SPIRE_FILL_FIXTURE=deep` runs the same comparison on the deep fixture, where the declared fields are
+/// really declared — the run that isolates prompt size from the facts the shallow tree never had. Compare
+/// neither to a `pm_2_5` count: that is the deep arm's (`the_deep_fill_lands_on_the_real_model`), which
+/// also keeps the second attempt.
 #[ignore = "live model: sends real completions — run explicitly with `--ignored`"]
 #[tokio::test]
 async fn the_bounded_request_loses_nothing_on_the_real_model() {
@@ -1506,7 +2009,7 @@ async fn the_bounded_request_loses_nothing_on_the_real_model() {
         return;
     };
 
-    let (_tmp, app) = fixture();
+    let (fixture_name, _tmp, app) = ab_fixture();
     let full = unit_edit_request(&app, UNIT, ComponentKind::Actor, INSTRUCTION)
         .expect("the full request builds");
     // Arm B is the **product's** request, not the bounded builder: `component_edit_request` is what
@@ -1518,7 +2021,7 @@ async fn the_bounded_request_loses_nothing_on_the_real_model() {
         .expect("the product's request builds");
 
     eprintln!(
-        "live endpoint: {} ({})\n  fixture {UNIT} · estimate full {} tok · bounded {} tok",
+        "live endpoint: {} ({})\n  fixture {fixture_name} · estimate full {} tok · bounded {} tok",
         configs.coding.api_url,
         configs.coding.model,
         estimate_tokens(&full),
@@ -1574,6 +2077,10 @@ async fn the_bounded_request_loses_nothing_on_the_real_model() {
             if let Some(dir) = &answers_dir {
                 keep(dir, &answer_name(tally.name, sample, "cpp"), &answer);
             }
+            // `describe_collapse` is a **loop** detector, and it is right not to fire here: an arm-A answer
+            // that narrates and then sends DeepSeek's tool-call dialect is not a repeat, it is the wrong
+            // kind of turn — so the honest tally for that arm reads `syntax_ok=0/3 collapsed=0`, and the
+            // kept `a-full-N.cpp` is what documents the shape.
             let collapsed = describe_collapse(&answer).is_some();
             let syntax_ok = cpp_syntax_check(&answer).ok;
             // The gold standard, on the answer as it arrived: write it where both requests say the code
@@ -1769,9 +2276,22 @@ async fn the_bounded_request_loses_nothing_on_the_real_model() {
 /// nothing to move — `folded=` / `folded=refused (...)` says which. The rate is reported, not asserted:
 /// a small model failing this is a result, and the point of the run is the number.
 ///
+/// One column is this arm's own: **`pushes-a-built-value`** ([`pushes_a_built_value`]). The gate cannot
+/// supply it — a stage's scaffolded host test asserts the *shape* (every port the design named, the `>>`
+/// links, `pump`'s signature) and leaves the value cases to the fill — and the shallow fixture's measured
+/// answers showed why it matters: all three deepseek replies were `compiled=3/3 test-passed=3/3
+/// implemented=3/3` while their bodies built nothing, declaring `messages::Readings readings{}` and
+/// pushing the **empty** message. A gold standard that reports `implemented=3/3` for that has measured
+/// the seam, not the fill.
+///
+/// `SPIRE_FILL_FIXTURE=deep` runs the same arm on [`deep_stage_fixture`], where the design declares
+/// `Readings.temperature` and the `sen66` driver really returns one — the run that asks whether the
+/// prompt's facts (and its "a value it pushes is one it builds" rule) let a fill build the value rather
+/// than only keep the shape. Keep `implemented` alongside the column so a disagreement stays visible.
+///
 /// ```text
 /// SPIRE_FILL_PROVIDER=apple_foundation_models SPIRE_FILL_URL=$PWD/tools/afm-bridge/spire-afm-bridge \
-/// SPIRE_FILL_ANSWER_DIR=/tmp/spire-fill-answers SPIRE_FILL_RUNS=3 \
+/// SPIRE_FILL_ANSWER_DIR=/tmp/spire-fill-answers SPIRE_FILL_RUNS=3 SPIRE_FILL_FIXTURE=deep \
 ///   cargo test -p spire-esp32 --test small_model_fill_live_measurement \
 ///   the_stage_fill_lands_on_the_real_model -- --ignored --nocapture
 /// ```
@@ -1781,11 +2301,11 @@ async fn the_stage_fill_lands_on_the_real_model() {
     let Some(configs) = live_configs() else {
         return;
     };
-    let (_tmp, app) = stage_fixture();
+    let (fixture_name, _tmp, app) = stage_arm_fixture();
     let request = component_edit_request(&app, STAGE, STAGE_INSTRUCTION, "", &[])
         .expect("the product's request builds for a stage");
     eprintln!(
-        "live endpoint: {} ({})\n  fixture {STAGE} (ramen, source stage) · estimate {} tok",
+        "live endpoint: {} ({})\n  fixture {fixture_name} (ramen, source stage) · estimate {} tok",
         configs.coding.api_url,
         configs.coding.model,
         estimate_tokens(&request),
@@ -1831,6 +2351,11 @@ async fn the_stage_fill_lands_on_the_real_model() {
         }
         let collapsed = describe_collapse(&answer).is_some();
         let syntax_ok = cpp_syntax_check(&answer).ok;
+        // The one claim the scaffold's host test cannot make: it asserts the shape, and its value cases are
+        // left to the fill. A stage that builds nothing and pushes `messages::Readings readings{}` passes it
+        // while reading nothing, which is what all three measured answers did.
+        let built = pushes_a_built_value(&answer);
+
         let gate = if gate_runnable {
             Some(gate_answer(&app, STAGE, &answer).await)
         } else {
@@ -1870,12 +2395,23 @@ async fn the_stage_fill_lands_on_the_real_model() {
                 None => " · gate: no cmake/ctest".to_string(),
             }
         );
+        eprintln!(
+            "      pushes-a-built-value: {built} — {}",
+            if built {
+                "the value it pushes is one it built"
+            } else {
+                "a value-initialised message; the gate's shape holds and nothing was read"
+            }
+        );
+
         if let Some(gate) = &gate {
             if !gate.ok() {
                 eprintln!("    {}", summarise_gate(gate));
             }
             tally.record_gate(gate);
         }
+        tally.record_built(built);
+
         tally.record(
             completion.usage.prompt_tokens,
             completion.usage.completion_tokens,
@@ -1937,6 +2473,15 @@ async fn the_stage_fill_lands_on_the_real_model() {
             tally.answers.len()
         );
     }
+    // And the same rule for the column the gate cannot produce: every answer the arm kept was read for
+    // whether it builds the value it pushes. `0/3` is a result — it is the finding — but an unread answer
+    // would be a column that silently shrank.
+    assert!(
+        tally.built_judged == tally.answers.len(),
+        "the built-value check judged {} of the stage arm's {} answer(s)",
+        tally.built_judged,
+        tally.answers.len()
+    );
 }
 
 /// **The deep arm.** `air_quality` filled on a tree where the library really computes and the design
@@ -1949,10 +2494,11 @@ async fn the_stage_fill_lands_on_the_real_model() {
 ///
 /// So beside the gate's verdict the arm reports two counts the shallow arms cannot ask — whether an
 /// answer **calls the library it was given** (`push(`/`average()`, rather than a stub of its own), and
-/// whether it names the declared field the bounded request leaves out (`pm_2_5`). The second is reported
-/// and never asserted: the bounded request states neither the field nor its type (Stage 7l's known
-/// limit), so an answer that does not name it has not failed — the count is what turns that limit from a
-/// claim about the prompt into a measurement of what a fill did without it.
+/// whether it names the declared field the design states (`pm_2_5`). Both are reported and never
+/// asserted; the second is the one Stage 7l's limit was measured with — denied the field and its type
+/// (before the block was carried) a fill wrote `pm25` in three answers out of three, and given the name
+/// it uses it. The count turns "state the fact" from a claim about the prompt into a measurement of the
+/// fill.
 ///
 /// ```text
 /// SPIRE_FILL_PROVIDER=apple_foundation_models SPIRE_FILL_URL=$PWD/tools/afm-bridge/spire-afm-bridge \
@@ -2132,8 +2678,8 @@ async fn the_deep_fill_lands_on_the_real_model() {
         .count();
     eprintln!(
         "  carried: calls the library's `push()`/`average()` in {uses_library}/{answers} answer(s) · \
-         names the declared field `pm_2_5` in {names_field}/{answers} (the bounded request states neither \
-         the field nor its type — Stage 7l)"
+         names the declared field `pm_2_5` in {names_field}/{answers} (the bounded request states the \
+         field and its type — Stage 7l's block, carried)"
     );
 
     // Same rule as the other arms: a `compiled=` column that skipped a sample would be the check that

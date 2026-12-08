@@ -7,9 +7,9 @@ use async_trait::async_trait;
 
 use crate::actors::tool_providers::build_default_registry;
 use crate::actors::{
-    CoordinatorActor, CoordinatorMessage, FfiSharedState, IntentRouterActor, IntentRouterMessage,
-    ProjectAnalyzerActor, ProjectAnalyzerMessage, ProjectQueryActor, ProjectQueryMessage,
-    ProjectSyncActor, ProjectSyncMessage, SystemActor, SystemMessage,
+    CoordinatorActor, CoordinatorFfiDeps, CoordinatorMessage, FfiSharedState, IntentRouterActor,
+    IntentRouterMessage, ProjectAnalyzerActor, ProjectAnalyzerMessage, ProjectQueryActor,
+    ProjectQueryMessage, ProjectSyncActor, ProjectSyncMessage, SystemActor, SystemMessage,
 };
 use crate::subsystems::build::build_manager::{
     BuildEventLogActor, BuildEventLogMessage, BuildManagerActor, BuildManagerMessage,
@@ -39,8 +39,10 @@ use spire_core::modules::{
 };
 use spire_core::subsystems::tools::tool_orchestrator::ToolOrchestrator;
 
-use spire_actor::registry::ServiceRegistry;
-
+/// A sender that is connected to nothing: messages sent to it are dropped.
+///
+/// Used for actor slots the FFI composition root leaves unwired (e.g. a
+/// `transport_tx` whose events no one consumes in the FFI product).
 pub(crate) fn dummy_tx<T: Send + 'static>() -> tokio::sync::mpsc::Sender<T> {
     tokio::sync::mpsc::channel::<T>(64).0
 }
@@ -861,7 +863,7 @@ fn build_app_state() -> AppState {
             })
             .await;
 
-        // Spawn the FileWatcherActor (a plain Actor, not a ChildActor) and
+        // Spawn the FileWatcherActor (a plain Actor, not a ChildActorSystem) and
         // bridge its debounced batches into ProjectSyncMessage::FileChanged.
         let (file_watcher_tx, _fw_handle) = system
             .spawn(spire_core::subsystems::tools::file_watcher::FileWatcherActor::new());
@@ -926,18 +928,31 @@ fn build_app_state() -> AppState {
 
         // ── App-only dispatch deps for the coordinator ──
         // The FFI-inline RPC handlers (project/open, createProject/*, rag/*, …)
-        // now live in the single CoordinatorActor router. Attach the shared
-        // registry + state so those handlers can resolve actors and remember
-        // the opened project / analysis / RAG domain. The standalone binary
-        // never sends this — its extension flow uses the tools/ methods.
+        // now live in the single CoordinatorActor router. Hand it the typed senders
+        // it needs (rather than the stringly-typed registry) plus the shared state,
+        // so those handlers resolve their actors through concrete channels and
+        // remember the opened project / analysis. The standalone binary never sends
+        // this — its extension flow uses the tools/ methods.
         let ffi_state = FfiSharedState {
             project_root: std::sync::Mutex::new(None),
             analysis: std::sync::Mutex::new(None),
             watcher_out_tx: watcher_out_tx.clone(),
         };
+        let ffi_deps = CoordinatorFfiDeps {
+            memory_graph_tx: memory_graph_tx.clone(),
+            knowledge_graph_tx: knowledge_graph_tx.clone(),
+            library_graph_tx: library_graph_tx.clone(),
+            project_query_tx: project_query_tx.clone(),
+            project_creation_tx: project_creation_tx.clone(),
+            project_analyzer_tx: project_analyzer_tx.clone(),
+            project_build_tx: project_build_tx.clone(),
+            project_sync_tx: project_sync_tx.clone(),
+            tools_watcher_tx: file_watcher_tx.clone(),
+            rag_tx: rag_tx.clone(),
+        };
         let _ = coord_tx
             .send(CoordinatorMessage::SetFfiDeps {
-                registry: registry.clone(),
+                deps: Box::new(ffi_deps),
                 state: Box::new(ffi_state),
             })
             .await;
@@ -969,15 +984,12 @@ fn build_app_state() -> AppState {
 ///   Dependency   — subtype "Dependency", BelongsTo → BuildSystem, DEPENDS_ON ← target
 ///   Platform     — subtype "Platform", BelongsTo → BuildSystem
 pub(crate) async fn populate_target_graph(
-    registry: &ServiceRegistry,
+    memory_graph_tx: tokio::sync::mpsc::Sender<MemoryGraphMessage>,
     build_systems: &[spire_core::analyzer::models::BuildMetadata],
 ) -> anyhow::Result<()> {
     use spire_core::models::memory_graph::{RelationshipInput, RelationshipType};
 
-    let mg_tx = registry
-        .get::<MemoryGraphMessage>("memory_graph")
-        .unwrap_or_else(dummy_tx)
-        .clone();
+    let mg_tx = memory_graph_tx;
 
     // Map config_file → BuildSystem node id (from the bootstrap).
     let (t, r) = tokio::sync::oneshot::channel();

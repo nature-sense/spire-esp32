@@ -33,23 +33,19 @@
 //! The last line of this run prints the command.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use anyhow::{bail, Context, Result};
-use spire_actor::registry::ServiceRegistry;
 use spire_actor::{Actor, ActorSystem};
-use spire_core::modules::{FilesystemMessage, FilesystemModule};
-use spire_core::subsystems::graph::memory_graph::{MemoryGraphActor, MemoryGraphMessage};
+use spire_core::modules::FilesystemModule;
+use spire_core::subsystems::graph::memory_graph::MemoryGraphActor;
 use spire_esp32::actors::{
     build_default_registry, BuildManagerActor, BuildManagerMessage, ChatActor, CoordinatorActor,
-    CoordinatorMessage, FfiSharedState, LlmActor, LlmRoleConfigs, McpClientActor,
-    ProjectAnalyzerActor, ProjectAnalyzerMessage, ProjectQueryMessage, SystemActor,
-    ToolRouterActor, ToolsActor,
+    CoordinatorFfiDeps, CoordinatorMessage, FfiSharedState, LlmActor, LlmRoleConfigs,
+    McpClientActor, ProjectAnalyzerActor, SystemActor, ToolRouterActor, ToolsActor,
 };
 use spire_esp32::build::{BuildModuleMessage, CmakeBuildModule, IdfBuildModule};
-use spire_esp32::subsystems::project::project_creation::{
-    ProjectCreationActor, ProjectCreationMessage,
-};
+use spire_esp32::subsystems::project::project_creation::ProjectCreationActor;
 use tokio::sync::{mpsc, oneshot};
 
 /// A sender whose receiver is drained forever, for the channels this run never asks.
@@ -173,42 +169,44 @@ async fn wire(configs: LlmRoleConfigs) -> Result<Wired> {
     ));
 
     // ── The FFI dispatch deps ──
-    // Every `createProject/*` handler resolves its actors from a REGISTRY, not from constructor
-    // arguments, and answers "FFI dispatch deps not attached" without it. The app attaches this at
-    // init (ffi.rs); a headless run has to attach it the same way.
-    let registry = Arc::new(ServiceRegistry::new());
+    // Every `createProject/*` handler resolves its actors from these typed senders, not from
+    // constructor arguments, and answers "FFI dispatch deps not attached" without them. The app
+    // attaches the same set at init (ffi.rs); a headless run has to attach them the same way.
     let (project_analyzer_tx, _) = system.spawn(ProjectAnalyzerActor::new());
-    let _ = registry.register::<ProjectAnalyzerMessage>("project.analyzer", project_analyzer_tx);
-    let _ = registry.register::<BuildManagerMessage>("build.manager", bm_tx.clone());
-    let _ = registry.register::<MemoryGraphMessage>("memory_graph", memory_graph_tx.clone());
-    let _ = registry.register::<MemoryGraphMessage>("knowledge_graph", memory_graph_tx.clone());
-    let _ = registry.register::<ProjectQueryMessage>("project.query", project_query_tx);
 
     // The **creation actor** and the filesystem it writes through. Without these, every
     // `createProject/*` request answers "lost: channel closed".
     let fs_tx = spawn_module(FilesystemModule::new());
-    let _ = registry.register::<FilesystemMessage>("filesystem", fs_tx.clone());
     let mut project_creation = ProjectCreationActor::new(fs_tx, bm_tx.clone(), creation_mcp_tx);
     if has_llm_key {
         project_creation.set_llm(creation_llm_tx);
     }
     project_creation.set_memory_graph(memory_graph_tx.clone());
     let (project_creation_tx, _) = system.spawn(project_creation);
-    let _ = registry.register::<ProjectCreationMessage>("project_creation", project_creation_tx);
 
     // The language modules. CMake is the host build system; ESP-IDF is the one an `idf_application`
     // scaffold is routed by, and both go to the manager so it can route by config file.
     let cmake_tx = spawn_module(CmakeBuildModule::new());
-    let _ = registry.register::<BuildModuleMessage>("build_module_cmake", cmake_tx.clone());
     register_build_module("cmake", cmake_tx, &bm_tx).await;
     let idf_tx = spawn_module(IdfBuildModule::new());
-    let _ = registry.register::<BuildModuleMessage>("build_module_idf", idf_tx.clone());
     register_build_module("esp-idf", idf_tx, &bm_tx).await;
 
     let (watcher_tx, _watcher_rx) = mpsc::channel::<spire_esp32::actors::FileChangeNotification>(8);
     coord_tx
         .send(CoordinatorMessage::SetFfiDeps {
-            registry,
+            deps: Box::new(CoordinatorFfiDeps {
+                memory_graph_tx: memory_graph_tx.clone(),
+                knowledge_graph_tx: memory_graph_tx.clone(),
+                // The project graph doubles as the knowledge/library store for a headless run.
+                library_graph_tx: memory_graph_tx.clone(),
+                project_query_tx,
+                project_creation_tx,
+                project_analyzer_tx,
+                project_build_tx: idle(),
+                project_sync_tx: idle(),
+                tools_watcher_tx: idle(),
+                rag_tx: idle(),
+            }),
             state: Box::new(FfiSharedState {
                 project_root: Mutex::new(None),
                 analysis: Mutex::new(None),

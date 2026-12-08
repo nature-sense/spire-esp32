@@ -7,7 +7,6 @@
 //! spawn actors directly, send messages via their `mpsc::Sender` channels,
 //! and assert on the responses.
 
-use spire_actor::registry::ServiceRegistry;
 use spire_actor::ActorSystem;
 use spire_core::models::embedding::{Embedder, Embedding};
 use spire_core::models::memory_graph::{
@@ -31,6 +30,24 @@ fn mock_sender<T: Send + 'static>() -> tokio::sync::mpsc::Sender<T> {
     // Drain the receiver so messages don't back up
     tokio::spawn(async move { while rx.recv().await.is_some() {} });
     tx
+}
+
+/// An all-dummy `CoordinatorFfiDeps` for tests that attach FFI deps but whose handlers never
+/// reach one of these actors (the pre-refactor code attached an empty `ServiceRegistry`, whose
+/// every lookup fell back to `dummy_tx`).
+fn mock_ffi_deps() -> Box<actors::CoordinatorFfiDeps> {
+    Box::new(actors::CoordinatorFfiDeps {
+        memory_graph_tx: mock_sender(),
+        knowledge_graph_tx: mock_sender(),
+        library_graph_tx: mock_sender(),
+        project_query_tx: mock_sender(),
+        project_creation_tx: mock_sender(),
+        project_analyzer_tx: mock_sender(),
+        project_build_tx: mock_sender(),
+        project_sync_tx: mock_sender(),
+        tools_watcher_tx: mock_sender(),
+        rag_tx: mock_sender(),
+    })
 }
 
 /// Registry pre-populated with the VS Code extension tools (dummy handlers).
@@ -2323,7 +2340,7 @@ async fn spawn_coordinator_with_graph(
         };
         coord_tx
             .send(CoordinatorMessage::SetFfiDeps {
-                registry: std::sync::Arc::new(ServiceRegistry::new()),
+                deps: mock_ffi_deps(),
                 state: Box::new(ffi_state),
             })
             .await
@@ -2360,9 +2377,11 @@ async fn test_coordinator_routes_ffi_methods_with_deps() {
     let resp = route(&coord_tx, "project/open", serde_json::json!({})).await;
     assert_eq!(resp["error"], "Missing root");
 
-    // rag/* with no RAG actor registered → clear unavailable error.
+    // rag/* with the (mock) RAG sender attached but no responder → the reply is lost: a clear
+    // error rather than "Method not found" or a hang. With typed deps the RAG sender is always
+    // present, so the old empty-registry "RAG subsystem not available" path cannot occur.
     let resp = route(&coord_tx, "rag/list-domains", serde_json::json!({})).await;
-    assert_eq!(resp["error"], "RAG subsystem not available");
+    assert_eq!(resp["error"], "lost: channel closed");
 
     // project/getBuildTarget via the tools/call envelope, no analysis yet.
     let resp = route(
@@ -2473,7 +2492,7 @@ async fn test_get_build_target_serves_per_target_deps_only() {
     };
     coord_tx
         .send(CoordinatorMessage::SetFfiDeps {
-            registry: std::sync::Arc::new(ServiceRegistry::new()),
+            deps: mock_ffi_deps(),
             state: Box::new(ffi_state),
         })
         .await

@@ -28,7 +28,7 @@ use crate::actors::{
     ProgressStatus, ProgressUpdate, ProjectAnalyzerMessage, ProjectQueryMessage,
     ProjectSyncMessage, SystemMessage,
 };
-use spire_actor::{spawn_child_eager, ChildActor, ChildContext};
+use spire_actor::{spawn_child_system_eager, ChildActorSystem, ChildSystemContext};
 use spire_core::actors::ActorSystem;
 use spire_core::models::embedding::Embedder;
 use spire_core::models::memory_graph::{
@@ -143,7 +143,7 @@ pub enum StartupTaskMessage {
 /// A run-once startup task backed by a managed child actor.
 ///
 /// Replaces the previous raw `tokio::spawn` "transient actors": the body runs
-/// inside a real `ChildActor` (abortable on drop, visible to the runtime), and
+/// inside a real `ChildActorSystem` (abortable on drop, visible to the runtime), and
 /// completion is reported to the SystemActor as a NAMED `PhaseEvent`, so
 /// `PhaseGroup` no longer polls `oneshot` channels.
 pub struct StartupTask<F> {
@@ -173,15 +173,15 @@ where
 }
 
 #[async_trait]
-impl<F> ChildActor for StartupTask<F>
+impl<F> ChildActorSystem for StartupTask<F>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     type Message = StartupTaskMessage;
 
-    fn init(&mut self, _ctx: &mut ChildContext) {}
+    fn init(&mut self, _ctx: &mut ChildSystemContext) {}
 
-    async fn handle(&mut self, _ctx: &ChildContext, msg: Self::Message) {
+    async fn handle(&mut self, _ctx: &ChildSystemContext, msg: Self::Message) {
         match msg {
             StartupTaskMessage::Run => {
                 // Run the phase body; it fires the completion oneshot when it is
@@ -853,7 +853,7 @@ impl StartupPhase for ProjectSyncPhase {
         let project_root = ctx.project_root.clone();
         let system_tx = ctx.system_tx.clone();
 
-        let child_tx = spawn_child_eager(&ctx.system, ctx.system.registry().clone(), move |_c| {
+        let child_tx = spawn_child_system_eager(&ctx.system, ctx.system.registry().clone(), move |_c| {
             let (tx, rx) = oneshot::channel();
             StartupTask::new(
                 "project_sync",
@@ -1010,7 +1010,7 @@ impl StartupPhase for ProjectAnalysisPhase {
         let system_tx = ctx.system_tx.clone();
         let memory_graph_tx = ctx.memory_graph_tx.clone();
 
-        let child_tx = spawn_child_eager(&ctx.system, ctx.system.registry().clone(), move |_c| {
+        let child_tx = spawn_child_system_eager(&ctx.system, ctx.system.registry().clone(), move |_c| {
             let (tx, rx) = oneshot::channel();
             StartupTask::new(
                 "project_analysis",
@@ -1111,7 +1111,7 @@ impl StartupPhase for LlmConfigPhase {
         let llm_tx = ctx.llm_tx.clone();
         let system_tx = ctx.system_tx.clone();
 
-        let child_tx = spawn_child_eager(&ctx.system, ctx.system.registry().clone(), move |_c| {
+        let child_tx = spawn_child_system_eager(&ctx.system, ctx.system.registry().clone(), move |_c| {
             let (tx, rx) = oneshot::channel();
             StartupTask::new(
                 "llm_config",
@@ -1663,7 +1663,7 @@ impl StartupPhase for IntentsBootstrapPhase {
         let system_tx = ctx.system_tx.clone();
         let project_root = ctx.project_root.clone();
 
-        let child_tx = spawn_child_eager(&ctx.system, ctx.system.registry().clone(), move |_c| {
+        let child_tx = spawn_child_system_eager(&ctx.system, ctx.system.registry().clone(), move |_c| {
             let (tx, rx) = oneshot::channel();
             StartupTask::new(
                 "intents_bootstrap",

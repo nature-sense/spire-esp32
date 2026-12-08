@@ -35,8 +35,8 @@ use spire_core::models::embedding::Embedder;
 use spire_core::models::memory_graph::{AttrNode, GraphEdge, RelationshipType};
 use spire_core::subsystems::graph::memory_graph::MemoryGraphActor;
 use spire_esp32::actors::{
-    rag_bundle, ChatActor, CoordinatorActor, CoordinatorMessage, FfiSharedState, LlmActor,
-    LlmConfig, LlmRoleConfigs, McpClientActor, SystemActor, ToolsActor,
+    rag_bundle, ChatActor, CoordinatorActor, CoordinatorFfiDeps, CoordinatorMessage, FfiSharedState,
+    LlmActor, LlmConfig, LlmRoleConfigs, McpClientActor, SystemActor, ToolsActor,
 };
 use spire_esp32::build::edit_history;
 use spire_esp32::build::idf_projects::{add_component, ComponentKind, LIBRARY_MARKER};
@@ -261,7 +261,18 @@ impl Seam {
             mpsc::channel::<spire_esp32::actors::FileChangeNotification>(8);
         coord
             .send(CoordinatorMessage::SetFfiDeps {
-                registry: registry.clone(),
+                deps: Box::new(CoordinatorFfiDeps {
+                    memory_graph_tx: project_graph.clone(),
+                    knowledge_graph_tx: project_graph.clone(),
+                    library_graph_tx: project_graph.clone(),
+                    project_query_tx: mock_sender(),
+                    project_creation_tx: mock_sender(),
+                    project_analyzer_tx: mock_sender(),
+                    project_build_tx: mock_sender(),
+                    project_sync_tx: mock_sender(),
+                    tools_watcher_tx: mock_sender(),
+                    rag_tx: rag_tx.clone(),
+                }),
                 state: Box::new(FfiSharedState {
                     project_root: Mutex::new(None),
                     analysis: Mutex::new(None),
@@ -705,7 +716,18 @@ impl UnitSeam {
             mpsc::channel::<spire_esp32::actors::FileChangeNotification>(8);
         coord
             .send(CoordinatorMessage::SetFfiDeps {
-                registry: Arc::new(ServiceRegistry::new()),
+                deps: Box::new(CoordinatorFfiDeps {
+                    memory_graph_tx: mock_sender(),
+                    knowledge_graph_tx: mock_sender(),
+                    library_graph_tx: mock_sender(),
+                    project_query_tx: mock_sender(),
+                    project_creation_tx: mock_sender(),
+                    project_analyzer_tx: mock_sender(),
+                    project_build_tx: mock_sender(),
+                    project_sync_tx: mock_sender(),
+                    tools_watcher_tx: mock_sender(),
+                    rag_tx: mock_sender(),
+                }),
                 state: Box::new(FfiSharedState {
                     project_root: Mutex::new(None),
                     analysis: Mutex::new(None),

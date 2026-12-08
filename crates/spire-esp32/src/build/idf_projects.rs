@@ -9138,21 +9138,6 @@ pub fn component_names(root: &Path) -> Vec<String> {
     names
 }
 
-/// A component's **kind**, as a design's role says it.
-///
-/// The two vocabularies are the same two words on purpose, and this is where they must agree: the
-/// design's role decides the skeleton `add_component` writes, and the kind is then a fact of the
-/// component's own `CMakeLists.txt`. A variant added to one and not the other fails to compile here,
-/// which is the point of writing the conversion rather than casting between strings.
-impl From<crate::build::application_spec::ComponentRole> for ComponentKind {
-    fn from(role: crate::build::application_spec::ComponentRole) -> Self {
-        match role {
-            crate::build::application_spec::ComponentRole::Driver => ComponentKind::Driver,
-            crate::build::application_spec::ComponentRole::Library => ComponentKind::Library,
-        }
-    }
-}
-
 /// Apply a **design's** component plan to the library at `root`: write the stubs it asks for, and say
 /// what happened to every component.
 ///
@@ -9193,66 +9178,7 @@ pub fn apply_component_plan(
     })
 }
 
-/// What a component **is**.
-///
-/// Stated rather than guessed — the same rule the project follows with `SPIRE_PROJECT_STRUCTURE` — and
-/// the one question that decides a component's skeleton: whether it has a seam at all.
-///
-/// Both kinds are **board-agnostic**. A driver owns a bus *handle* and takes no pins, ports or
-/// addresses; a library names no device at all. A board support package is therefore not a kind of
-/// component here: nothing in a component library carries a board fact, and where a project needs a
-/// board it is an existing ESP-IDF or third-party component included at the *application* level.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ComponentKind {
-    /// A **protocol driver**: one device, one bus. It gets a seam and a fake bus, because a protocol
-    /// is the one layer that talks to something that is not there during a test.
-    Driver,
-    /// **Pure code**: an algorithm, a filter, a codec, a framework of plain functions. No device, no
-    /// bus, no board — so no seam and no fake, and its host test is an ordinary unit test, because
-    /// there is nothing to stand in for.
-    Library,
-    /// An application **actor**: a message, the state behind it and a task of its own. It is a
-    /// component because that is what an actor already is — a directory with a manifest, an
-    /// `include/`, and a `.cpp` — and it names the `actors` framework rather than a device.
-    ///
-    /// Emitted by [`application_scaffold`], never by [`add_component`]: an actor belongs to an
-    /// application's composition, not to a library's product.
-    Actor,
-    /// An application **ramen stage**: what it pulls, what it pushes, and the code between them.
-    /// Like an actor, it is a component of the *application* and names the `ramen` framework.
-    Stage,
-}
-
-impl ComponentKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ComponentKind::Driver => "driver",
-            ComponentKind::Library => "library",
-            ComponentKind::Actor => "actor",
-            ComponentKind::Stage => "stage",
-        }
-    }
-
-    /// The kind from its key. Anything else is `None`: an unknown kind is not a default.
-    pub fn from_str(kind: &str) -> Option<Self> {
-        match kind.trim().to_ascii_lowercase().as_str() {
-            "driver" => Some(ComponentKind::Driver),
-            "library" => Some(ComponentKind::Library),
-            "actor" => Some(ComponentKind::Actor),
-            "stage" => Some(ComponentKind::Stage),
-            _ => None,
-        }
-    }
-
-    /// Whether this kind is one the **library** grows — a directory a user adds with
-    /// [`add_component`]. An actor and a stage are the opposite: the *application's* own units,
-    /// written by [`application_scaffold`] from a reviewed design, and a library that grew one would
-    /// be a library no application could reuse.
-    pub fn is_library_component(self) -> bool {
-        matches!(self, ComponentKind::Driver | ComponentKind::Library)
-    }
-}
+pub use spire_core::app_model::application::ComponentKind;
 
 /// What a component says it is, in its own `CMakeLists.txt`.
 pub const COMPONENT_KIND_KEY: &str = "SPIRE_COMPONENT_KIND";
@@ -10185,7 +10111,10 @@ pub fn component_edit_request(
         // decision about the shipped prompt, so it is pinned by
         // `the_product_asks_a_unit_for_the_bounded_request`, and a later change here fails that control by
         // name rather than passing silently. `unit_edit_request` is still what the measurement's arm A
-        // assembles, which is how the two are compared at all.
+        // assembles, which is how the two are compared at all. The bounded request was once short one
+        // fact — the design's declared message types — and a deep-arm fill denied them invented `pm25`
+        // for `pm_2_5`; they are carried by [`UnitFillContext`] now, so the hole is closed in the request
+        // rather than left to the model's memory.
         return unit_fill_request(root, &ident, kind, instruction);
     }
 
@@ -10675,6 +10604,12 @@ pub fn unit_edit_request(
 /// against the model, and `a_stages_fill_request_keeps_the_facts_the_gate_checks` pins a **stage**'s
 /// through this entry point — the handle its constructor takes, the sentence naming a driver the library
 /// has not written, and the stage's own rules — rather than through the private assembler.
+///
+/// It carries the design's **declared message types** as well as the unit's slice: the field names and
+/// types the composition stated. Stage 7l found this request dropped them — a design's `pm_2_5` reached
+/// the header but not the prompt — and the deep arm measured the cost: given the name a fill used it,
+/// denied it a fill invented `pm25` three times out of three. The block is ~0.7% of an 8192-token window
+/// for a two-field design, so the fact is carried rather than traded away.
 pub fn unit_fill_request(
     root: &Path,
     ident: &str,
@@ -10752,6 +10687,10 @@ const STAGE_FILL_RULES: &str = "\
 waiting for another task, nothing that can recurse back into the chain;
 * the ports and their types are the design's: write what happens *between* them, never what crosses \
 them;
+* **a value it pushes is one it builds**: assign the message's declared fields from what it reads — \
+`readings.temperature = sen66_->temperature();`, one assignment per line — before pushing it. A \
+value-initialised `messages::X x{};` pushed unchanged is the zeroes it was declared with, not the \
+stage's work, and the host test's shape cases will not catch it;
 * it names **no task, no mailbox and no framework type**, and a library component it wraps stays \
 framework-agnostic;
 * the signatures are fixed — keep every declaration and move only the bodies to the source;
@@ -10776,6 +10715,13 @@ struct UnitFillContext {
     /// The unit's own stanza, in the framework's terms (message, state, peers with the receiver's
     /// resolved message type, the components it wraps, the wiring it sits on).
     design_slice: String,
+    /// The design's **declared message types** — the field names and types the composition stated
+    /// rather than left to the fill. Stage 7l found the bounded request dropped them, and the deep arm
+    /// measured what that cost: given the field's name a fill used it, denied it a fill invented a
+    /// plausible wrong one (`pm25` for `pm_2_5`) three times out of three. So the block is carried: a
+    /// fact the design states belongs in the prompt, not in the model's recall. Empty for a design that
+    /// declared no type — an absence, never a heading with nothing under it.
+    declared_message_types: String,
     /// The scaffolded contract header, read from disk — the declarations the fill must keep.
     header: String,
     /// The wrapped components' real headers; empty when the unit wraps none.
@@ -10863,6 +10809,7 @@ impl UnitFillContext {
             kind,
             framework: design.framework,
             design_slice: unit_design_block(design, unit, kind),
+            declared_message_types: declared_message_types_block(design),
             header,
             component_apis,
             devices,
@@ -10874,6 +10821,11 @@ impl UnitFillContext {
 
     /// Render the bounded request. The framework line is one sentence rather than the full block: the
     /// model is handed the design's facts, not taught the framework a second time.
+    ///
+    /// The design's **declared message types** are among those facts, right after the unit's slice: the
+    /// field names and types the composition stated. Stage 7l found this request dropped them, and the
+    /// deep arm measured the cost — a fill denied `pm_2_5` wrote `pm25`. They are ~0.7% of an
+    /// 8192-token window for a two-field design, so they are carried rather than traded away.
     fn render(&self, root: &Path) -> String {
         let device_section = if self.devices.is_empty() {
             String::new()
@@ -10914,7 +10866,7 @@ FRAMEWORK: `{framework}` — already chosen and reviewed. Do not choose again an
 ## This unit, as the design states it
 
 {design_slice}
-{device_section}{unheld_section}{cycle_note}
+{declared_message_types}{device_section}{unheld_section}{cycle_note}
 ## The contract header (already written — read its declarations, do not repeat or edit them)
 
 `components/{ident}/include/{ident}.hpp`:
@@ -10949,6 +10901,7 @@ the design above fixed."#,
             type_name = self.type_name.as_str(),
             framework = self.framework.as_str(),
             design_slice = self.design_slice.as_str(),
+            declared_message_types = self.declared_message_types.as_str(),
             device_section = device_section.as_str(),
             unheld_section = unheld_section.as_str(),
             cycle_note = cycle_note,
@@ -21762,20 +21715,22 @@ struct AbortOnStart {
         );
     }
 
-    /// **What the declared fields would cost the bounded request — the figure Stage 7l's decision needs.**
+    /// **What carrying the declared fields costs the bounded request — the figure the decision was made on.**
     ///
-    /// Stage 7l found the one fact the bounded request cannot carry: a design's declared message fields are
-    /// in `messages.hpp` and in the full request's composition, and not in the projection the product sends
-    /// since Stage 7h. Carrying them is not free — the window is exactly what 7h was about — so the
-    /// decision needs a figure rather than the adjective "small", and the figure is the block itself.
+    /// Stage 7l found the one fact the bounded request could not carry: a design's declared message fields
+    /// are in `messages.hpp` and in the full request's composition, and not in the projection the product
+    /// sent since Stage 7h. Carrying them is not free — the window is exactly what 7h was about — so the
+    /// decision needed a figure rather than the adjective "small", and the figure is the block itself. The
+    /// deep arm settled it: denied the field a fill invented `pm25`, so the block is carried now
+    /// (`UnitFillContext`) and this is the price it pays.
     ///
     /// It is measured **offline**, and that is the point: the block is a function of the design alone, so
     /// one measurement settles the cost for every fill of every unit in that design. The assertions are the
-    /// text (the design's own names and types, byte for byte, because this is what would be pasted) and the
-    /// share of the window (small enough that the trade is a sentence in the prompt rather than a decision
+    /// text (the design's own names and types, byte for byte, because this is what is pasted) and the share
+    /// of the window (small enough that carrying it is a sentence in the prompt rather than a decision
     /// about the window).
     #[test]
-    fn the_declared_fields_a_bounded_request_drops_cost_this_many_tokens() {
+    fn the_declared_fields_the_bounded_request_carries_cost_this_many_tokens() {
         use crate::build::application_spec::{examples, parse_spec};
 
         let application = parse_spec(examples::PM25_METER_DEEP).expect("the deep example parses");
@@ -21816,7 +21771,7 @@ struct AbortOnStart {
         assert!(
             share < 1.5,
             "carrying the declared fields now costs {share:.1}% of the window (~{cost} tokens) — the \
-             trade Stage 7h made has to be re-decided, not assumed"
+             trade has grown past the sentence it was chosen as"
         );
     }
 }

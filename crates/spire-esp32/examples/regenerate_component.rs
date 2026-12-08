@@ -58,8 +58,8 @@ use spire_core::actors::MemoryGraphMessage as MgMsg;
 use spire_core::models::embedding::Embedder;
 use spire_core::subsystems::graph::memory_graph::MemoryGraphActor;
 use spire_esp32::actors::{
-    rag_bundle, ChatActor, CoordinatorActor, CoordinatorMessage, FfiSharedState, LlmActor,
-    McpClientActor, SystemActor, ToolsActor,
+    rag_bundle, ChatActor, CoordinatorActor, CoordinatorFfiDeps, CoordinatorMessage, FfiSharedState,
+    LlmActor, McpClientActor, SystemActor, ToolsActor,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -343,7 +343,18 @@ async fn main() -> Result<()> {
     let (watcher_tx, _watcher_rx) = mpsc::channel::<spire_esp32::actors::FileChangeNotification>(8);
     coord_tx
         .send(CoordinatorMessage::SetFfiDeps {
-            registry,
+            deps: Box::new(CoordinatorFfiDeps {
+                memory_graph_tx: memory_graph_tx.clone(),
+                knowledge_graph_tx: memory_graph_tx.clone(),
+                library_graph_tx: memory_graph_tx.clone(),
+                project_query_tx: idle(),
+                project_creation_tx: idle(),
+                project_analyzer_tx: idle(),
+                project_build_tx: idle(),
+                project_sync_tx: idle(),
+                tools_watcher_tx: idle(),
+                rag_tx: rag_tx.clone(),
+            }),
             state: Box::new(FfiSharedState {
                 project_root: Mutex::new(None),
                 analysis: Mutex::new(None),

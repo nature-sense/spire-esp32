@@ -28,7 +28,7 @@ use spire_core::subsystems::mcp::mcp_client::McpClientMessage;
 use spire_core::transport::socket::TransportMessage;
 
 // FFI-inline RPC handlers moved into this single router (see `SetFfiDeps`).
-use crate::ffi::{dummy_tx, populate_target_graph, resolve_project_root, serialize_analysis};
+use crate::ffi::{populate_target_graph, resolve_project_root, serialize_analysis};
 use crate::subsystems::build::build_manager::BuildEventLogMessage;
 use crate::subsystems::project::composition_graph::{DesignFreshness, DesignSource};
 use crate::subsystems::project::decision::freshness_json;
@@ -38,7 +38,6 @@ use crate::subsystems::project::project_build::ProjectBuildMessage;
 use crate::subsystems::project::project_creation::ProjectCreationMessage;
 use crate::subsystems::project::project_sync::ProjectSyncMessage;
 use crate::subsystems::project::spec_design::SpecDesignMessage;
-use spire_actor::registry::ServiceRegistry;
 use spire_core::actors::rag::{RagChunkResult, RagMessage};
 use spire_core::subsystems::tools::file_watcher::{FileChangeNotification, FileWatcherMessage};
 
@@ -56,7 +55,8 @@ pub enum CoordinatorMessage {
     /// the standalone binary never sends it (its extension flow uses the tools/
     /// coordinator methods, so the moved handlers return a clear error there).
     SetFfiDeps {
-        registry: Arc<ServiceRegistry>,
+        /// The typed app-only senders, resolved once by the FFI composition root.
+        deps: Box<CoordinatorFfiDeps>,
         /// `Box`, not `Arc`: the coordinator is the sole owner after this message, and a
         /// boxed pointer keeps this variant small (`FfiSharedState` embeds the last
         /// `ProjectAnalysis`, which would otherwise bloat the whole message enum).
@@ -91,6 +91,39 @@ pub struct FfiSharedState {
     pub analysis: std::sync::Mutex<Option<ProjectAnalysis>>,
     /// File-watcher output channel (`project/open` StartWatching).
     pub watcher_out_tx: mpsc::Sender<FileChangeNotification>,
+}
+
+/// Typed, compile-time app-only dependencies for the FFI-inline RPC handlers.
+///
+/// This replaces the stringly-typed `Arc<ServiceRegistry>` + `"name"` lookups the
+/// handlers used to do: every sender the coordinator needs from the FFI composition
+/// root arrives as a concrete `mpsc::Sender`, so a missing or mistyped dependency is
+/// a compile error rather than a silent `dummy_tx` fallback or a name that drifts
+/// from the registration site. The FFI composition root builds one from the senders
+/// it already holds when it spawns the actors and hands it over in
+/// `CoordinatorMessage::SetFfiDeps`; the standalone binary never sends it, so these
+/// handlers return a clear "deps not attached" error there.
+pub struct CoordinatorFfiDeps {
+    /// Project graph (also the graph a constructor-written project gets).
+    pub memory_graph_tx: mpsc::Sender<MemoryGraphMessage>,
+    /// Shared user-level knowledge store (`~/.spire/knowledge`).
+    pub knowledge_graph_tx: mpsc::Sender<MemoryGraphMessage>,
+    /// The component library's own store (`<libraryRoot>/.spire/data`).
+    pub library_graph_tx: mpsc::Sender<MemoryGraphMessage>,
+    /// Semantic project-query actor.
+    pub project_query_tx: mpsc::Sender<ProjectQueryMessage>,
+    /// Project scaffolding / planning actor.
+    pub project_creation_tx: mpsc::Sender<ProjectCreationMessage>,
+    /// Project analysis (disk scan) actor.
+    pub project_analyzer_tx: mpsc::Sender<ProjectAnalyzerMessage>,
+    /// Build actor (keeps the project root in sync for relative build paths).
+    pub project_build_tx: mpsc::Sender<ProjectBuildMessage>,
+    /// Project sync actor (git / build-system glue).
+    pub project_sync_tx: mpsc::Sender<ProjectSyncMessage>,
+    /// File watcher (`StartWatching` / `StopWatching`).
+    pub tools_watcher_tx: mpsc::Sender<FileWatcherMessage>,
+    /// RAG actor (semantic search, interface lookup, ingest).
+    pub rag_tx: mpsc::Sender<RagMessage>,
 }
 
 /// The round budget a `board/capture` turn gets.
@@ -465,9 +498,9 @@ pub struct CoordinatorActor {
     /// not state shared with another task. (The `Arc` this used to carry was never
     /// cloned to another owner — the actor is the map's sole holder.)
     spec_design_sessions: Mutex<HashMap<String, mpsc::Sender<SpecDesignMessage>>>,
-    /// App-only dispatch dependencies (registry + shared state), attached via
+    /// App-only dispatch dependencies (typed senders + shared state), attached via
     /// `SetFfiDeps`. `None` in the standalone binary.
-    registry: Option<Arc<ServiceRegistry>>,
+    ffi: Option<Box<CoordinatorFfiDeps>>,
     ffi_state: Option<Box<FfiSharedState>>,
     /// Where the UI's live activity lines go (model calls, compiles, tests), attached via
     /// `SetActivitySink`. `None` in the standalone binary — the trace still records them.
@@ -532,7 +565,7 @@ impl CoordinatorActor {
             plan_orchestrator_tx,
             transport_tx,
             spec_design_sessions: Mutex::new(HashMap::new()),
-            registry: None,
+            ffi: None,
             ffi_state: None,
             activity_tx: None,
             capture_in_progress: false,
@@ -991,14 +1024,14 @@ impl CoordinatorActor {
     ///
     /// The memory graph is per-project, so no path filtering is needed here.
     async fn diagnostic_nodes(&self) -> Vec<spire_core::models::memory_graph::AttrNode> {
-        let (registry, _ffi_state) = match self.ffi_deps() {
+        let (deps, _ffi_state) = match self.ffi_deps() {
             Ok(d) => d,
             Err(_) => return Vec::new(),
         };
         let (t, r) = tokio::sync::oneshot::channel();
-        let _ = registry
-            .get::<MemoryGraphMessage>("memory_graph")
-            .unwrap_or_else(dummy_tx)
+        let _ = deps
+            .memory_graph_tx
+            .clone()
             .send(MemoryGraphMessage::QueryAttrNodes {
                 node_type: Some("Diagnostic".to_string()),
                 subtype: None,
@@ -2452,14 +2485,12 @@ impl CoordinatorActor {
         let Some(lookups) = crate::build::idf_projects::device_lookups(kind, Some(part)) else {
             return ComponentReference::none();
         };
-        let Ok((registry, _)) = self.ffi_deps() else {
+        let Ok((deps, _)) = self.ffi_deps() else {
             return ComponentReference::none();
         };
-        // Owned, and not borrowed from `registry`: the sends below are awaited, and the registry
+        // Owned, and not borrowed from `deps`: the sends below are awaited, and the deps
         // must not be held across them.
-        let Some(rag_tx) = registry.get::<RagMessage>("rag") else {
-            return ComponentReference::none();
-        };
+        let rag_tx = deps.rag_tx.clone();
 
         let mut asked: Vec<(String, String, ReferenceRole)> = Vec::new();
         if domain.is_empty() {
@@ -3311,8 +3342,8 @@ impl Actor for CoordinatorActor {
                 let result = self.route_request(&method, params).await;
                 let _ = response_tx.send(result);
             }
-            CoordinatorMessage::SetFfiDeps { registry, state } => {
-                self.registry = Some(registry);
+            CoordinatorMessage::SetFfiDeps { deps, state } => {
+                self.ffi = Some(deps);
                 self.ffi_state = Some(state);
                 tracing::info!("Coordinator: FFI dispatch deps attached");
             }
@@ -5189,9 +5220,9 @@ impl CoordinatorActor {
                     return serde_json::json!({"error": "Missing 'board' parameter"});
                 }
                 let graph = self
-                    .registry
+                    .ffi
                     .as_ref()
-                    .and_then(|r| r.get::<MemoryGraphMessage>("knowledge_graph"))
+                    .map(|d| d.knowledge_graph_tx.clone())
                     .unwrap_or_else(|| self.memory_graph_tx.clone());
                 match crate::capabilities::resolved_profile(&graph, board_id).await {
                     Ok(profile) => profile,
@@ -5206,9 +5237,9 @@ impl CoordinatorActor {
             // in-app capture visible without a restart.
             "platforms/reload" => {
                 let graph = self
-                    .registry
+                    .ffi
                     .as_ref()
-                    .and_then(|r| r.get::<MemoryGraphMessage>("knowledge_graph"))
+                    .map(|d| d.knowledge_graph_tx.clone())
                     .unwrap_or_else(|| self.memory_graph_tx.clone());
                 match crate::actors::platform_codec::seed_platforms(&graph).await {
                     Ok(count) => serde_json::json!({ "ok": true, "count": count }),
@@ -5223,9 +5254,9 @@ impl CoordinatorActor {
             // the choice is made, without a restart. No model in the loop: the file is the request.
             "platform/set_image" => {
                 let graph = self
-                    .registry
+                    .ffi
                     .as_ref()
-                    .and_then(|r| r.get::<MemoryGraphMessage>("knowledge_graph"))
+                    .map(|d| d.knowledge_graph_tx.clone())
                     .unwrap_or_else(|| self.memory_graph_tx.clone());
                 match crate::actors::platform_tools::set_board_image(&graph, &params).await {
                     Ok(value) => value,
@@ -5261,9 +5292,9 @@ impl CoordinatorActor {
                 use spire_core::models::memory_graph::RelationshipType;
 
                 let graph = self
-                    .registry
+                    .ffi
                     .as_ref()
-                    .and_then(|r| r.get::<MemoryGraphMessage>("knowledge_graph"))
+                    .map(|d| d.knowledge_graph_tx.clone())
                     .unwrap_or_else(|| self.memory_graph_tx.clone());
 
                 let (tx, rx) = tokio::sync::oneshot::channel();
@@ -6575,15 +6606,15 @@ impl CoordinatorActor {
 // ============================================================================
 // FFI-inline RPC handlers — moved from `ffi.rs::process_json_request` so ALL
 // method routing lives in this one router. They require the app-only dispatch
-// deps attached via `CoordinatorMessage::SetFfiDeps` (registry + shared state).
+// deps attached via `CoordinatorMessage::SetFfiDeps` (typed senders + shared state).
 // ============================================================================
 
 impl CoordinatorActor {
-    /// Borrow the app-only dispatch deps (registry + shared state). `None` in
+    /// Borrow the app-only dispatch deps (typed senders + shared state). `None` in
     /// the standalone binary, whose extension flow uses the tools/ methods.
-    fn ffi_deps(&self) -> Result<(&Arc<ServiceRegistry>, &FfiSharedState), &'static str> {
-        match (&self.registry, &self.ffi_state) {
-            (Some(r), Some(s)) => Ok((r, s.as_ref())),
+    fn ffi_deps(&self) -> Result<(&CoordinatorFfiDeps, &FfiSharedState), &'static str> {
+        match (&self.ffi, &self.ffi_state) {
+            (Some(d), Some(s)) => Ok((d.as_ref(), s.as_ref())),
             _ => Err("FFI dispatch deps not attached (standalone binary)"),
         }
     }
@@ -6641,9 +6672,9 @@ impl CoordinatorActor {
             }
         }
         let Some(library_graph) = self
-            .registry
+            .ffi
             .as_ref()
-            .and_then(|registry| registry.get::<MemoryGraphMessage>("library_graph"))
+            .map(|d| d.library_graph_tx.clone())
         else {
             return self.memory_graph_tx.clone();
         };
@@ -6692,7 +6723,7 @@ impl CoordinatorActor {
     /// analysis, bootstraps per-project graph/MCP/project actors, and returns
     /// the Swift-shaped ProjectInfo.
     async fn handle_project_open(&self, params: &serde_json::Value) -> serde_json::Value {
-        let (registry, ffi_state) = match self.ffi_deps() {
+        let (deps, ffi_state) = match self.ffi_deps() {
             Ok(d) => d,
             Err(e) => return serde_json::json!({"error": e}),
         };
@@ -6747,23 +6778,22 @@ impl CoordinatorActor {
             // lazy open in `component_graph_for` brings it back the next time the library is
             // browsed while some other project is open.
             if Self::same_root(&root, &crate::library::library_root()) {
-                if let Some(library_graph) = registry.get::<MemoryGraphMessage>("library_graph") {
-                    let (t, r) = tokio::sync::oneshot::channel();
-                    let _ = library_graph
-                        .send(MemoryGraphMessage::Release { reply_to: t })
-                        .await;
-                    if let Err(e) = r.await {
-                        tracing::warn!(
-                            "[COORDINATOR] project/open: library graph release lost: {}",
-                            e
-                        );
-                    }
+                let library_graph = deps.library_graph_tx.clone();
+                let (t, r) = tokio::sync::oneshot::channel();
+                let _ = library_graph
+                    .send(MemoryGraphMessage::Release { reply_to: t })
+                    .await;
+                if let Err(e) = r.await {
+                    tracing::warn!(
+                        "[COORDINATOR] project/open: library graph release lost: {}",
+                        e
+                    );
                 }
             }
             let (t, r) = tokio::sync::oneshot::channel();
-            let _ = registry
-                .get::<MemoryGraphMessage>("memory_graph")
-                .unwrap_or_else(dummy_tx)
+            let _ = deps
+                .memory_graph_tx
+                .clone()
                 .send(MemoryGraphMessage::Initialize {
                     data_dir: data_dir.clone(),
                     reply_to: t,
@@ -6773,9 +6803,9 @@ impl CoordinatorActor {
                 return Err(format!("MemoryGraph init lost: {}", e));
             }
             let (t, r) = tokio::sync::oneshot::channel();
-            let _ = registry
-                .get::<MemoryGraphMessage>("memory_graph")
-                .unwrap_or_else(dummy_tx)
+            let _ = deps
+                .memory_graph_tx
+                .clone()
                 .send(MemoryGraphMessage::InitializeEmbedder {
                     model_path: None,
                     embedder: Some(Arc::new(spire_core::embedder::NoopEmbedder)
@@ -6803,9 +6833,9 @@ impl CoordinatorActor {
             }
             if config_path.exists() {
                 let (t, r) = tokio::sync::oneshot::channel();
-                let _ = registry
-                    .get::<MemoryGraphMessage>("memory_graph")
-                    .unwrap_or_else(dummy_tx)
+                let _ = deps
+                    .memory_graph_tx
+                    .clone()
                     .send(MemoryGraphMessage::BootstrapMcpConfig {
                         config_path: config_path.clone(),
                         reply_to: t,
@@ -6814,9 +6844,9 @@ impl CoordinatorActor {
                 let _ = r.await;
             }
             let (t, r) = tokio::sync::oneshot::channel();
-            let _ = registry
-                .get::<MemoryGraphMessage>("memory_graph")
-                .unwrap_or_else(dummy_tx)
+            let _ = deps
+                .memory_graph_tx
+                .clone()
                 .send(MemoryGraphMessage::GetMcpConfig { reply_to: t })
                 .await;
             if let Ok(Ok(servers)) = r.await {
@@ -6876,38 +6906,35 @@ impl CoordinatorActor {
 
             // ── Bootstrap per-project actors ──
             let (t, r) = tokio::sync::oneshot::channel();
-            let _ = registry
-                .get::<ProjectQueryMessage>("project.query")
-                .unwrap_or_else(dummy_tx)
+            let _ = deps
+                .project_query_tx
+                .clone()
                 .send(ProjectQueryMessage::Initialize {
-                    memory_graph_tx: registry
-                        .get::<MemoryGraphMessage>("memory_graph")
-                        .unwrap_or_else(dummy_tx)
-                        .clone(),
+                    memory_graph_tx: deps.memory_graph_tx.clone(),
                     project_root: root.clone(),
                     reply_to: t,
                 })
                 .await;
             let _ = r.await;
             let (t, r) = tokio::sync::oneshot::channel();
-            let _ = registry
-                .get::<ProjectSyncMessage>("project.sync")
-                .unwrap_or_else(dummy_tx)
+            let _ = deps
+                .project_sync_tx
+                .clone()
                 .send(ProjectSyncMessage::Bootstrap {
                     project_root: root.clone(),
                     reply_to: t,
                 })
                 .await;
             let _ = r.await;
-            let _ = registry
-                .get::<FileWatcherMessage>("tools.watcher")
-                .unwrap_or_else(dummy_tx)
+            let _ = deps
+                .tools_watcher_tx
+                .clone()
                 .send(FileWatcherMessage::StopWatching)
                 .await;
             let (t, r) = tokio::sync::oneshot::channel();
-            let _ = registry
-                .get::<FileWatcherMessage>("tools.watcher")
-                .unwrap_or_else(dummy_tx)
+            let _ = deps
+                .tools_watcher_tx
+                .clone()
                 .send(FileWatcherMessage::StartWatching {
                     root: root.clone(),
                     output: ffi_state.watcher_out_tx.clone(),
@@ -6916,9 +6943,9 @@ impl CoordinatorActor {
                 .await;
             let _ = r.await;
             let (t, r) = tokio::sync::oneshot::channel();
-            let _ = registry
-                .get::<ProjectAnalyzerMessage>("project.analyzer")
-                .unwrap_or_else(dummy_tx)
+            let _ = deps
+                .project_analyzer_tx
+                .clone()
                 .send(ProjectAnalyzerMessage::Analyze {
                     project_root: root.clone(),
                     reply_to: t,
@@ -6938,14 +6965,14 @@ impl CoordinatorActor {
                 *ffi_state.project_root.lock().unwrap() = Some(root.clone());
                 // Keep ProjectBuildActor's root in sync so relative build paths
                 // resolve against the newly-opened project.
-                let _ = registry
-                    .get::<ProjectBuildMessage>("project.build")
-                    .unwrap_or_else(dummy_tx)
+                let _ = deps
+                    .project_build_tx
+                    .clone()
                     .send(ProjectBuildMessage::SetProjectRoot { root: root.clone() })
                     .await;
                 // Populate first-class target nodes so the graph can be queried
                 // via project/getBuildTarget (deps/platform/files).
-                let _ = populate_target_graph(registry, &analysis.build_systems).await;
+                let _ = populate_target_graph(deps.memory_graph_tx.clone(), &analysis.build_systems).await;
                 // Boards are deliberately NOT reached here. Only one board tends
                 // to be up (the one being developed), and the MCP client's
                 // mailbox is serial, so dialing the others would queue-delay the
@@ -7744,7 +7771,7 @@ impl CoordinatorActor {
 
     /// Re-run a fresh project analysis (always a disk scan, never cached).
     async fn handle_analyze_project(&self, params: &serde_json::Value) -> serde_json::Value {
-        let (registry, ffi_state) = match self.ffi_deps() {
+        let (deps, ffi_state) = match self.ffi_deps() {
             Ok(d) => d,
             Err(e) => return serde_json::json!({"error": e}),
         };
@@ -7759,9 +7786,9 @@ impl CoordinatorActor {
             let resolved = resolve_project_root(&root);
             let analysis: Option<ProjectAnalysis> = async {
                 let (t, r) = tokio::sync::oneshot::channel();
-                let _ = registry
-                    .get::<ProjectAnalyzerMessage>("project.analyzer")
-                    .unwrap_or_else(dummy_tx)
+                let _ = deps
+                    .project_analyzer_tx
+                    .clone()
                     .send(ProjectAnalyzerMessage::Analyze {
                         project_root: resolved.clone(),
                         reply_to: t,
@@ -7776,9 +7803,9 @@ impl CoordinatorActor {
                     // file reads resolve against the REAL project root.
                     *ffi_state.project_root.lock().unwrap() = Some(resolved.clone());
                     // Re-point ProjectBuildActor (it resolves relative build paths).
-                    let _ = registry
-                        .get::<ProjectBuildMessage>("project.build")
-                        .unwrap_or_else(dummy_tx)
+                    let _ = deps
+                        .project_build_tx
+                        .clone()
                         .send(ProjectBuildMessage::SetProjectRoot {
                             root: resolved.clone(),
                         })
@@ -7805,7 +7832,7 @@ impl CoordinatorActor {
     /// Fetch the last persisted build status for a directory (+ optional target)
     /// from the graph config key `build.last.<path>[.<target>]`.
     async fn handle_project_build_status(&self, params: &serde_json::Value) -> serde_json::Value {
-        let (registry, _ffi_state) = match self.ffi_deps() {
+        let (deps, _ffi_state) = match self.ffi_deps() {
             Ok(d) => d,
             Err(e) => return serde_json::json!({"error": e}),
         };
@@ -7834,9 +7861,9 @@ impl CoordinatorActor {
         };
 
         let (t, r) = tokio::sync::oneshot::channel();
-        let _ = registry
-            .get::<MemoryGraphMessage>("memory_graph")
-            .unwrap_or_else(dummy_tx)
+        let _ = deps
+            .memory_graph_tx
+            .clone()
             .send(MemoryGraphMessage::GetConfig { key, reply_to: t })
             .await;
         match r.await {
@@ -7848,7 +7875,7 @@ impl CoordinatorActor {
     /// Query the knowledge graph for Diagnostic nodes and return them as a JSON
     /// array, optionally filtered by subproject directory path.
     async fn handle_project_diagnostics(&self, params: &serde_json::Value) -> serde_json::Value {
-        let (registry, _ffi_state) = match self.ffi_deps() {
+        let (deps, _ffi_state) = match self.ffi_deps() {
             Ok(d) => d,
             Err(e) => return serde_json::json!({"error": e}),
         };
@@ -7860,9 +7887,9 @@ impl CoordinatorActor {
             .unwrap_or_default();
 
         let (t, r) = tokio::sync::oneshot::channel();
-        let _ = registry
-            .get::<MemoryGraphMessage>("memory_graph")
-            .unwrap_or_else(dummy_tx)
+        let _ = deps
+            .memory_graph_tx
+            .clone()
             .send(MemoryGraphMessage::QueryAttrNodes {
                 node_type: Some("Diagnostic".to_string()),
                 subtype: None,
@@ -7949,7 +7976,7 @@ impl CoordinatorActor {
         method: &str,
         params: &serde_json::Value,
     ) -> serde_json::Value {
-        let (_registry, ffi_state) = match self.ffi_deps() {
+        let (_deps, ffi_state) = match self.ffi_deps() {
             Ok(d) => d,
             Err(e) => return serde_json::json!({"error": e}),
         };
@@ -8162,7 +8189,7 @@ impl CoordinatorActor {
     }
 
     async fn handle_create_project_plan(&self, params: &serde_json::Value) -> serde_json::Value {
-        let (registry, _ffi_state) = match self.ffi_deps() {
+        let (deps, _ffi_state) = match self.ffi_deps() {
             Ok(d) => d,
             Err(e) => return serde_json::json!({"error": e}),
         };
@@ -8213,9 +8240,9 @@ impl CoordinatorActor {
             .map(PathBuf::from);
         let result: Result<_, String> = async {
             let (t, r) = tokio::sync::oneshot::channel();
-            let _ = registry
-                .get::<ProjectCreationMessage>("project_creation")
-                .unwrap_or_else(dummy_tx)
+            let _ = deps
+                .project_creation_tx
+                .clone()
                 .send(ProjectCreationMessage::PlanScaffold {
                     goal,
                     root_dir: PathBuf::from(root_dir),
@@ -8247,7 +8274,7 @@ impl CoordinatorActor {
         &self,
         params: &serde_json::Value,
     ) -> serde_json::Value {
-        let (registry, _ffi_state) = match self.ffi_deps() {
+        let (deps, _ffi_state) = match self.ffi_deps() {
             Ok(d) => d,
             Err(e) => return serde_json::json!({"error": e}),
         };
@@ -8290,9 +8317,9 @@ impl CoordinatorActor {
 
         let result: Result<_, String> = async {
             let (t, r) = tokio::sync::oneshot::channel();
-            let _ = registry
-                .get::<ProjectCreationMessage>("project_creation")
-                .unwrap_or_else(dummy_tx)
+            let _ = deps
+                .project_creation_tx
+                .clone()
                 .send(ProjectCreationMessage::GeneratePlan {
                     goal,
                     root_dir: PathBuf::from(root_dir),
@@ -8321,7 +8348,7 @@ impl CoordinatorActor {
         &self,
         params: &serde_json::Value,
     ) -> serde_json::Value {
-        let (registry, _ffi_state) = match self.ffi_deps() {
+        let (deps, _ffi_state) = match self.ffi_deps() {
             Ok(d) => d,
             Err(e) => return serde_json::json!({"error": e}),
         };
@@ -8382,9 +8409,9 @@ impl CoordinatorActor {
 
         let result: Result<_, String> = async {
             let (t, r) = tokio::sync::oneshot::channel();
-            let _ = registry
-                .get::<ProjectCreationMessage>("project_creation")
-                .unwrap_or_else(dummy_tx)
+            let _ = deps
+                .project_creation_tx
+                .clone()
                 .send(ProjectCreationMessage::ScaffoldProject {
                     project_name,
                     root_dir: PathBuf::from(&root_dir),
@@ -8575,7 +8602,7 @@ impl CoordinatorActor {
     }
 
     async fn handle_create_project_fill(&self, params: &serde_json::Value) -> serde_json::Value {
-        let (registry, _ffi_state) = match self.ffi_deps() {
+        let (deps, _ffi_state) = match self.ffi_deps() {
             Ok(d) => d,
             Err(e) => return serde_json::json!({"error": e}),
         };
@@ -8605,9 +8632,9 @@ impl CoordinatorActor {
 
         let result: Result<_, String> = async {
             let (t, r) = tokio::sync::oneshot::channel();
-            let _ = registry
-                .get::<ProjectCreationMessage>("project_creation")
-                .unwrap_or_else(dummy_tx)
+            let _ = deps
+                .project_creation_tx
+                .clone()
                 .send(ProjectCreationMessage::FillProject {
                     goal,
                     root_dir: PathBuf::from(root_dir),
@@ -8636,7 +8663,7 @@ impl CoordinatorActor {
         &self,
         params: &serde_json::Value,
     ) -> serde_json::Value {
-        let (registry, _ffi_state) = match self.ffi_deps() {
+        let (deps, _ffi_state) = match self.ffi_deps() {
             Ok(d) => d,
             Err(e) => return serde_json::json!({"error": e}),
         };
@@ -8654,9 +8681,9 @@ impl CoordinatorActor {
 
         let result: Result<_, String> = async {
             let (t, r) = tokio::sync::oneshot::channel();
-            let _ = registry
-                .get::<ProjectCreationMessage>("project_creation")
-                .unwrap_or_else(dummy_tx)
+            let _ = deps
+                .project_creation_tx
+                .clone()
                 .send(ProjectCreationMessage::GenerateAppSpec {
                     project_name,
                     goal,
@@ -10015,7 +10042,7 @@ impl CoordinatorActor {
         &self,
         params: &serde_json::Value,
     ) -> serde_json::Value {
-        let (registry, _ffi_state) = match self.ffi_deps() {
+        let (deps, _ffi_state) = match self.ffi_deps() {
             Ok(d) => d,
             Err(e) => return serde_json::json!({"error": e}),
         };
@@ -10035,9 +10062,9 @@ impl CoordinatorActor {
 
         let result: Result<_, String> = async {
             let (t, r) = tokio::sync::oneshot::channel();
-            let _ = registry
-                .get::<ProjectCreationMessage>("project_creation")
-                .unwrap_or_else(dummy_tx)
+            let _ = deps
+                .project_creation_tx
+                .clone()
                 .send(ProjectCreationMessage::GenerateCode {
                     project_name,
                     spec,
@@ -10061,7 +10088,7 @@ impl CoordinatorActor {
         &self,
         params: &serde_json::Value,
     ) -> serde_json::Value {
-        let (registry, _ffi_state) = match self.ffi_deps() {
+        let (deps, _ffi_state) = match self.ffi_deps() {
             Ok(d) => d,
             Err(e) => return serde_json::json!({"error": e}),
         };
@@ -10078,9 +10105,9 @@ impl CoordinatorActor {
 
         let result: Result<_, String> = async {
             let (t, r) = tokio::sync::oneshot::channel();
-            let _ = registry
-                .get::<ProjectCreationMessage>("project_creation")
-                .unwrap_or_else(dummy_tx)
+            let _ = deps
+                .project_creation_tx
+                .clone()
                 .send(ProjectCreationMessage::ExecutePlan {
                     root_dir: PathBuf::from(root_dir),
                     steps,
@@ -10104,7 +10131,7 @@ impl CoordinatorActor {
         &self,
         params: &serde_json::Value,
     ) -> serde_json::Value {
-        let (registry, _ffi_state) = match self.ffi_deps() {
+        let (deps, _ffi_state) = match self.ffi_deps() {
             Ok(d) => d,
             Err(e) => return serde_json::json!({"error": e}),
         };
@@ -10128,9 +10155,9 @@ impl CoordinatorActor {
 
         let result: Result<_, String> = async {
             let (t, r) = tokio::sync::oneshot::channel();
-            let _ = registry
-                .get::<ProjectCreationMessage>("project_creation")
-                .unwrap_or_else(dummy_tx)
+            let _ = deps
+                .project_creation_tx
+                .clone()
                 .send(ProjectCreationMessage::ExecuteStep {
                     root_dir: PathBuf::from(root_dir),
                     step,
@@ -10152,15 +10179,12 @@ impl CoordinatorActor {
     /// `rag/*` RPCs — semantic search, interface lookup, domain/source listing,
     /// ingest. Routed to the RAG actor (which owns the default domain).
     async fn handle_rag(&self, method: &str, params: &serde_json::Value) -> serde_json::Value {
-        let (registry, _ffi_state) = match self.ffi_deps() {
+        let (deps, _ffi_state) = match self.ffi_deps() {
             Ok(d) => d,
             Err(e) => return serde_json::json!({"error": e}),
         };
 
-        let rag_tx = match registry.get::<RagMessage>("rag") {
-            Some(tx) => tx.clone(),
-            None => return serde_json::json!({"error": "RAG subsystem not available"}),
-        };
+        let rag_tx = deps.rag_tx.clone();
 
         match method {
             "rag/search" => {

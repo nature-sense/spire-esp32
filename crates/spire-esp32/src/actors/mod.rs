@@ -8,7 +8,7 @@
 //! standalone binary) wires them.
 
 pub mod coordinator;
-pub use coordinator::{CoordinatorActor, CoordinatorMessage, FfiSharedState};
+pub use coordinator::{CoordinatorActor, CoordinatorFfiDeps, CoordinatorMessage, FfiSharedState};
 
 pub mod platform_codec;
 pub mod platform_tools;
@@ -27,8 +27,8 @@ pub use tool_providers::{build_default_registry, register_platform_reload};
 pub mod vscode_tools;
 pub use vscode_tools::vscode_tool_definitions;
 
-// Subsystem-owned actors (build / project / planning) live in
-// `crate::subsystems::{build,project,planning}` — each subsystem dir owns its
+// Domain actors (build / project / planning) live in
+// `crate::subsystems::{build,project,planning}` — each directory owns its
 // actor implementations. Re-export their public types at the legacy flat paths.
 pub use crate::subsystems::build::build_manager::{BuildManagerActor, BuildManagerMessage};
 pub use crate::subsystems::planning::intent_router::{

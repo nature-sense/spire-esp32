@@ -12,9 +12,8 @@
 mod common;
 
 use common::{fake_llm, fake_llm_scripted, mock_sender};
-use spire_actor::registry::ServiceRegistry;
 use spire_actor::{Actor, ActorSystem};
-use spire_core::modules::{FilesystemMessage, FilesystemModule};
+use spire_core::modules::FilesystemModule;
 use spire_core::subsystems::graph::memory_graph::{MemoryGraphActor, MemoryGraphMessage};
 use spire_esp32::actors::coordinator::CAPTURE_TOOL_ROUNDS;
 use spire_esp32::actors::platform_tools::{
@@ -23,15 +22,13 @@ use spire_esp32::actors::platform_tools::{
 use spire_esp32::actors::startup_phases::seed_intents;
 use spire_esp32::actors::{
     build_default_registry, register_platform_reload, BuildManagerActor, BuildManagerMessage,
-    ChatActor, CoordinatorActor, CoordinatorMessage, FfiSharedState, LlmActor, LlmConfig,
-    LlmRoleConfigs, McpClientActor, ProjectAnalyzerActor, ProjectAnalyzerMessage,
-    ProjectQueryMessage, SystemActor, ToolRouterActor, ToolsActor,
+    ChatActor, CoordinatorActor, CoordinatorFfiDeps, CoordinatorMessage, FfiSharedState, LlmActor,
+    LlmConfig, LlmRoleConfigs, McpClientActor, ProjectAnalyzerActor, SystemActor, ToolRouterActor,
+    ToolsActor,
 };
 use spire_esp32::build::{BuildModuleMessage, CmakeBuildModule, IdfBuildModule};
 use spire_esp32::subsystems::planning::IntentRouterActor;
-use spire_esp32::subsystems::project::project_creation::{
-    ProjectCreationActor, ProjectCreationMessage,
-};
+use spire_esp32::subsystems::project::project_creation::ProjectCreationActor;
 use tokio::sync::mpsc;
 
 /// The app's actor graph, minus what a headless run cannot have (the IDE transport, live
@@ -241,26 +238,18 @@ async fn system_with_llm(configs: LlmRoleConfigs, capture_intent: bool) -> Syste
     ));
 
     // ── The FFI dispatch deps ──
-    // The analysis and project handlers resolve their actors from a REGISTRY, not from
-    // constructor arguments, and answer "FFI dispatch deps not attached" without it. The
-    // app attaches this at init (ffi.rs:779); a headless run has to attach it the same way.
-    // Getting this wrong is invisible until a handler is called, which is exactly the kind
-    // of gap these tests exist to close.
-    let registry = std::sync::Arc::new(ServiceRegistry::new());
+    // The analysis and project handlers resolve their actors from these typed senders, not from
+    // constructor arguments, and answer "FFI dispatch deps not attached" without them. The app
+    // attaches the same set at init (ffi.rs); a headless run has to attach them the same way.
+    // Getting this wrong is invisible until a handler is called, which is exactly the kind of gap
+    // these tests exist to close.
     let (project_analyzer_tx, _) = system.spawn(ProjectAnalyzerActor::new());
-    let _ = registry.register::<ProjectAnalyzerMessage>("project.analyzer", project_analyzer_tx);
-    let _ = registry
-        .register::<spire_esp32::actors::BuildManagerMessage>("build.manager", bm_tx.clone());
-    let _ = registry.register::<MemoryGraphMessage>("memory_graph", memory_graph_tx.clone());
-    let _ = registry.register::<MemoryGraphMessage>("knowledge_graph", memory_graph_tx.clone());
-    let _ = registry.register::<ProjectQueryMessage>("project.query", project_query_tx);
     // The **creation actor** and the filesystem it writes through. Without these, every
-    // `createProject/*` request answers "lost: channel closed" — the registry has nothing under
-    // `project_creation`, the dummy sender swallows the request and the reply channel drops. That is
+    // `createProject/*` request answers "lost: channel closed" — the project_creation channel has
+    // nothing behind it, the dummy sender swallows the request and the reply channel drops. That is
     // what a creation run discovers and unit tests cannot: the flows are the flows, and the *wiring*
     // is what makes them reachable.
     let fs_tx = spawn_module(FilesystemModule::new());
-    let _ = registry.register::<FilesystemMessage>("filesystem", fs_tx.clone());
     let mut project_creation =
         ProjectCreationActor::new(fs_tx.clone(), bm_tx.clone(), creation_mcp_tx);
     if has_llm_key {
@@ -268,24 +257,32 @@ async fn system_with_llm(configs: LlmRoleConfigs, capture_intent: bool) -> Syste
     }
     project_creation.set_memory_graph(memory_graph_tx.clone());
     let (project_creation_tx, _) = system.spawn(project_creation);
-    let _ = registry
-        .register::<ProjectCreationMessage>("project_creation", project_creation_tx.clone());
     // The language modules. The manager starts with an EMPTY router, so a project's build
     // system is recognised only once its module is registered — the step that made
     // `build_analyze` answer "No known build config". CMake is what this fixture needs; the
     // rest get registered as the scenarios widen.
     let cmake_tx = spawn_module(CmakeBuildModule::new());
-    let _ = registry.register::<BuildModuleMessage>("build_module_cmake", cmake_tx.clone());
     register_build_module("cmake", cmake_tx, &bm_tx).await;
     // ESP-IDF, for the application-creation run: a scaffold is routed by the **config file** a module
     // claims, so without this the manager answers "no build module owns config file
     // 'sdkconfig.defaults'" and neither ESP-IDF project type can be created at all.
     let idf_tx = spawn_module(IdfBuildModule::new());
-    let _ = registry.register::<BuildModuleMessage>("build_module_idf", idf_tx.clone());
     register_build_module("esp-idf", idf_tx, &bm_tx).await;
     let _ = coord_tx
         .send(CoordinatorMessage::SetFfiDeps {
-            registry,
+            deps: Box::new(CoordinatorFfiDeps {
+                memory_graph_tx: memory_graph_tx.clone(),
+                knowledge_graph_tx: memory_graph_tx.clone(),
+                // The project graph doubles as the knowledge/library store for a headless run.
+                library_graph_tx: memory_graph_tx.clone(),
+                project_query_tx,
+                project_creation_tx,
+                project_analyzer_tx,
+                project_build_tx: mock_sender(),
+                project_sync_tx: mock_sender(),
+                tools_watcher_tx: mock_sender(),
+                rag_tx: mock_sender(),
+            }),
             state: Box::new(FfiSharedState {
                 project_root: std::sync::Mutex::new(None),
                 analysis: std::sync::Mutex::new(None),

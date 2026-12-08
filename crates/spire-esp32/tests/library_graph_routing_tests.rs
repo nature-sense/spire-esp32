@@ -39,8 +39,8 @@ use spire_actor::ActorSystem;
 use spire_core::actors::{Actor, MemoryGraphMessage as MgMsg};
 use spire_core::subsystems::graph::memory_graph::MemoryGraphActor;
 use spire_esp32::actors::{
-    ChatActor, CoordinatorActor, CoordinatorMessage, FfiSharedState, LlmActor, LlmRoleConfigs,
-    McpClientActor, SystemActor, ToolsActor,
+    ChatActor, CoordinatorActor, CoordinatorFfiDeps, CoordinatorMessage, FfiSharedState, LlmActor,
+    LlmRoleConfigs, McpClientActor, SystemActor, ToolsActor,
 };
 use spire_esp32::build::edit_history;
 use spire_esp32::build::idf_projects::{component_kind_line, ComponentKind};
@@ -165,7 +165,18 @@ async fn the_components_library_reads_its_own_store_before_any_project_is_opened
     let (watcher_tx, _watcher_rx) = mpsc::channel(8);
     coord
         .send(CoordinatorMessage::SetFfiDeps {
-            registry: registry.clone(),
+            deps: Box::new(CoordinatorFfiDeps {
+                memory_graph_tx: mock_sender(),
+                knowledge_graph_tx: mock_sender(),
+                library_graph_tx: library_graph.clone(),
+                project_query_tx: mock_sender(),
+                project_creation_tx: mock_sender(),
+                project_analyzer_tx: mock_sender(),
+                project_build_tx: mock_sender(),
+                project_sync_tx: mock_sender(),
+                tools_watcher_tx: mock_sender(),
+                rag_tx: mock_sender(),
+            }),
             state: Box::new(FfiSharedState {
                 project_root: Mutex::new(None),
                 analysis: Mutex::new(None),
