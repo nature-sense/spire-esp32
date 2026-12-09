@@ -40,6 +40,7 @@ use crate::build::application_spec::{
 use crate::build::board_compat::{BoardReport, ResourceWiring};
 use crate::build::generic_helpers::run_cmd;
 use crate::build::{ScaffoldFile, ScaffoldOutput};
+use crate::subsystems::project::component_rows::{requirements_for, HostSeam};
 use spire_core::actors::rag::RagChunkResult;
 use spire_core::build_types::ProjectStructure;
 use std::collections::{BTreeMap, BTreeSet};
@@ -497,52 +498,91 @@ pub fn application_scaffold(
     application_scaffold_with_board(project_name, platforms, library, application, None)
 }
 
-/// The `sdkconfig` lines a composition's **components require** of the silicon, derived from what
-/// they `provides` rather than stated by the design.
+/// The `sdkconfig` lines a composition's **components require** of the silicon, read from each
+/// component's [`requirements_for`] entry rather than stated here.
 ///
-/// A library that reaches a radio names the capability it provides — `ble` provides
-/// `radio.bluetooth` — and that capability is not free in ESP-IDF: the BLE stack is compiled only
-/// when `CONFIG_BT_ENABLED` selects it, and nimBLE — and with it the `ble::NimbleHost` that
-/// `ble_nimble.hpp` declares — only when `CONFIG_BT_NIMBLE_ENABLED` picks it. A composition that
-/// names `ble`, wires it in `main/` and forgets those two lines builds on paper and fails at
+/// A library that reaches a radio declares the requirement itself — `ble` needs the BLE stack
+/// compiled (`CONFIG_BT_ENABLED`) and nimBLE selected (`CONFIG_BT_NIMBLE_ENABLED`), which is what
+/// makes the `ble::NimbleHost` `ble_nimble.hpp` declares exist at all. A composition that names
+/// `ble`, wires it in `main/` and forgets those two lines builds on paper and fails at
 /// `main/main.cpp` with `'NimbleHost' is not a member of 'ble'` — a line that names the type and
 /// never the setting that would have declared it.
 ///
-/// So the requirement is held where the codegen can see it: the `provides` a component's
-/// `SPIRE.component.yaml` states, read here through the same catalogue the seeder uses
-/// ([`crate::subsystems::project::component_rows`]). It is the component library's own fact, read by
-/// the one phase that writes `sdkconfig.defaults` — not a second statement of it.
+/// So the requirement is held where the codegen can see it: the catalogue's
+/// [`crate::subsystems::project::component_rows::Requirements`], keyed by the component's own name.
+/// It is the component library's own fact, read by the one phase that writes `sdkconfig.defaults` —
+/// not a second statement of it, and a second component that states `kconfig` lines is picked up here
+/// with no change.
 ///
-/// Only `radio.bluetooth` is derived: it is the one capability whose absence is a compile error in a
-/// `main/` the design itself asked for. `radio.wifi` is left to the design, because its stack links
-/// whether or not a composition uses it — enabling it is a decision, not a requirement.
-fn required_radio_sdkconfig(application: &ApplicationSpec) -> Vec<String> {
-    let needs_bluetooth = application
-        .units
-        .iter()
-        .any(|unit| provides_bluetooth(&unit.id));
-    if needs_bluetooth {
-        vec![
-            "CONFIG_BT_ENABLED=y".to_string(),
-            "CONFIG_BT_NIMBLE_ENABLED=y".to_string(),
-        ]
-    } else {
-        Vec::new()
+/// Only **stated** requirements are derived: they are the one class of setting whose absence is a
+/// compile error in a `main/` the design itself asked for. `radio.wifi` states none, because its stack
+/// links whether or not a composition uses it — enabling it is a decision, not a requirement.
+fn required_sdkconfig(application: &ApplicationSpec) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for unit in &application.units {
+        for &line in requirements_for(&unit.id).kconfig {
+            if !lines.iter().any(|existing| existing.as_str() == line) {
+                lines.push(line.to_string());
+            }
+        }
     }
+    lines
 }
 
-/// Whether the component `id` provides the Bluetooth radio — the one fact the `sdkconfig` derivation,
-/// the actor's **host seam** and its host test all read.
+/// The lines `sdkconfig.defaults` carries **beyond its template** — the chip the board is built for,
+/// whatever the design itself decides for its silicon, and the component library's own requirement.
 ///
-/// It is the component's own statement (`SPIRE.component.yaml`'s `provides`, through the catalogue the
-/// seeder uses), not a rule about the word `ble`: a second library that reached the same radio would
-/// switch the same two `CONFIG_BT_*` lines on and be handed the same host, and neither would need a
-/// change here. `row_for` normalises the name, so a unit id that is not a component (`ble_publisher`)
-/// answers `false` rather than being read as a near-match.
-fn provides_bluetooth(id: &str) -> bool {
-    crate::subsystems::project::component_rows::row_for(id)
-        .map(|row| row.provides.iter().any(|path| *path == "radio.bluetooth"))
-        .unwrap_or(false)
+/// The counterpart of [`requires_block`] for the build's configuration file. The template states what
+/// is about *the shell* ([`CONFIG_FILE`]'s own comment says so), and this states what the **design**
+/// adds to it, so the file is one template plus one block rather than a template and three appends in
+/// the middle of the scaffold. Empty for a scaffold with no design and nothing to add, which then
+/// keeps the template exactly as written.
+fn sdkconfig_block(application: Option<&ApplicationSpec>) -> String {
+    let Some(spec) = application else {
+        return String::new();
+    };
+    let mut lines: Vec<String> = Vec::new();
+    // The chip the board is built for, so a bare `idf.py build` configures for it rather than for
+    // whatever `IDF_TARGET` a caller happened to export. It is seeded into `sdkconfig.defaults` — the
+    // file `idf.py` reads before its first configure — which is exactly the line [`declared_idf_target`]
+    // reads back. A blank-application scaffold has no design, so it states no chip and falls to the
+    // caller's own target.
+    let chip = spec.board.chip.trim();
+    if !chip.is_empty() {
+        lines.push(format!("CONFIG_IDF_TARGET=\"{chip}\""));
+    }
+    // What the design itself decides for its hardware — a silicon-revision floor, say — written after
+    // the target so a re-scaffold does not drop it. The field is `skip_serializing_if = "Vec::is_empty"`,
+    // so a design with no statement emits nothing here and its `sdkconfig.defaults` is the template plus
+    // the target alone.
+    for line in &spec.board.sdkconfig {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        lines.push(line.to_string());
+    }
+    // The **component library's own requirement**, derived rather than stated (see
+    // [`required_sdkconfig`]): a composition that names a component needing a setting has it written
+    // here, and the library declares e.g. `ble::NimbleHost` only beneath it. A line the design already
+    // stated is not repeated — the design's own statement wins, and this is the floor beneath it.
+    for line in required_sdkconfig(spec) {
+        if spec
+            .board
+            .sdkconfig
+            .iter()
+            .any(|stated| stated.trim() == line)
+        {
+            continue;
+        }
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut block = lines.join("\n");
+    block.push('\n');
+    block
 }
 
 /// [`application_scaffold`], with the **board's wiring** resolved for it.
@@ -637,19 +677,11 @@ pub fn application_scaffold_with_board(
         ),
     ];
 
-    // The chip the board is built for, so a bare `idf.py build` configures for it rather than for
-    // whatever `IDF_TARGET` a caller happened to export. It is seeded into `sdkconfig.defaults` — the
-    // file `idf.py` reads before its first configure — which is exactly the line [`declared_idf_target`]
-    // reads back. `None` for a scaffold with no design (the blank-application case), which then falls to
-    // the caller's own target.
-    let idf_target = application
-        .map(|spec| spec.board.chip.trim())
-        .filter(|chip| !chip.is_empty());
-
     let mut files: Vec<ScaffoldFile> = templates
         .into_iter()
         .map(|(template, path)| {
-            // `sdkconfig.defaults` states the target the board implies; every other file is the
+            // `sdkconfig.defaults` states the target the board implies, what the design decides for its
+            // own silicon, and the component library's own requirement; every other file is the
             // template as written — except `main/main.cpp`, which carries the wiring.
             let mut content = if path == "main/main.cpp" {
                 main_source.clone()
@@ -657,48 +689,12 @@ pub fn application_scaffold_with_board(
                 rename(template)
             };
             if path == CONFIG_FILE {
-                if let Some(chip) = idf_target {
+                let block = sdkconfig_block(application);
+                if !block.is_empty() {
                     if !content.ends_with('\n') {
                         content.push('\n');
                     }
-                    content.push_str(&format!("CONFIG_IDF_TARGET=\"{chip}\"\n"));
-                }
-                // What the design itself decides for its hardware — a silicon-revision floor, say —
-                // written after the target so a re-scaffold does not drop it. The field is
-                // `skip_serializing_if = "Vec::is_empty"`, so a design with no statement emits nothing
-                // here and its `sdkconfig.defaults` is the template plus the target alone.
-                if let Some(spec) = application {
-                    for line in &spec.board.sdkconfig {
-                        let line = line.trim();
-                        if line.is_empty() {
-                            continue;
-                        }
-                        if !content.ends_with('\n') {
-                            content.push('\n');
-                        }
-                        content.push_str(line);
-                        content.push('\n');
-                    }
-                    // The **component library's own requirement**, derived rather than stated (see
-                    // [`required_radio_sdkconfig`]): a composition that names a component providing
-                    // `radio.bluetooth` needs the stack switched on, and the library declares
-                    // `ble::NimbleHost` only beneath it. A line the design already stated is not
-                    // repeated — the design's own statement wins, and this is the floor beneath it.
-                    for line in required_radio_sdkconfig(spec) {
-                        if spec
-                            .board
-                            .sdkconfig
-                            .iter()
-                            .any(|stated| stated.trim() == line)
-                        {
-                            continue;
-                        }
-                        if !content.ends_with('\n') {
-                            content.push('\n');
-                        }
-                        content.push_str(&line);
-                        content.push('\n');
-                    }
+                    content.push_str(&block);
                 }
             }
             ScaffoldFile {
@@ -872,12 +868,10 @@ fn application_main(
     // Whether any of them is a **storage medium** — the one case `main/` reads its mount point out of
     // `main/board.hpp` rather than opening a bus, so the include and the comment below have to say so.
     let has_medium = devices.iter().any(|device| device.medium);
-    // Whether any of them **reaches the radio** — the one case `main/` owns a host of its own and hands
-    // it to the spawns that take it. One host for the whole application, declared before the scheduler so
-    // it outlives the actors that hold a reference to it. See [`bluetooth_host_seam`].
-    let ble_host = actors
-        .iter()
-        .find_map(|unit| bluetooth_host_seam(application, unit));
+    // Whether any unit **takes a host seam** — the one case `main/` owns a host of its own and hands it
+    // to the spawns that take it. One host for the whole application, declared before the scheduler so it
+    // outlives the actors that hold a reference to it. See [`host_seam`].
+    let host = actors.iter().find_map(|unit| host_seam(application, unit));
     // The handles the scaffold can **close itself** — see [`opened_buses`]. `board.hpp` opens each of
     // these buses from the board's own pins, so `main/` is emitted already holding what came back, and
     // a device the board's wiring cannot answer keeps the value-initialised placeholder it had before.
@@ -932,7 +926,7 @@ fn application_main(
     }
     // The real host's own header, when the design reaches the radio: `main/` owns the host the actors are
     // handed, and this is the one include that declares it on a chip.
-    if let Some(seam) = ble_host {
+    if let Some(seam) = host {
         includes.push_str(&format!("\n#include <{}>\n", seam.real_include));
     }
     if !devices.is_empty() {
@@ -967,7 +961,7 @@ fn application_main(
     body.push_str(&board);
     // The real host, declared **before** the scheduler: the actors that hold a reference to it are stopped
     // by `scheduler.stop()`, and a reference that outlived its referent would be a dangling one.
-    if let Some(seam) = ble_host {
+    if let Some(seam) = host {
         body.push_str(&format!(
             concat!(
                 "    // **The BLE host seam.** One host for the whole application, declared before the\n",
@@ -1439,7 +1433,7 @@ fn expected_spawn_args(application: &ApplicationSpec, unit: &Unit) -> Vec<String
     // The **host seam**, when the unit reaches the radio: `main/` owns the one host the application has
     // and passes it at every spawn that takes it — after the peers and the handles, the order the header's
     // constructor and the unit's own test both use.
-    if bluetooth_host_seam(application, unit).is_some() {
+    if host_seam(application, unit).is_some() {
         args.push("host".to_string());
     }
     args
@@ -4455,7 +4449,7 @@ fn unit_held_components(application: &ApplicationSpec, unit: &Unit) -> Vec<HeldC
     held
 }
 
-/// The **host seam** a unit that reaches the radio must be handed.
+/// The **host seam** a unit that holds a seam-bearing component must be handed.
 ///
 /// `ble` owns no radio: its own manifest says it "reaches the stack through Host (`ble_host.hpp`) and
 /// nothing else", and it `provides: radio.bluetooth`. A unit that names it therefore cannot construct
@@ -4468,46 +4462,19 @@ fn unit_held_components(application: &ApplicationSpec, unit: &Unit) -> Vec<HeldC
 /// no argument — and `idf.py build` never compiles `components/<unit>/test/`, so nothing said so. The
 /// test beside the header is the *first* caller of that constructor, and it is written here.
 ///
-/// The one fact it reads is `provides: radio.bluetooth` — the same fact [`required_radio_sdkconfig`]
-/// reads to switch the stack on — so the `sdkconfig`, the actor's constructor and the unit's test are
-/// one statement in three places rather than three that can drift apart.
-fn bluetooth_host_seam(application: &ApplicationSpec, unit: &Unit) -> Option<BleHostSeam> {
-    let reaches_radio = held_candidates(application, unit)
-        .into_iter()
-        .any(|component| provides_bluetooth(&component.id));
-    reaches_radio.then_some(BleHostSeam {
-        include: "ble_host.hpp",
-        type_name: "ble::Host",
-        param: "host",
-        member: "host_",
-        fake_type: "ble::test::FakeHost",
-        real_include: "ble_nimble.hpp",
-        real_type: "ble::NimbleHost",
-    })
-}
-
-/// The names one **host seam** takes, written down once so the firmware's header, `main/`'s spawn and
-/// the unit's host test read them from the same place rather than each guessing a spelling.
+/// The one fact it reads is the component's own `Requirements::seam` entry — the same
+/// [`requirements_for`] table [`required_sdkconfig`] reads `kconfig` from — so the `sdkconfig`, the
+/// actor's constructor and the unit's test are one statement in three places rather than three that
+/// can drift apart.
 ///
-/// `ble::Host` is the abstract seam; `ble::test::FakeHost` is the double `ble`'s `test/` directory
-/// ships, and the **same** `<ble_host.hpp>` include resolves to each — the component's `test/` comes
-/// first on a host test's include path, so one line compiles on both targets.
-#[derive(Clone, Copy)]
-struct BleHostSeam {
-    /// The include that declares the seam.
-    include: &'static str,
-    /// The abstract type the real stack and the fake both implement.
-    type_name: &'static str,
-    /// The constructor argument's name, which `main/` and the test both pass.
-    param: &'static str,
-    /// The member the argument is kept as, in the house `<word>_` style.
-    member: &'static str,
-    /// The concrete fake the unit's host test builds.
-    fake_type: &'static str,
-    /// The include that declares the real host — `main/`'s, on a chip.
-    real_include: &'static str,
-    /// The real implementation `main/` owns and hands over at `spawn`.
-    real_type: &'static str,
+/// The **first** held component that states a seam is the one handed. Today at most one can — only
+/// `ble` states one — and a unit that ever held two would be taking two hosts through the one
+/// constructor argument the seam's `param` names.
+fn host_seam(application: &ApplicationSpec, unit: &Unit) -> Option<HostSeam> {
+    held_candidates(application, unit)
+        .into_iter()
+        .find_map(|component| requirements_for(&component.id).seam)
+        .copied()
 }
 
 /// The wrapped components the header can **not** declare a member for: the design did not state their
@@ -5051,15 +5018,15 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
     // a class for, which are stated rather than dropped, because an absent member reads exactly like an
     // actor that wraps nothing.
     let held = unit_held_components(application, unit);
-    // The **host seam**: a unit that names the radio is handed the `ble::Host&` the stack is reached
-    // through, and its own host test is handed the fake. See [`bluetooth_host_seam`] for why the seam is
+    // The **host seam**: a unit that holds a seam-bearing component is handed the host it reaches the
+    // stack through, and its own host test is handed the fake. See [`host_seam`] for why the seam is
     // written here rather than left for the fill to add beside a test it forgets.
-    let host_seam = bluetooth_host_seam(application, unit);
-    // A component that provides the radio is **not** unnameable once the seam is here: the header does
-    // hold it — as the host — so the note that says "no member holds it" would be the opposite of true.
+    let host_seam = host_seam(application, unit);
+    // A component the seam is handed **is** held by the header — as the host — so the note that says
+    // "no member holds it" would be the opposite of true.
     let unnameable: Vec<&str> = unit_unnameable_components(application, unit)
         .into_iter()
-        .filter(|id| host_seam.is_none() || !provides_bluetooth(id))
+        .filter(|id| host_seam.is_none() || requirements_for(id).seam.is_none())
         .collect();
     // The drivers it reads that this header **cannot** hold — a `stub` or `published` component, or a driver
     // with no bus — said in the class doc with the repair its own reason has. An actor that names a part and
@@ -5767,7 +5734,7 @@ fn actor_unit_test(application: &ApplicationSpec, unit: &Unit) -> String {
     // header takes it — the same argument `main/` passes, one implementation over. Without it the header
     // takes a `ble::Host&` and this file still spawns the class with no argument, a disagreement
     // `idf.py build` never compiles `test/` to report.
-    let host_seam = bluetooth_host_seam(application, unit);
+    let host_seam = host_seam(application, unit);
 
     // One recording double per peer: an actor on that peer's message that counts what arrives, into a
     // counter **the test owns** — a `std::atomic<unsigned>` passed at the double's `spawn`. That is what
@@ -6233,10 +6200,14 @@ fn unit_test_manifest(application: &ApplicationSpec, unit: &Unit, library: &str)
     // through its sources: `ble`'s application-facing `ble_flatbuffers.hpp` includes
     // `<flatbuffers/flatbuffers.h>`. The chip build gets that transitively, because `ble`'s
     // `idf_component_register` names `REQUIRES ... flatbuffers`; a host test lists its include dirs by
-    // hand, so the same requirement has to be written here — otherwise the unit's own source (which is
-    // where `ble_flatbuffers.hpp` is included) fails with "flatbuffers/flatbuffers.h: No such file".
-    if uses.iter().any(|used| used == "ble") {
-        headers.push_str(&component_dir("flatbuffers/include"));
+    // hand, so the same requirement is written here — from the component's own
+    // [`crate::subsystems::project::component_rows::Requirements::host_test_requires`] — otherwise the
+    // unit's own source (which is where `ble_flatbuffers.hpp` is included) fails with
+    // "flatbuffers/flatbuffers.h: No such file".
+    for used in &uses {
+        for &root in requirements_for(used).host_test_requires {
+            headers.push_str(&component_dir(root));
+        }
     }
 
     let mut framework_sources = String::new();
@@ -18100,6 +18071,44 @@ units: []
             sdkconfig.content
         );
     }
+
+    /// The requirements are read **per component** and unioned: two units that name `ble` state its two
+    /// lines once, and a unit whose id is not a component states none — `ble_publisher` starts with a
+    /// component's name, and is not a second copy of it.
+    #[test]
+    fn a_requirement_is_stated_once_per_component_not_once_per_unit() {
+        let spec: ApplicationSpec = serde_yaml::from_str(
+            r#"
+framework: actors
+board:
+  chip: esp32c3
+units:
+- id: ble
+  kind: component
+  role: library
+  source: existing
+- id: BLE
+  kind: component
+  role: library
+  source: existing
+- id: ble_publisher
+  kind: component
+  role: library
+  source: existing
+"#,
+        )
+        .expect("the composition parses");
+
+        assert_eq!(
+            required_sdkconfig(&spec),
+            vec![
+                "CONFIG_BT_ENABLED=y".to_string(),
+                "CONFIG_BT_NIMBLE_ENABLED=y".to_string(),
+            ],
+            "one component named twice states its lines once, in its own order, and a near-name states none"
+        );
+    }
+
     /// The other half of the seam: a unit that reaches the radio is scaffolded with a `ble::Host&` **and**
     /// with a host test that passes a `ble::test::FakeHost`, so a fill cannot change one and leave the other
     /// behind. `hub`'s first headless recreate did exactly that — the header and `main/` were given a host,

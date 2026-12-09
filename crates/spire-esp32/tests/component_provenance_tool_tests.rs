@@ -503,6 +503,9 @@ fn veml7700_spec(facts: Vec<(&str, &str)>) -> ComponentSpec {
                 source: source.to_string(),
             })
             .collect(),
+        kconfig: Vec::new(),
+        seam: None,
+        host_test_requires: Vec::new(),
     }
 }
 

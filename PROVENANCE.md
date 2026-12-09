@@ -969,3 +969,125 @@ Gates at Phase 15:
 | `cargo clippy -p spire-esp32 --all-targets` | lib 17 warnings, the pre-existing baseline; 0 in `ffi.rs`, `platform.rs`, `project_build.rs` |
 | `cargo fmt --all -- --check` | clean |
 
+## Phase 16 — a requirement is stated on the component, once
+
+The scaffold already had the right shape — *one fact, one renderer, read by many* — except for one
+layer: **component-specific knowledge written as code**, in three places, in three spellings, for one
+component. The plan is `docs/component-requirements-rationalisation-plan.md`; this is what it cost.
+
+| Requirement | Where it was written | What it hardcoded |
+| --- | --- | --- |
+| `sdkconfig` lines | `required_radio_sdkconfig` (`idf_projects.rs`), via `provides_bluetooth` | `CONFIG_BT_ENABLED=y`, `CONFIG_BT_NIMBLE_ENABLED=y` |
+| the host seam | `bluetooth_host_seam` → `BleHostSeam` | `ble::Host`, `ble::NimbleHost`, `ble::test::FakeHost`, `ble_host.hpp`, `ble_nimble.hpp` |
+| host-test include | `unit_test_manifest`'s `uses.iter().any(\|used\| used == "ble")` | `flatbuffers/include` |
+
+Worth being exact about the word: `ble` is the *only* component with any of the three, so nothing
+here was wrong. It was the part of the generator that would have to be edited to add a second
+component reaching the same hardware — and a second one is the kind of thing an author writes.
+
+**Move 1** was the build file's shape. The three inline `sdkconfig` appends in
+`application_scaffold_with_board` are one `sdkconfig_block(application)` (`idf_projects.rs:540`)
+beside `requires_block` / `framework_block` / `library_block`, so every build file is a template plus
+a block function rather than a template plus appends in the middle of a scaffold. `CONFIG_FILE`'s own
+comment already said the template states what is about *the shell*; now the block states what the
+design adds to it, and an empty block keeps the template byte for byte.
+
+**Move 2, Phase A** put the three facts in one table. `component_rows::Requirements`
+(`component_rows.rs:373`) is `{ kconfig, seam, host_test_requires }`, `HostSeam` (`:343`) is the seven
+names, and `requirements_for(id)` (`:448`) is the one reader. The three sites became readers:
+`required_sdkconfig` (`idf_projects.rs:520`) collects `kconfig` lines and dedupes them across units,
+`host_seam` (`:4473`) takes the seam off whichever component states one, `unit_test_manifest`
+(`:6174`) adds `host_test_requires` roots to a host test's include path. `provides_bluetooth` — the
+function all three had to consult — is deleted; its last caller, `unit_unnameable_components`'s
+filter (`:4487`), now asks the seam for itself, which is the question it was actually asking.
+
+Two neighbouring consts were **left alone**, and the plan recorded why rather than moving them:
+`C_LIBRARY_NAMES` is a property of an *identifier* (`clock`, `time`, `malloc` collide with the C
+global scope), and it sits beside `unit_namespace`, the half that applies it — moving it next to
+`ident_of`, 6,700 lines away, would separate a rule from its only reader. The `type:` rule for a
+wrapped library is already generic in `unit_unnameable_components` and irreducible: a directory name
+cannot tell you which class a header declares.
+
+**Move 2, Phase B1** gave the spec the shape to *state* a requirement, with no output change.
+`ComponentSpec` gained three fields — `kconfig`, `seam` (`ComponentSeam`, `component_spec.rs:254`) and
+`host_test_requires` — three anchor properties (`P_KCONFIG`, `P_SEAM`, `P_HOST_TEST_REQUIRES`,
+`:103`), and the round trip through `decompose` / `from_anchor` the other fields already had. All
+seven seam names are required and none is `skip_serializing_if`: a seam with no `param` would be
+handed to a constructor as an unnamed argument, so a `seam:` block missing one **fails to parse**
+rather than arriving half-stated. `validate` (`:388`) refuses three things it is the right place for:
+
+- a `kconfig` line that is not a `CONFIG_…=…` line — `idf.py` silently ignores a malformed line, so a
+  requirement nobody applies would read as one that is met;
+- a **driver** stating a seam — a driver is handed its bus handle and takes no board facts, so a seam
+  is the way in only for a component that owns no bus;
+- a seam with a blank name, naming the field, because all seven are written into a header, a `main/`
+  and a unit's own host test.
+
+`has_contract` deliberately does **not** gain the three: a requirement is not a word anyone wrote
+*about* the component, it is what the build must be told, so a component whose only content is
+`kconfig` is still a stub. `component_provenance` gained them where the comparison lives —
+`states_everything` (`component_provenance.rs:399`, which decides whether one record may adopt
+another) and `field_disagreements` (`:449`, which puts two statements side by side and says what
+differs). A seam disagrees whole rather than field by field: `ComponentSeam`'s `Display`
+(`component_spec.rs:274`) writes all seven labelled names, so the sentence is the two declarations,
+not a boolean.
+
+**Move 2, Phase B2** put the requirement on the row it belongs to. `Row` gained
+`requirements: &'static Requirements` (`component_rows.rs:65`), stated on each of the table's
+twenty-one rows — `&EMPTY_REQUIREMENTS` (`:385`) on twenty, `&BLE_REQUIREMENTS` (`:406`) on `ble` —
+and `requirements_for` collapsed to
+
+```rust
+row_for(id).map(|row| row.requirements).unwrap_or(&EMPTY_REQUIREMENTS)
+```
+
+so the `match` on the identifier is gone, and with it the last place the table and its requirements
+could disagree about which components exist. `spec_from_row` (`:459`) projects the three fields, so a
+spec built from a row states what the row states — and `idf/components/ble/SPIRE.component.yaml`
+gained its three blocks, re-rendered rather than hand-edited: the test asserts the file is byte for
+byte `render_yaml(spec_from_row(row))`. It is the only rendered copy that changed, because the other
+twenty skip empty fields.
+
+**What this does not buy, said plainly.** `idf_projects` holds no `ComponentSpec` and no store handle
+— it reads the catalogue — so the YAML is a *record* of the requirement, not the thing the scaffold
+reads. Making the graph authoritative at scaffold time would mean threading the project's component
+specs into the scaffold; that is a third move, out of scope here and worth stating so that nobody reads
+the phase as having done it. What it does buy is the property the goal named: the requirement is stated
+once, on the component it belongs to, in the code table and in the file a person opens.
+
+Tests written for it, each with the failure it exists to catch:
+
+| Test | What it pins |
+| --- | --- |
+| `ble_states_the_stack_the_host_and_the_include_its_host_test_needs` | the table entry itself: two `CONFIG_BT_*` lines, the seven seam names, `flatbuffers/include` |
+| `a_requirement_is_found_by_the_component_identifier_and_by_nothing_else` | `Ble` answers `ble`; `ble_publisher` — a unit, not a component — answers nothing |
+| `a_requirement_is_stated_once_per_component_not_once_per_unit` | `ble` and `BLE` in one composition state the lines once, in the component's own order, and `ble_publisher` states none |
+| `a_seams_names_cross_into_a_spec_unchanged` | `HostSeam::to_spec` is the only direction: seven `&'static str` out to seven `String`s, nothing lost |
+| `a_row_spec_carries_what_its_row_requires` | B2: what a row states and what a spec built from it states are the same three facts |
+| `the_copy_beside_ble_states_what_its_row_states` | the acceptance: the shipped copy parses to `spec_from_row(row_for("ble"))` **and** re-renders to the same bytes, so the file is the projection rather than a hand-edit that merely parses alike |
+| `a_spec_that_states_a_requirement_survives_its_graph` | B1's round trip, both ways: `reconstruct(decompose(spec))` is the spec, and `parse_yaml(render_yaml(spec))` is too — plus the three YAML keys as written |
+| `a_kconfig_line_that_is_not_a_config_line_is_refused` | the refusal, and the sentence naming the line |
+| `a_driver_states_no_seam` | the taxonomy refusal: a driver is handed its bus handle, so a second route in is a contract that lies |
+| `a_blank_seam_name_is_refused` | the blank-name refusal names the field |
+| `a_seam_missing_one_of_its_names_is_refused` | the block fails to *parse*, so a seam cannot arrive half-stated |
+| `a_copy_written_before_requirements_still_parses_and_renders_as_before` | no migration, on the real `sht20` copy: a spec with none of the three parses and re-renders to the bytes the tree wrote |
+| `two_records_that_differ_about_a_requirement_are_reported` | `field_disagreements` names the differing `kconfig` line and both sides |
+| `a_copy_that_names_another_host_is_reported_against_the_record` | a drifted `fake_type` is one disagreement, reported as the two seams |
+
+The acceptance had to be written in B2 rather than found: `component_status` was the wrong home for
+it, because it compares a *library's* components against the graph, and `ble` has no graph record in
+the vendored library — the row and its copy are a question only the catalogue can answer.
+
+Gates at Phase 16:
+
+| Gate | Result |
+| --- | --- |
+| `cargo test -p spire-esp32 --lib` | 742 passed, 0 failed, 7 ignored |
+| `cargo test -p spire-esp32` (every target) | 30 targets: 959 passed, 0 failed |
+| `cargo check -p spire-esp32 --all-targets` | clean |
+| `cargo clippy -p spire-esp32 --lib` | 16 warnings, the pre-existing baseline; none in `component_rows.rs`, `component_spec.rs` or `component_provenance.rs` |
+| `rustfmt --edition 2021 --check` on the edited files | clean, run per file: a repo-wide `cargo fmt` reflows unrelated files, which is a separate change |
+
+One rendered file changed in the whole phase — `idf/components/ble/SPIRE.component.yaml`, +13 lines —
+and no generated C++ moved. The seam, the `sdkconfig` lines and the host-test include were already
+correct; they now come from one statement of the fact rather than three spellings of it.

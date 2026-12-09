@@ -88,7 +88,9 @@ use spire_core::subsystems::graph::memory_graph::MemoryGraphMessage;
 use tokio::sync::mpsc;
 
 use super::component_persist;
-use super::component_spec::{self, ComponentDevice, ComponentSource, ComponentSpec, FactRef};
+use super::component_spec::{
+    self, ComponentDevice, ComponentSeam, ComponentSource, ComponentSpec, FactRef,
+};
 use super::component_status::components_of;
 use crate::actors::rag_bundle;
 use crate::build::edit_history;
@@ -393,6 +395,15 @@ fn states_everything(superset: &ComponentSpec, subset: &ComponentSpec) -> bool {
             .provides
             .iter()
             .all(|role| superset.provides.contains(role))
+        && subset
+            .kconfig
+            .iter()
+            .all(|line| superset.kconfig.contains(line))
+        && (subset.seam.is_none() || superset.seam == subset.seam)
+        && subset
+            .host_test_requires
+            .iter()
+            .all(|root| superset.host_test_requires.contains(root))
 }
 
 /// The fields two records disagree about, each in a sentence a person can act on — everything except
@@ -435,7 +446,39 @@ fn field_disagreements(graph: &ComponentSpec, copy: &ComponentSpec) -> Vec<Strin
             listed(&copy.provides)
         ));
     }
+    if graph.kconfig != copy.kconfig {
+        sentences.push(format!(
+            "requires the sdkconfig lines {}, but the copy beside it requires {}",
+            listed(&graph.kconfig),
+            listed(&copy.kconfig)
+        ));
+    }
+    if graph.seam != copy.seam {
+        sentences.push(format!(
+            "is handed {}, but the copy beside it is handed {}",
+            seam_summary(graph.seam.as_ref()),
+            seam_summary(copy.seam.as_ref())
+        ));
+    }
+    if graph.host_test_requires != copy.host_test_requires {
+        sentences.push(format!(
+            "puts {} on its own host test's include path, but the copy beside it puts {}",
+            listed(&graph.host_test_requires),
+            listed(&copy.host_test_requires)
+        ));
+    }
     sentences
+}
+
+/// `the host seam include …, type …`, or `no host seam` — how a seam reads in a sentence.
+///
+/// The whole seam rather than a summary of it: the comparison is on all seven names, so a sentence
+/// that named only some of them could report a difference it does not show.
+fn seam_summary(seam: Option<&ComponentSeam>) -> String {
+    match seam {
+        None => "no host seam".to_string(),
+        Some(seam) => format!("the host seam {seam}"),
+    }
 }
 
 /// The documents two records disagree about, in one sentence — or nothing, when they agree.
@@ -1202,6 +1245,9 @@ mod tests {
                 corpus: "device-facts".to_string(),
                 source: "sps30.md".to_string(),
             }],
+            kconfig: Vec::new(),
+            seam: None,
+            host_test_requires: Vec::new(),
         }
     }
 
@@ -1266,6 +1312,72 @@ mod tests {
         assert!(
             !states_everything(&sps30(), &copy) && !states_everything(&copy, &sps30()),
             "each states something the other contradicts"
+        );
+    }
+
+    /// **A requirement is a field like any other on the page**, and the one a person is least likely to
+    /// notice going stale: the copy beside the component would name a stack the record does not, and
+    /// nothing else in the build reads both.
+    #[test]
+    fn two_records_that_differ_about_a_requirement_are_reported() {
+        let tree = library_with(&[("sps30", ComponentKind::Driver)]);
+        let mut copy = sps30();
+        copy.kconfig = vec!["CONFIG_SPS30_ENABLED=y".to_string()];
+        render(tree.path(), &copy);
+
+        let reported = record_disagreements(tree.path(), "sps30", &sps30());
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert!(reported[0].contains("sdkconfig lines"), "{reported:?}");
+        assert!(
+            reported[0].contains("CONFIG_SPS30_ENABLED=y"),
+            "{reported:?}"
+        );
+        assert!(
+            reported[0].contains("nothing"),
+            "the record states none: {reported:?}"
+        );
+
+        // The copy states everything the record does, so a repair may adopt it rather than ask.
+        assert!(
+            states_everything(&copy, &sps30()),
+            "the copy is the fuller record"
+        );
+        assert!(
+            !states_everything(&sps30(), &copy),
+            "and not the other way round"
+        );
+    }
+
+    /// The seam names a header, a `main/` and a unit's own test all spell, so a copy that fakes it
+    /// differently is a test build for a class nobody wrote. The sentence carries all seven names,
+    /// because any one of them drifting is the same finding.
+    #[test]
+    fn a_copy_that_names_another_host_is_reported_against_the_record() {
+        let tree = library_with(&[("ble", ComponentKind::Library)]);
+        let mut record = ComponentSpec::new("ble", ComponentKind::Library);
+        record.description = "A BLE GATT peripheral.".to_string();
+        record.seam = Some(ComponentSeam {
+            include: "ble_host.hpp".to_string(),
+            type_name: "ble::Host".to_string(),
+            param: "host".to_string(),
+            member: "host_".to_string(),
+            fake_type: "ble::test::FakeHost".to_string(),
+            real_include: "ble_nimble.hpp".to_string(),
+            real_type: "ble::NimbleHost".to_string(),
+        });
+        let mut copy = record.clone();
+        copy.seam.as_mut().unwrap().fake_type = "ble::test::FakeOther".to_string();
+        render(tree.path(), &copy);
+
+        let reported = record_disagreements(tree.path(), "ble", &record);
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert!(
+            reported[0].contains("fake ble::test::FakeHost"),
+            "the record's own fake: {reported:?}"
+        );
+        assert!(
+            reported[0].contains("fake ble::test::FakeOther"),
+            "and the copy's: {reported:?}"
         );
     }
 

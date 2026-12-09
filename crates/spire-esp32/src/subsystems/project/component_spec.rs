@@ -97,6 +97,12 @@ const P_ADDRESS: &str = "address";
 const P_PATH: &str = "path";
 const P_CORPUS: &str = "corpus";
 const P_SOURCE: &str = "source";
+/// What the build must be told for this component — the lines, the seam and the host test's roots.
+/// All three ride on the anchor: they describe the component itself, and pointing at them from a node
+/// of their own would be a shape with nothing on the other end.
+const P_KCONFIG: &str = "kconfig";
+const P_HOST_TEST_REQUIRES: &str = "host_test_requires";
+const P_SEAM: &str = "seam";
 
 /// The graph key of the `index`th role node.
 fn role_node(index: usize) -> String {
@@ -231,6 +237,56 @@ pub struct FactRef {
     pub source: String,
 }
 
+/// The names a component's **host seam** takes, as a spec holds them.
+///
+/// The catalogue states the same seven names as `&'static str`
+/// ([`component_rows::HostSeam`](super::component_rows::HostSeam)) because it is a table of constants;
+/// a spec is read back from a rendered file and cannot borrow from it, so this is the owned copy. The
+/// only direction that exists is catalogue → spec
+/// ([`HostSeam::to_spec`](super::component_rows::HostSeam::to_spec)): nothing writes a spec's names
+/// back into the table.
+///
+/// All seven are required, and none is `skip_serializing_if`: a seam with no `param` would be handed
+/// to a constructor as an unnamed argument, so a `seam:` block missing any of them **fails to parse**
+/// rather than arriving half-stated. Whether there is a seam at all is
+/// [`ComponentSpec::seam`]'s question, not this one's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentSeam {
+    /// The include that declares the seam.
+    pub include: String,
+    /// The abstract type the real stack and the fake both implement.
+    pub type_name: String,
+    /// The constructor argument's name, which `main/` and a unit's host test both pass.
+    pub param: String,
+    /// The member the argument is kept as, in the house `<word>_` style.
+    pub member: String,
+    /// The concrete fake a unit's host test builds.
+    pub fake_type: String,
+    /// The include that declares the real host — `main/`'s, on a chip.
+    pub real_include: String,
+    /// The real implementation `main/` owns and hands over at `spawn`.
+    pub real_type: String,
+}
+
+// The seven names as one line, for the sentence a disagreement is reported in. All seven, each
+// labelled: any one of them drifting is the same finding, and what a reader is doing is putting two
+// declarations side by side.
+impl std::fmt::Display for ComponentSeam {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "include {}, type {}, param {}, member {}, fake {}, real {} of {}",
+            self.include,
+            self.type_name,
+            self.param,
+            self.member,
+            self.fake_type,
+            self.real_include,
+            self.real_type
+        )
+    }
+}
+
 /// **A component's contract** — what it is, and what a fill is asked to make it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComponentSpec {
@@ -250,6 +306,19 @@ pub struct ComponentSpec {
     /// The capability paths it provides, in the order the spec states them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provides: Vec<String>,
+    /// The `sdkconfig` lines the component is not free without, written verbatim.
+    ///
+    /// A requirement of the *build*, not of the code: a component that reaches a radio states the
+    /// stack that must be compiled for its host to exist at all. Read by the one phase that writes
+    /// `sdkconfig.defaults`, so the fact lives with the component rather than in the scaffold.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kconfig: Vec<String>,
+    /// The seam a unit that holds the component is handed, when it cannot construct it alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seam: Option<ComponentSeam>,
+    /// The library-relative include roots the component's own host test needs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_test_requires: Vec<String>,
     /// The corpus documents the spec stands on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub facts: Vec<FactRef>,
@@ -266,6 +335,9 @@ impl ComponentSpec {
             invariants: Vec::new(),
             device: None,
             provides: Vec::new(),
+            kconfig: Vec::new(),
+            seam: None,
+            host_test_requires: Vec::new(),
             facts: Vec::new(),
         }
     }
@@ -281,6 +353,10 @@ impl ComponentSpec {
     ///
     /// A predicate, not a verdict: it says nothing about whether the decision still stands
     /// ([`freshness`]) and nothing about whether the prose is any good.
+    ///
+    /// A **requirement** is deliberately out of the question: `kconfig`, `seam` and
+    /// `host_test_requires` say what the *build* must be told, not a word anyone wrote about the
+    /// component, so a component that states only those is still one nobody has described.
     pub fn has_contract(&self) -> bool {
         !self.description.trim().is_empty()
             || !self.invariants.is_empty()
@@ -291,7 +367,7 @@ impl ComponentSpec {
 
     /// Refuse a spec that states something the rest of the system cannot honour.
     ///
-    /// Four checks, each one a contract that would otherwise lie:
+    /// Six checks, each one a contract that would otherwise lie:
     /// * a **role** has to be a capability path the vocabulary knows — a misspelling would read as
     ///   "provides nothing", which is the silent absence the vocabulary exists to prevent;
     /// * a **device** belongs to a driver: a library naming one is a device it never touches;
@@ -303,6 +379,12 @@ impl ComponentSpec {
     ///   retrieval seam promotes the part's own document for exactly this reason
     ///   ([`document_is_the_parts_own`]); refusing it at the record is what stops it returning
     ///   through a backfill, a hand edit or a merge.
+    /// * a **`kconfig` line** has to be one `idf.py` reads ([`is_a_config_line`]) — the scaffold
+    ///   writes it into `sdkconfig.defaults` verbatim, and a line the reader skips is a requirement
+    ///   that reads as met;
+    /// * a **seam** belongs to a component that owns no bus: a driver is handed its bus handle
+    ///   instead, and all seven of the seam's names have to be there — an empty one is a declaration
+    ///   nothing can be called by.
     pub fn validate(&self) -> Result<(), String> {
         if self.name.trim().is_empty() {
             return Err("a component spec needs a name".to_string());
@@ -376,8 +458,64 @@ impl ComponentSpec {
                 ));
             }
         }
+        for line in &self.kconfig {
+            if !is_a_config_line(line) {
+                return Err(format!(
+                    "'{line}' is not a `CONFIG_…=…` line — a line `idf.py` cannot read is silently \
+                     ignored, so a requirement nobody applies would read as one that is met"
+                ));
+            }
+        }
+        if let Some(seam) = &self.seam {
+            if self.kind == ComponentKind::Driver {
+                return Err(format!(
+                    "a driver states a host seam ('{}'), but a driver is handed its bus handle and \
+                     takes no board facts — the seam is the way in for a component that owns no bus",
+                    seam.include
+                ));
+            }
+            if let Some((field, _)) = seam_names(seam)
+                .iter()
+                .find(|(_, name)| name.trim().is_empty())
+            {
+                return Err(format!(
+                    "the seam's '{field}' is blank — all seven names are written into a header, a \
+                     `main/` and a unit's own host test, and an empty one would be a declaration \
+                     nothing can be called by"
+                ));
+            }
+        }
         Ok(())
     }
+}
+
+/// The seam's seven names, each with the word a refusal calls it by.
+fn seam_names(seam: &ComponentSeam) -> [(&'static str, &str); 7] {
+    [
+        ("include", seam.include.as_str()),
+        ("type_name", seam.type_name.as_str()),
+        ("param", seam.param.as_str()),
+        ("member", seam.member.as_str()),
+        ("fake_type", seam.fake_type.as_str()),
+        ("real_include", seam.real_include.as_str()),
+        ("real_type", seam.real_type.as_str()),
+    ]
+}
+
+/// Whether `line` is a `CONFIG_NAME=value` line — the only shape a requirement may take.
+///
+/// Verbatim is the point: the line is written into `sdkconfig.defaults` exactly as the component states
+/// it, so it has to be a line `idf.py` reads. A malformed one is silently ignored, which would leave a
+/// requirement that reads as stated and does nothing — the same lie
+/// [`capability_vocabulary`]'s check refuses on the other side of a spec.
+fn is_a_config_line(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("CONFIG_") else {
+        return false;
+    };
+    let Some((name, _value)) = rest.split_once('=') else {
+        return false;
+    };
+    !name.is_empty() && !line.chars().any(char::is_whitespace)
 }
 
 /// Decompose a component spec into its graph: the anchor, the device and roles/facts when stated,
@@ -388,13 +526,19 @@ impl ComponentSpec {
 /// in the code it writes, not here.
 pub fn decompose(spec: &ComponentSpec) -> ComponentGraph {
     let mut g = ComponentGraph::default();
-    g.nodes.push(
-        ComponentNode::new(node::ANCHOR, ROOT)
-            .described(&spec.description)
-            .with(P_NAME, json!(spec.name))
-            .with(P_KIND, json!(spec.kind.as_str()))
-            .with(P_INVARIANTS, json!(spec.invariants)),
-    );
+    let mut anchor = ComponentNode::new(node::ANCHOR, ROOT)
+        .described(&spec.description)
+        .with(P_NAME, json!(spec.name))
+        .with(P_KIND, json!(spec.kind.as_str()))
+        .with(P_INVARIANTS, json!(spec.invariants))
+        .with(P_KCONFIG, json!(spec.kconfig))
+        .with(P_HOST_TEST_REQUIRES, json!(spec.host_test_requires));
+    // Only when there is one: an absent seam is an absent property, not an empty object, so a graph
+    // written before a component had one reads back as having none.
+    if let Some(seam) = &spec.seam {
+        anchor = anchor.with(P_SEAM, json!(seam));
+    }
+    g.nodes.push(anchor);
 
     if let Some(device) = &spec.device {
         let name = "device";
@@ -496,6 +640,19 @@ pub fn reconstruct(g: &ComponentGraph) -> Result<ComponentSpec, String> {
         })
         .collect::<Result<Vec<_>, String>>()?;
 
+    // The seam is one JSON object, serialised and read back by the same `serde` shape the rendered
+    // copy uses, so the key spelling inside it is stated once. A block that is there but unreadable is
+    // refused rather than dropped: a spec that had a seam and silently lost it would hand a unit's
+    // host test a fake nobody builds. An absent property is a component with no seam, which is most
+    // of them — and what a graph written before the field existed reads back as.
+    let seam = match prop(anchor, P_SEAM) {
+        None => None,
+        Some(value) => Some(
+            serde_json::from_value::<ComponentSeam>(value.clone())
+                .map_err(|e| format!("the component's seam is not one: {e}"))?,
+        ),
+    };
+
     Ok(ComponentSpec {
         name,
         kind,
@@ -503,6 +660,9 @@ pub fn reconstruct(g: &ComponentGraph) -> Result<ComponentSpec, String> {
         invariants: prop_list(anchor, P_INVARIANTS),
         device,
         provides,
+        kconfig: prop_list(anchor, P_KCONFIG),
+        seam,
+        host_test_requires: prop_list(anchor, P_HOST_TEST_REQUIRES),
         facts,
     })
 }
@@ -732,7 +892,33 @@ mod tests {
                 corpus: "device-facts".to_string(),
                 source: "sps30.md".to_string(),
             }],
+            kconfig: Vec::new(),
+            seam: None,
+            host_test_requires: Vec::new(),
         }
+    }
+
+    /// A **library that states all three requirements**: the lines the stack needs, the seam a unit
+    /// holding it is handed, and the include its own host test compiles against.
+    fn ble_like() -> ComponentSpec {
+        let mut spec = ComponentSpec::new("ble", ComponentKind::Library);
+        spec.description = "A BLE GATT peripheral.".to_string();
+        spec.provides = vec!["radio.bluetooth".to_string()];
+        spec.kconfig = vec![
+            "CONFIG_BT_ENABLED=y".to_string(),
+            "CONFIG_BT_NIMBLE_ENABLED=y".to_string(),
+        ];
+        spec.seam = Some(ComponentSeam {
+            include: "ble_host.hpp".to_string(),
+            type_name: "ble::Host".to_string(),
+            param: "host".to_string(),
+            member: "host_".to_string(),
+            fake_type: "ble::test::FakeHost".to_string(),
+            real_include: "ble_nimble.hpp".to_string(),
+            real_type: "ble::NimbleHost".to_string(),
+        });
+        spec.host_test_requires = vec!["flatbuffers/include".to_string()];
+        spec
     }
 
     fn count(g: &ComponentGraph, subtype: &str) -> usize {
@@ -763,6 +949,76 @@ mod tests {
         let spec = sps30();
         let g = decompose(&spec);
         assert_eq!(reconstruct(&g), Ok(spec), "the contract survives the graph");
+    }
+
+    /// **A requirement survives both shapes a spec is stored in** — the graph the store holds and the
+    /// copy beside the component. What a build file has to be told about a component is the one thing
+    /// that cannot be re-derived from the code: a seam that survived one shape and not the other would
+    /// be a header nobody's host test builds.
+    #[test]
+    fn a_spec_that_states_a_requirement_survives_its_graph() {
+        let spec = ble_like();
+        let g = decompose(&spec);
+        assert_eq!(
+            reconstruct(&g),
+            Ok(spec.clone()),
+            "the requirement survives the graph"
+        );
+        assert_eq!(
+            parse_yaml(&render_yaml(&spec)),
+            Ok(spec),
+            "and the copy beside the component says the same three things"
+        );
+
+        let yaml: serde_json::Value =
+            serde_yaml::from_str(&render_yaml(&ble_like())).expect("parses");
+        assert_eq!(yaml["kconfig"][0], "CONFIG_BT_ENABLED=y");
+        assert_eq!(yaml["seam"]["param"], "host");
+        assert_eq!(yaml["host_test_requires"][0], "flatbuffers/include");
+    }
+
+    /// A `seam:` block is written whole or not at all. Six of the seven names would be a constructor
+    /// argument with no parameter name — a compile error in a file nobody edited — so the copy is
+    /// refused where it is read, and the refusal says which word is missing.
+    #[test]
+    fn a_seam_missing_one_of_its_names_is_refused() {
+        let text = "\
+name: ble
+kind: library
+seam:
+  include: ble_host.hpp
+  type_name: ble::Host
+  member: host_
+  fake_type: ble::test::FakeHost
+  real_include: ble_nimble.hpp
+  real_type: ble::NimbleHost
+";
+        let err = parse_yaml(text).expect_err("refused");
+        assert!(
+            err.contains("param"),
+            "the refusal names the missing word: {err}"
+        );
+    }
+
+    /// **The copies in the tree were rendered before a spec could state a requirement**, and they are
+    /// still specs: absent is absent, and rendering one back gives the text the tree already holds. That
+    /// is what `skip_serializing_if` on all three fields buys — adding them rewrites no component.
+    #[test]
+    fn a_copy_written_before_requirements_still_parses_and_renders_as_before() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../idf/components/sht20/SPIRE.component.yaml");
+        let text =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let spec = parse_yaml(&text).expect("a copy with no requirements is still a spec");
+        assert!(
+            spec.kconfig.is_empty() && spec.seam.is_none() && spec.host_test_requires.is_empty(),
+            "a component that requires nothing of the build says nothing"
+        );
+        assert_eq!(
+            render_yaml(&spec),
+            text,
+            "and re-renders as the tree wrote it"
+        );
     }
 
     #[test]
@@ -816,6 +1072,9 @@ mod tests {
             device: None,
             provides: Vec::new(),
             facts: Vec::new(),
+            kconfig: Vec::new(),
+            seam: None,
+            host_test_requires: Vec::new(),
         };
         let g = decompose(&spec);
         assert_eq!(count(&g, node::DEVICE), 0);
@@ -916,6 +1175,51 @@ mod tests {
         let mut spec = sps30();
         spec.device.as_mut().unwrap().bus = String::new();
         assert!(spec.validate().is_err());
+    }
+
+    /// **A line `idf.py` does not read is worse than no line**: the requirement reads as stated and the
+    /// build never sees it. The scaffold writes these verbatim, so the shape is checked where the spec is
+    /// stored rather than at the write.
+    #[test]
+    fn a_kconfig_line_that_is_not_a_config_line_is_refused() {
+        for bad in [
+            "BT_ENABLED=y",
+            "CONFIG_BT_ENABLED",
+            "CONFIG_BT_ENABLED = y",
+            "CONFIG_=y",
+            "CONFIG_BT_ENABLED=y ",
+        ] {
+            let mut spec = ble_like();
+            spec.kconfig = vec![bad.to_string()];
+            let err = spec.validate().expect_err("refused");
+            assert!(err.contains(bad), "the refusal quotes the line: {err}");
+        }
+        assert!(ble_like().validate().is_ok(), "{:?}", ble_like().validate());
+    }
+
+    /// A driver is handed its **bus handle**; a seam is the way in for a component that owns no bus.
+    /// Both at once would be two answers to one question, and the skeleton would be built for one of
+    /// them.
+    #[test]
+    fn a_driver_states_no_seam() {
+        let mut spec = sps30();
+        spec.seam = ble_like().seam;
+        let err = spec.validate().expect_err("refused");
+        assert!(err.contains("bus handle"), "{err}");
+        assert!(err.contains("ble_host.hpp"), "and names it: {err}");
+    }
+
+    /// All seven names are written into a header, a `main/` and a unit's own host test; a blank one is a
+    /// declaration nothing can be called by.
+    #[test]
+    fn a_blank_seam_name_is_refused() {
+        let mut spec = ble_like();
+        spec.seam.as_mut().unwrap().member = "  ".to_string();
+        let err = spec.validate().expect_err("refused");
+        assert!(
+            err.contains("'member'"),
+            "the refusal names the field: {err}"
+        );
     }
 
     /// **The record cannot be made to lie.** `device-facts` is keyed by part, so a fact naming

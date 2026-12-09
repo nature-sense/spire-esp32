@@ -328,6 +328,9 @@ mod tests {
                 corpus: "device-facts".to_string(),
                 source: "sps30.md".to_string(),
             }],
+            kconfig: Vec::new(),
+            seam: None,
+            host_test_requires: Vec::new(),
         }
     }
 

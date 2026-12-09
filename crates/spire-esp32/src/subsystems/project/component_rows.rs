@@ -17,6 +17,14 @@
 //! component's manifest is refused by `check_kind` before anything is stored, because the manifest
 //! decided the skeleton and this table never did.
 //!
+//! Its [`Row::requirements`] are the exception, and deliberately so: what the *build* must be told —
+//! the `sdkconfig` lines, the host seam, a host test's include root — is read from here by the phase
+//! that writes `sdkconfig.defaults`, not from the graph. The graph holds the same three facts, because
+//! [`spec_from_row`] projects them and a spec can state them (so `ble`'s copy carries them beside the
+//! code), but it is a **record** of the requirement rather than the scaffold's input: `idf_projects`
+//! holds no store handle, and threading one in would make a build step open a library's graph to
+//! answer a question its own table answers.
+//!
 //! # One table, every project
 //!
 //! The table also describes an application's own units — the actors and message header of
@@ -32,7 +40,7 @@
 
 use std::path::Path;
 
-use super::component_spec::{ComponentDevice, ComponentSpec, FactRef};
+use super::component_spec::{ComponentDevice, ComponentSeam, ComponentSpec, FactRef};
 use crate::build::idf_projects::{ident_of, ComponentKind};
 /// The corpus the `facts` references point into.
 const DEVICE_FACTS: &str = "device-facts";
@@ -48,6 +56,13 @@ pub struct Row {
     pub bus: Option<&'static str>,
     /// The capability paths its job names, from `schema/capabilities.yaml`.
     pub provides: &'static [&'static str],
+    /// What the **build** must be told for the component to work — see [`Requirements`].
+    ///
+    /// Stated on the row rather than looked up by name elsewhere, because it is a fact about this
+    /// component and about nothing else. Every row that requires nothing borrows
+    /// [`EMPTY_REQUIREMENTS`], so the table says so rather than leaving the field to be filled in by
+    /// whoever reads it.
+    pub requirements: &'static Requirements,
     /// The properties that must hold regardless of how it is written (the spec's `invariants`).
     pub invariants: &'static [&'static str],
     /// The `device-facts` document its code is written from, when there is one.
@@ -62,6 +77,7 @@ pub const ROWS: &[Row] = &[
         description: "An AXP2101 power-management IC: the rails, the charging and the battery gauge, over I2C.",
         bus: Some("i2c"),
         provides: &["power.pmu"],
+        requirements: &EMPTY_REQUIREMENTS,
         fact: Some("axp2101.md"),
         invariants: &["it owns its bus handle and takes no board facts — pins, ports and the address are the application's", "it reaches the bus through bus_write / bus_read / bus_write_read and nothing else", "it reports failure by returning false, never by logging", "it reads only: the power tree — what gets written — is the board's"],
     },
@@ -71,6 +87,7 @@ pub const ROWS: &[Row] = &[
         description: "A BM8563 real-time clock: a battery-backed wall clock, over I2C.",
         bus: Some("i2c"),
         provides: &["timekeeping.rtc"],
+        requirements: &EMPTY_REQUIREMENTS,
         fact: Some("bm8563.md"),
         invariants: &["it owns its bus handle and takes no board facts — pins, ports and the address are the application's", "it reaches the bus through bus_write / bus_read / bus_write_read and nothing else", "it reports failure by returning false, never by logging", "a time that cannot be trusted is not a time: the voltage-low flag makes now() return false", "the clock is read and written as one seven-register frame, not register by register"],
     },
@@ -80,6 +97,7 @@ pub const ROWS: &[Row] = &[
         description: "A BMI270 inertial measurement unit: three axes of acceleration, three of rotation and its own temperature, over I2C.",
         bus: Some("i2c"),
         provides: &["sensing.imu"],
+        requirements: &EMPTY_REQUIREMENTS,
         fact: Some("bmi270.md"),
         invariants: &["it owns its bus handle and takes no board facts — pins, ports and the address are the application's", "it reaches the bus through bus_write / bus_read / bus_write_read and nothing else", "it reports failure by returning false, never by logging", "it reads the range registers rather than assuming the reset default; an unknown range is a failure", "the counts are signed, two's-complement words"],
     },
@@ -89,6 +107,7 @@ pub const ROWS: &[Row] = &[
         description: "A FocalTech FT6336 capacitive touch controller: one touch point, read register by register over I2C.",
         bus: Some("i2c"),
         provides: &["media.touch"],
+        requirements: &EMPTY_REQUIREMENTS,
         fact: Some("ft6336.md"),
         invariants: &["it owns its bus handle and takes no board facts — pins, ports and the address are the application's", "it reaches the bus through bus_write / bus_read / bus_write_read and nothing else", "it reports failure by returning false, never by logging", "status 0 is a successful read with no finger, not a failure", "a coordinate is twelve bits, high nibble first"],
     },
@@ -98,6 +117,7 @@ pub const ROWS: &[Row] = &[
         description: "An ILI9342 panel controller: the CoreS3's 320x240 IPS, driven over SPI command by command.",
         bus: Some("spi"),
         provides: &["media.display"],
+        requirements: &EMPTY_REQUIREMENTS,
         fact: Some("ili9342.md"),
         invariants: &["it owns its bus handle and takes no board facts — the reset line, the data/command line, the backlight and the clock are the board's", "it reaches the panel through bus_command / bus_data / bus_delay_ms and nothing else", "it reports failure by returning false, never by logging", "the panel's facts — geometry, revision, colour order, the frame it is left in — live in the header"],
     },
@@ -107,6 +127,7 @@ pub const ROWS: &[Row] = &[
         description: "A Sensirion SEN66 environmental sensor: PM1.0, PM2.5, PM4.0 and PM10, temperature, humidity, VOC and NOx indexes, and CO2, read by command over I2C.",
         bus: Some("i2c"),
         provides: &["sensing.particulate", "sensing.temperature", "sensing.humidity", "sensing.co2", "sensing.voc", "sensing.nox"],
+        requirements: &EMPTY_REQUIREMENTS,
         fact: Some("sen66.md"),
         invariants: &["it owns its bus handle and takes no board facts — pins, ports and the address are the application's", "it reaches the bus through bus_write / bus_read / bus_write_read and nothing else", "it reports failure by returning false, never by logging", "a sample is produced on the part's clock, not the caller's", "a reply whose CRC-8 disagrees is a failed reading, not a value", "one read returns all nine values — the device sends them together, and half a sample is not a sample"],
     },
@@ -116,6 +137,7 @@ pub const ROWS: &[Row] = &[
         description: "A Sensirion SHT20 humidity-and-temperature sensor, read by command over I2C.",
         bus: Some("i2c"),
         provides: &["sensing.temperature", "sensing.humidity"],
+        requirements: &EMPTY_REQUIREMENTS,
         fact: Some("sht20.md"),
         invariants: &["it owns its bus handle and takes no board facts — pins, ports and the address are the application's", "it reaches the bus through bus_write / bus_read / bus_write_read and nothing else", "it reports failure by returning false, never by logging", "a reply whose CRC-8 disagrees is a failed reading, not a value", "a measurement is the sensor's hold-master mode — one bus_write_read (0xE3 / 0xE5) per reading, and nothing in this driver waits"],
     },
@@ -125,6 +147,7 @@ pub const ROWS: &[Row] = &[
         description: "A Sensirion SPS30 particulate-matter sensor: PM1.0, PM2.5, PM4.0 and PM10, read by command over I2C.",
         bus: Some("i2c"),
         provides: &["sensing.particulate"],
+        requirements: &EMPTY_REQUIREMENTS,
         fact: Some("sps30.md"),
         invariants: &["it owns its bus handle and takes no board facts — pins, ports and the address are the application's", "it reaches the bus through bus_write / bus_read / bus_write_read and nothing else", "it reports failure by returning false, never by logging", "a sample is produced on the part's clock, not the caller's", "a reply whose CRC-8 disagrees is a failed reading, not a value"],
     },
@@ -137,6 +160,7 @@ pub const ROWS: &[Row] = &[
         description: "An ST7789 panel controller: a 240x320 portrait IPS, driven over SPI command by command.",
         bus: Some("spi"),
         provides: &["media.display"],
+        requirements: &EMPTY_REQUIREMENTS,
         fact: Some("st7789.md"),
         invariants: &["it owns its bus handle and takes no board facts — the reset line, the data/command line, the backlight and the clock are the board's", "it reaches the panel through bus_command / bus_data / bus_delay_ms and nothing else", "it reports failure by returning false, never by logging", "the panel's facts — geometry and colour order — live in the header"],
     },
@@ -146,6 +170,7 @@ pub const ROWS: &[Row] = &[
         description: "A Vishay VEML7700 ambient-light sensor: the raw 16-bit ALS count, unscaled, over I2C.",
         bus: Some("i2c"),
         provides: &["sensing.light"],
+        requirements: &EMPTY_REQUIREMENTS,
         fact: Some("veml7700.md"),
         invariants: &["it owns its bus handle and takes no board facts — pins, ports and the address are the application's", "it reaches the bus through bus_write / bus_read / bus_write_read and nothing else", "it reports failure by returning false, never by logging", "a failed exchange returns false, never a count of 0, because zero is a legitimate ALS count", "no lux conversion and no gain, integration-time, power-mode or interrupt configuration: the part is read at its power-on defaults", "a read never puts the part into shutdown as a side effect"],
     },
@@ -156,6 +181,7 @@ pub const ROWS: &[Row] = &[
         description: "A classical actor: a mailbox, a task of its own and on_message.",
         bus: None,
         provides: &[],
+        requirements: &EMPTY_REQUIREMENTS,
         fact: None,
         invariants: &[],
     },
@@ -165,6 +191,7 @@ pub const ROWS: &[Row] = &[
         description: "A BLE GATT peripheral: it maps characteristic UUIDs to stack handles, routes a peer's write to the characteristic that owns it, and publishes values as notifications.",
         bus: None,
         provides: &["radio.bluetooth"],
+        requirements: &BLE_REQUIREMENTS,
         fact: None,
         invariants: &[
             "it owns no radio, no pins and no board facts — the stack beneath the host is the application's",
@@ -182,6 +209,7 @@ pub const ROWS: &[Row] = &[
         description: "The LVGL surface: one lv_display, the draw buffer LVGL renders into, and the flush callback that hands each changed rectangle to a pixel sink.",
         bus: None,
         provides: &[],
+        requirements: &EMPTY_REQUIREMENTS,
         fact: None,
         invariants: &[],
     },
@@ -191,6 +219,7 @@ pub const ROWS: &[Row] = &[
         description: "RAMEN: a compact single-header C++20 message-passing framework for hard real-time embedded systems.",
         bus: None,
         provides: &[],
+        requirements: &EMPTY_REQUIREMENTS,
         fact: None,
         invariants: &[],
     },
@@ -200,6 +229,7 @@ pub const ROWS: &[Row] = &[
         description: "A sliding-window average of float samples, over storage the caller owns.",
         bus: None,
         provides: &[],
+        requirements: &EMPTY_REQUIREMENTS,
         fact: None,
         invariants: &[],
     },
@@ -209,6 +239,7 @@ pub const ROWS: &[Row] = &[
         description: "One loop on a FreeRTOS task of its own, and the one logging seam: the seam both application frameworks stand on.",
         bus: None,
         provides: &[],
+        requirements: &EMPTY_REQUIREMENTS,
         fact: None,
         invariants: &[],
     },
@@ -225,6 +256,7 @@ pub const ROWS: &[Row] = &[
         description: "The composition's shared message types — the one header every unit of the application includes: the plain-data structs that cross an edge, and the per-actor message-sets that name them.",
         bus: None,
         provides: &[],
+        requirements: &EMPTY_REQUIREMENTS,
         fact: None,
         invariants: &[
             "plain data only: no heap, no ownership and no virtual anything, because an actor's message is copied into a mailbox",
@@ -239,6 +271,7 @@ pub const ROWS: &[Row] = &[
         description: "The clock: it owns the RTC, fires on the read interval and sends each `Tick` with the time it read.",
         bus: None,
         provides: &[],
+        requirements: &EMPTY_REQUIREMENTS,
         fact: None,
         invariants: &[
             "it owns the RTC and is the one writer of it — no other unit reads a clock of its own",
@@ -253,6 +286,7 @@ pub const ROWS: &[Row] = &[
         description: "The hub: the BLE link and the recording state machine — it publishes each `Sample` and every `StorageStatus` to the phone, and turns a Control, Config or Time write into exactly one command for the unit that owns the device.",
         bus: None,
         provides: &[],
+        requirements: &EMPTY_REQUIREMENTS,
         fact: None,
         invariants: &[
             "the wire contract is the composition's: the service and its characteristics come from network.ble in composition.spire, and the GATT table this class registers is asserted against those strings",
@@ -267,6 +301,7 @@ pub const ROWS: &[Row] = &[
         description: "The sensor: it owns the SEN66 — a `Tick` makes it read the nine values the part returns together and post one `Sample` to the recorder and to the hub, and measurement follows the hub's state machine.",
         bus: None,
         provides: &[],
+        requirements: &EMPTY_REQUIREMENTS,
         fact: None,
         invariants: &[
             "it owns the SEN66; the last reading stays on the device, so no second copy of it is kept here",
@@ -281,6 +316,7 @@ pub const ROWS: &[Row] = &[
         description: "The recorder: it owns the SD card and the open session file — it appends each `Sample` as a fixed binary record with a flush per write, and posts the card's condition as `StorageStatus`.",
         bus: None,
         provides: &[],
+        requirements: &EMPTY_REQUIREMENTS,
         fact: None,
         invariants: &[
             "the open session file and the sample count are not stored twice: the file is the card's, and the count is derived from its size on demand",
@@ -296,6 +332,103 @@ pub fn rows() -> &'static [Row] {
     ROWS
 }
 
+/// The **host seam** a component that reaches hardware through an injected interface must be handed —
+/// the names written down once so the firmware's header, `main/`'s spawn and the unit's own host test
+/// read them from the same place rather than each guessing a spelling.
+///
+/// `ble::Host` is the abstract seam; `ble::test::FakeHost` is the double `ble`'s `test/` directory
+/// ships, and the **same** `<ble_host.hpp>` include resolves to each — the component's `test/` comes
+/// first on a host test's include path, so one line compiles on both targets.
+#[derive(Clone, Copy)]
+pub struct HostSeam {
+    /// The include that declares the seam.
+    pub include: &'static str,
+    /// The abstract type the real stack and the fake both implement.
+    pub type_name: &'static str,
+    /// The constructor argument's name, which `main/` and the test both pass.
+    pub param: &'static str,
+    /// The member the argument is kept as, in the house `<word>_` style.
+    pub member: &'static str,
+    /// The concrete fake the unit's host test builds.
+    pub fake_type: &'static str,
+    /// The include that declares the real host — `main/`'s, on a chip.
+    pub real_include: &'static str,
+    /// The real implementation `main/` owns and hands over at `spawn`.
+    pub real_type: &'static str,
+}
+
+/// What a component **requires of the build** — the facts about the platform it is compiled for that
+/// none of its own files can state.
+///
+/// A component states what it *is* (`description`, `provides`, `invariants`); this states what it
+/// needs written *elsewhere*: the `sdkconfig` lines its capability is not free without, the host seam
+/// a unit that holds it must be handed, and the include roots its own host test compiles against.
+///
+/// It is stated once, on the row of the component it belongs to ([`Row::requirements`]), and
+/// [`spec_from_row`] projects it into the spec — so the rendered `SPIRE.component.yaml` beside the
+/// component *records* it too, and the plan's `ble` copy is the only one that changes (the other
+/// twenty state nothing, and an unstated requirement is not serialised). The scaffold still reads the
+/// table rather than that file, which is the one thing B2 does not buy.
+#[derive(Clone, Copy)]
+pub struct Requirements {
+    /// The `sdkconfig` lines the component is not free without — `CONFIG_BT_ENABLED=y` and the rest
+    /// that make `ble::NimbleHost` exist at all.
+    pub kconfig: &'static [&'static str],
+    /// The seam a unit that holds the component is handed, when it cannot construct it alone.
+    pub seam: Option<&'static HostSeam>,
+    /// The include roots the component's host test needs on its path.
+    pub host_test_requires: &'static [&'static str],
+}
+
+/// What a component the table says nothing about requires: nothing. Shared, so a row (or a lookup
+/// miss) borrows a value rather than allocating one.
+pub const EMPTY_REQUIREMENTS: Requirements = Requirements {
+    kconfig: &[],
+    seam: None,
+    host_test_requires: &[],
+};
+
+/// The seam `ble` is handed. It owns no radio — its own manifest says it reaches the stack through
+/// `Host` and nothing else — so a unit that holds it takes a `ble::Host&`, and the scaffold writes
+/// that seam in the header, in `main/` and in the unit's own host test.
+pub const BLE_HOST_SEAM: HostSeam = HostSeam {
+    include: "ble_host.hpp",
+    type_name: "ble::Host",
+    param: "host",
+    member: "host_",
+    fake_type: "ble::test::FakeHost",
+    real_include: "ble_nimble.hpp",
+    real_type: "ble::NimbleHost",
+};
+
+/// `ble`'s requirements: the nimBLE stack switched on, the host it is reached through, and the
+/// FlatBuffers include its own host test compiles against.
+const BLE_REQUIREMENTS: Requirements = Requirements {
+    kconfig: &["CONFIG_BT_ENABLED=y", "CONFIG_BT_NIMBLE_ENABLED=y"],
+    seam: Some(&BLE_HOST_SEAM),
+    host_test_requires: &["flatbuffers/include"],
+};
+
+impl HostSeam {
+    /// The seam as a **spec** holds it — the const table's `&'static str` names copied into the owned
+    /// form a rendered `SPIRE.component.yaml` is read back into.
+    ///
+    /// The one direction that exists. `ComponentSeam` cannot lend its names back to this table, so a
+    /// spec can never become the catalogue's authority; what it can do is state, beside the component,
+    /// the same seven names a row states in code.
+    pub fn to_spec(&self) -> ComponentSeam {
+        ComponentSeam {
+            include: self.include.to_string(),
+            type_name: self.type_name.to_string(),
+            param: self.param.to_string(),
+            member: self.member.to_string(),
+            fake_type: self.fake_type.to_string(),
+            real_include: self.real_include.to_string(),
+            real_type: self.real_type.to_string(),
+        }
+    }
+}
+
 /// The row for `name`, when this build has one.
 ///
 /// `None` is not a failure: a component the table does not describe is one the tree alone is enough
@@ -305,8 +438,24 @@ pub fn row_for(name: &str) -> Option<&'static Row> {
     ROWS.iter().find(|row| row.name == ident)
 }
 
+/// What the component `id` requires of the build — see [`Requirements`].
+///
+/// The row's own field, found the way a spec is ([`row_for`]): the table states the requirement on the
+/// component, so there is no second list for `requirements_for` to fall out of step with — the `match`
+/// on the identifier used to be exactly that, and it had to name a component the table might not.
+///
+/// A row this table does not describe requires nothing, and borrows the shared empty value.
+pub fn requirements_for(id: &str) -> &'static Requirements {
+    row_for(id)
+        .map(|row| row.requirements)
+        .unwrap_or(&EMPTY_REQUIREMENTS)
+}
+
 /// Turn a row into the spec the graph stores. A driver's `part` is its own name: every driver here
 /// is looked up in `device-facts` by exactly the word its directory uses.
+///
+/// The requirements come across too, so a spec built from a row states what the row states — the same
+/// three facts the rendered copy carries, projected from the one place they are written down.
 pub fn spec_from_row(row: &Row) -> ComponentSpec {
     let mut spec = ComponentSpec::new(row.name, row.kind);
     spec.description = row.description.to_string();
@@ -316,6 +465,19 @@ pub fn spec_from_row(row: &Row) -> ComponentSpec {
         address: None,
     });
     spec.provides = row.provides.iter().map(|path| path.to_string()).collect();
+    spec.kconfig = row
+        .requirements
+        .kconfig
+        .iter()
+        .map(|line| line.to_string())
+        .collect();
+    spec.seam = row.requirements.seam.map(HostSeam::to_spec);
+    spec.host_test_requires = row
+        .requirements
+        .host_test_requires
+        .iter()
+        .map(|root| root.to_string())
+        .collect();
     spec.invariants = row.invariants.iter().map(|i| i.to_string()).collect();
     spec.facts = row
         .fact
@@ -345,8 +507,9 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::subsystems::project::component_persist::check_kind;
+    use crate::subsystems::project::component_persist::{check_kind, COMPONENT_SPEC_FILE};
     use crate::subsystems::project::component_provenance::provenance_problems;
+    use crate::subsystems::project::component_spec::{parse_yaml, render_yaml};
 
     /// The tree this crate ships: the vendored `idf/`, two directories above the crate.
     fn idf_root() -> PathBuf {
@@ -499,5 +662,124 @@ mod tests {
             "not one row is in {} — this table is not describing this tree",
             root.display()
         );
+    }
+
+    /// `ble`'s requirements are the three things a build file has to say for it — the nimBLE stack
+    /// switched on, the host seam it is constructed with, and the include its own host test compiles
+    /// against. Stated here so the scaffold's three readers are checked against one entry rather than
+    /// against each other.
+    #[test]
+    fn ble_states_the_stack_the_host_and_the_include_its_host_test_needs() {
+        let requirements = requirements_for("ble");
+        assert_eq!(
+            requirements.kconfig,
+            &["CONFIG_BT_ENABLED=y", "CONFIG_BT_NIMBLE_ENABLED=y"],
+            "the stack, and the nimBLE host `ble_nimble.hpp` declares only beneath it"
+        );
+        let seam = requirements
+            .seam
+            .expect("`ble` owns no radio, so a unit holding it takes a host");
+        assert_eq!(seam.include, "ble_host.hpp");
+        assert_eq!(seam.type_name, "ble::Host");
+        assert_eq!(seam.param, "host");
+        assert_eq!(seam.member, "host_");
+        assert_eq!(seam.real_include, "ble_nimble.hpp");
+        assert_eq!(seam.real_type, "ble::NimbleHost");
+        assert_eq!(seam.fake_type, "ble::test::FakeHost");
+        assert_eq!(
+            requirements.host_test_requires,
+            &["flatbuffers/include"],
+            "`ble_flatbuffers.hpp` includes a vendored header the chip build gets transitively"
+        );
+    }
+
+    /// The seam crosses into a spec **unchanged** — the same seven names in the same places. One string
+    /// rather than seven assertions, because the failure this guards is a transposition: a `fake_type`
+    /// copied from `real_type` would compile, read plausibly, and build the wrong class in a host test.
+    #[test]
+    fn a_seams_names_cross_into_a_spec_unchanged() {
+        assert_eq!(
+            BLE_HOST_SEAM.to_spec().to_string(),
+            "include ble_host.hpp, type ble::Host, param host, member host_, fake \
+             ble::test::FakeHost, real ble_nimble.hpp of ble::NimbleHost"
+        );
+    }
+
+    /// **A spec built from a row states what the row states** — the projection cannot hold a second
+    /// opinion about a requirement, because there is nothing else for it to read.
+    ///
+    /// Both halves matter: `ble`'s spec carries the three facts its row does, and a row that requires
+    /// nothing produces a spec that says nothing — so a `skip_serializing_if` copy of any other
+    /// component still renders exactly as it did before requirements existed.
+    #[test]
+    fn a_row_spec_carries_what_its_row_requires() {
+        let ble = spec_from_row(row_for("ble").expect("the table knows this component"));
+        let requirements = requirements_for("ble");
+        assert_eq!(
+            ble.kconfig, requirements.kconfig,
+            "the `sdkconfig` lines the scaffold writes are the row's, line for line"
+        );
+        assert_eq!(
+            ble.seam,
+            requirements.seam.map(HostSeam::to_spec),
+            "the seam the host test builds against is the row's, all seven names"
+        );
+        assert_eq!(
+            ble.host_test_requires, requirements.host_test_requires,
+            "the include root its own host test needs is the row's"
+        );
+
+        let sht20 = spec_from_row(row_for("sht20").expect("the table knows this part"));
+        assert!(
+            sht20.kconfig.is_empty() && sht20.seam.is_none() && sht20.host_test_requires.is_empty(),
+            "a component that requires nothing of the build says nothing"
+        );
+    }
+
+    /// **The rendered copy beside `ble` is the projection of its row** — the acceptance B2 is judged
+    /// by. The graph is authority and the file is its projection, so the two are compared field by
+    /// field and the text byte for byte: a copy that states a requirement its row does not (or the
+    /// other way round) would make the audit report drift on a record nobody touched.
+    #[test]
+    fn the_copy_beside_ble_states_what_its_row_states() {
+        let path = idf_root()
+            .join("components")
+            .join("ble")
+            .join(COMPONENT_SPEC_FILE);
+        let text =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let copy = parse_yaml(&text).expect("the copy is a component spec");
+        let row = row_for("ble").expect("the table knows this component");
+        assert_eq!(
+            copy,
+            spec_from_row(row),
+            "components/ble/{COMPONENT_SPEC_FILE} states what its row states"
+        );
+        assert_eq!(
+            render_yaml(&copy),
+            text,
+            "and is exactly what the graph would render from the row"
+        );
+    }
+
+    /// A requirement is found by the identifier the component has, not by a prefix of a unit's name:
+    /// `Ble` is `ble`, and `ble_publisher` — a unit, not a component — states nothing. A component that
+    /// states no requirement borrows the shared empty value rather than allocating one.
+    #[test]
+    fn a_requirement_is_found_by_the_component_identifier_and_by_nothing_else() {
+        assert!(
+            std::ptr::eq(requirements_for("Ble"), requirements_for("ble")),
+            "an id is normalised the way a row's name is"
+        );
+
+        let publisher = requirements_for("ble_publisher");
+        assert!(publisher.kconfig.is_empty());
+        assert!(publisher.seam.is_none());
+        assert!(publisher.host_test_requires.is_empty());
+
+        let no_requirements = requirements_for("sen66");
+        assert!(no_requirements.kconfig.is_empty());
+        assert!(no_requirements.seam.is_none());
+        assert!(no_requirements.host_test_requires.is_empty());
     }
 }

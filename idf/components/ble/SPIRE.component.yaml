@@ -11,3 +11,16 @@ invariants:
 - add_service and add_characteristic record; the stack comes up once in start(), because nimBLE requires the whole GATT table up front
 provides:
 - radio.bluetooth
+kconfig:
+- CONFIG_BT_ENABLED=y
+- CONFIG_BT_NIMBLE_ENABLED=y
+seam:
+  include: ble_host.hpp
+  type_name: ble::Host
+  param: host
+  member: host_
+  fake_type: ble::test::FakeHost
+  real_include: ble_nimble.hpp
+  real_type: ble::NimbleHost
+host_test_requires:
+- flatbuffers/include
