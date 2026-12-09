@@ -2889,11 +2889,13 @@ fn fill_component_template(template: &str, substitutions: &[(&str, String)]) -> 
 
 /// The C++ **type name** a design's name for a message or an edge value becomes.
 ///
-/// `Tick` stays a type, `frames` becomes `Frames`, `pm25_reading` becomes `Pm25Reading`. The scaffold
-/// writes **both sides** of the boundary — the shared types, and the units that name them — so
-/// normalising here is what makes the two agree by construction; it also turns a name a design wrote in
-/// prose into an identifier a compiler accepts. And it de-duplicates through the same door: `Tick` and
-/// `tick` are one type, so a design that wrote both means one.
+/// `Tick` stays a type, `frames` becomes `Frames`, `pm25_reading` becomes `Pm25Reading`, and a
+/// PascalCase id like `LuxReading` stays itself — the camelCase boundary is kept, so the type the
+/// scaffold declares and the type the units name are the one the design wrote. The scaffold writes
+/// **both sides** of the boundary — the shared types, and the units that name them — so normalising
+/// here is what makes the two agree by construction; it also turns a name a design wrote in prose into
+/// an identifier a compiler accepts. And it de-duplicates through the same door: `Tick` and `tick` are
+/// one type, so a design that wrote both means one.
 pub(crate) fn message_type_name(raw: &str) -> String {
     type_name(&ident_of(raw))
 }
@@ -8998,14 +9000,29 @@ struct Bus {
     write_read: &'static str,
 }
 
-/// A device's name as a C++ identifier: `PM Sensor 2` → `pm_sensor_2`.
+/// A device's name as a C++ identifier: `PM Sensor 2` → `pm_sensor_2`, `LuxReading` → `lux_reading`.
+///
+/// A **camelCase boundary** — an uppercase letter directly after a lowercase one — is a word break, so
+/// it becomes `_`. Without it a PascalCase message id loses the boundary: `LuxReading` collapses to
+/// `luxreading`, and [`message_type_name`] rebuilds `Luxreading`, so a design that declares
+/// `id: LuxReading` is filled against a prompt naming `messages::Luxreading` and the two disagree. Only
+/// a *lowercase→uppercase* transition splits: all-caps runs (`WS2812B`, `VEML7700`) and a capital
+/// straight after a digit stay one word, so part fact documents keep the names they were written under.
 pub(crate) fn ident_of(name: &str) -> String {
     let mut ident = String::with_capacity(name.len());
+    let mut previous_was_lowercase = false;
     for ch in name.trim().chars() {
         if ch.is_ascii_alphanumeric() {
+            if ch.is_ascii_uppercase() && previous_was_lowercase {
+                ident.push('_');
+            }
             ident.push(ch.to_ascii_lowercase());
-        } else if !ident.is_empty() && !ident.ends_with('_') {
-            ident.push('_');
+            previous_was_lowercase = ch.is_ascii_lowercase();
+        } else {
+            if !ident.is_empty() && !ident.ends_with('_') {
+                ident.push('_');
+            }
+            previous_was_lowercase = false;
         }
     }
     ident.trim_end_matches('_').to_string()
@@ -21773,5 +21790,33 @@ struct AbortOnStart {
             "carrying the declared fields now costs {share:.1}% of the window (~{cost} tokens) — the \
              trade has grown past the sentence it was chosen as"
         );
+    }
+    /// The bug this guards: `ident_of` lowercased every letter, so a PascalCase message id lost its
+    /// camelCase boundary — `LuxReading` became `luxreading`, and [`message_type_name`] rebuilt
+    /// `Luxreading`. The unit-fill prompt then handed the model `messages::Luxreading` while the design
+    /// declared `id: LuxReading`, and the model flip-flopped between the two, leaving the header right
+    /// and the host test stale. The boundary is now a word break, so both sides say one thing.
+    #[test]
+    fn a_pascal_case_message_id_keeps_its_camel_boundary() {
+        assert_eq!(
+            ident_of("LuxReading"),
+            "lux_reading",
+            "the camelCase boundary was lost, so the type name would be rebuilt as `Luxreading`"
+        );
+        assert_eq!(
+            message_type_name("LuxReading"),
+            "LuxReading",
+            "a PascalCase id must survive the round trip, or the prompt and the design disagree"
+        );
+
+        // The forms that already worked stay put.
+        assert_eq!(message_type_name("pm25_reading"), "Pm25Reading");
+        assert_eq!(message_type_name("Tick"), "Tick");
+        assert_eq!(ident_of("Tick"), "tick");
+
+        // An all-caps run and a capital straight after a digit are one word: part fact documents
+        // (`ws2812b.md`, `veml7700.md`) are named off this and must not gain a spurious `_`.
+        assert_eq!(ident_of("WS2812B"), "ws2812b");
+        assert_eq!(ident_of("VEML7700"), "veml7700");
     }
 }
