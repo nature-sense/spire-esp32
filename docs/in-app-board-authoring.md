@@ -210,7 +210,7 @@ defines `board/capture` too, the built-in entry wins, because it is seeded last.
 
 The empty `handler` is deliberate: `IntentRouterActor` routes it to `Chat`, and `RouteResult::Chat`
 now carries the matched `intent_name`. The coordinator's chat fall-through appends
-`platform_tools::BOARD_CAPTURE_GUIDANCE` to the system prompt when that name is `board/capture`.
+`platform_tools::board_capture_guidance()` to the system prompt when that name is `board/capture`.
 
 The guidance is the discipline the external workflow had: the research order (docs → wiki/BSP →
 schematic → component registry), chip-before-board, chip facts on the chip and measured facts on the

@@ -517,7 +517,7 @@ pub struct CoordinatorActor {
     ///
     /// The sibling of `capture_in_progress`: that flag is the generic "a capture is open" gate,
     /// while this one says *which* capture, so the coordinator appends the right guidance
-    /// (`CHIP_CAPTURE_GUIDANCE` vs `BOARD_CAPTURE_GUIDANCE`) and ends on the right file — a chip
+    /// (`chip_capture_guidance()` vs `board_capture_guidance()`) and ends on the right file — a chip
     /// write for a chip capture, a board write for a board capture.
     chip_capture_in_progress: bool,
     /// The `component/create` flow, when one is open — the sibling of `capture_in_progress` for the
@@ -4624,10 +4624,10 @@ impl CoordinatorActor {
                     }
                 } else if capture_turn {
                     system_msg.push_str("\n\n");
-                    system_msg.push_str(if chip_capture {
-                        crate::actors::platform_tools::CHIP_CAPTURE_GUIDANCE
+                    system_msg.push_str(&if chip_capture {
+                        crate::actors::platform_tools::chip_capture_guidance()
                     } else {
-                        crate::actors::platform_tools::BOARD_CAPTURE_GUIDANCE
+                        crate::actors::platform_tools::board_capture_guidance()
                     });
                 } else if application_turn {
                     system_msg.push_str("\n\n");
@@ -5270,17 +5270,9 @@ impl CoordinatorActor {
             // validates a board's `devices:` and an application's `resources[].role`, so the picker
             // and the validator are one source and cannot offer a name the writer would refuse.
             "capabilities/vocabulary" => {
-                let categories: Vec<serde_json::Value> =
-                    crate::capability_vocabulary::categorized_paths()
-                        .into_iter()
-                        .map(|(category, capabilities)| {
-                            serde_json::json!({
-                                "category": category,
-                                "capabilities": capabilities,
-                            })
-                        })
-                        .collect();
-                serde_json::json!({ "categories": categories })
+                // One reply for the picker and for a refusal's echo
+                // ([`crate::actors::platform_tools::vocabulary_reply`]).
+                crate::actors::platform_tools::vocabulary_reply()
             }
 
             // ── Platform configuration (the full view) ──

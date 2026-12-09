@@ -12,7 +12,9 @@
 //! graph the startup phase seeded, so the composer registers it separately
 //! ([`register_platform_reload`](crate::actors::register_platform_reload)) with that exact sender.
 
-use crate::capability_vocabulary::{seeder_input, unknown_device_roles, unknown_names};
+use crate::capability_vocabulary::{
+    malformed_capabilities, seeder_input, unknown_device_roles, unknown_names,
+};
 use crate::platform::Platform;
 use serde_json::{json, Value};
 use spire_core::actors::tool_providers::ToolHandler;
@@ -32,10 +34,14 @@ pub fn static_tool_definitions() -> Vec<ToolInfo> {
             name: "platform/validate".to_string(),
             description: "Validate a board or chip definition *before* writing it. Pass either `yaml` \
                           (inline) or `path` (a file) — not both. Checks the YAML parses, the typed \
-                          `Platform` shape is complete (`id`, `name`, `os`), and every capability and \
-                          device role is in the vocabulary. Returns `{ok, refusals, schema_error, \
-                          parse_error, preview}`: `preview` is exactly what the graph seeder would \
-                          store, so a refusal here is the same refusal the catalogue would give."
+                          `Platform` shape is complete (`id`, `name`, `os`), every capability and \
+                          device role is in the vocabulary, and every stated capability property \
+                          matches its shape (type and `enum` options). Returns `{ok, refusals, \
+                          schema_error, parse_error, preview}` — and, when anything is refused, \
+                          `vocabulary`: the allowed categories, paths and shapes, so the next attempt \
+                          can be a correction rather than another guess. `preview` is exactly what the \
+                          graph seeder would store, so a refusal here is the same refusal the \
+                          catalogue would give."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -203,9 +209,12 @@ fn validate_text(kind_hint: Option<&str>, text: &str) -> Value {
     let mut refusals: Vec<String> = Vec::new();
     for key in ["capabilities", "realized"] {
         if let Some(block) = doc.get(key) {
+            // Two halves of one discipline: the *name* has to be in the vocabulary, and the *value*
+            // has to have the shape the vocabulary gives that name.
             refusals.extend(
                 unknown_names(block)
                     .into_iter()
+                    .chain(malformed_capabilities(block))
                     .map(|r| format!("{key}: {r}")),
             );
         }
@@ -221,9 +230,10 @@ fn validate_text(kind_hint: Option<&str>, text: &str) -> Value {
     refusals.dedup();
 
     let preview = seeder_input(&blocks_of(&doc));
-    let ok = schema_error.is_none() && refusals.is_empty();
+    let refused = !refusals.is_empty();
+    let ok = schema_error.is_none() && !refused;
 
-    json!({
+    let mut result = json!({
         "ok": ok,
         "kind": kind,
         "id": doc.get("id"),
@@ -232,7 +242,29 @@ fn validate_text(kind_hint: Option<&str>, text: &str) -> Value {
         "schema_error": schema_error,
         "refusals": refusals,
         "preview": preview,
-    })
+    });
+    // A refusal is only useful if the next attempt can succeed: echo the vocabulary the names and
+    // shapes are checked against, in the same envelope as `capabilities/vocabulary`, so the model
+    // corrects the spelling or the shape from the answer instead of guessing again.
+    if refused {
+        result["vocabulary"] = vocabulary_reply();
+    }
+    result
+}
+
+/// The capability catalogue envelope — `{ categories: [{ category, capabilities }] }` — identical to
+/// the `capabilities/vocabulary` RPC.
+///
+/// Shared so a refusal's echo and the picker's catalogue are one reply: a model handed a refusal
+/// reads exactly what the UI's picker would offer, and cannot be told a name the validator refuses.
+pub fn vocabulary_reply() -> Value {
+    let categories: Vec<Value> = crate::capability_vocabulary::categorized_paths()
+        .into_iter()
+        .map(|(category, capabilities)| {
+            json!({ "category": category, "capabilities": capabilities })
+        })
+        .collect();
+    json!({ "categories": categories })
 }
 
 /// The entry's kind. `chip:` is the discriminator [`Platform::kind`] uses; the board-only blocks are
@@ -533,12 +565,14 @@ fn arg_str(args: &Value, key: &str) -> Option<String> {
 // The prompt discipline
 // ============================================================================
 
-/// The guidance appended to the chat system prompt when the matched intent is `board/capture`.
+/// The **prose** half of the guidance appended to the chat system prompt when the matched intent is
+/// `board/capture`. [`board_capture_guidance`] puts the capability vocabulary beneath it, so the
+/// names and shapes this prose refers to are in the prompt rather than a guess.
 ///
 /// The failure mode this exists for is **invented pins**: a plausible-looking GPIO table is worse
 /// than an absent one, because it builds and then does not work. Every rule here is a way to make
 /// the model stop at what a source actually says.
-pub const BOARD_CAPTURE_GUIDANCE: &str = r#"## Board capture
+pub const BOARD_CAPTURE_PROSE: &str = r#"## Board capture
 
 You are capturing a **board** (and, when needed, the silicon it runs on) into Spire's catalogue.
 The result is not documentation: an application design resolves against this board's `id`, so a
@@ -623,13 +657,14 @@ Do not report success until `platforms/reload` returns `ok` and the profile show
 and `via` chips you intended. If a value is unverified, say which one and why.
 "#;
 
-/// The guidance appended to the chat system prompt when the matched intent is `chip/capture`.
+/// The **prose** half of the guidance appended to the chat system prompt when the matched intent is
+/// `chip/capture`. [`chip_capture_guidance`] puts the capability vocabulary beneath it.
 ///
 /// A chip capture is the narrower half of a board capture: it writes **only** `chips/<chip>.yaml`
 /// and never a board. The workflow is otherwise the same discipline — ask, research, validate,
 /// write, reload — because the failure mode is the same: an invented triple or capability is a
 /// build that lies about the silicon.
-pub const CHIP_CAPTURE_GUIDANCE: &str = r#"## Chip capture
+pub const CHIP_CAPTURE_PROSE: &str = r#"## Chip capture
 
 You are capturing a **chip** — the silicon a board is built around — into Spire's catalogue. The
 result is not documentation: every board names its chip, and an application's build resolves against
@@ -689,6 +724,55 @@ board…** flow, not this one.
 Do not report success until `platform/write` returned `written: true`. If a value is unverified, say
 which one and why.
 "#;
+
+/// The capability vocabulary a capture must write in — every path with its shape, grouped by
+/// category and generated from the embedded vocabulary so the prompt and the validator cannot drift.
+///
+/// The model is handed the names *and* their shapes because the failure this exists for is a guess:
+/// a capture that invents `connectivity.wifi` or shapes `io.usb` as `{ device: true }` spends rounds
+/// on refusals one table would have prevented.
+fn capability_vocabulary_section() -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::from(
+        "### The capability vocabulary\n\n\
+         These exact paths are what `capabilities:`, `realized:` and a device's `roles:` may name.\n\
+         A property is optional (absence is omission); a property you *do* state must match the shape\n\
+         beside it, and a property the shape does not list is refused. `via:` (a chip id) and\n\
+         `firmware:` may be added to any capability.\n\n",
+    );
+    let mut category = String::new();
+    for (path, shape) in crate::capability_vocabulary::capability_catalog() {
+        let group = path.split('.').next().unwrap_or(&path);
+        if group != category.as_str() {
+            if !category.is_empty() {
+                out.push('\n');
+            }
+            let _ = writeln!(out, "- **{group}**");
+            category = group.to_string();
+        }
+        let _ = writeln!(out, "  - `{path}` {shape}");
+    }
+    out
+}
+
+/// The board-capture guidance: the prose discipline plus the capability vocabulary beneath it.
+pub fn board_capture_guidance() -> String {
+    format!(
+        "{}\n\n{}",
+        BOARD_CAPTURE_PROSE,
+        capability_vocabulary_section()
+    )
+}
+
+/// The chip-capture guidance: the prose discipline plus the capability vocabulary beneath it.
+pub fn chip_capture_guidance() -> String {
+    format!(
+        "{}\n\n{}",
+        CHIP_CAPTURE_PROSE,
+        capability_vocabulary_section()
+    )
+}
 
 /// The guidance appended to the chat system prompt when the matched intent is `application/create`.
 ///
@@ -1060,8 +1144,8 @@ pub fn component_audit_guidance(name: &str, kind: &str, root: &str) -> String {
     )
 }
 
-/// The tools a capture turn is allowed to use: what [`BOARD_CAPTURE_GUIDANCE`] and
-/// [`CHIP_CAPTURE_GUIDANCE`] tell the model to call, plus the read-backs those calls need
+/// The tools a capture turn is allowed to use: what [`board_capture_guidance()`] and
+/// [`chip_capture_guidance()`] tell the model to call, plus the read-backs those calls need
 /// (`terminal_get_output`, `process_wait`).
 ///
 /// A capture is a bounded workflow (research → write → validate → reload), so the model is handed
@@ -1142,7 +1226,7 @@ pub const COMPONENT_CREATE_TOOLS: &[&str] = &[
 ///
 /// `handler` is deliberately empty: an empty handler is what makes the router answer
 /// [`RouteResult::Chat`](crate::subsystems::planning::intent_router::RouteResult::Chat) while still
-/// naming the intent, which is how the coordinator knows to append [`BOARD_CAPTURE_GUIDANCE`] to the
+/// naming the intent, which is how the coordinator knows to append [`board_capture_guidance()`] to the
 /// prompt. Give it a handler and the capture discipline never fires.
 pub fn board_capture_intent() -> Value {
     json!({
@@ -1167,7 +1251,7 @@ pub fn board_capture_intent() -> Value {
 ///
 /// `handler` is deliberately empty — an empty handler is what makes the router answer
 /// [`RouteResult::Chat`](crate::subsystems::planning::intent_router::RouteResult::Chat) while still
-/// naming the intent, which is how the coordinator knows to append [`CHIP_CAPTURE_GUIDANCE`] and
+/// naming the intent, which is how the coordinator knows to append [`chip_capture_guidance()`] and
 /// narrow the tool surface. Give it a handler and the chip-capture discipline never fires.
 ///
 /// The patterns mirror the board's so the two flows feel like one feature, but none of them
@@ -1705,6 +1789,68 @@ mod tests {
                 .as_str()
                 .is_some_and(|s| s.contains("os")),
             "{out}"
+        );
+    }
+
+    /// The guidance names the vocabulary — the exact paths and their shapes — so a capture writes
+    /// `radio.wifi` and `io.usb: { role: device }` rather than inventing `connectivity.wifi` or
+    /// `usb: { device: true }`. Both captures get the same table.
+    #[test]
+    fn the_capture_guidance_names_the_capability_vocabulary() {
+        for guidance in [board_capture_guidance(), chip_capture_guidance()] {
+            for expected in ["radio.wifi", "io.usb", "io.buses", "sensing.temperature"] {
+                assert!(
+                    guidance.contains(expected),
+                    "missing `{expected}` in: {guidance}"
+                );
+            }
+            assert!(
+                guidance.contains("ports: int, role: enum[host, device, otg]"),
+                "the shape travels with the name: {guidance}"
+            );
+        }
+    }
+
+    /// A refusal is self-correcting: the response echoes the vocabulary, in the same envelope the
+    /// `capabilities/vocabulary` RPC returns, so the model can pick a real name instead of guessing.
+    #[test]
+    fn a_refused_validate_echoes_the_vocabulary() {
+        let yaml = valid_chip().replace("wifi:", "wiffi:");
+        let out = validate_text(Some("chip"), &yaml);
+        assert_eq!(out["ok"], json!(false), "{out}");
+        let categories = out["vocabulary"]["categories"]
+            .as_array()
+            .expect("a refusal echoes the vocabulary");
+        let io = categories
+            .iter()
+            .find(|c| c["category"] == json!("io"))
+            .expect("io is a category");
+        assert!(
+            io["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p == "io.usb"),
+            "the echo offers the real name: {io}"
+        );
+    }
+
+    /// A capability of the wrong **shape** is refused too — the half the vocabulary's own header
+    /// calls "strict on shape". `io.usb` takes `ports`/`role`, not `device`.
+    #[test]
+    fn a_capability_of_the_wrong_shape_is_refused() {
+        let yaml = valid_board().replace("usb: { role: device }", "usb: { device: true }");
+        let out = validate_text(Some("board"), &yaml);
+        assert_eq!(out["ok"], json!(false), "{out}");
+        let shape_refused = out["refusals"].as_array().unwrap().iter().any(|r| {
+            r.as_str()
+                .unwrap_or("")
+                .contains("io.usb: unknown property `device`")
+        });
+        assert!(shape_refused, "{out}");
+        assert!(
+            out["vocabulary"]["categories"].as_array().is_some(),
+            "a shape refusal echoes the vocabulary too: {out}"
         );
     }
 

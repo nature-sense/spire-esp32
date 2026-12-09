@@ -6,7 +6,7 @@
 //! Each intent is compiled into the binary (`platform_tools::*_intent`), not read from
 //! `config/intents.json`, so these tests seed those constants into a real graph and let the real
 //! router answer. It is the end-to-end half of each flow: the discipline exists
-//! (`BOARD_CAPTURE_GUIDANCE`, `COMPONENT_CREATE_GUIDANCE`), but nothing proved that the words a
+//! (`board_capture_guidance()`, `COMPONENT_CREATE_GUIDANCE`), but nothing proved that the words a
 //! person types — "capture a board", "add a driver" — reach it.
 
 use spire_core::actors::{Actor, MemoryGraphActor, MemoryGraphMessage};
