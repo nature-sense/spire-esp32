@@ -621,9 +621,9 @@ the reload.
 The split is strict: **chip facts on the chip, measured facts on the board.** A triple or a radio
 belongs to the silicon; a GPIO, a strap, a part address and a bus belong to the board.
 
-- `realized:` — what the board provides, by capability path, with the values written under it
-  (`media.display: { interface: spi }`). A capability realized through a companion names it
-  (`via: esp32c5`).
+- `realized:` — what the board provides, **nested by category**: `io: { usb: { role: device } }`
+  (the category is the outer key; the one dotted key `io.usb: { ... }` is refused). A capability
+  realized through a companion names it (`via: esp32c5`).
 - `devices:` — the parts the board carries: `name: { roles: [<capability path>], part, bus, address }`.
   A part's name is what an application's `resources:` refers to, so name it as the design would.
 - `pins:` — the wiring a driver needs, as a **bus vocabulary**: `led`, `button_boot`, `i2c_internal`,
@@ -697,8 +697,9 @@ The chip holds only what belongs to the **silicon**:
 - `id` (kebab-case), `name`, `os: esp-idf`, `family` (e.g. `esp32s3`).
 - `architecture:` — `cpu_family`, `cpu`, `endian`, and the `target_triple` the compiler is invoked
   with.
-- `capabilities:` — what the silicon can do: `radio.wifi`, `radio.bluetooth`, `sensing.*`, and so
-  on. Never a board's display or a GPIO here.
+- `capabilities:` — what the silicon can do, **nested by category**: `radio: { wifi: { ... },
+  bluetooth: { ... } }`, `sensing: { ... }`, and so on (never the one dotted key
+  `radio.wifi: { ... }`). Never a board's display or a GPIO here.
 - `library_hints:` — prose the implementation prompt reads about the silicon.
 
 **Do not write a board.** This is a chip capture: no `pins`, no `devices`, no `companions`, no
@@ -736,10 +737,15 @@ fn capability_vocabulary_section() -> String {
 
     let mut out = String::from(
         "### The capability vocabulary\n\n\
-         These exact paths are what `capabilities:`, `realized:` and a device's `roles:` may name.\n\
-         A property is optional (absence is omission); a property you *do* state must match the shape\n\
-         beside it, and a property the shape does not list is refused. `via:` (a chip id) and\n\
-         `firmware:` may be added to any capability.\n\n",
+         These paths are what `capabilities:` and `realized:` may name. In both, a capability is\n\
+         **nested by category**: the category is the outer key, the capability the key beneath it,\n\
+         and its properties under that — `radio: { wifi: { standard: \"802.11ax\" } }`.\n\
+         Never write the path as one dotted key (`radio.wifi: { ... }`): `radio.wifi` is not a\n\
+         category, so `platform/validate` refuses it as an unknown category. A device's `roles:`\n\
+         is the exception — it takes the dotted path as a **string** (`roles: [\"media.display\"]`).\n\n\
+         A property is optional (absence is omission); a property you *do* state must match the\n\
+         shape beside it, and a property the shape does not list is refused. `via:` (a chip id)\n\
+         and `firmware:` may be added to any capability.\n\n",
     );
     let mut category = String::new();
     for (path, shape) in crate::capability_vocabulary::capability_catalog() {
@@ -1792,9 +1798,10 @@ mod tests {
         );
     }
 
-    /// The guidance names the vocabulary — the exact paths and their shapes — so a capture writes
-    /// `radio.wifi` and `io.usb: { role: device }` rather than inventing `connectivity.wifi` or
-    /// `usb: { device: true }`. Both captures get the same table.
+    /// The guidance names the vocabulary — the exact paths and their shapes — and says a capability
+    /// is **nested by category** in `capabilities:`/`realized:`, so a capture writes
+    /// `radio: { wifi: }` rather than the refused flat key `radio.wifi: { ... }`. Both captures get
+    /// the same table.
     #[test]
     fn the_capture_guidance_names_the_capability_vocabulary() {
         for guidance in [board_capture_guidance(), chip_capture_guidance()] {
@@ -1807,6 +1814,27 @@ mod tests {
             assert!(
                 guidance.contains("ports: int, role: enum[host, device, otg]"),
                 "the shape travels with the name: {guidance}"
+            );
+        }
+    }
+
+    /// The table gives names, but it is the *shape of the key* the model got wrong: it wrote the
+    /// dotted path as one key and was refused as an unknown category. So the guidance has to say the
+    /// nesting out loud — category outer, capability beneath — with an example, for both captures.
+    #[test]
+    fn the_capture_guidance_teaches_nested_capability_keys() {
+        for guidance in [board_capture_guidance(), chip_capture_guidance()] {
+            assert!(
+                guidance.contains("nested by category"),
+                "the nesting rule is stated: {guidance}"
+            );
+            assert!(
+                guidance.contains("radio: { wifi:"),
+                "a nested example shows the key shape: {guidance}"
+            );
+            assert!(
+                guidance.contains("one dotted key") && guidance.contains("unknown category"),
+                "the flat key's refusal is named: {guidance}"
             );
         }
     }
