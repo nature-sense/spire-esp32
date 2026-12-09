@@ -497,6 +497,41 @@ pub fn application_scaffold(
     application_scaffold_with_board(project_name, platforms, library, application, None)
 }
 
+/// The `sdkconfig` lines a composition's **components require** of the silicon, derived from what
+/// they `provides` rather than stated by the design.
+///
+/// A library that reaches a radio names the capability it provides — `ble` provides
+/// `radio.bluetooth` — and that capability is not free in ESP-IDF: the BLE stack is compiled only
+/// when `CONFIG_BT_ENABLED` selects it, and nimBLE — and with it the `ble::NimbleHost` that
+/// `ble_nimble.hpp` declares — only when `CONFIG_BT_NIMBLE_ENABLED` picks it. A composition that
+/// names `ble`, wires it in `main/` and forgets those two lines builds on paper and fails at
+/// `main/main.cpp` with `'NimbleHost' is not a member of 'ble'` — a line that names the type and
+/// never the setting that would have declared it.
+///
+/// So the requirement is held where the codegen can see it: the `provides` a component's
+/// `SPIRE.component.yaml` states, read here through the same catalogue the seeder uses
+/// ([`crate::subsystems::project::component_rows`]). It is the component library's own fact, read by
+/// the one phase that writes `sdkconfig.defaults` — not a second statement of it.
+///
+/// Only `radio.bluetooth` is derived: it is the one capability whose absence is a compile error in a
+/// `main/` the design itself asked for. `radio.wifi` is left to the design, because its stack links
+/// whether or not a composition uses it — enabling it is a decision, not a requirement.
+fn required_radio_sdkconfig(application: &ApplicationSpec) -> Vec<String> {
+    let needs_bluetooth = application.units.iter().any(|unit| {
+        crate::subsystems::project::component_rows::row_for(&unit.id)
+            .map(|row| row.provides.iter().any(|path| *path == "radio.bluetooth"))
+            .unwrap_or(false)
+    });
+    if needs_bluetooth {
+        vec![
+            "CONFIG_BT_ENABLED=y".to_string(),
+            "CONFIG_BT_NIMBLE_ENABLED=y".to_string(),
+        ]
+    } else {
+        Vec::new()
+    }
+}
+
 /// [`application_scaffold`], with the **board's wiring** resolved for it.
 ///
 /// `board` is [`board_compat::check`](crate::build::board_compat::check)'s answer for this design
@@ -629,6 +664,26 @@ pub fn application_scaffold_with_board(
                             content.push('\n');
                         }
                         content.push_str(line);
+                        content.push('\n');
+                    }
+                    // The **component library's own requirement**, derived rather than stated (see
+                    // [`required_radio_sdkconfig`]): a composition that names a component providing
+                    // `radio.bluetooth` needs the stack switched on, and the library declares
+                    // `ble::NimbleHost` only beneath it. A line the design already stated is not
+                    // repeated — the design's own statement wins, and this is the floor beneath it.
+                    for line in required_radio_sdkconfig(spec) {
+                        if spec
+                            .board
+                            .sdkconfig
+                            .iter()
+                            .any(|stated| stated.trim() == line)
+                        {
+                            continue;
+                        }
+                        if !content.ends_with('\n') {
+                            content.push('\n');
+                        }
+                        content.push_str(&line);
                         content.push('\n');
                     }
                 }
@@ -17776,6 +17831,70 @@ units: []
             !blank_sdkconfig.content.contains("CONFIG_IDF_TARGET"),
             "a blank scaffold invents no chip:\n{}",
             blank_sdkconfig.content
+        );
+    }
+
+    /// A composition that names the `ble` library reaches the on-chip radio, and the stack it needs is
+    /// **written from the component's own `provides`** rather than left to the design to remember.
+    /// Without `CONFIG_BT_ENABLED` and `CONFIG_BT_NIMBLE_ENABLED`, `ble_nimble.hpp` declares no
+    /// `ble::NimbleHost`, and a `main/main.cpp` that constructs one fails to compile with
+    /// "'NimbleHost' is not a member of 'ble'" — the type named, not the setting. A composition with no
+    /// radio states neither line, so the derivation is a requirement and not a blanket enable.
+    #[test]
+    fn a_composition_using_ble_enables_bluetooth_in_the_sdkconfig_defaults() {
+        let spec: ApplicationSpec = serde_yaml::from_str(
+            r#"
+framework: actors
+board:
+  chip: esp32c3
+units:
+- id: ble
+  kind: component
+  role: library
+  source: existing
+"#,
+        )
+        .expect("the composition parses");
+
+        let out = application_scaffold("light-sensor", &[], "../spire-idf", Some(&spec))
+            .expect("the application scaffolds");
+        let sdkconfig = out
+            .files
+            .iter()
+            .find(|file| file.path == CONFIG_FILE)
+            .expect("sdkconfig.defaults is emitted");
+        assert!(
+            sdkconfig.content.contains("CONFIG_BT_ENABLED=y"),
+            "the BLE stack is selected when the design uses `ble`:\n{}",
+            sdkconfig.content
+        );
+        assert!(
+            sdkconfig.content.contains("CONFIG_BT_NIMBLE_ENABLED=y"),
+            "and nimBLE, which is what declares `ble::NimbleHost`:\n{}",
+            sdkconfig.content
+        );
+
+        // A design that names no radio gets neither line.
+        let plain: ApplicationSpec = serde_yaml::from_str(
+            r#"
+framework: actors
+board:
+  chip: esp32c3
+units: []
+"#,
+        )
+        .expect("the composition parses");
+        let out = application_scaffold("plain", &[], "../spire-idf", Some(&plain))
+            .expect("the application scaffolds");
+        let sdkconfig = out
+            .files
+            .iter()
+            .find(|file| file.path == CONFIG_FILE)
+            .expect("sdkconfig.defaults is emitted");
+        assert!(
+            !sdkconfig.content.contains("CONFIG_BT_ENABLED"),
+            "no radio, no BLE settings:\n{}",
+            sdkconfig.content
         );
     }
 
