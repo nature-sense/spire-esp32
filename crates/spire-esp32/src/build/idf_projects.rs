@@ -517,11 +517,10 @@ pub fn application_scaffold(
 /// `main/` the design itself asked for. `radio.wifi` is left to the design, because its stack links
 /// whether or not a composition uses it — enabling it is a decision, not a requirement.
 fn required_radio_sdkconfig(application: &ApplicationSpec) -> Vec<String> {
-    let needs_bluetooth = application.units.iter().any(|unit| {
-        crate::subsystems::project::component_rows::row_for(&unit.id)
-            .map(|row| row.provides.iter().any(|path| *path == "radio.bluetooth"))
-            .unwrap_or(false)
-    });
+    let needs_bluetooth = application
+        .units
+        .iter()
+        .any(|unit| provides_bluetooth(&unit.id));
     if needs_bluetooth {
         vec![
             "CONFIG_BT_ENABLED=y".to_string(),
@@ -530,6 +529,20 @@ fn required_radio_sdkconfig(application: &ApplicationSpec) -> Vec<String> {
     } else {
         Vec::new()
     }
+}
+
+/// Whether the component `id` provides the Bluetooth radio — the one fact the `sdkconfig` derivation,
+/// the actor's **host seam** and its host test all read.
+///
+/// It is the component's own statement (`SPIRE.component.yaml`'s `provides`, through the catalogue the
+/// seeder uses), not a rule about the word `ble`: a second library that reached the same radio would
+/// switch the same two `CONFIG_BT_*` lines on and be handed the same host, and neither would need a
+/// change here. `row_for` normalises the name, so a unit id that is not a component (`ble_publisher`)
+/// answers `false` rather than being read as a near-match.
+fn provides_bluetooth(id: &str) -> bool {
+    crate::subsystems::project::component_rows::row_for(id)
+        .map(|row| row.provides.iter().any(|path| *path == "radio.bluetooth"))
+        .unwrap_or(false)
 }
 
 /// [`application_scaffold`], with the **board's wiring** resolved for it.
@@ -859,6 +872,12 @@ fn application_main(
     // Whether any of them is a **storage medium** — the one case `main/` reads its mount point out of
     // `main/board.hpp` rather than opening a bus, so the include and the comment below have to say so.
     let has_medium = devices.iter().any(|device| device.medium);
+    // Whether any of them **reaches the radio** — the one case `main/` owns a host of its own and hands
+    // it to the spawns that take it. One host for the whole application, declared before the scheduler so
+    // it outlives the actors that hold a reference to it. See [`bluetooth_host_seam`].
+    let ble_host = actors
+        .iter()
+        .find_map(|unit| bluetooth_host_seam(application, unit));
     // The handles the scaffold can **close itself** — see [`opened_buses`]. `board.hpp` opens each of
     // these buses from the board's own pins, so `main/` is emitted already holding what came back, and
     // a device the board's wiring cannot answer keeps the value-initialised placeholder it had before.
@@ -911,6 +930,11 @@ fn application_main(
     for unit in &actors {
         includes.push_str(&format!("#include <{}.hpp>\n", component_ident(&unit.id)));
     }
+    // The real host's own header, when the design reaches the radio: `main/` owns the host the actors are
+    // handed, and this is the one include that declares it on a chip.
+    if let Some(seam) = ble_host {
+        includes.push_str(&format!("\n#include <{}>\n", seam.real_include));
+    }
     if !devices.is_empty() {
         includes.push('\n');
         for device in &devices {
@@ -941,6 +965,20 @@ fn application_main(
     let mut body = String::from(MAIN_MARKER);
     body.push('\n');
     body.push_str(&board);
+    // The real host, declared **before** the scheduler: the actors that hold a reference to it are stopped
+    // by `scheduler.stop()`, and a reference that outlived its referent would be a dangling one.
+    if let Some(seam) = ble_host {
+        body.push_str(&format!(
+            concat!(
+                "    // **The BLE host seam.** One host for the whole application, declared before the\n",
+                "    // scheduler because every actor that publishes over the radio holds a reference to it\n",
+                "    // and must be stopped before it goes away. `{}` binds the seam to the stack on a chip;\n",
+                "    // the unit tests bind it to `{}` instead.\n",
+                "    {} host;\n",
+            ),
+            seam.real_type, seam.fake_type, seam.real_type,
+        ));
+    }
     body.push_str(concat!(
         "    // **The units.** A receiver is spawned before its sender, because a ref is only an argument\n",
         "    // once the actor it points at exists; an actor on a **cycle** cannot be handed one at all, so\n",
@@ -1397,6 +1435,12 @@ fn expected_spawn_args(application: &ApplicationSpec, unit: &Unit) -> Vec<String
     }
     for device in unit_devices(application, unit) {
         args.push(device.param.clone());
+    }
+    // The **host seam**, when the unit reaches the radio: `main/` owns the one host the application has
+    // and passes it at every spawn that takes it — after the peers and the handles, the order the header's
+    // constructor and the unit's own test both use.
+    if bluetooth_host_seam(application, unit).is_some() {
+        args.push("host".to_string());
     }
     args
 }
@@ -4411,6 +4455,61 @@ fn unit_held_components(application: &ApplicationSpec, unit: &Unit) -> Vec<HeldC
     held
 }
 
+/// The **host seam** a unit that reaches the radio must be handed.
+///
+/// `ble` owns no radio: its own manifest says it "reaches the stack through Host (`ble_host.hpp`) and
+/// nothing else", and it `provides: radio.bluetooth`. A unit that names it therefore cannot construct
+/// the peripheral without a `ble::Host&` — on a chip that is `ble::NimbleHost`, and in the unit's own
+/// host test it is `ble::test::FakeHost`, which the library ships in `test/` for exactly this.
+///
+/// Because the scaffold writes **both** the header and the test, it writes the seam in both. The
+/// failure it removes is the one a headless recreate of `hub` hit: the fill changed the header to take a
+/// `ble::Host&` and `main/` to hand it a `NimbleHost`, but left `hub_test.cpp` spawning the class with
+/// no argument — and `idf.py build` never compiles `components/<unit>/test/`, so nothing said so. The
+/// test beside the header is the *first* caller of that constructor, and it is written here.
+///
+/// The one fact it reads is `provides: radio.bluetooth` — the same fact [`required_radio_sdkconfig`]
+/// reads to switch the stack on — so the `sdkconfig`, the actor's constructor and the unit's test are
+/// one statement in three places rather than three that can drift apart.
+fn bluetooth_host_seam(application: &ApplicationSpec, unit: &Unit) -> Option<BleHostSeam> {
+    let reaches_radio = held_candidates(application, unit)
+        .into_iter()
+        .any(|component| provides_bluetooth(&component.id));
+    reaches_radio.then_some(BleHostSeam {
+        include: "ble_host.hpp",
+        type_name: "ble::Host",
+        param: "host",
+        member: "host_",
+        fake_type: "ble::test::FakeHost",
+        real_include: "ble_nimble.hpp",
+        real_type: "ble::NimbleHost",
+    })
+}
+
+/// The names one **host seam** takes, written down once so the firmware's header, `main/`'s spawn and
+/// the unit's host test read them from the same place rather than each guessing a spelling.
+///
+/// `ble::Host` is the abstract seam; `ble::test::FakeHost` is the double `ble`'s `test/` directory
+/// ships, and the **same** `<ble_host.hpp>` include resolves to each — the component's `test/` comes
+/// first on a host test's include path, so one line compiles on both targets.
+#[derive(Clone, Copy)]
+struct BleHostSeam {
+    /// The include that declares the seam.
+    include: &'static str,
+    /// The abstract type the real stack and the fake both implement.
+    type_name: &'static str,
+    /// The constructor argument's name, which `main/` and the test both pass.
+    param: &'static str,
+    /// The member the argument is kept as, in the house `<word>_` style.
+    member: &'static str,
+    /// The concrete fake the unit's host test builds.
+    fake_type: &'static str,
+    /// The include that declares the real host — `main/`'s, on a chip.
+    real_include: &'static str,
+    /// The real implementation `main/` owns and hands over at `spawn`.
+    real_type: &'static str,
+}
+
 /// The wrapped components the header can **not** declare a member for: the design did not state their
 /// type, and this scaffold reads no file to learn it.
 ///
@@ -4952,7 +5051,16 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
     // a class for, which are stated rather than dropped, because an absent member reads exactly like an
     // actor that wraps nothing.
     let held = unit_held_components(application, unit);
-    let unnameable = unit_unnameable_components(application, unit);
+    // The **host seam**: a unit that names the radio is handed the `ble::Host&` the stack is reached
+    // through, and its own host test is handed the fake. See [`bluetooth_host_seam`] for why the seam is
+    // written here rather than left for the fill to add beside a test it forgets.
+    let host_seam = bluetooth_host_seam(application, unit);
+    // A component that provides the radio is **not** unnameable once the seam is here: the header does
+    // hold it — as the host — so the note that says "no member holds it" would be the opposite of true.
+    let unnameable: Vec<&str> = unit_unnameable_components(application, unit)
+        .into_iter()
+        .filter(|id| host_seam.is_none() || !provides_bluetooth(id))
+        .collect();
     // The drivers it reads that this header **cannot** hold — a `stub` or `published` component, or a driver
     // with no bus — said in the class doc with the repair its own reason has. An actor that names a part and
     // declares no member for it is the silence `unnameable` was written for, one kind over.
@@ -4963,6 +5071,14 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
     let device_params = device_constructor_params(&devices);
     let device_inits = device_constructor_inits(&devices);
     let device_doc = device_doc_lines(&devices, ACTOR_DEVICES);
+    // The host the seam is handed as, and the member it is kept as — written once here and read by the
+    // constructor, the member list and the class doc below.
+    let host_param = host_seam
+        .as_ref()
+        .map(|seam| format!("{}& {}", seam.type_name, seam.param));
+    let host_init = host_seam
+        .as_ref()
+        .map(|seam| format!("{}({})", seam.member, seam.param));
     let ctor = if on_a_cycle {
         // A cycle is the one wiring an actor cannot be handed refs for: two actors that reach each
         // other cannot each be constructed with the other's ref, and a peer spawned later does not
@@ -4971,32 +5087,41 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
         // in `init()`, when every spawn has happened and the registry is complete.
         // A **device handle** is still a constructor argument even on a cycle: it is not a peer, and
         // `main/` holds it before any actor exists.
-        let params = std::iter::once("const spire::Registry& registry".to_string())
+        let mut params = std::iter::once("const spire::Registry& registry".to_string())
             .chain(device_params.iter().cloned())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let inits = std::iter::once("registry_(registry)".to_string())
+            .collect::<Vec<_>>();
+        params.extend(host_param.iter().cloned());
+        let mut inits = std::iter::once("registry_(registry)".to_string())
             .chain(device_inits.iter().cloned())
-            .collect::<Vec<_>>()
-            .join(", ");
+            .collect::<Vec<_>>();
+        inits.extend(host_init.iter().cloned());
         format!(
             "    /// Constructed with the scheduler's **registry**: this actor is on a **cycle**, so the\n\
              \x20   /// peers it sends to are resolved **by name** in `init()` rather than handed over at\n\
              \x20   /// `spawn` — `main/` passes `*scheduler.registry()`.{device_doc}\n\
-             \x20   explicit {type_name}({params}) : {inits} {{}}\n"
+             \x20   explicit {type_name}({params}) : {inits} {{}}\n",
+            params = params.join(", "),
+            inits = inits.join(", "),
         )
-    } else if !peers.is_empty() || !devices.is_empty() {
+    } else if !peers.is_empty() || !devices.is_empty() || host_seam.is_some() {
         let mut params = peers
             .iter()
             .map(|peer| format!("spire::ActorRef<messages::{}> {}", peer.message, peer.ident))
             .collect::<Vec<_>>();
         params.extend(device_params.iter().cloned());
+        params.extend(host_param.iter().cloned());
         let mut inits = peers
             .iter()
             .map(|peer| format!("{ident}_({ident})", ident = peer.ident))
             .collect::<Vec<_>>();
         inits.extend(device_inits.iter().cloned());
-        let doc = if peers.is_empty() {
+        inits.extend(host_init.iter().cloned());
+        let doc = if !peers.is_empty() {
+            format!(
+                "    /// Constructed with the peers the design names: `main/` spawns each receiver before this\n\
+                 \x20   /// actor and passes its ref here, in the order `sends_to` states.{device_doc}\n"
+            )
+        } else if !devices.is_empty() {
             let names = devices
                 .iter()
                 .map(|device| format!("`{}`", device.id))
@@ -5008,10 +5133,24 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
                  \x20   /// and passes what comes back here at `spawn`.\n"
             )
         } else {
-            format!(
-                "    /// Constructed with the peers the design names: `main/` spawns each receiver before this\n\
-                 \x20   /// actor and passes its ref here, in the order `sends_to` states.{device_doc}\n"
-            )
+            // The host is the only argument — a unit that wraps the radio and nothing else — and its own
+            // doc line below says what it is.
+            String::new()
+        };
+        // The host is neither a peer nor a bus handle: it is the seam the library is reached through. The
+        // header takes it so the unit's own test can hand it a fake, instead of being left behind by a
+        // fill that changed the constructor and moved on.
+        let host_doc = match &host_seam {
+            Some(seam) => format!(
+                "    /// Constructed with the **host seam**, `{t}& {p}`: on a chip that is the nimBLE host,\n\
+                 \x20   /// and in this unit's host test it is `{f}`. `main/` hands the real one over at\n\
+                 \x20   /// `spawn` and the test beside this header hands the fake — the same include\n\
+                 \x20   /// resolves to each, which is what keeps the two constructors agreeing.\n",
+                t = seam.type_name,
+                p = seam.param,
+                f = seam.fake_type,
+            ),
+            None => String::new(),
         };
         // The driver is built in the constructor body when there is no `init()` to put it in.
         let body = if devices.is_empty() {
@@ -5020,7 +5159,7 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
             format!("{{\n{}    }}", device_build(&devices, "        "))
         };
         format!(
-            "{doc}    {type_name}({params}) : {inits} {body}\n",
+            "{doc}{host_doc}    {type_name}({params}) : {inits} {body}\n",
             params = params.join(", "),
             inits = inits.join(", "),
         )
@@ -5031,6 +5170,17 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
              \x20   // stub's.\n\
              \x20   {type_name}() = default;\n"
         )
+    };
+    // The host seam, as the member the handler reaches: handed over at `spawn` and kept for the unit's
+    // whole life, exactly like a peer's ref or a wrapped driver.
+    let host_member = match &host_seam {
+        Some(seam) => format!(
+            "    /// The **host seam** the stack is reached through, handed over at `spawn`.\n\
+             \x20   {t}& {m};\n",
+            t = seam.type_name,
+            m = seam.member,
+        ),
+        None => String::new(),
     };
     let members = if on_a_cycle {
         // A cyclic actor's peer is not a constructor argument: `init()` resolves each peer it sends
@@ -5077,8 +5227,9 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
         }
         text.push_str(&device_member_declarations(&devices, ACTOR_DEVICES, "    "));
         text.push_str(&held_component_members(&held, "actor", "    "));
+        text.push_str(&host_member);
         text
-    } else if !peers.is_empty() || !devices.is_empty() || !held.is_empty() {
+    } else if !peers.is_empty() || !devices.is_empty() || !held.is_empty() || host_seam.is_some() {
         let mut text = String::from("\nprivate:\n");
         for peer in &peers {
             text.push_str(&format!(
@@ -5091,6 +5242,7 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
         }
         text.push_str(&device_member_declarations(&devices, ACTOR_DEVICES, "    "));
         text.push_str(&held_component_members(&held, "actor", "    "));
+        text.push_str(&host_member);
         text
     } else {
         String::new()
@@ -5112,6 +5264,13 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
     // A **held** component's own header: its class is declared there and nowhere else, and no `<optional>`
     // comes with it — the member is the component itself. Empty for a unit that holds nothing.
     let held_includes = held_includes(&held);
+    // A **host seam**'s header: `<ble_host.hpp>` declares the `ble::Host&` the constructor takes and the
+    // member holds. It is the one include that resolves to the component's own header on a chip and to its
+    // `test/` fake on a host test, which is what lets one line compile in both places.
+    let host_includes = match &host_seam {
+        Some(seam) => format!("\n#include <{}>", seam.include),
+        None => String::new(),
+    };
     let todo = if !peer_aware {
         "/// TODO: the state (as members) and what `on_message` does with a message. This actor is on a\n\
          /// **cycle** the design states, so the peer it cannot be constructed with is resolved by name\n\
@@ -5121,6 +5280,10 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
         "/// TODO: the state (as members) and what `on_message` does with a message — including the posts\n\
          /// it makes to the peers above. The constructor is already the one `main/` calls: `sends_to`\n\
          /// is its parameter list.\n"
+            .to_string()
+    } else if host_seam.is_some() {
+        "/// TODO: the state (as members) and what `on_message` does with a message. The design names no\n\
+         /// peer this actor sends to; what `main/` hands at `spawn` is the host seam below.\n"
             .to_string()
     } else {
         "/// TODO: the state (as members) and what `on_message` does with a message. The design names no\n\
@@ -5192,6 +5355,18 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
     // are stated too, beside the remedy — see [`holds_bullet`].
     let holds = holds_bullet(&held, &unnameable, ACTOR_HOLDS);
     let unheld_bullet = unheld_device_bullets(&unheld, ACTOR_DEVICES);
+    // The host seam is held like any other member, and said in the same place: a fill that cannot find it
+    // would construct its own host — which `ble::Host` being abstract makes a compile error, the loud half
+    // of the defect this seam removes.
+    let host_holds = match &host_seam {
+        Some(seam) => format!(
+            "///  * it **holds** the host seam, `{m}` — a `{t}&` handed over at `spawn`. The stack the\n\
+             ///    peripheral talks to is behind it, and only its own header's calls are made here;\n",
+            m = seam.member,
+            t = seam.type_name,
+        ),
+        None => String::new(),
+    };
     format!(
         r#"// SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 NatureSense
@@ -5200,7 +5375,7 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
 
 #include <actor.hpp>
 {registry_include}
-#include <messages.hpp>{device_includes}{held_includes}
+#include <messages.hpp>{device_includes}{held_includes}{host_includes}
 
 namespace {ns} {{
 
@@ -5218,7 +5393,7 @@ namespace {ns} {{
 /// What is fixed is the shape, and the shape is the framework's:
 ///
 {receives}
-{holds}{unheld_bullet}///  * `on_message` runs on the **actor's own task**: it may take as long as this actor needs and holds
+{holds}{host_holds}{unheld_bullet}///  * `on_message` runs on the **actor's own task**: it may take as long as this actor needs and holds
 ///    nobody else up. That is why a mailbox and a task are worth their cost here, and why a slow actor is
 ///    not a slow system;
 ///  * the component it wraps stays framework-agnostic: it holds a device or an algorithm and knows no
@@ -5588,6 +5763,11 @@ fn actor_unit_test(application: &ApplicationSpec, unit: &Unit) -> String {
     let peers = actor_peers(application, unit);
     let peer_aware = !is_on_a_cycle(application, unit);
     let devices = unit_devices(application, unit);
+    // The **host seam** this unit is built with: the test owns the library's fake and passes it where the
+    // header takes it — the same argument `main/` passes, one implementation over. Without it the header
+    // takes a `ble::Host&` and this file still spawns the class with no argument, a disagreement
+    // `idf.py build` never compiles `test/` to report.
+    let host_seam = bluetooth_host_seam(application, unit);
 
     // One recording double per peer: an actor on that peer's message that counts what arrives, into a
     // counter **the test owns** — a `std::atomic<unsigned>` passed at the double's `spawn`. That is what
@@ -5680,6 +5860,29 @@ private:
             peer_args.push_str(&format!(", {}::BusHandle{{}}", device.ident));
         }
     }
+    // The **host seam**, after the peers and the handles — the order the header's constructor takes them
+    // and the order `main/` passes them, so all three call sites read one list.
+    if let Some(seam) = &host_seam {
+        peer_args.push_str(&format!(", {}", seam.param));
+    }
+    // The fake the test owns, and the include that declares it: `<ble_host.hpp>` resolves to the
+    // component's `test/` double here, and to the real seam on a chip.
+    let host_decl = match &host_seam {
+        Some(seam) => format!(
+            "    // The library's own fake, from `{include}`: the same include the firmware uses resolves\n\
+             \x20   // here to the component's `test/` double, which is why the constructor the header\n\
+             \x20   // declares and the one this test calls are one constructor.\n\
+             \x20   {fake} {param};\n",
+            include = seam.include,
+            fake = seam.fake_type,
+            param = seam.param,
+        ),
+        None => String::new(),
+    };
+    let host_include = match &host_seam {
+        Some(seam) => format!("\n#include <{}>", seam.include),
+        None => String::new(),
+    };
 
     // The first peer's counter, named exactly, is the worked example the fill's first case is written
     // from — an `ActorRef` has nothing to read, so the counter is the one thing a case can assert on.
@@ -5717,7 +5920,7 @@ private:
 #include <actor.hpp>
 #include <scheduler.hpp>
 #include <freertos_fake.hpp>
-#include <messages.hpp>
+#include <messages.hpp>{host_include}
 
 #include <atomic>
 #include <chrono>
@@ -5759,7 +5962,7 @@ int main() {{
     static_assert(std::is_base_of_v<spire::Actor<messages::{message}>, {ns}::{type_name}>,
                   "`{id}` is an actor on `{message}` — the message the reviewed design named");
 
-    spire::Scheduler scheduler;
+{host_decl}    spire::Scheduler scheduler;
 {spawn_peers}    auto ref = scheduler.spawn<messages::{message}, {ns}::{type_name}>("{id}", 4096, 5, tskNO_AFFINITY{peer_args});
     expect(scheduler.start(), "the actor starts");
     expect(ref.send(messages::{message}{{}}), "and its mailbox takes the message the design named");
@@ -17897,7 +18100,96 @@ units: []
             sdkconfig.content
         );
     }
+    /// The other half of the seam: a unit that reaches the radio is scaffolded with a `ble::Host&` **and**
+    /// with a host test that passes a `ble::test::FakeHost`, so a fill cannot change one and leave the other
+    /// behind. `hub`'s first headless recreate did exactly that — the header and `main/` were given a host,
+    /// `hub_test.cpp` still spawned the class with no argument, and `idf.py build` never compiles
+    /// `components/<unit>/test/` to say so.
+    #[test]
+    fn an_actor_that_reaches_the_radio_is_scaffolded_with_the_host_its_test_passes() {
+        let spec: ApplicationSpec = serde_yaml::from_str(
+            r#"
+framework: actors
+board:
+  chip: esp32c3
+messages:
+- id: LightReading
+  fields:
+  - name: lux
+    type: float
+units:
+- id: ble
+  kind: component
+  role: library
+  source: existing
+- id: ble_publisher
+  kind: actor
+  message: LightReading
+  uses:
+  - ble
+"#,
+        )
+        .expect("the composition parses");
 
+        let out = application_scaffold("light-sensor", &[], "../spire-idf", Some(&spec))
+            .expect("the application scaffolds");
+        let file = |path: &str| {
+            out.files
+                .iter()
+                .find(|file| file.path == path)
+                .unwrap_or_else(|| panic!("{path} is emitted"))
+                .content
+                .clone()
+        };
+
+        let header = file("components/ble_publisher/include/ble_publisher.hpp");
+        assert!(
+            header.contains("#include <ble_host.hpp>"),
+            "the header includes the seam it takes:\n{header}"
+        );
+        assert!(
+            header.contains("ble::Host& host"),
+            "its constructor takes the host `main/` hands over:\n{header}"
+        );
+        assert!(
+            header.contains("ble::Host& host_;"),
+            "and keeps it as the member the handler reaches:\n{header}"
+        );
+        assert!(
+            !header.contains("BlePublisher() = default;"),
+            "the no-argument stub is gone, because this unit is built with a host:\n{header}"
+        );
+
+        let test = file("components/ble_publisher/test/ble_publisher_test.cpp");
+        assert!(
+            test.contains("#include <ble_host.hpp>"),
+            "the test includes the seam, which resolves to the library's fake:\n{test}"
+        );
+        assert!(
+            test.contains("ble::test::FakeHost host;"),
+            "and builds that fake:\n{test}"
+        );
+        assert!(
+            test.contains("tskNO_AFFINITY, host)"),
+            "and passes it where the header takes it — the first caller of that constructor:\n{test}"
+        );
+
+        let main = file("main/main.cpp");
+        assert!(
+            main.contains("#include <ble_nimble.hpp>"),
+            "`main/` includes the real host's header:\n{main}"
+        );
+        assert!(
+            main.contains("ble::NimbleHost host;"),
+            "owns the one host the application has:\n{main}"
+        );
+        assert!(
+            main.contains("tskNO_AFFINITY, host)"),
+            "and hands it over at the spawn:\n{main}"
+        );
+    }
+
+    /// A colliding id's namespace is renamed `clock` → `clock_unit`, and the **closing comment** moves
     /// A colliding id's namespace is renamed `clock` → `clock_unit`, and the **closing comment** moves
     /// with it — a stale `}  // namespace clock` names a namespace the file no longer opens. A file that
     /// already ends `}  // namespace clock_unit` is left alone (never `clock_unit_unit`).
