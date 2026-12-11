@@ -1478,7 +1478,7 @@ Gates at Phase 19:
 | `swift build` / `swift test` in `ui/swift` | builds clean, and the suite is 165 tests in 10 suites with 0 failures — the two new ones included |
 | rendered trees, goldens | untouched: no scaffold output and no golden changed |
 
-**What is still not true, said as plainly as Phases 16–18 said their own.** Two things, none hidden by
+**What is still not true, said as plainly as Phases 16–18 said their own.** Three things, none hidden by
 this phase:
 
 - **a gap in a locked file stays a person's.** `main/main.cpp` becomes a `structural_file` once the
