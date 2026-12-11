@@ -1484,7 +1484,9 @@ this phase:
 - **a gap in a locked file stays a person's.** `main/main.cpp` becomes a `structural_file` once the
   scaffold finished it (`main_is_locked_only_when_the_scaffold_finished_it`), so a wiring gap reported
   against it is `unrepaired` by design. The honest question that leaves is whether that lock is too
-  coarse; this phase answers "not yet", because loosening it changes what a *fill* may write;
+  coarse; this phase answers "not yet", because loosening it changes what a *fill* may write — and
+  `docs/composition-refill-locked-file-plan.md` is the phase that answers it properly, on the one file
+  whose lock is a fill's rule and not a repair's;
 - **a tree scaffolded before the spec was stored is never repaired.** No record means no permission model,
   so the refusal is what such a tree gets — the same behaviour the door had before this phase, said in an
   `info` line and by an absent `refill`. Backfilling a spec from the tree alone is not possible (the fill

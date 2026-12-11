@@ -386,6 +386,9 @@ pane and one composed by chat are composed by one implementation.
   composition uses no `spire::Actor`" is a fact about the whole tree, and rewriting one file to settle
   it would be writing an architecture — that is a fill's work, and `unrepaired` says so. `refill:
   false` returns the refusal as it stands, and `force: true` never asks: it builds the tree as it is.
+  **That permission is a fill's**, and a tree the scaffold *finished* locks `main/main.cpp`, so a gap in
+  it is `unrepaired` here too — `docs/composition-refill-locked-file-plan.md` is the phase that gives a
+  repair its own permission for that one file (the entry point) and nothing else.
   **The check runs the same rounds, and that is how the sheet gets them.** The wizard's tail is scaffold
   → fill → *check* → settle → build, and it never calls `BuildComposition`, so the leg that repairs for
   it is `createProject/VerifyApplication`: it sends `refill: true` and `maxRounds: 2`, the core runs the
