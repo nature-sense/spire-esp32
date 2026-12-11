@@ -388,11 +388,13 @@ pane and one composed by chat are composed by one implementation.
   false` returns the refusal as it stands, and `force: true` never asks: it builds the tree as it is.
   **The check runs the same rounds, and that is how the sheet gets them.** The wizard's tail is scaffold
   → fill → *check* → settle → build, and it never calls `BuildComposition`, so the leg that repairs for
-  it is `createProject/VerifyApplication`: it sends `refill: true`, the core runs the identical rounds
-  (`settle_composition_gaps`, one helper for both doors) and answers with the same report beside the
-  `ok`/`gaps`/`freshness` it always carried. **Off by default there** — a check that writes without being
-  asked is one whose answer cannot be compared against the tree it just named — and the sheet names every
-  file the core rewrote in the run's log, so a repair never lands silently.
+  it is `createProject/VerifyApplication`: it sends `refill: true` and `maxRounds: 2`, the core runs the
+  identical rounds (`settle_composition_gaps`, one helper for both doors) and answers with the same report
+  beside the `ok`/`gaps`/`freshness` it always carried. **Two rounds, where the default is one**, because a
+  run cannot ask again: a round's remaining gap is visible only to the next check, so the second pass is
+  the one a person would otherwise finish by hand. **Off by default there** — a check that writes without
+  being asked is one whose answer cannot be compared against the tree it just named — and the sheet names
+  every file the core rewrote in the run's log, so a repair never lands silently.
 - **The card's two doors (Gap 0, in the pane that owns the tree).** `ApplicationDesignCard` offers two
   ways into a review, and they differ only in where the design comes from. `Open composition.spire…`
   holds a file to `createProject/ParseComposition`. The describe door asks **the board first** — a

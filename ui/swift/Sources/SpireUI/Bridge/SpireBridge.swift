@@ -2173,6 +2173,13 @@ final class SpireBridge {
     /// strictly fall, and one that does not is put back — and answers with a `CompositionRefill` beside
     /// the same `ok`, `gaps` and `freshness` it always carried. The `gaps` returned here are the tree's
     /// **after** those rounds, and `refill` is `nil` when none ran.
+    ///
+    /// **`maxRounds: 2`, where the default is one.** A round's remaining gap is only visible to the *next*
+    /// check: the first answer can clear one thing and leave another it could not have known about, which
+    /// is a tree that stops one edit short. A caller with a second attempt to make would simply ask again;
+    /// this one cannot — the sheet makes this call once — so it keeps the same "twice at most" its build
+    /// loop takes. A second round is still kept only when the gaps strictly fall, so the budget is spent
+    /// only on a tree the first round moved.
     func verifyComposition(
         root: String,
         application: [String: Any],
@@ -2186,6 +2193,9 @@ final class SpireBridge {
                 "projectName": projectName,
                 // The one thing this call asks for that the plain check does not: the repair.
                 "refill": true,
+                // And a second round, because a run cannot ask again: one is the default, and the gap a
+                // round leaves is the one only the next check can see.
+                "maxRounds": 2,
             ]
         ) else {
             return ([], nil, "core unavailable")

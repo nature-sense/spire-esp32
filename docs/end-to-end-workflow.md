@@ -1079,9 +1079,11 @@ is a built application, so repairing is what it is *for*; a check that writes wi
 answer a caller can no longer compare against the tree it just named. `refill` is absent from an answer whose
 rounds never ran — a tree with no gaps, or one with no stored scaffold to say what a model may rewrite.
 
-The wizard uses this: `SpireBridge.verifyComposition` sends `refill: true` and names each file the core
-rewrote in the run's log (`Repaired main/main.cpp: 1 file repaired: 2 gaps → 1`), and a run that still stops
-on gaps says the repair was tried, so the message never tells a person to fix something nothing attempted.
+The wizard uses this: `SpireBridge.verifyComposition` sends `refill: true` and `maxRounds: 2`, and names each
+file the core rewrote in the run's log (`Repaired main/main.cpp: 1 file repaired: 2 gaps → 1`). Two rounds,
+because the sheet makes this call once: the gap a round leaves is the one only the next check can see, and a
+caller with no second attempt would stop one edit short. A run that still stops on gaps says the repair was
+tried, so the message never tells a person to fix something nothing attempted.
 
 ### 6.2 The manifest, corrected against what the writing pass actually wrote
 

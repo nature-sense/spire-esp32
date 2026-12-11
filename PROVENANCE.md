@@ -1432,12 +1432,16 @@ untouched by this phase.
 **The wizard reads it now, and that closed the gap the last draft of this phase named.** The sheet never
 calls `createProject/BuildComposition` — its tail is scaffold → fill → check → settle → build, with the fill
 and the toolchain its own — so the field it decodes had to come from the leg it *does* call.
-`SpireBridge.verifyComposition` therefore sends `refill: true` and decodes a `CompositionRefill`
-(`ui/swift/Sources/SpireUI/Models/CompositionRefill.swift`); `ApplicationAuthoring.run` names every file the
-core rewrote (`Repaired main/main.cpp: 1 file repaired: 2 gaps → 1`) and every one it put back, and a run
-that still stops on gaps goes through `unfinishedComposition` (`ApplicationAuthoring.swift`) so its message
-says a repair was tried and what it left, rather than telling a person to fix something nothing attempted. A
-report that fails to decode is not a failed check: the gaps are the answer, and the run keeps them.
+`SpireBridge.verifyComposition` therefore sends `refill: true` and `maxRounds: 2`, and decodes a
+`CompositionRefill` (`ui/swift/Sources/SpireUI/Models/CompositionRefill.swift`); `ApplicationAuthoring.run`
+names every file the core rewrote (`Repaired main/main.cpp: 1 file repaired: 2 gaps → 1`) and every one it
+put back, and a run that still stops on gaps goes through `unfinishedComposition`
+(`ApplicationAuthoring.swift`) so its message says a repair was tried and what it left, rather than telling a
+person to fix something nothing attempted. **Two rounds rather than the default one**, because this is the
+only call the sheet makes: a round's remaining gap is visible only to the next check, so the second pass is
+the one a person would otherwise finish by hand — the same "twice at most" its build loop takes, and kept
+only when the gaps strictly fall, so the budget is spent on a tree the first round moved. A report that fails
+to decode is not a failed check: the gaps are the answer, and the run keeps them.
 
 Tests written for it, each with the failure it exists to catch:
 
@@ -1455,7 +1459,7 @@ Tests written for it, each with the failure it exists to catch:
 | `a_second_round_repairs_what_the_first_left` (integration, `:543`) | **`maxRounds: 2`, measured**: two independent mistakes in one file (the swapped peers and the unopened seam), a first answer that clears only the first, a second that clears the rest — `rounds: 2`, `gapsBefore: 2`, `gapsAfter: 0`, `rewritten` naming the file **once**, the gate opening (`phase: "build"`), and the two recorded turns proving the second prompt carries the seam and **not** the gap the first round already settled |
 | `the_check_repairs_a_named_file_when_it_is_asked_to` (integration, `:645`) | the verify door's new knob: `refill: true` repairs the gap and answers `ok: true`, `gaps: []`, `freshness` untouched, the file back to the design's wiring, and `refill` reporting the round |
 | `the_check_writes_nothing_when_it_is_not_asked` (integration, `:708`) | the default that keeps the check a check: the same tree and a model scripted to repair it, with no `refill` in the request — the gap comes back, the file is byte-identical, and there is **no** `refill` key |
-| `theCheckRepairsANamedFileAndTheSheetSaysSo` (`ui/swift`, `ApplicationAuthoringTests.swift`) | the wizard's half, through a scripted `UIBackend`: the request carries `refill: true` and the project's name, the log names `Repaired main/main.cpp: …`, and the stop message names the remaining gap **and** the repair it survived |
+| `theCheckRepairsANamedFileAndTheSheetSaysSo` (`ui/swift`, `ApplicationAuthoringTests.swift`) | the wizard's half, through a scripted `UIBackend`: the request carries `refill: true`, `maxRounds: 2` and the project's name, the log names `Repaired main/main.cpp: …`, and the stop message names the remaining gap **and** the repair it survived |
 | `aGapWithNoRefillCarriesNoClaim` (`ui/swift`, same file) | the two wordings of that message, one argument apart: no refill means no claim that Spire tried, and a round that wrote and put back says `no file changed: 1 gap → 1, 1 put back` |
 
 Gates at Phase 19:
@@ -1471,7 +1475,7 @@ Gates at Phase 19:
 | `swift build` / `swift test` in `ui/swift` | builds clean, and the suite is 165 tests in 10 suites with 0 failures — the two new ones included |
 | rendered trees, goldens | untouched: no scaffold output and no golden changed |
 
-**What is still not true, said as plainly as Phases 16–18 said their own.** Three things, none hidden by
+**What is still not true, said as plainly as Phases 16–18 said their own.** Two things, none hidden by
 this phase:
 
 - **a gap in a locked file stays a person's.** `main/main.cpp` becomes a `structural_file` once the
@@ -1482,12 +1486,11 @@ this phase:
   so the refusal is what such a tree gets — the same behaviour the door had before this phase, said in an
   `info` line and by an absent `refill`. Backfilling a spec from the tree alone is not possible (the fill
   has overwritten the bytes the record would hold), so this is a boundary rather than a bug;
-- **the sheet spends one round, and the build door's refill is still not on its path.** The wizard asks the
-  *check* to repair and sends no `maxRounds`, so it gets the default of one: a tree whose second round would
-  clear the last gap stops with that gap, named, and a person finishes it. The sheet never calls
+- **the build door's refill is still not on the wizard's path.** The sheet never calls
   `createProject/BuildComposition` at all — its build leg is `createProject/Build` plus `RepairFromBuild`,
   which is why the compile-and-fix loop is where its toolchain repairs happen — so a *build-door* refill
-  reaches the CLI and API callers, not the wizard. Both are shapes of the same choice (each caller keeps the
-  loop it already owns) rather than gaps left unmeasured: the round verdicts, the revert and `maxRounds: 2`
-  are all driven end to end above.
+  reaches the CLI and API callers, not the wizard. That is the shape of the same choice (each caller keeps
+  the loop it already owns) rather than a gap left unmeasured: the round verdicts, the revert and
+  `maxRounds: 2` are all driven end to end above, and the sheet asks the *check* for that second round
+  rather than routing its build through the gate.
 

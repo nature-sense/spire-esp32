@@ -605,6 +605,10 @@ func theCheckRepairsANamedFileAndTheSheetSaysSo() async throws {
             "the sheet asks the check to repair: \(String(describing: verify["refill"]))")
     #expect(verify["projectName"] as? String == "repaired",
             "and carries the name the decision is filed under")
+    // And asks for a **second** round, because a run cannot ask again: the default of one would stop a
+    // tree one edit short, and the gap a round leaves is the one only the next check can see.
+    #expect(verify["maxRounds"] as? Int == 2,
+            "and gives the repair a second round: \(String(describing: verify["maxRounds"]))")
 
     // What it did is in the log, by path — the only record of what a model wrote into the tree.
     let lines = authoring.creationLog.map(\.text)
