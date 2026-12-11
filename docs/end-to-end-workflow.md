@@ -1068,8 +1068,10 @@ the door can run the repair itself, and only when it is asked:
 { "rootDir": "…/sen66-ble", "application": { … }, "projectName": "sen66-ble", "refill": true }
 ```
 
-`refill: true` runs the **same rounds** §6.5 describes — the scaffold's `fill_roots` are the permission, the
-write goes through the fill's own normalizer, a round is kept only when the gaps strictly fall, and one that
+`refill: true` runs the **same rounds** §6.5 describes — the scaffold's `fill_roots` are the permission and
+its own entry point (`main/main.cpp`, which the lock keeps from a fill) is the one structural file a repair
+may rewrite, the write goes through the fill's own normalizer and an answer to the entry point must keep
+every `spawn` and opener the scaffold wrote, a round is kept only when the gaps strictly fall, and one that
 does not is put back byte for byte — and answers with `refill: { rounds, gapsBefore, gapsAfter, rewritten,
 reverted, refused, unrepaired }` beside the same `ok`, `gaps` and `freshness` it always carried. The `gaps`
 in the answer are the tree's **after** the rounds, so `ok` stays the tree's verdict rather than the repair's.
@@ -1190,8 +1192,11 @@ written from was kept beside its design when it was scaffolded (`composition_per
 back what the scaffold left open and asks a model for a whole-file rewrite of each file a gap names —
 `main/main.cpp:12 still declares … as a value-initialised bus handle` is one edit away from cleared, and a
 refusal that only a person with an editor can act on is a dead end for everything else. The scaffold's
-`fill_roots` / `structural_files` are the permission, the answer goes through the fill's own normalizer
-(`idf_projects::prepare_filled_source`), and a round that does not strictly reduce the gap count is put
+`fill_roots` / `structural_files` are the permission — plus its own entry point, `main/main.cpp`, which the
+lock keeps from a fill and hands to a repair (`generic_helpers::transcribed_source`) — the answer goes
+through the fill's own normalizer (`idf_projects::prepare_filled_source`) and must keep every
+`scheduler.spawn<…>` and `board::open_<id>()` that made the entry point structural
+(`idf_projects::wiring_removed`), and a round that does not strictly reduce the gap count is put
 back byte for byte. The answer — or the refusal — carries `refill: { rounds, gapsBefore, gapsAfter,
 rewritten, reverted, refused, unrepaired }`. `refill: false` asks for the refusal as it stands, and a gap
 that names **no** file (`the composition uses no spire::Actor`) is never attempted: settling that is a

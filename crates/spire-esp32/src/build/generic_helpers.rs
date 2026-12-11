@@ -1145,7 +1145,52 @@ fn gap_file(gap: &str, root: &Path) -> Option<String> {
     root.join(&relative).is_file().then_some(relative)
 }
 
-/// **The gaps a fill can clear, sorted into the files that would clear them.**
+/// **The scaffold's own entry point** — the source it transcribed the wiring into, which a refill may
+/// rewrite *because* the scaffold finished it.
+///
+/// `main/main.cpp` is a `structural_file` exactly when `main_wiring_complete` says the scaffold wrote
+/// every fact of the wiring itself, and that is a rule about a **fill**: a fill re-deriving the spawn
+/// order is what broke a live application. A refill is the opposite authority — the tree is already
+/// finished and a *later* fact (a component's constructor gained a parameter, a person edited
+/// `composition.spire`) made it disagree — so the lock it inherits refuses the one file it exists for.
+/// The file is not what the lock was protecting; it is the only place a wiring gap can be written.
+///
+/// The file is recognised by what it **is**, not by a field added to the stored spec, so a tree
+/// scaffolded before this rule keeps no extra record and is still repairable: a structural C++ source
+/// **directly inside** a fill root.
+///
+/// Each of the three halves excludes a file on purpose:
+///
+///  * **a source, not a header.** `spawn_argument_gaps` holds a call site to the constructor's arity in
+///    `constructor_arities`, and the declaration is on the other side of that agreement: an answer free
+///    to rewrite the header could move the target instead of the call — the one repair that makes a tree
+///    agree by weakening what it agrees with. `main/board.hpp` is structural, C++ and under a fill root,
+///    and stays locked, because its buses and addresses are the board report's and not a model's;
+///  * **directly inside a fill root.** The scaffold writes its entry point in `source_dir`;
+///    `ScaffoldOutput.source_file` is `main/main.cpp`. Without this half the compile check and the host
+///    test of a declarations-only component (`components/messages/src/messages_compile_check.cpp`,
+///    `components/messages/test/messages_test.cpp`) would be unlocked with it — both structural `.cpp`
+///    under `components/`, and neither is wiring a composition gap could name;
+///  * **inside a fill root at all.** A path the scaffold locks outside every root it opened is not a file
+///    a `fill_root` rule has anything to say about, and this refuses to be the rule that says otherwise.
+///
+/// What is left in an IDF application is `main/main.cpp` and nothing else: `main/` holds
+/// `CMakeLists.txt`, `idf_component.yml`, `main.cpp` and `board.hpp`, and `components/` holds only
+/// per-unit directories. `ramen` needs nothing — `main_wiring_complete` never locks a `ramen` chain's
+/// file, so its `main.cpp` is already the fill's — and a `ramen` tree therefore keeps being repaired.
+fn transcribed_source(relative: &str, fill_roots: &[String]) -> bool {
+    let Some((dir, name)) = relative.split_once('/') else {
+        return false;
+    };
+    let source = matches!(name.rsplit('.').next(), Some("cpp" | "cc"));
+    let at_root = !name.contains('/');
+    let known_root = fill_roots
+        .iter()
+        .any(|root| root.trim_end_matches('/') == dir);
+    source && at_root && known_root
+}
+
+/// **The gaps a refill can clear, sorted into the files that would clear them.**
 ///
 /// The permission model is the scaffold's, and it is the whole reason the caller has to have kept the
 /// spec: a refill may rewrite a file under a `fill_root` and may not rewrite a `structural_file` — the
@@ -1153,11 +1198,19 @@ fn gap_file(gap: &str, root: &Path) -> Option<String> {
 /// asked rather than after it answers. The two are written the same way on purpose, down to the
 /// empty-`fill_roots` case (empty means "no restriction", which is the opposite of what it reads as).
 ///
+/// **One exception, and it is the reason the exception has a name.** A structural file the scaffold wrote
+/// as its own entry point is a repair's to rewrite even though it is never a fill's: see
+/// [`transcribed_source`] for why the two authorities differ and why only that file moves. What keeps
+/// the exception honest is downstream — every answer to it goes through the fill's own normalizer, and
+/// the wiring the scaffold decided is compared as a set before the write
+/// ([`crate::build::idf_projects::wiring_removed`]).
+///
 /// Every gap that no file of the model's answers goes to `unrepaired`, and its two shapes are different
 /// mistakes worth telling apart here rather than on the wire:
 ///
-///  * **the gap names a locked file** — the scaffold's own wiring, or a build config. A refill that could
-///    rewrite those would be a refill that could break the build it is repairing;
+///  * **the gap names a locked file** — the scaffold's header, a build config, the compile check, or a
+///    composition a person owns. A refill that could rewrite those would be a refill that could break
+///    the build it is repairing, or one that wrote a design instead of matching it;
 ///  * **the gap names no file at all** — `composition_gaps`'s shapes: the composition was never written,
 ///    it uses none of the framework, or it re-declares a component the library owns. No rewrite of one
 ///    file settles "this tree is a bare loop rather than the reviewed composition": that is a **fill**,
@@ -1175,10 +1228,12 @@ pub fn composition_refill_plan(
             continue;
         };
         let path = root.join(&relative);
-        let locked = structural_files.iter().any(|structural| {
-            structural.as_str() == relative.as_str()
-                || relative.starts_with(&format!("{}/", structural.trim_end_matches('/')))
-        });
+        // The scaffold's entry point is structural and repairable; every other structural file is not.
+        let locked = !transcribed_source(&relative, fill_roots)
+            && structural_files.iter().any(|structural| {
+                structural.as_str() == relative.as_str()
+                    || relative.starts_with(&format!("{}/", structural.trim_end_matches('/')))
+            });
         let writable = fill_roots.is_empty()
             || fill_roots
                 .iter()
@@ -1911,23 +1966,111 @@ ninja: build stopped: subcommand failed.";
         assert_eq!(plan.targets[0].path, root.path().join("main/main.cpp"));
     }
 
-    /// **A gap in a locked file is reported, never rewritten.** The scaffold locks `main/main.cpp` once
-    /// the wiring is complete, and a refill that could rewrite it would be one that could undo the spawn
-    /// order the design was transcribed into.
+    /// **The scaffold's entry point is the one structural file a refill may rewrite — and the only one.**
+    ///
+    /// A finished application locks `main/main.cpp` (`main_wiring_complete`), which is a rule about a
+    /// **fill**: a gap in the scaffold's own wiring has no other file it could be written in, and the
+    /// refill is the authority that may clear it. Everything else the scaffold locks stays locked,
+    /// including the two structural `.cpp` files under `components/` — which is why the predicate is
+    /// "directly inside a fill root" and not "a C++ source under one".
+    #[test]
+    fn the_refill_unlocks_the_scaffolds_source_and_nothing_else() {
+        let root = tempfile::tempdir().expect("a temp dir");
+        let structural: Vec<String> = [
+            // The entry point: structural because the scaffold finished it, and repair's to rewrite.
+            "main/main.cpp",
+            // Locked, and each for its own reason: the build's, the board's, the compile check's and the
+            // host test's, and the design a person owns.
+            "main/CMakeLists.txt",
+            "main/board.hpp",
+            "components/sampler/CMakeLists.txt",
+            "components/messages/src/messages_compile_check.cpp",
+            "components/messages/test/messages_test.cpp",
+            "composition.spire",
+        ]
+        .iter()
+        .map(|path| path.to_string())
+        .collect();
+        for path in &structural {
+            let file = root.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "// written by the scaffold\n").unwrap();
+        }
+
+        // One gap per file, so a single call answers both halves: what moved, and what did not. A gap
+        // naming a header or a config is the shape a check would have to report for these to be reached
+        // — and none does, which is the point of the second half of the assertion.
+        let gaps: Vec<String> = structural
+            .iter()
+            .map(|path| format!("{path}:3 states one thing, and the tree says another"))
+            .collect();
+        let plan = composition_refill_plan(
+            root.path(),
+            &["main".to_string(), "components".to_string()],
+            &structural,
+            &gaps,
+        );
+
+        assert_eq!(
+            plan.targets.len(),
+            1,
+            "one file, and it is the scaffold's own entry point: {plan:#?}"
+        );
+        assert_eq!(
+            plan.targets[0].path,
+            root.path().join("main/main.cpp"),
+            "the wiring gap is written where the wiring is: {plan:#?}"
+        );
+
+        let still_a_persons: Vec<String> = gaps
+            .iter()
+            .filter(|gap| !gap.starts_with("main/main.cpp:"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            plan.unrepaired, still_a_persons,
+            "every other locked file keeps its gap, in the order the check reported it: {plan:#?}"
+        );
+
+        // A fill root the gap's own directory is not: the entry point is inside *a* root, not any root
+        // the caller happens to have written. This is the half that keeps `components/messages/…` shut.
+        assert!(!transcribed_source(
+            "components/messages/src/messages_compile_check.cpp",
+            &["main".to_string(), "components".to_string()]
+        ));
+        assert!(!transcribed_source("main/board.hpp", &["main".to_string()]));
+        assert!(
+            !transcribed_source("main/main.cpp", &[]),
+            "an empty `fill_roots` is \"no restriction\" for a fill, not a key to every lock"
+        );
+        assert!(transcribed_source(
+            "main/main.cpp",
+            &["main".to_string(), "components".to_string()]
+        ));
+    }
+
+    /// **A gap in a locked file is reported, never rewritten** — the half the entry point does not take
+    /// with it.
+    ///
+    /// The scaffold locks its header along with its source, and the header is the *other side* of the
+    /// agreement `spawn_argument_gaps` holds the call site to: an answer free to write it could move the
+    /// constructor instead of the call, and make the tree agree by weakening what it agrees with. (The
+    /// source itself moved to the repair's side of the lock; that is
+    /// [`the_refill_unlocks_the_scaffolds_source_and_nothing_else`]'.)
     #[test]
     fn a_gap_in_a_locked_file_is_reported_rather_than_rewritten() {
         let root = tempfile::tempdir().expect("a temp dir");
         std::fs::create_dir_all(root.path().join("main")).unwrap();
+        std::fs::write(root.path().join("main/board.hpp"), "// the board\n").unwrap();
         std::fs::write(root.path().join("main/main.cpp"), "// the wiring\n").unwrap();
-        let gap =
-            "main/main.cpp:31 passes (handle) to `hub::Hub`, but its constructor takes (peer)"
-                .to_string();
+        let gap = "main/board.hpp:31 opens `board::open_hub()` with a pin the design does not name"
+            .to_string();
 
         let locked = composition_refill_plan(
             root.path(),
             &["main".to_string()],
-            &["main/main.cpp".to_string()],
-            &[gap.clone()],
+            &["main/board.hpp".to_string()],
+            std::slice::from_ref(&gap),
         );
         assert!(locked.targets.is_empty(), "nothing to rewrite: {locked:#?}");
         assert_eq!(locked.unrepaired, vec![gap], "and it is not swallowed");

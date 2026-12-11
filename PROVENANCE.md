@@ -1499,3 +1499,94 @@ this phase:
   `maxRounds: 2` are all driven end to end above, and the sheet asks the *check* for that second round
   rather than routing its build through the gate.
 
+## Phase 20 — the refill's permission is the refill's, not the fill's
+
+Phase 19's "what is still not true" list named this wall itself: `main/main.cpp` becomes a
+`structural_file` the moment the scaffold finishes it
+(`main_is_locked_only_when_the_scaffold_finished_it`, `idf_projects.rs:14411`), so a wiring gap reported
+against it came back `unrepaired` — and every refill test was written on a tree the scaffold had **not**
+finished (`stub` drivers keep `main/main.cpp` the fill's, `idf_projects.rs:742`, `:14430`), so Phase 19
+measured only the half of the population where a fill could already write the file. The other half is the
+tree a person ships.
+
+The lock is a **fill's** rule, and the reason it exists is a fill: the SEN66 run's namespace rename, its
+`&&` and its swapped arguments all begin with a write to `main.cpp`, and a model re-deriving wiring it was
+handed is the failure the lock prevents. A refill is the other authority — the tree is finished, and a
+*later* fact (a component's constructor gained a parameter, a person edited `composition.spire`) made it
+disagree with its design — so it was inheriting a rule that refuses the one file a wiring gap can be
+written in. Phase 20 gives it that file and nothing else.
+
+**What landed.**
+
+- **The predicate is a shape, not a field** (`generic_helpers::transcribed_source`, `:1181`): a structural
+  C++ source **directly inside** a fill root, so `main/main.cpp` in an IDF application. No new
+  `ScaffoldSpec` field and no wire change, which is what keeps a tree scaffolded before this phase
+  repairable — its stored spec is read by the same rule. The halves are load-bearing rather than
+  defensive: *a source, not a header* keeps `main/board.hpp` (the declaration `spawn_argument_gaps` holds
+  the call site to) locked, since an answer free to write it could move the target instead of the call;
+  *directly inside* keeps `components/messages/src/messages_compile_check.cpp` and
+  `components/messages/test/messages_test.cpp` locked — both structural `.cpp` under `components/`, and
+  neither is wiring a gap could name. `ramen` needs no case: `main_wiring_complete` never locks a chain's
+  file, so its `main.cpp` was already the fill's and keeps being repaired (`:739`–`:741`);
+- **the guard the normalizer does not carry** (`idf_projects::protected_wiring` / `wiring_removed`,
+  `:7449`, `:7473`): an answer to the entry point is compared, as two sets, against the file **as it
+  stands** — every `scheduler.spawn<…>` template argument and every `board::open_<id>()` token must
+  survive. `prepare_filled_source` restores a `spawn`'s arguments and a bus's `{}` placeholder, but a
+  rewrite that *deletes* a `spawn` or *substitutes* an opener parses, compiles and starts with a unit
+  missing or a device read twice, and nothing between the answer and the build would have said so. A
+  mismatch is `refused` on the same list as a rewrite that did not parse, and the file is not written. It
+  is a set and not a line on purpose — what a repair legitimately does is change the arguments on a line,
+  and per-line agreement would refuse the only write it was asked for — and it is one-directional, so a
+  unit the answer *adds* is nobody's refusal;
+- **both legs still write as a fill would** (`coordinator.rs:9917`, beside the `prepare_filled_source`
+  call): the normalizer runs first, the guard second, the write third. Nothing about the round, the report
+  or the wire changed.
+
+Tests written for it, each with the failure it exists to catch:
+
+| Test | What it pins |
+| --- | --- |
+| `the_refill_unlocks_the_scaffolds_source_and_nothing_else` (`generic_helpers.rs:1977`) | one call over a tree carrying every locked file the scaffold writes: `main/main.cpp` is the only target, and `main/board.hpp`, `main/CMakeLists.txt`, `components/sampler/CMakeLists.txt`, both `components/messages` `.cpp` files and `composition.spire` all come back `unrepaired` in the check's own order — plus the predicate's edges (a deeper path, a header, an empty `fill_roots`) |
+| `a_gap_in_a_locked_file_is_reported_rather_than_rewritten` (`:2061`) | the half the exception does **not** reach, re-subjected to `main/board.hpp`: a structural header under a fill root is still not a target, and its gap is not swallowed |
+| `a_refill_may_change_arguments_but_not_the_scaffolds_wiring` (`idf_projects.rs:14904`) | the guard's grain: swapped peers, renamed handles and a template list wrapped over two lines are silent; a deleted `spawn`, a substituted opener and an added unit are told apart; a file with no wiring is never a subject |
+| `a_finished_tree_repairs_the_source_the_lock_kept_from_the_fill` (integration, `composition_refill_tool_tests.rs:540`) | **the phase**, end to end through the real coordinator, `LlmActor`, tree-sitter gate and memory graph: the locked fixture (`source: existing` drivers plus the board report that closes the shared I²C bus, `idf_projects.rs:14438`–`14491`) with one `spawn`'s peers swapped — `structural_files` really does carry `main/main.cpp`, the round rewrites it, the gate opens (`phase: "build"`), the file is the model's answer after the normalizer, and the recorded turn is one request carrying `File: main/main.cpp` and the scaffold's copy |
+| `a_round_that_drops_a_spawn_is_refused_and_the_file_left_alone` (integration, `:623`) | the guard as enforcement rather than advice: an answer that removes the `spawn` it could not repair parses, so the syntax gate passes it — `refused` names `main/main.cpp` and the missing `scheduler.spawn<messages::…>`, `rewritten` and `reverted` are empty, the gap stands, and the file is byte-identical |
+| `a_round_that_moves_the_boards_opener_is_refused_and_the_file_left_alone` (integration, `:700`) | the guard's other set: an answer that points one handle at the other's `board::open_<id>()` is refused the same way, with the replaced opener named |
+
+The header half is pinned at the predicate rather than through a door, and that is a finding: **no check
+emits a gap that names a header** — `spawn_argument_gaps` reports the call site, `unopened_bus_seams`
+reports `main.cpp`, and the board report's problems are not composition gaps — so a door-level test of it
+would have to fabricate a gap list the running check cannot produce.
+
+Gates at Phase 20:
+
+| Gate | Result |
+| --- | --- |
+| `cargo test -p spire-esp32 --lib` | 766 passed, 0 failed, 7 ignored — Phase 19's 764 plus the two new unit tests |
+| `cargo test -p spire-esp32` (every target) | 31 test results plus doc-tests: 997 passed, 0 failed, 21 ignored, `EXIT 0` — Phase 19's 992 plus this phase's five (two unit, three integration) |
+| `cargo test -p spire-esp32 --test composition_refill_tool_tests` | 9 passed, 0 failed, in 9.7s — Phase 19's six plus three, and the locked fixture is a real scaffold, `CMake` and all |
+| `cargo test -p spire-esp32 --bin spire-esp32` | 4 passed, 0 failed — unchanged |
+| `cargo clippy -p spire-esp32 --all-targets` | `EXIT 0`. The sixteen lib lints are all pre-existing; searching the log by this phase's file and line ranges returns exactly one hit, and it was this phase's own — a `&[gap.clone()]` in a unit test, replaced with `std::slice::from_ref` rather than tolerated |
+| `rustfmt --edition 2021 --check` | clean on every line this phase wrote, in all three files and the test. The six hunks still reported in `idf_projects.rs` (`:7354`, `:7576`, `:14597`, `:14606`, `:14823`, `:14860`) were already there at Phase 19's commit and are untouched — checked by running `rustfmt --check` on `git show HEAD:`'s copy of the file, which reports the same hunks at its own line numbers |
+| `swift build` / `swift test` in `ui/swift` | not run, and that is the claim rather than an omission: no Swift file changed, because the request, the `refill` report and the sheet's log line are unchanged |
+| rendered trees, goldens | untouched: no scaffold output and no golden changed, because no scaffold changed |
+
+**What is still not true, and one thing that no longer is.** Phase 19's first item — "a gap in a locked file
+stays a person's" — is answered for the one file it could be: a gap in the scaffold's own source is repaired
+in a finished tree, while a gap in anything else the scaffold wrote (its header, its manifests, its compile
+check, the composition) is still a person's, and `unrepaired` says so. Two boundaries remain, untouched by
+this phase:
+
+- **a tree scaffolded before the spec was stored is never repaired.** No record means no permission model,
+  and the exception does not change that: `transcribed_source` reads the *spec's* `fill_roots`, so a tree
+  with no stored spec still has nothing that says what a model may write;
+- **the build door's refill is still not on the wizard's path.** Its build leg is `createProject/Build` plus
+  `RepairFromBuild`, and its repair rounds reach the door through `createProject/VerifyApplication` (§6.1),
+  which runs the same helper — the shape of the same choice (each caller keeps the loop it already owns)
+  rather than a gap left unmeasured: the round verdicts, the revert and `maxRounds: 2` are driven end to
+  end.
+
+One consequence belongs beside the win: the guard makes the *write* safe, not the *strategy*. A refill into
+a finished tree is still a whole-file rewrite by a model, and this phase's answer to that is the one Phase
+19's rounds already gave — a round is kept only if the gaps strictly fall — plus, for the file the
+exception reaches, a comparison against the wiring the answer may not take away.

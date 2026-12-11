@@ -7399,6 +7399,105 @@ fn restore_opened_bus_handles(filled: &str, scaffold: &str) -> String {
     out
 }
 
+/// The **template arguments** of every `scheduler.spawn<…>` call in `text`, as a set.
+///
+/// Whitespace is squashed, so a template list a rewrite wrapped over two lines is the same unit as the
+/// one the scaffold wrote on one: the comparison this feeds is about *which* units are wired, and not
+/// about how a formatter laid them out.
+fn spawn_type_tokens(text: &str) -> BTreeSet<String> {
+    spawn_calls(text)
+        .into_iter()
+        .filter_map(|(prefix, _)| {
+            let argument = prefix
+                .strip_prefix("scheduler.spawn<")?
+                .strip_suffix(">(")?;
+            let token = squash_whitespace(argument);
+            (!token.is_empty()).then_some(token)
+        })
+        .collect()
+}
+
+/// Every `board::open_<id>()` call in `text`, as a set — the other half of the wiring the scaffold
+/// decided.
+///
+/// A token rather than a line, because the answer is allowed to move the line: what may not move is
+/// *which call* returns a handle. `board::open_<id>()` is `main/board.hpp`'s answer for that part, and a
+/// refill that substituted one opener for another would be one writing a board fact.
+fn opener_tokens(text: &str) -> BTreeSet<String> {
+    let mut tokens = BTreeSet::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("board::open_") {
+        let head = &rest[at + "board::open_".len()..];
+        let name: String = head
+            .chars()
+            .take_while(|character| character.is_ascii_alphanumeric() || *character == '_')
+            .collect();
+        if !name.is_empty() && head[name.len()..].trim_start().starts_with("()") {
+            tokens.insert(format!("board::open_{name}()"));
+        }
+        rest = head;
+    }
+    tokens
+}
+
+/// **What the scaffold decided, as two sets**: the `scheduler.spawn<…>` template arguments and the
+/// `board::open_<id>()` tokens a file carries.
+///
+/// This is the pair [`wiring_removed`] compares, and it is public-in-crate because the refill's report
+/// names the token it refused — the same reason the comparison is here, beside the readers that already
+/// know how the scaffold spells both ([`spawn_calls`], [`scaffold_openers`]).
+pub(crate) fn protected_wiring(content: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    (spawn_type_tokens(content), opener_tokens(content))
+}
+
+/// The refusal for an answer that **took one of the scaffold's decisions away**, or `None` when it kept
+/// all of them.
+///
+/// The guard the unlocked entry point needs, and the reason the file lock can be replaced by a rule about
+/// the file rather than abandoned: `prepare_filled_source` puts back the *arguments* of a `spawn` and the
+/// *handle* of a bus, but nothing there can notice a unit deleted from the wiring or an opener
+/// substituted — a whole-file rewrite that drops a `spawn` parses, compiles and starts, and the
+/// application is then missing the unit the design reached through it.
+///
+/// **A set, not a line.** What a repair legitimately does is change the arguments on a line, and holding
+/// an answer to the scaffold's bytes per line would refuse the only write it was asked for; argument-level
+/// agreement is `spawn_argument_gaps`' business, and it re-runs as the round's own verdict. What is
+/// refused here is only the decision the scaffold made and a repair has no business re-making: which
+/// units are spawned, and which opener returns a handle. Both are one-directional — an answer that
+/// *adds* a unit is not this guard's, and refusing it here would be refusing a repair for a gap that
+/// asked for more wiring.
+///
+/// `before` is the file **as it stands** and not the scaffold's stored copy: a tree is repaired against
+/// the wiring it carries, and comparing to a copy would refuse every answer to a file a person had
+/// already edited legitimately — for a unit removed by hand, forever.
+pub(crate) fn wiring_removed(before: &str, after: &str) -> Option<String> {
+    let (spawns_before, openers_before) = protected_wiring(before);
+    let (spawns_after, openers_after) = protected_wiring(after);
+    let dropped: Vec<String> = spawns_before
+        .difference(&spawns_after)
+        .map(|token| format!("`scheduler.spawn<{token}>`"))
+        .collect();
+    if !dropped.is_empty() {
+        return Some(format!(
+            "the rewrite drops the scaffold's unit wiring ({}): a spawn the scaffold wrote is not a \
+             gap's to remove, so nothing was written",
+            dropped.join(", ")
+        ));
+    }
+    let moved: Vec<String> = openers_before
+        .difference(&openers_after)
+        .map(|token| format!("`{token}`"))
+        .collect();
+    if !moved.is_empty() {
+        return Some(format!(
+            "the rewrite replaces the board's opener ({}): which call opens a bus is the board's \
+             answer, not a repair's, so nothing was written",
+            moved.join(", ")
+        ));
+    }
+    None
+}
+
 /// The name of the first class **declared** in `text`: the identifier on a line whose first token is
 /// `class `, which is where a header declares the class `main/` spawns — never the word in a doc comment.
 fn first_class_name(text: &str) -> Option<String> {
@@ -14795,10 +14894,94 @@ public:
         );
     }
 
+    /// **The wiring a refill may not take away, and the arguments it may change.**
+    ///
+    /// The entry point is the one structural file the refill may write, so what made it structural is
+    /// what the answer is held to: which units are spawned (by template argument) and which opener each
+    /// handle came from. Both are one-directional — the argument list is the gap's to repair, a unit is
+    /// the design's — and both are read by shape, so a formatter's line break is not a rewrite.
+    #[test]
+    fn a_refill_may_change_arguments_but_not_the_scaffolds_wiring() {
+        // The wiring a `veml7700` tree carries: one unit, one opened bus, one peer.
+        let scaffold = r#"extern "C" void app_main(void) {
+    const veml7700::BusHandle veml7700_handle = board::open_veml7700();
+    auto sensor = scheduler.spawn<messages::LightReading, light_sensor::LightSensor>(
+        "light_sensor", 4096, 5, tskNO_AFFINITY, ble_publisher, veml7700_handle);
+}
+"#;
+        let (spawns, openers) = protected_wiring(scaffold);
+        assert_eq!(spawns.len(), 1, "{spawns:?}");
+        assert!(
+            spawns.contains("messages::LightReading, light_sensor::LightSensor"),
+            "the unit is the template's two arguments, whitespace squashed: {spawns:?}"
+        );
+        assert_eq!(openers.len(), 1, "{openers:?}");
+        assert!(
+            openers.contains("board::open_veml7700()"),
+            "and the opener is the call, not the line it sits on: {openers:?}"
+        );
 
+        // **What the repair was asked for** — the peers swapped, the handles' names changed, the call
+        // laid out over different lines. Every one of those keeps the wiring, so the guard is silent.
+        let repaired = r#"extern "C" void app_main(void) {
+    const veml7700::BusHandle light_handle = board::open_veml7700();
+    auto light = scheduler.spawn<messages::LightReading,
+                                light_sensor::LightSensor>("light_sensor", 4096, 5,
+                                                           tskNO_AFFINITY, veml7700_handle,
+                                                           ble_publisher);
+}
+"#;
+        assert_eq!(
+            wiring_removed(scaffold, repaired),
+            None,
+            "an answer that moves arguments and layout is the answer this phase exists for"
+        );
 
-    /// A unit handed a **library's own object** is not a fill's mistake — and refusing `sen66-ble` on
-    /// one was this check's.
+        // **A unit deleted** — the shape a whole-file rewrite reaches when it "tidies" a call it could not
+        // repair. It parses, it compiles, and the application no longer starts that unit.
+        let tidied = r#"extern "C" void app_main(void) {
+    const veml7700::BusHandle veml7700_handle = board::open_veml7700();
+}
+"#;
+        let refused = wiring_removed(scaffold, tidied).expect("a deleted `spawn` is refused");
+        assert!(
+            refused
+                .contains("`scheduler.spawn<messages::LightReading, light_sensor::LightSensor>`"),
+            "the refusal names the unit that went missing: {refused}"
+        );
+        assert!(
+            refused.contains("nothing was written"),
+            "and says the file was left alone: {refused}"
+        );
+
+        // **An opener substituted** — the handle still comes from a `board::open_…`, so nothing about the
+        // code's shape says anything is wrong; which call opens the bus is `main/board.hpp`'s answer.
+        let moved = scaffold.replace("board::open_veml7700()", "board::open_sht20()");
+        let refused = wiring_removed(scaffold, &moved).expect("a substituted opener is refused");
+        assert!(
+            refused.contains("`board::open_veml7700()`"),
+            "the refusal names the opener that was replaced: {refused}"
+        );
+
+        // **An added unit** is not this guard's: the design gained a peer, and refusing the answer would
+        // be refusing a repair for a gap that asked for more wiring.
+        let added = scaffold.replace(
+            "}\n",
+            "    auto other = scheduler.spawn<messages::LightReading, hub::Hub>(\"hub\", 4096, 5, tskNO_AFFINITY);\n}\n",
+        );
+        assert_eq!(
+            wiring_removed(scaffold, &added),
+            None,
+            "a unit the answer adds is not a unit it removed"
+        );
+
+        // A file with no wiring at all — a component's source — is never a refusal's subject.
+        assert_eq!(
+            wiring_removed("int f() { return 1; }\n", "int f() { return 2; }\n"),
+            None
+        );
+    }
+
     ///
     /// `hub` takes `ble::Host&` beside the registry: the host is a `ble::NimbleHost` the application
     /// opens in `main/` before the scheduler, and it has to outlive it, so the actor cannot build one.

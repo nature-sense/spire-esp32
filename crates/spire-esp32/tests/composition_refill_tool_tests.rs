@@ -31,8 +31,10 @@ use spire_esp32::actors::{
     ChatActor, CoordinatorActor, CoordinatorMessage, LlmActor, LlmConfig, LlmRoleConfigs,
     McpClientActor, SystemActor, ToolsActor,
 };
-use spire_esp32::build::application_spec::{examples, parse_spec, ApplicationSpec};
-use spire_esp32::build::idf_projects::application_scaffold;
+use spire_esp32::build::application_spec::{examples, parse_spec, ApplicationSpec, UnitSource};
+use spire_esp32::build::board_compat::{BoardReport, PinSignal, ResourceWiring};
+use spire_esp32::build::idf_projects::{application_scaffold, application_scaffold_with_board};
+use spire_esp32::build::ScaffoldOutput;
 use spire_esp32::subsystems::build::build_manager::ScaffoldSpec;
 use spire_esp32::subsystems::project::composition_graph;
 use spire_esp32::subsystems::project::composition_persist::{
@@ -165,6 +167,85 @@ fn swap_two_peers(main: &str) -> String {
 /// The design the tree carries, as this door resolves it.
 fn design() -> ApplicationSpec {
     parse_spec(examples::PM25_METER).expect("the worked example parses")
+}
+
+/// **The tree a person ships**: the scaffold's own wiring, every bus the board states closed by the
+/// scaffold itself, and the two drivers taken from the library rather than left for a fill.
+///
+/// It is the tree every other test in this file does *not* use. Theirs keeps `stub` drivers, so
+/// `main_wiring_complete` is false and `main/main.cpp` is the fill's to write — the *unfinished* half.
+/// This one is finished, so the scaffold locks its entry point, and the one file a wiring gap can be
+/// written in is structural: the population a refill used to refuse.
+fn finished_application() -> (ApplicationSpec, ScaffoldOutput) {
+    let mut spec = design();
+    for unit in &mut spec.units {
+        if unit.id == "sps30" || unit.id == "sht20" {
+            unit.source = Some(UnitSource::Existing);
+        }
+    }
+    // What `board_compat::check` answers for this design on an M5Stack Core S3: both drivers are on
+    // `grove.a`, so the bus is opened once and both handles come from it.
+    let wire = |signal: &str, pin: &str| PinSignal {
+        signal: signal.to_string(),
+        pin: pin.to_string(),
+    };
+    let report = BoardReport {
+        board: "m5stack-core-s3".to_string(),
+        resolved: true,
+        note: None,
+        problems: Vec::new(),
+        wiring: vec![
+            ResourceWiring {
+                resource: "sps30".to_string(),
+                roles: vec!["sensing.particulate".to_string()],
+                via: "library".to_string(),
+                bus: "grove.a".to_string(),
+                pins: "sda=GPIO1, scl=GPIO2".to_string(),
+                signals: vec![wire("sda", "GPIO1"), wire("scl", "GPIO2")],
+                address: "0x69".to_string(),
+            },
+            ResourceWiring {
+                resource: "sht20".to_string(),
+                roles: vec!["sensing.temperature".to_string()],
+                via: "library".to_string(),
+                bus: "grove.a".to_string(),
+                pins: "sda=GPIO1, scl=GPIO2".to_string(),
+                signals: vec![wire("sda", "GPIO1"), wire("scl", "GPIO2")],
+                address: "0x40".to_string(),
+            },
+        ],
+    };
+    let out = application_scaffold_with_board(
+        "pm25-meter",
+        &[],
+        "../sensors",
+        Some(&spec),
+        Some(&report),
+    )
+    .expect("the finished application scaffolds");
+    (spec, out)
+}
+
+/// The finished fixture written to disk, in a directory named after the project so the store and the
+/// door key it the way the wizard does.
+fn finished_tree() -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    ApplicationSpec,
+    ScaffoldOutput,
+) {
+    let (spec, out) = finished_application();
+    let tmp = tempfile::tempdir().expect("a temp dir");
+    let root = tmp.path().join("pm25-meter");
+    std::fs::create_dir_all(&root).expect("the project root is creatable");
+    write_tree(&root, &out);
+    assert!(
+        out.files
+            .iter()
+            .any(|file| file.path == "main/main.cpp" && file.structural),
+        "the fixture is the finished tree: the scaffold locked its own entry point"
+    );
+    (tmp, root, spec, out)
 }
 
 /// Store the composition and the scaffold the tree was written from — the two facts a refill reads, and
@@ -432,6 +513,243 @@ fn unopened_seam(main: &str) -> String {
          sht20::BusHandle i2c_bus{};\n\
          }  // namespace",
     )
+}
+
+/// **The answer a model gives when it cannot repair a call**: instead of putting the peers back in the
+/// design's order, it removes the `spawn` that was wrong, and the file it returns parses.
+///
+/// This is the gap after the lock is gone but before anything reads the answer: the normalizer walks the
+/// scaffold's own calls, so a call that is *not there* is not its to put back — and a tree missing one
+/// `spawn` compiles, starts, and runs one unit fewer than its design.
+fn without_a_spawn(main: &str) -> String {
+    let kept: Vec<&str> = main
+        .lines()
+        .filter(|line| !(line.contains("scheduler.spawn<") && line.contains("touch::")))
+        .collect();
+    format!("{}\n", kept.join("\n"))
+}
+
+/// **A finished tree's wiring gap is repaired**, which is the population this phase exists for.
+///
+/// The tree is the one a person ships: the scaffold transcribed every `spawn` and opened every bus
+/// itself, so `main_wiring_complete` is true and `main/main.cpp` is a `structural_file` — the file a
+/// fill may never write. The refill inherited that lock and therefore refused the only file a wiring gap
+/// can be written in. Here it is repaired, by the same loop, through the same normalizer, with the
+/// scaffold's own copy of the file offered as the agreement to restore.
+#[tokio::test]
+async fn a_finished_tree_repairs_the_source_the_lock_kept_from_the_fill() {
+    let (tmp, root, spec, out) = finished_tree();
+
+    let main_path = root.join("main/main.cpp");
+    let designed = std::fs::read_to_string(&main_path).expect("main.cpp is written");
+    let broken = swap_two_peers(&designed);
+    assert_ne!(
+        broken, designed,
+        "the scaffold writes `touch`'s peers in the design's order:\n{designed}"
+    );
+    std::fs::write(&main_path, &broken).expect("the tree is the test's to break");
+
+    // The lock, as the spec states it — the same list the refill's permission is read from.
+    let kept = scaffold_spec(&out);
+    assert!(
+        kept.structural_files.contains(&"main/main.cpp".to_string()),
+        "a tree the scaffold finished locks its own entry point"
+    );
+
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let url = fake_llm_logging(vec![format!("```cpp\n{designed}\n```")], log.clone());
+    let graph_system = ActorSystem::new();
+    let graph = memory_graph(&graph_system, &tmp.path().join("graph")).await;
+    remember_the_tree(&graph, "pm25-meter", &spec, &kept).await;
+
+    let coord = app(&url, graph).await;
+    let answer = call(
+        &coord,
+        "createProject/BuildComposition",
+        request(&root, "pm25-meter"),
+    )
+    .await;
+
+    assert_eq!(
+        answer["phase"],
+        serde_json::json!("build"),
+        "the gap cleared, so the gate opened: {answer}"
+    );
+    let refill = &answer["refill"];
+    assert_eq!(refill["rounds"], serde_json::json!(1), "{answer}");
+    assert_eq!(
+        refill["rewritten"],
+        serde_json::json!(["main/main.cpp"]),
+        "the locked file is the file the round wrote: {answer}"
+    );
+    assert_eq!(refill["reverted"], serde_json::json!([]), "{answer}");
+    assert_eq!(
+        refill["refused"],
+        serde_json::json!([]),
+        "the answer kept every `spawn` and every opener: {answer}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&main_path).expect("main.cpp is still there"),
+        designed,
+        "the tree is the design's wiring again: {answer}"
+    );
+
+    // One turn, about that file, with the scaffold's copy of it in the prompt.
+    let requests = log.lock().expect("the log is not poisoned");
+    assert_eq!(
+        requests.len(),
+        1,
+        "one round is one model turn: {requests:#?}"
+    );
+    assert!(
+        requests[0].contains("File: main/main.cpp"),
+        "the prompt asks about the file the gap names: {}",
+        requests[0]
+    );
+    assert!(
+        requests[0].contains("What the scaffold wrote for this file"),
+        "and offers the scaffold's own wiring as the agreement: {}",
+        requests[0]
+    );
+}
+
+/// **An answer that deletes a `spawn` is refused, and the file is left exactly as it was.**
+///
+/// The gap was that a unit's two peers were handed over in the wrong order; the answer removes the call
+/// instead. It parses, so the syntax gate passes it, and nothing in the normalizer looks for a call that
+/// is absent — so the guard compares the wiring as a set against the file as it stands and refuses the
+/// write. The round reports the refusal and the tree is byte for byte the caller's.
+#[tokio::test]
+async fn a_round_that_drops_a_spawn_is_refused_and_the_file_left_alone() {
+    let (tmp, root, spec, out) = finished_tree();
+
+    let main_path = root.join("main/main.cpp");
+    let designed = std::fs::read_to_string(&main_path).expect("main.cpp is written");
+    let broken = swap_two_peers(&designed);
+    std::fs::write(&main_path, &broken).expect("the tree is the test's to break");
+    let tidied = without_a_spawn(&broken);
+    assert_ne!(tidied, broken, "the answer removes a call:\n{broken}");
+
+    let url = fake_llm(vec![format!("```cpp\n{tidied}\n```")]);
+    let graph_system = ActorSystem::new();
+    let graph = memory_graph(&graph_system, &tmp.path().join("graph")).await;
+    remember_the_tree(&graph, "pm25-meter", &spec, &scaffold_spec(&out)).await;
+
+    let coord = app(&url, graph).await;
+    let answer = call(
+        &coord,
+        "createProject/BuildComposition",
+        request(&root, "pm25-meter"),
+    )
+    .await;
+
+    assert_eq!(
+        answer["phase"],
+        serde_json::json!("composition"),
+        "the gap stands, because nothing was written: {answer}"
+    );
+    assert_eq!(answer["ok"], serde_json::json!(false), "{answer}");
+    assert_eq!(
+        answer["gaps"].as_array().map(Vec::len),
+        Some(1),
+        "one gap, exactly where the caller found it: {answer}"
+    );
+
+    let refill = &answer["refill"];
+    assert_eq!(refill["rounds"], serde_json::json!(1), "{answer}");
+    assert_eq!(
+        refill["rewritten"],
+        serde_json::json!([]),
+        "a refused answer is not a change: {answer}"
+    );
+    assert_eq!(
+        refill["reverted"],
+        serde_json::json!([]),
+        "nothing was written, so there is nothing to put back: {answer}"
+    );
+    let refused = refill["refused"]
+        .as_array()
+        .expect("refused is always a list");
+    assert_eq!(refused.len(), 1, "{answer}");
+    assert_eq!(
+        refused[0]["path"],
+        serde_json::json!("main/main.cpp"),
+        "{answer}"
+    );
+    let reason = refused[0]["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("scheduler.spawn<messages::"),
+        "the refusal names the unit that went missing: {answer}"
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(&main_path).expect("main.cpp is still there"),
+        broken,
+        "the tree is exactly what the caller handed in: {answer}"
+    );
+}
+
+/// **An answer that replaces the board's opener is refused too** — the other half of the wiring the lock
+/// was protecting.
+///
+/// Both handles came from `main/board.hpp`, which is the board's answer for this part; the answer points
+/// one of them at the other's opener, so the application would read one device twice and the other never.
+/// The code's shape says nothing about it — a `board::open_…` still returns a handle — so, like a deleted
+/// `spawn`, only the comparison sees it.
+#[tokio::test]
+async fn a_round_that_moves_the_boards_opener_is_refused_and_the_file_left_alone() {
+    let (tmp, root, spec, out) = finished_tree();
+
+    let main_path = root.join("main/main.cpp");
+    let designed = std::fs::read_to_string(&main_path).expect("main.cpp is written");
+    let broken = swap_two_peers(&designed);
+    std::fs::write(&main_path, &broken).expect("the tree is the test's to break");
+    let moved = broken.replace("board::open_sps30()", "board::open_sht20()");
+    assert_ne!(
+        moved, broken,
+        "the opened handle is in the file the test broke:\n{broken}"
+    );
+
+    let url = fake_llm(vec![format!("```cpp\n{moved}\n```")]);
+    let graph_system = ActorSystem::new();
+    let graph = memory_graph(&graph_system, &tmp.path().join("graph")).await;
+    remember_the_tree(&graph, "pm25-meter", &spec, &scaffold_spec(&out)).await;
+
+    let coord = app(&url, graph).await;
+    let answer = call(
+        &coord,
+        "createProject/BuildComposition",
+        request(&root, "pm25-meter"),
+    )
+    .await;
+
+    assert_eq!(
+        answer["phase"],
+        serde_json::json!("composition"),
+        "the gap stands, because nothing was written: {answer}"
+    );
+    let refill = &answer["refill"];
+    assert_eq!(refill["rounds"], serde_json::json!(1), "{answer}");
+    assert_eq!(
+        refill["rewritten"],
+        serde_json::json!([]),
+        "a refused answer is not a change: {answer}"
+    );
+    let refused = refill["refused"]
+        .as_array()
+        .expect("refused is always a list");
+    assert_eq!(refused.len(), 1, "{answer}");
+    let reason = refused[0]["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("board::open_sps30()"),
+        "the refusal names the opener that was replaced: {answer}"
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(&main_path).expect("main.cpp is still there"),
+        broken,
+        "the tree is exactly what the caller handed in: {answer}"
+    );
 }
 
 /// **A round that does not clear the gap is put back, byte for byte.**

@@ -9825,10 +9825,14 @@ impl CoordinatorActor {
     /// per-file refusals and the gaps no file answers are recorded in `report` as they are found. The
     /// permission model has already been applied
     /// ([`crate::build::generic_helpers::composition_refill_plan`]) — every target here is a file the
-    /// scaffold left open — so this loop's only decision is what to do with each answer.
+    /// scaffold left open, **or the entry point it finished** — so this loop's only decision is what to do
+    /// with each answer.
     ///
     /// The write goes through [`crate::build::idf_projects::prepare_filled_source`], the same call the
-    /// fill's executor makes: a refill must not be able to write what a fill could not have.
+    /// fill's executor makes: a refill must not be able to write what a fill could not have. The entry
+    /// point is the one file where "what a fill could have" is the wrong question — the fill is locked out
+    /// of it — so its answer is held to the wiring that made it structural instead
+    /// ([`crate::build::idf_projects::wiring_removed`]).
     async fn refill_composition_gaps(
         &self,
         root: &std::path::Path,
@@ -9901,6 +9905,23 @@ impl CoordinatorActor {
                         &proposed,
                         &spec.files,
                     );
+                    // **The scaffold's wiring survives the answer.** A target that is the scaffold's own
+                    // entry point is the one structural file this leg may write, and what made it
+                    // structural is what the answer may not take away: the units it spawned and the
+                    // openers its handles came from. The normalizer above restores arguments and a bus
+                    // placeholder; a deleted `spawn` or a substituted opener it cannot see, and both
+                    // compile. So the check is a set comparison against the file as it stands, and a
+                    // disagreement is refused rather than written — the same list, and the same
+                    // consequence, as a rewrite that did not parse.
+                    if let Some(removed) =
+                        crate::build::idf_projects::wiring_removed(&content, &proposed)
+                    {
+                        report.refused.push(serde_json::json!({
+                            "path": relative,
+                            "reason": removed,
+                        }));
+                        continue;
+                    }
                     // An answer identical to the file is not a rewrite. Writing it would still count as
                     // one, and the round's verdict ("did it help?") would be read off a write that
                     // changed nothing.

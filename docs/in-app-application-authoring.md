@@ -386,9 +386,15 @@ pane and one composed by chat are composed by one implementation.
   composition uses no `spire::Actor`" is a fact about the whole tree, and rewriting one file to settle
   it would be writing an architecture — that is a fill's work, and `unrepaired` says so. `refill:
   false` returns the refusal as it stands, and `force: true` never asks: it builds the tree as it is.
-  **That permission is a fill's**, and a tree the scaffold *finished* locks `main/main.cpp`, so a gap in
-  it is `unrepaired` here too — `docs/composition-refill-locked-file-plan.md` is the phase that gives a
-  repair its own permission for that one file (the entry point) and nothing else.
+  **The permission is a fill's, with one file added for the repair's sake.** A tree the scaffold
+  *finished* locks `main/main.cpp` — correctly, because a fill that re-derived the wiring is what broke
+  a live application — and that is also the only file a wiring gap can be written in, so a repair may
+  rewrite it (`generic_helpers::transcribed_source`: a structural C++ source directly inside a fill
+  root). Nothing else moves: `main/board.hpp`, the manifests, the compile check and `composition.spire`
+  stay locked for both, since the declaration is the other side of the agreement a call site is held to.
+  An answer to the entry point is held to what made it structural — every `scheduler.spawn<…>` and
+  every `board::open_<id>()` it carried must survive (`idf_projects::wiring_removed`), and one that
+  deletes a unit or substitutes an opener is `refused`, not written.
   **The check runs the same rounds, and that is how the sheet gets them.** The wizard's tail is scaffold
   → fill → *check* → settle → build, and it never calls `BuildComposition`, so the leg that repairs for
   it is `createProject/VerifyApplication`: it sends `refill: true` and `maxRounds: 2`, the core runs the
