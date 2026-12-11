@@ -1345,7 +1345,7 @@ the first is an `info` line naming the tree, the second a `warn` naming the stor
 (`coordinator.rs:10025`) re-runs `verify_application_against` — the same `verify_application_against` the
 caller was refused by (`:9531`) — after every round, so "did the round help?" is answered by the check that
 refused, not by a second opinion that could disagree with it. It is **one helper for two doors**
-(`composition_gate_with_refill`, `:10129`, and `handle_verify_application`, `:9626`), because a repair
+(`composition_gate_with_refill`, `:10130`, and `handle_verify_application`, `:9627`), because a repair
 measured by a different rule than the refusal that asked for it is a repair nobody can predict; what each
 door owns is only its answer — a gate that opens the build or refuses, and a verdict beside `freshness`.
 Extracting it also removed a staleness bug the two could have drifted into: the loop reads the tree through
@@ -1353,7 +1353,7 @@ that check and never through a remembered gap list, so the gaps in its answer ar
 it ended. Four things bound it, and each stops before spending a call: `refill` refused for this call; a gap
 set that yields no target; `maxRounds` (default 1, clamped to 3, the same shape the compile loop takes); and
 **strict improvement** — a round that does not leave strictly fewer gaps is put back byte for byte
-(`restore_originals`, `:9773`), the report's `rewritten` list has those paths removed so the two lists stay
+(`restore_originals`, `:9796`), the report's `rewritten` list has those paths removed so the two lists stay
 disjoint, and the check is read **once more after the put-back**, because reporting the gaps of a state that
 is no longer on disk would name lines that are not there. A round that wrote nothing ends the loop too: every
 target was unreadable or answered unchanged, and the next round would put the same question to the same tree.
@@ -1388,7 +1388,7 @@ difference rather than on the record's existence.
 `idf_projects::prepare_filled_source` (`:7094`) — the same call the fill's step executor makes — so a
 refill cannot write what a fill could not have: the scaffold's `spawn` order restored, a placeholder it
 left replaced. Three answers are refused rather than written (`refill_composition_gaps`,
-`coordinator.rs:9804`): a proposal that does not parse (`llm_rewrite` already spent its one retry with the
+`coordinator.rs:9832`): a proposal that does not parse (`llm_rewrite` already spent its one retry with the
 syntax error quoted back), an answer **identical** to the file as it stands (writing it would count as a
 rewrite and the round's verdict would be read off a write that changed nothing), and a read or write that
 failed. Each refusal is a `{ path, reason }` on the wire, so a caller is told which file the model failed
@@ -1398,15 +1398,18 @@ on and why, rather than being told only that the tree still has gaps.
 `gapsBefore`, `gapsAfter`, `rewritten` (written and left in place), `reverted` (written and put back),
 `refused`, `unrepaired`. `answer` returns `None` while `rounds == 0`, so a repair that never ran is an
 **absent field** rather than a report of a repair that wrote nothing — the two are the same JSON
-otherwise and they are different facts. `attach` builds the field once and is used by both exits, the
-build's answer and the refusal's (`:10139`, `:10261`), because a door that reports its own repair two ways
-is a door whose report cannot be trusted. `unrepaired` is a set: a gap that survives a round is reported
-in every round it survived, and a reader asking "what is left for me?" wants it once. `rewritten` is one too
-(`note_rewritten`, `:1437`): a second round on the same file is the same file **changed**, and a path
-repeated per round would make a caller count rounds rather than files.
+otherwise and they are different facts. `attach` builds the field once for the two exits that carry a
+refusal — the verify door's answer (`:9641`) and the gate's (`:10175`) — while an opened build carries
+`answer`'s field, absent when no round ran (`:10139`, `:10167`); a door that reports its own repair two ways
+is a door whose report cannot be trusted. The manifest refusal splices that same field into its own answer
+(`:10256`), because a caller reading it is still looking at a tree a model may have rewritten.
+`unrepaired` is a set: a gap that survives a round is reported in every round it survived, and a reader
+asking "what is left for me?" wants it once. `rewritten` is one too (`note_rewritten`, `:1437`): a second
+round on the same file is the same file **changed**, and a path repeated per round would make a caller
+count rounds rather than files.
 
 **The check grew the same repair, and that is what gives the wizard one.** `createProject/VerifyApplication`
-(`handle_verify_application`, `:9626`) is the leg the sheet already calls between the fill and the build, and
+(`handle_verify_application`, `:9627`) is the leg the sheet already calls between the fill and the build, and
 it is the leg that knows *which file* is wrong — so it runs the shared rounds when the request says
 `refill: true`. **Off by default there, on by default at the build door**, and the asymmetry is the
 argument: a build's promise is a built application, so repairing is what it is *for*; a check that writes
@@ -1452,13 +1455,13 @@ Tests written for it, each with the failure it exists to catch:
 | `a_gap_in_a_locked_file_is_reported_rather_than_rewritten` (`:1918`) | both refusals of the permission model: a `structural_file` is not a target, and a file outside every `fill_root` is not one either — and in both cases the gap is `unrepaired`, not dropped |
 | `a_composition_gap_that_names_no_file_is_not_a_rewrite` (`:1951`) | the two sentences that name a whole tree ("was never written", "uses no `spire::Actor`") yield no target and both come back verbatim; the `the` they start with is not read as a path |
 | `the_refill_prompt_carries_the_gaps_the_design_and_the_scaffolds_copy` (`:1977`) | the prompt's four sections, and its **absences**: with no design and no differing scaffold copy neither block appears, so the prompt claims nothing about files it was not given |
-| `a_refill_report_is_absent_until_a_round_runs` (`coordinator.rs:12436`) | the field is absent at `rounds == 0`, carries the seven keys once a round ran, deduplicates `unrepaired`, and rides on a `phase: "composition"` refusal through `attach` |
-| `a_gap_that_names_a_file_is_repaired_and_the_gate_opens` (integration, `composition_refill_tool_tests.rs:206`) | the whole leg through the real coordinator, `LlmActor`, tree-sitter gate and memory graph: a real `examples::PM25_METER` scaffold with one `spawn`'s peers swapped, composition and scaffold stored, `repair: false`/`settle: false` so the only model turn is the refill's — the gate opens (`phase: "build"`), no gap starts with `main/main.cpp:`, the file is byte-identical to the model's answer after `prepare_filled_source`, `refill` reports `rounds: 1, gapsBefore: 1, gapsAfter: 0, rewritten: ["main/main.cpp"]` with `reverted`/`refused`/`unrepaired` empty, and the recorded HTTP body is **one** request carrying `File: main/main.cpp`, the gap's own sentence and the scaffold's copy |
-| `a_gap_is_not_repaired_when_no_scaffold_is_stored` (integration, `:353`) | the other permission answer: the same broken tree with a composition and **no** `ScaffoldSpec` is refused (`phase: "composition"`, the one `main/main.cpp:` gap), carries **no** `refill` key at all, and the file is left byte for byte |
-| `a_round_that_does_not_clear_the_gap_is_put_back` (integration, `:440`) | **the revert, end to end**: a tree whose gap is a bus handle `board.hpp` never opens — the one shape `prepare_filled_source` has no answer for — is answered with the same seam under a renamed handle. The file changes, the count does not, so the bytes are put back (`reverted: ["main/main.cpp"]`, `rewritten: []`, `gapsBefore`/`gapsAfter` both 1), the refusal stands, and its gap names `i2c_bus` — the handle that is back on disk, not the one the model wrote |
-| `a_second_round_repairs_what_the_first_left` (integration, `:543`) | **`maxRounds: 2`, measured**: two independent mistakes in one file (the swapped peers and the unopened seam), a first answer that clears only the first, a second that clears the rest — `rounds: 2`, `gapsBefore: 2`, `gapsAfter: 0`, `rewritten` naming the file **once**, the gate opening (`phase: "build"`), and the two recorded turns proving the second prompt carries the seam and **not** the gap the first round already settled |
-| `the_check_repairs_a_named_file_when_it_is_asked_to` (integration, `:645`) | the verify door's new knob: `refill: true` repairs the gap and answers `ok: true`, `gaps: []`, `freshness` untouched, the file back to the design's wiring, and `refill` reporting the round |
-| `the_check_writes_nothing_when_it_is_not_asked` (integration, `:708`) | the default that keeps the check a check: the same tree and a model scripted to repair it, with no `refill` in the request — the gap comes back, the file is byte-identical, and there is **no** `refill` key |
+| `a_refill_report_is_absent_until_a_round_runs` (`coordinator.rs:12539`) | the field is absent at `rounds == 0`, carries the seven keys once a round ran, deduplicates `unrepaired`, and rides on a `phase: "composition"` refusal through `attach` |
+| `a_gap_that_names_a_file_is_repaired_and_the_gate_opens` (integration, `composition_refill_tool_tests.rs:235`) | the whole leg through the real coordinator, `LlmActor`, tree-sitter gate and memory graph: a real `examples::PM25_METER` scaffold with one `spawn`'s peers swapped, composition and scaffold stored, `repair: false`/`settle: false` so the only model turn is the refill's — the gate opens (`phase: "build"`), no gap starts with `main/main.cpp:`, the file is byte-identical to the model's answer after `prepare_filled_source`, `refill` reports `rounds: 1, gapsBefore: 1, gapsAfter: 0, rewritten: ["main/main.cpp"]` with `reverted`/`refused`/`unrepaired` empty, and the recorded HTTP body is **one** request carrying `File: main/main.cpp`, the gap's own sentence and the scaffold's copy |
+| `a_gap_is_not_repaired_when_no_scaffold_is_stored` (integration, `:360`) | the other permission answer: the same broken tree with a composition and **no** `ScaffoldSpec` is refused (`phase: "composition"`, the one `main/main.cpp:` gap), carries **no** `refill` key at all, and the file is left byte for byte |
+| `a_round_that_does_not_clear_the_gap_is_put_back` (integration, `:447`) | **the revert, end to end**: a tree whose gap is a bus handle `board.hpp` never opens — the one shape `prepare_filled_source` has no answer for — is answered with the same seam under a renamed handle. The file changes, the count does not, so the bytes are put back (`reverted: ["main/main.cpp"]`, `rewritten: []`, `gapsBefore`/`gapsAfter` both 1), the refusal stands, and its gap names `i2c_bus` — the handle that is back on disk, not the one the model wrote |
+| `a_second_round_repairs_what_the_first_left` (integration, `:550`) | **`maxRounds: 2`, measured**: two independent mistakes in one file (the swapped peers and the unopened seam), a first answer that clears only the first, a second that clears the rest — `rounds: 2`, `gapsBefore: 2`, `gapsAfter: 0`, `rewritten` naming the file **once**, the gate opening (`phase: "build"`), and the two recorded turns proving the second prompt carries the seam and **not** the gap the first round already settled |
+| `the_check_repairs_a_named_file_when_it_is_asked_to` (integration, `:652`) | the verify door's new knob: `refill: true` repairs the gap and answers `ok: true`, `gaps: []`, `freshness` untouched, the file back to the design's wiring, and `refill` reporting the round |
+| `the_check_writes_nothing_when_it_is_not_asked` (integration, `:715`) | the default that keeps the check a check: the same tree and a model scripted to repair it, with no `refill` in the request — the gap comes back, the file is byte-identical, and there is **no** `refill` key |
 | `theCheckRepairsANamedFileAndTheSheetSaysSo` (`ui/swift`, `ApplicationAuthoringTests.swift`) | the wizard's half, through a scripted `UIBackend`: the request carries `refill: true`, `maxRounds: 2` and the project's name, the log names `Repaired main/main.cpp: …`, and the stop message names the remaining gap **and** the repair it survived |
 | `aGapWithNoRefillCarriesNoClaim` (`ui/swift`, same file) | the two wordings of that message, one argument apart: no refill means no claim that Spire tried, and a round that wrote and put back says `no file changed: 1 gap → 1, 1 put back` |
 
