@@ -2165,26 +2165,52 @@ final class SpireBridge {
     /// when this says nothing, which is right for the default flow (`<location>/<name>`) and wrong the
     /// moment the two differ: the pass would look the decision up under one key, find none, and report
     /// `absent` beside the gaps for a design that was decided.
+    ///
+    /// **`refill: true` asks the check to repair what it finds, first.** A gap that names a file is one
+    /// edit away from cleared, and this caller is the one that cannot make it: it has nothing to hand a
+    /// person but a line number and an editor. The core therefore runs the same rounds the build door runs
+    /// — the scaffold's `fill_roots` decide what a model may rewrite, a round is kept only when the gaps
+    /// strictly fall, and one that does not is put back — and answers with a `CompositionRefill` beside
+    /// the same `ok`, `gaps` and `freshness` it always carried. The `gaps` returned here are the tree's
+    /// **after** those rounds, and `refill` is `nil` when none ran.
     func verifyComposition(
         root: String,
         application: [String: Any],
         projectName: String
-    ) async -> (gaps: [String], error: String?) {
+    ) async -> (gaps: [String], refill: CompositionRefill?, error: String?) {
         guard let json = await callRawMethod(
             "createProject/VerifyApplication",
-            args: ["rootDir": root, "application": application, "projectName": projectName]
+            args: [
+                "rootDir": root,
+                "application": application,
+                "projectName": projectName,
+                // The one thing this call asks for that the plain check does not: the repair.
+                "refill": true,
+            ]
         ) else {
-            return ([], "core unavailable")
+            return ([], nil, "core unavailable")
         }
-        if let error = json["error"] as? String { return ([], error) }
+        if let error = json["error"] as? String { return ([], nil, error) }
         let gaps = (json["gaps"] as? [String]) ?? []
+        // A report that does not decode is **not** a failed check: the gaps are the answer, and a field
+        // this sheet could not read is one line of context it goes without rather than a run it loses.
+        var refill: CompositionRefill?
+        if let report = json["refill"] {
+            do {
+                let data = try JSONSerialization.data(withJSONObject: report)
+                refill = try JSONDecoder().decode(CompositionRefill.self, from: data)
+            } catch {
+                Self.logScaffold("createProject/VerifyApplication refill DECODE FAILED: \(error)")
+            }
+        }
         // The gaps themselves, in the log: when the sheet stops on them, the log is the one place a
         // person can read why without the message having to be copied out of the UI.
         Self.logScaffold(
             "createProject/VerifyApplication: \(gaps.count) gap(s)"
+                + (refill.map { " — refill: \($0.summary)" } ?? "")
                 + (gaps.isEmpty ? "" : "\n" + gaps.map { "  • \($0)" }.joined(separator: "\n"))
         )
-        return (gaps, nil)
+        return (gaps, refill, nil)
     }
 
     /// **What the composition actually needs.** Rewrite `main/idf_component.yml` from the sources the
@@ -2358,6 +2384,11 @@ final class SpireBridge {
         // hands it back cannot turn "nothing to say" into "the report is nil".
         if let warning = spec.designWarning {
             json["design_warning"] = warning
+        }
+        // The sibling note, handed back the same way and for the same reason: a run that scaffolds and
+        // then fills must not lose what the core said about a record it could not read.
+        if let warning = spec.recordsWarning {
+            json["records_warning"] = warning
         }
         return json
     }

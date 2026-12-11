@@ -68,13 +68,17 @@
 //!
 //! [`repair_component`] tries **one** correction per call, in the order that loses least:
 //!
-//! 1. **the documents** ([`repaired_facts`]) — not a search: the part's own document is computable
+//! 1. **the requirement** ([`catalogue_disagreements`]) — the three fields a build applies are the
+//!    catalogue's to state, so a record that says otherwise is corrected to the row instead of being
+//!    settled by a person. The one correction nothing has to be asked about, because there is nothing
+//!    to choose;
+//! 2. **the documents** ([`repaired_facts`]) — not a search: the part's own document is computable
 //!    from the part (`ident_of(part) + ".md"`), so a repair either finds it in the corpus or refuses;
-//! 2. **the tree's own record** — a copy that states everything the graph states and more is adopted,
+//! 3. **the tree's own record** — a copy that states everything the graph states and more is adopted,
 //!    because a graph that has not caught up is not a second opinion;
-//! 3. **the decision a kept fill never recorded** — a spec that still reads `stub` beside a kept gate
+//! 4. **the decision a kept fill never recorded** — a spec that still reads `stub` beside a kept gate
 //!    is decided [`ComponentSource::Filled`], the same call `idf_component_edit` makes on success;
-//! 4. **the rendered copy**, when the copy beside it states no contract the graph holds.
+//! 5. **the rendered copy**, when the copy beside it states no contract the graph holds.
 //!
 //! Nothing here asks a model, and nothing here invents prose — a spec whose *description* is wrong is
 //! a revision (`idf_component_spec`), which is the door that takes an author's words. Two records that
@@ -88,6 +92,7 @@ use spire_core::subsystems::graph::memory_graph::MemoryGraphMessage;
 use tokio::sync::mpsc;
 
 use super::component_persist;
+use super::component_rows;
 use super::component_spec::{
     self, ComponentDevice, ComponentSeam, ComponentSource, ComponentSpec, FactRef,
 };
@@ -167,8 +172,12 @@ fn fact_sentence(part: &str, own: Option<&str>, fact: &FactRef, index: usize) ->
     None
 }
 
-/// Every way `spec` disagrees with the tree at `root` and the corpus this build ships, as sentences a
-/// person can act on. Empty means the record can be followed.
+/// Every way `spec` disagrees with the tree at `root`, the corpus this build ships and the catalogue
+/// row for its component, as sentences a person can act on. Empty means the record can be followed.
+///
+/// The catalogue is the third opinion and the only one the record does not own: `component_rows` states
+/// what a component requires of the build, so a spec that states the three requirement fields
+/// differently describes a build nobody gets ([`catalogue_disagreements`]).
 ///
 /// Pure: no store, no write, no network. That is what lets the CI test and the in-app tool run the
 /// same rules — the alternative is two checkers that agree until they do not.
@@ -255,7 +264,60 @@ pub fn provenance_problems(root: &Path, spec: &ComponentSpec) -> Vec<String> {
         ));
     }
 
+    // The catalogue, last and in its own words: what the component *requires of the build*, which is
+    // the one part of a record the record does not own — `component_rows` states it, the scaffold
+    // applies it, and a spec that says something else describes a build nobody gets.
+    problems.extend(catalogue_disagreements(spec));
+
     problems
+}
+
+/// Every way `spec`'s **requirements** disagree with the catalogue row for its component.
+///
+/// The three fields a build applies — `kconfig`, `seam` and `host_test_requires` — are the catalogue's
+/// to state: the scaffold reads the row (`component_rows::requirements_for`) when it writes the
+/// `sdkconfig`, the include path and both ends of the seam, so a record that states them differently
+/// is not a second author with a different view, it is a claim about a build nobody gets.
+///
+/// That is what makes this the one disagreement a **repair** settles without a person
+/// ([`RepairKind::Requirements`], the correction [`repair_component`] tries before any of its numbered
+/// ones) while two authored records stay refused: there is nothing to choose here, because the row has
+/// already decided what the build does.
+///
+/// A component the table does not describe disagrees with nothing: no row means no second opinion, and
+/// that component's requirements are the project's own — which is also why a library's own components
+/// never reach this check.
+///
+/// Pure, like the rest: one table lookup, no read of the tree, no store. The sentences are the shape
+/// [`field_disagreements`] uses, so a person comparing them reads one vocabulary.
+pub fn catalogue_disagreements(spec: &ComponentSpec) -> Vec<String> {
+    let Some(row) = component_rows::row_for(&spec.name) else {
+        return Vec::new();
+    };
+    let catalogue = component_rows::spec_from_row(row);
+    let mut sentences = Vec::new();
+    if spec.kconfig != catalogue.kconfig {
+        sentences.push(format!(
+            "requires the sdkconfig lines {}, but the catalogue's row for it requires {}",
+            listed(&spec.kconfig),
+            listed(&catalogue.kconfig)
+        ));
+    }
+    if spec.seam != catalogue.seam {
+        sentences.push(format!(
+            "is handed {}, but the catalogue's row hands it {}",
+            seam_summary(spec.seam.as_ref()),
+            seam_summary(catalogue.seam.as_ref())
+        ));
+    }
+    if spec.host_test_requires != catalogue.host_test_requires {
+        sentences.push(format!(
+            "puts {} on its own host test's include path, but the catalogue's row puts {}",
+            listed(&spec.host_test_requires),
+            listed(&catalogue.host_test_requires)
+        ));
+    }
+    sentences
 }
 
 /// **The facts a repair should state**: exactly the part's own `device-facts` document, when this
@@ -636,12 +698,17 @@ pub enum RepairVerdict {
 /// **Which correction a repair made** — one per call, in the order [`repair_component`] tries them.
 ///
 /// Named in the answer rather than left to be inferred from the shape of the write: a person reading
-/// "repaired" wants to know whether a document was recomputed, a record adopted from the tree, a
-/// decision recorded, or a copy re-rendered — they are four different statements about what the graph
-/// now holds.
+/// "repaired" wants to know whether a requirement was taken from the catalogue, a document recomputed,
+/// a record adopted from the tree, a decision recorded, or a copy re-rendered — they are five different
+/// statements about what the graph now holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RepairKind {
+    /// The three requirement fields were taken from the catalogue row, because the row is what the
+    /// scaffold applies and a record that states them differently describes a build nobody gets. The
+    /// one correction that is a matter of **fact** rather than of authorship, and so the only one a
+    /// repair makes without a person ([`catalogue_disagreements`]).
+    Requirements,
     /// The documents were recomputed as the part's own `device-facts` page, and nothing beside it.
     Facts,
     /// The graph's spec was re-stated from the copy the tree already holds, because the copy stated
@@ -790,14 +857,18 @@ pub async fn audit_components(
 ///    nobody asked for would be the largest write in the app behind the smallest verb. A copy that is
 ///    there but is not this component's spec is a refusal too: writing over it would discard the one
 ///    record somebody did write.
-/// 3. **One correction per call, in the order that loses least** ([`RepairKind`]): the documents
+/// 3. **One correction per call, in the order that loses least** ([`RepairKind`]): the requirement,
+///    taken from the catalogue because the row is what the build applies; the documents
 ///    ([`repaired_facts`], recomputed and never guessed); the tree's own record, adopted only when it
 ///    states everything the graph states and more, so that nothing graph-side is lost; the decision a
 ///    kept fill never recorded; and finally the rendered copy, when the copy beside it states no
-///    contract the graph holds.
+///    contract the graph holds. The requirement is tried first because [`corrected_problems`] checks it
+///    too: a correction that left it stale would be refused for a reason the first branch settles.
 /// 4. **Two records that each state a contract, and disagree, are refused rather than settled.** The
 ///    graph is authority and the copy is its projection, but neither is authority over the other's
-///    *words*, so the answer is the author's door (`idf_component_spec`), named in the refusal.
+///    *words*, so the answer is the author's door (`idf_component_spec`), named in the refusal. The
+///    **requirement** is not such a disagreement: the catalogue states it and the scaffold applies it,
+///    so one side is not an author's opinion but the build's own behaviour.
 /// 5. **The record has to hold after the write, not merely be less wrong.** Every correction is
 ///    re-checked against the same rules and a remaining problem is the refusal, because an outcome of
 ///    `repaired` has to mean the record can be followed now.
@@ -931,11 +1002,51 @@ pub async fn repair_component(
 
     let mut reasons: Vec<String> = Vec::new();
 
+    // The record as it *should* read, before any correction is chosen: the catalogue's three fields are
+    // not a matter of authorship, so every branch below writes this spec rather than the stored one and
+    // none of them can put back a requirement the build does not apply. Branch 0 is the one that also
+    // *reports* the difference; for the others it is the invariant of their write.
+    let mut intended = spec.clone();
+    component_rows::state_requirements_on(&mut intended);
+
+    // 0. The requirement, taken from the catalogue — the one correction that is a matter of fact rather
+    //    than of authorship, and so the only one made without a person being asked. Unlike two authored
+    //    records (rule 4, refused below) there is nothing to choose between: the row states what the
+    //    scaffold applies, so a record that says otherwise describes a build nobody gets.
+    //
+    //    Tried first so no later correction is refused for a reason this branch can settle:
+    //    `corrected_problems` runs the same check, and a document corrected onto a stale requirement
+    //    would fail it.
+    //
+    //    Held to the same guard every write that renders the copy is held to: a copy stating something
+    //    the graph does not hold is not something this correction may render over, so the requirement
+    //    waits for the adopt below, which takes the copy's words *and* re-states the requirement on them.
+    if !catalogue_disagreements(&spec).is_empty() && copy_states_nothing_new {
+        let mut repaired = intended.clone();
+        repaired.facts = spec.facts.clone();
+        if let Err(reason) = corrected_problems(root, &repaired) {
+            reasons.push(reason);
+        } else {
+            component_persist::store_component_spec(mg_tx, library, &repaired).await?;
+            component_persist::decide_component_spec(mg_tx, library, &repaired, door).await?;
+            component_persist::write_component_spec_file(root, &ident, &repaired)?;
+            return Ok(RepairOutcome {
+                component: ident,
+                outcome: RepairVerdict::Repaired,
+                repair: Some(RepairKind::Requirements),
+                problems,
+                facts: repaired.facts,
+                source: Some(door.as_str().to_string()),
+                reason: None,
+            });
+        }
+    }
+
     // 1. The documents, recomputed as the part's own page — provided the write that renders the copy
     //    beside it afterwards would not lose anything the copy states.
-    match repaired_facts(&spec) {
-        Ok(facts) if facts != spec.facts && copy_states_nothing_new => {
-            let mut repaired = spec.clone();
+    match repaired_facts(&intended) {
+        Ok(facts) if facts != intended.facts && copy_states_nothing_new => {
+            let mut repaired = intended.clone();
             repaired.facts = facts;
             if let Err(reason) = corrected_problems(root, &repaired) {
                 reasons.push(reason);
@@ -965,6 +1076,10 @@ pub async fn repair_component(
         if let CopyState::Spec(copy) = &copy {
             let mut adopted = copy.as_ref().clone();
             adopted.name = ident.clone();
+            // The copy is the author's record of everything but the requirement: the catalogue states
+            // what the build applies, and adopting a copy's stale lines would put back a build nobody
+            // gets — `corrected_problems` would refuse the write for exactly that.
+            component_rows::state_requirements_on(&mut adopted);
             // Adopting a record that cites another device's page would keep the very lie this door
             // exists to correct, so the documents are recomputed wherever they can be.
             if let Ok(facts) = repaired_facts(&adopted) {
@@ -1016,15 +1131,15 @@ pub async fn repair_component(
     if stored.is_some()
         && copy_states_nothing_new
         && matches!(&copy, CopyState::Spec(_))
-        && provenance_problems(root, &spec).is_empty()
+        && provenance_problems(root, &intended).is_empty()
     {
-        component_persist::write_component_spec_file(root, &ident, &spec)?;
+        component_persist::write_component_spec_file(root, &ident, &intended)?;
         return Ok(RepairOutcome {
             component: ident,
             outcome: RepairVerdict::Repaired,
             repair: Some(RepairKind::Render),
             problems,
-            facts: spec.facts.clone(),
+            facts: intended.facts.clone(),
             source: Some(source.as_str().to_string()),
             reason: None,
         });
@@ -1430,5 +1545,71 @@ mod tests {
             record_disagreements(tree.path(), "sps30", &sps30()),
             Vec::<String>::new()
         );
+    }
+
+    /// **A record that states what the catalogue states disagrees about nothing** — the state every door
+    /// that seeds a spec from a row leaves, and the one the check has to accept so its findings mean
+    /// something. Asserted through `spec_from_row` rather than a hand-written spec, so the projection
+    /// and the check are pinned to one another: a field the projection stopped carrying would fail here
+    /// rather than silently stop being compared.
+    #[test]
+    fn a_record_that_states_the_catalogues_requirements_disagrees_about_nothing() {
+        let row = component_rows::row_for("ble").expect("the table describes ble");
+        assert_eq!(
+            catalogue_disagreements(&component_rows::spec_from_row(row)),
+            Vec::<String>::new()
+        );
+    }
+
+    /// **A record the catalogue has outgrown is reported field by field** — one sentence per requirement
+    /// the build applies, each naming both sides, so a person reading a tooltip does not have to diff a
+    /// row in code against a file on disk. The direction matters: the sentence says what the *row*
+    /// requires, because the row is what the scaffold writes into the build.
+    #[test]
+    fn a_record_that_states_other_requirements_is_reported_field_by_field() {
+        // Written before the row stated its requirement: a library, described and silent about all three.
+        let stale = ComponentSpec::new("ble", ComponentKind::Library);
+        let reported = catalogue_disagreements(&stale);
+        assert_eq!(reported.len(), 3, "{reported:?}");
+        assert!(
+            reported[0].contains("CONFIG_BT_NIMBLE_ENABLED=y"),
+            "the sentence names what the row requires: {reported:?}"
+        );
+        assert!(
+            reported[0].starts_with("requires the sdkconfig lines nothing"),
+            "and what the record states: {reported:?}"
+        );
+        assert!(
+            reported[1].contains("is handed no host seam"),
+            "{reported:?}"
+        );
+        assert!(reported[2].contains("flatbuffers/include"), "{reported:?}");
+    }
+
+    /// **The catalogue is part of the check, not a second one.** `provenance_problems` is what the
+    /// shipped-spec test, the audit and the row's mark all read, so a requirement reported here is a
+    /// requirement they all report — one answer, in one list, in the same words.
+    #[test]
+    fn the_check_reports_the_requirement_beside_the_tree_and_the_corpus() {
+        let tree = library_with(&[("ble", ComponentKind::Library)]);
+        let stale = ComponentSpec::new("ble", ComponentKind::Library);
+        let reported = provenance_problems(tree.path(), &stale);
+        assert_eq!(reported.len(), 3, "{reported:?}");
+        assert!(
+            reported.iter().all(|s| s.contains("catalogue's row")),
+            "every finding is the catalogue's: {reported:?}"
+        );
+        assert_eq!(problems(tree.path(), "ble", &stale), reported);
+    }
+
+    /// **A component the table does not describe disagrees with nothing.** No row means no second
+    /// opinion: a library's own component states its own requirement, and the check must not read the
+    /// catalogue's silence about it as an answer.
+    #[test]
+    fn a_component_the_catalogue_does_not_describe_disagrees_about_nothing() {
+        let mut mine = ComponentSpec::new("probe", ComponentKind::Library);
+        mine.kconfig = vec!["CONFIG_PROBE_ENABLED=y".to_string()];
+        mine.host_test_requires = vec!["probe/include".to_string()];
+        assert_eq!(catalogue_disagreements(&mine), Vec::<String>::new());
     }
 }

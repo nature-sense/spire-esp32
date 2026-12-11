@@ -110,6 +110,18 @@ typing tool names is `ApplicationDesignCard`.
   chosen *for* — the catalogue's `devices`, `pins` and `companions` reach the tree through the scaffold
   (the BSP dependency, the structural `main/` facts), never through a prompt — which is why there is no
   block for a compose step to render today.
+- **`main/main.cpp`, and when it is the fill's** — `application_main` transcribes every `spawn`, its
+  arguments and the board seam from the design, and `application_scaffold_with_answers` marks the file
+  **structural** (so the fill's guard refuses to write it) exactly when the scaffold finished it: the
+  wiring was written, `board_facts_block` left no unanswered-bus `TODO`, no unit reaches a driver the fill
+  still has to write (`unit_unheld_devices`), no unit sleeps (a timed unit's ticker is `main/`'s), and no
+  resource is a part of the board (`via: board`, whose BSP setup is `main/`'s). A `ramen` chain, a `stub`
+  driver, a sleeping unit, a board part or a bus the board does not answer keeps the file writable — those
+  are the only cases a fill may change it — and `reconcile_filled_with_scaffold` is the backstop there: a
+  swapped constructor argument is put back in the scaffold's order, and an argument the fill **dropped
+  while still declaring it** (the handle `board::open_…()` returned, the peer a `spawn` returned) is put
+  back where the scaffold passed it. A dropped argument whose name the fill removed too is left alone and
+  reported by `spawn_argument_gaps` — putting it back would name something the file no longer has.
 - **The repair pattern, proven** — `subsystems/project/spec_gen.rs::emit_valid_spec`: LLM → parse →
   `validate` → `build_repair_prompt` carrying the concrete violations → repeat, bounded. The generic
   `createProject/GenerateSpec` door runs this path (`ProjectCreationMessage::GenerateAppSpec`), aimed at
@@ -351,6 +363,36 @@ pane and one composed by chat are composed by one implementation.
   with a comment or a hand edit is kept byte for byte and the note says so. `SPIRE.application.json`
   follows through `read_application_and_sync_record`, but only where a tree already keeps a record —
   the scaffold is what creates one. A compose without a `rootDir` writes nothing, exactly as before.
+- **The scaffold is kept, not just written.** `Scaffold` materializes a tree and then stores the
+  `ScaffoldSpec` it wrote from — its `files` (the emitted `main/main.cpp` among them), its fill roots
+  and its structural set — as one `idf_scaffold` node beside the composition anchor
+  (`composition_persist::store_scaffold_spec`, read back by `load_scaffold_spec`). The composition
+  alone cannot answer what the scaffold emitted: board pins, opened bus handles and the pump are the
+  scaffold's own output, and a verify or repair pass that runs after the fill holds only the filled
+  tree. Present-but-unreadable is an error rather than "no scaffold", because the two lead a reader to
+  opposite decisions. Best-effort, like the design record: a graph that cannot be reached does not
+  fail a creation.
+- **The gaps a file can clear are repaired, not just refused.** `BuildComposition` refuses to build a
+  tree that does not match its composition, and that refusal used to be a dead end for anything but a
+  person with an editor. It no longer is: a gap that names a file (`main/main.cpp:12 still declares
+  … as a value-initialised bus handle`) is a rewrite away from cleared, so the door reads the scaffold
+  it stored back, targets the files the gaps name (the scaffold's `fill_roots`/`structural_files`, the
+  same permission a fill has), and asks for a whole-file rewrite per file — the design, the gaps, and
+  what the scaffold wrote there before. Every answer goes through the fill's own normalizer
+  (`idf_projects::prepare_filled_source`), so a refill cannot write what a fill could not have. The
+  round is kept only if the gap count **strictly fell**; otherwise it is put back byte for byte and the
+  refusal stands, and the answer says which happened in `refill: { rounds, gapsBefore, gapsAfter,
+  rewritten, reverted, refused, unrepaired }`. A gap that names **no** file is not attempted: "the
+  composition uses no `spire::Actor`" is a fact about the whole tree, and rewriting one file to settle
+  it would be writing an architecture — that is a fill's work, and `unrepaired` says so. `refill:
+  false` returns the refusal as it stands, and `force: true` never asks: it builds the tree as it is.
+  **The check runs the same rounds, and that is how the sheet gets them.** The wizard's tail is scaffold
+  → fill → *check* → settle → build, and it never calls `BuildComposition`, so the leg that repairs for
+  it is `createProject/VerifyApplication`: it sends `refill: true`, the core runs the identical rounds
+  (`settle_composition_gaps`, one helper for both doors) and answers with the same report beside the
+  `ok`/`gaps`/`freshness` it always carried. **Off by default there** — a check that writes without being
+  asked is one whose answer cannot be compared against the tree it just named — and the sheet names every
+  file the core rewrote in the run's log, so a repair never lands silently.
 - **The card's two doors (Gap 0, in the pane that owns the tree).** `ApplicationDesignCard` offers two
   ways into a review, and they differ only in where the design comes from. `Open composition.spire…`
   holds a file to `createProject/ParseComposition`. The describe door asks **the board first** — a

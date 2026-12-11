@@ -398,6 +398,7 @@ impl Actor for IdfBuildModule {
                 structure,
                 library,
                 application,
+                components,
                 reply_to,
                 ..
             } => {
@@ -425,6 +426,7 @@ impl Actor for IdfBuildModule {
                     library.as_deref(),
                     application.as_ref(),
                     board.as_ref(),
+                    &components,
                 ));
             }
 
@@ -454,6 +456,7 @@ fn scaffold_for(
     library: Option<&str>,
     application: Option<&crate::build::application_spec::ApplicationSpec>,
     board: Option<&crate::build::board_compat::BoardReport>,
+    components: &[crate::subsystems::project::component_spec::ComponentSpec],
 ) -> Result<ScaffoldOutput, String> {
     use spire_core::build_types::ProjectStructure;
 
@@ -470,12 +473,12 @@ fn scaffold_for(
         // `None` is answered honestly — a `TODO` in `board.hpp` and a placeholder handle, rather than
         // a bus invented from a board this machine does not have.
         ProjectStructure::IdfApplication => {
-            crate::build::idf_projects::application_scaffold_with_board(
+            crate::build::idf_projects::application_scaffold_with_answers(
                 project_name,
                 platforms,
                 library.unwrap_or_default(),
                 application,
-                board,
+                crate::build::idf_projects::ScaffoldAnswers { board, components },
             )
         }
         other => Err(format!(
@@ -739,6 +742,7 @@ mod tests {
             None,
             None,
             None,
+            &[],
         )
         .expect("the library scaffolds");
         assert_eq!(library.structure, ProjectStructure::IdfLibrary);
@@ -766,6 +770,9 @@ mod tests {
             // is covered where it belongs — `idf_projects` writes an opened bus from a report, and the
             // module's own handler is what resolves one.
             None,
+            // And no component records, for the same reason: this test is about the build files a
+            // design and a library name produce, not about what a store held when the request was made.
+            &[],
         )
         .expect("the application scaffolds");
         assert_eq!(application.structure, ProjectStructure::IdfApplication);
@@ -796,6 +803,7 @@ mod tests {
             Some("/opt/sensors"),
             None,
             None,
+            &[],
         )
         .expect("an absolute library path is accepted");
         assert!(
@@ -833,8 +841,16 @@ mod tests {
             designed
         );
 
-        let refused = scaffold_for(ProjectStructure::Native, "notes-app", &[], None, None, None)
-            .expect_err("refused");
+        let refused = scaffold_for(
+            ProjectStructure::Native,
+            "notes-app",
+            &[],
+            None,
+            None,
+            None,
+            &[],
+        )
+        .expect_err("refused");
         assert!(
             // The enum's own keys, so this asserts the wording a caller sees rather than a prettier
             // spelling the code never produces.

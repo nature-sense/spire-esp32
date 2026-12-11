@@ -10,8 +10,10 @@
 //! field by field, validated exactly as an add is, and re-decided **under the door the spec already
 //! came through** — revising the prose of a filled component is not un-filling it.
 //!
-//! The last test is about the other end of the same record: the seed the add stores, and what a seed
-//! that lands in the wrong graph costs (one backfill — the copy beside the component carries the rest).
+//! Three tests at the other end of the same record: the seed the add stores, and what a seed that
+//! lands in the wrong graph costs (one backfill — the copy beside the component carries the rest);
+//! then the read a scaffold makes of those records, and the gate in front of that read that decides
+//! *whose* records they are.
 
 use std::path::Path;
 
@@ -388,4 +390,220 @@ async fn an_add_seeded_into_another_graph_costs_a_backfill_and_not_the_prose() {
         .unwrap()
         .expect("the backfill records what it wrote");
     assert_eq!(record.decision.source, ComponentSource::Stub);
+}
+
+/// **The read the scaffold's records come from**: every record this library states, in the tree's own
+/// order, and nothing for a component that has none.
+///
+/// Three things are asserted together because they are one answer: `stated_component_specs` walks
+/// `components/` (so a component with a directory and no record contributes nothing — a requirement
+/// nobody wrote), it names the store with the **root's** basename (so another library's spec of the same
+/// name is not this library's), and what comes out is exactly what `stated_requirements` then applies:
+/// a component the catalogue does not describe states the build's requirement from its record, and a
+/// component the catalogue does describe still answers from the row.
+#[tokio::test]
+async fn the_scaffolds_records_are_this_librarys_stated_specs_and_nothing_else() {
+    let library_dir = scratch_library();
+    let root = library_dir.path().to_string_lossy().to_string();
+    let graph = fresh_graph(library_dir.path()).await;
+    let (bm, bm_rx) = mpsc::channel(64);
+    let _bm = BuildManagerActor::new(graph.clone()).spawn(bm_rx);
+    let added = call(&bm, "idf_add_component", add_args(&root)).await;
+    assert!(added.get("error").is_none(), "the add succeeds: {added}");
+
+    // A component the catalogue has never heard of, stating all three requirements, plus a directory
+    // with no record at all: the blank is *absent*, not empty.
+    let library = edit_history::library_name(&root);
+    let mut probe = spire_esp32::subsystems::project::component_spec::ComponentSpec::new(
+        "probe",
+        spire_esp32::build::idf_projects::ComponentKind::Library,
+    );
+    probe.kconfig = vec!["CONFIG_PROBE_ENABLED=y".to_string()];
+    probe.host_test_requires = vec!["probe_extras/include".to_string()];
+    component_persist::store_component_spec(&graph, &library, &probe)
+        .await
+        .expect("the probe's record stores");
+    for name in ["probe", "ghost"] {
+        let dir = library_dir.path().join("components").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("CMakeLists.txt"),
+            format!("idf_component_register(SRCS \"src/{name}.cpp\")\n"),
+        )
+        .unwrap();
+    }
+
+    let specs = component_persist::stated_component_specs(&graph, Path::new(&root)).await;
+    let names: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["probe", "veml7700"],
+        "the tree's own order, and no entry for a component that states nothing"
+    );
+
+    use spire_esp32::subsystems::project::component_rows::stated_requirements;
+    assert_eq!(
+        stated_requirements("probe", &specs).kconfig,
+        vec!["CONFIG_PROBE_ENABLED=y".to_string()],
+        "the record is what the scaffold applies for a component the catalogue does not describe"
+    );
+    assert_eq!(
+        stated_requirements("probe", &specs).host_test_requires,
+        vec!["probe_extras/include".to_string()]
+    );
+    assert!(
+        stated_requirements("veml7700", &specs).kconfig.is_empty(),
+        "and a component the catalogue *does* describe still answers from the row, whatever its record says"
+    );
+
+    // The same component in another library is another library's record: the namespace is the root's,
+    // which is why the caller that resolves them has to hand the root the scaffold writes beside.
+    let elsewhere = scratch_library();
+    let probe_dir = elsewhere.path().join("components").join("probe");
+    std::fs::create_dir_all(&probe_dir).unwrap();
+    std::fs::write(
+        probe_dir.join("CMakeLists.txt"),
+        "idf_component_register()\n",
+    )
+    .unwrap();
+    let other = component_persist::stated_component_specs(&graph, elsewhere.path()).await;
+    assert!(
+        other.is_empty(),
+        "a library with the directory and no record of its own reads nothing: {other:?}"
+    );
+}
+
+/// **The gate the scaffold asks through**, with all three facts real.
+///
+/// `library_component_specs` is the one door between the component store and a build file, and it
+/// answers with two things: the records, and the sentence to say when it could not read one. The
+/// refusals — no root, a structure that is not an application, no graph handle — are asserted
+/// synchronously beside the function in `project_creation.rs`, because they need none of this. What
+/// only a real store can show is the join: the same library the add wrote to, the same graph, and
+/// the structure an application is scaffolded as, returning exactly what the scaffold writes — the
+/// probe's `CONFIG_*` and include root through `stated_requirements`, the catalogue's answer for the
+/// component the catalogue describes, and **no warning**, because nothing failed to read.
+#[tokio::test]
+async fn the_scaffolds_gate_hands_over_this_librarys_records_and_says_nothing_when_it_read_them() {
+    use spire_core::build_types::ProjectStructure;
+    use spire_esp32::subsystems::project::component_rows::stated_requirements;
+    use spire_esp32::subsystems::project::ProjectCreationActor;
+
+    let library_dir = scratch_library();
+    let root = library_dir.path().to_string_lossy().to_string();
+    let graph = fresh_graph(library_dir.path()).await;
+    let (bm, bm_rx) = mpsc::channel(64);
+    let _bm = BuildManagerActor::new(graph.clone()).spawn(bm_rx);
+    let added = call(&bm, "idf_add_component", add_args(&root)).await;
+    assert!(added.get("error").is_none(), "the add succeeds: {added}");
+
+    // A component the catalogue does not describe, stating the two requirements the probe is about.
+    let library = edit_history::library_name(&root);
+    let mut probe = spire_esp32::subsystems::project::component_spec::ComponentSpec::new(
+        "probe",
+        spire_esp32::build::idf_projects::ComponentKind::Library,
+    );
+    probe.kconfig = vec!["CONFIG_PROBE_ENABLED=y".to_string()];
+    probe.host_test_requires = vec!["probe_extras/include".to_string()];
+    component_persist::store_component_spec(&graph, &library, &probe)
+        .await
+        .expect("the probe's record stores");
+    let probe_dir = library_dir.path().join("components").join("probe");
+    std::fs::create_dir_all(&probe_dir).unwrap();
+    std::fs::write(
+        probe_dir.join("CMakeLists.txt"),
+        "idf_component_register()\n",
+    )
+    .unwrap();
+
+    let (specs, warning) = ProjectCreationActor::library_component_specs(
+        Some(&graph),
+        Some(ProjectStructure::IdfApplication),
+        Some(library_dir.path()),
+    )
+    .await;
+    let names: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["probe", "veml7700"],
+        "the same read, through the door the scaffold uses"
+    );
+    assert!(
+        warning.is_none(),
+        "a store that answered has nothing to say: {warning:?}"
+    );
+    assert_eq!(
+        stated_requirements("probe", &specs).kconfig,
+        vec!["CONFIG_PROBE_ENABLED=y".to_string()],
+        "the record reaches the build file as the requirement it states"
+    );
+    assert_eq!(
+        stated_requirements("probe", &specs).host_test_requires,
+        vec!["probe_extras/include".to_string()]
+    );
+    assert!(
+        stated_requirements("veml7700", &specs).kconfig.is_empty(),
+        "and the catalogue still answers for the component it describes"
+    );
+
+    // **A root with no components is not a warning.** The gate is asked, the tree has nothing to
+    // read, and the answer is empty and quiet — the absence every scaffold had before records
+    // existed. Only a read that *failed* is said.
+    let (none, warning) = ProjectCreationActor::library_component_specs(
+        Some(&graph),
+        Some(ProjectStructure::IdfApplication),
+        Some(Path::new("/nonexistent/library")),
+    )
+    .await;
+    assert!(none.is_empty(), "no tree, no components: {none:?}");
+    assert!(
+        warning.is_none(),
+        "and no read was attempted, so there is nothing to report: {warning:?}"
+    );
+}
+
+/// **A store that cannot answer is named, not swallowed.**
+///
+/// The read fails open on purpose — the scaffold writes what the catalogue states and goes on, because
+/// a store's hiccup must not be a project nobody can create — but the components whose records it could
+/// not read are the one silence worth ending: a requirement a person wrote is absent from their build.
+/// So they are named, and the sentence is the core's, shown verbatim by the wizard beside
+/// `design_warning`.
+///
+/// A graph channel with no actor behind it is how that state is reached honestly: the store exists and
+/// cannot answer, every query fails, and nothing else in this read can fail for that reason.
+#[tokio::test]
+async fn a_store_that_cannot_answer_is_named_in_the_warning_the_scaffold_carries() {
+    use spire_core::build_types::ProjectStructure;
+    use spire_esp32::subsystems::project::ProjectCreationActor;
+
+    let library_dir = scratch_library();
+    // Two components on disk, so the sentence has to name every one it lost, in the tree's own order.
+    for name in ["probe", "veml7700"] {
+        let dir = library_dir.path().join("components").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("CMakeLists.txt"), "idf_component_register()\n").unwrap();
+    }
+    let (graph, gone) = mpsc::channel(8);
+    drop(gone);
+
+    let (specs, warning) = ProjectCreationActor::library_component_specs(
+        Some(&graph),
+        Some(ProjectStructure::IdfApplication),
+        Some(library_dir.path()),
+    )
+    .await;
+
+    assert!(
+        specs.is_empty(),
+        "a read that failed yields no records, not invented ones: {specs:?}"
+    );
+    assert_eq!(
+        warning.as_deref(),
+        Some(
+            "no record could be read for probe, veml7700 — whatever a record there states, and the \
+             catalogue does not, is not in this build"
+        ),
+        "the sentence names what was lost, and is the one the wizard shows verbatim"
+    );
 }

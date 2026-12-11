@@ -212,6 +212,16 @@ pub enum BuildModuleMessage {
         /// reviewed rather than one it invents. `None` for every other structure, and for an
         /// application whose design has not run.
         application: Option<crate::build::application_spec::ApplicationSpec>,
+        /// The **component records** of the library this application is built against — the specs the
+        /// store holds, resolved by the caller that has the graph's handle and read by the scaffold
+        /// where the catalogue does not describe a component
+        /// ([`stated_requirements`](crate::subsystems::project::component_rows::stated_requirements)).
+        ///
+        /// Carried rather than read by the module: the scaffold may not open a library's store, and a
+        /// module that did would make the plan phase — which runs before any tree exists — unable to
+        /// answer a request. Empty for every other structure, and for a caller with no records in hand,
+        /// which is the catalogue alone.
+        components: Vec<crate::subsystems::project::component_spec::ComponentSpec>,
         reply_to: oneshot::Sender<Result<ScaffoldOutput, String>>,
     },
 }

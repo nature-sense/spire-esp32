@@ -46,6 +46,22 @@
 //! [`load_design_freshness_against`] is handed the design the **tree** states instead, so a person's
 //! hand edit to `composition.spire` — the supported way to change a design — is visible where the
 //! record is read rather than only where it is written.
+//!
+//! # The scaffold record
+//!
+//! The design record says *what was decided*; the scaffold record says *what was written from it* —
+//! the [`ScaffoldSpec`] the fill ran against, with its `files` (the emitted `main/main.cpp` among
+//! them), its `fill_roots` and its `structural_files`. It is a node of its own for the same reason the
+//! record is: a composition is a design a person may edit, while the scaffold is a tree materialized
+//! once, and the tree's wiring is **not** derivable from the composition — the board pins, the bus
+//! handles and the `vTaskDelay` pump are the scaffold's own output. A leg that runs after the fill and
+//! holds only the tree and the composition therefore has no way to recover it.
+//!
+//! So the leg that materializes the tree ([`store_scaffold_spec`], called by `project_creation`) keeps
+//! the copy the fill was handed, and a later reader ([`load_scaffold_spec`]) gets it back verbatim. It
+//! is stored *about* a composition, exactly like the record: without the anchor there is no project in
+//! this store for the spec to describe, and an orphan copy is worse than none because a reader would
+//! take it for the tree's. Best-effort, like every writer here — the tree is written either way.
 
 use std::collections::{HashMap, HashSet};
 
@@ -62,6 +78,7 @@ use crate::graph_io::{
     create_rel, decode_props, encode_props, mem_name, merge_node, query_nodes, rels_of_node,
     un_mem_name, PROP_LOGICAL, QUERY_LIMIT_ALL,
 };
+use crate::subsystems::build::build_manager::ScaffoldSpec;
 
 /// `node_type` for every decomposed composition node (the `node::` subtype carries the kind).
 pub const MG_NODE_TYPE: &str = "idf_composition";
@@ -430,11 +447,148 @@ pub async fn load_design_freshness_against(
     Ok(composition_graph::freshness(record.as_ref(), spec))
 }
 
+/// `node_type` for the scaffold record — deliberately **not** [`MG_NODE_TYPE`], so a composition walk
+/// never has to filter the scaffold out, and a scaffold walk never sees the design's nodes.
+pub const SCAFFOLD_NODE_TYPE: &str = "idf_scaffold";
+/// The stored scaffold node's `subtype`, and its logical name under the project's scope.
+pub const SCAFFOLD_SPEC_NAME: &str = "scaffold_spec";
+/// Property carrying the serialized [`ScaffoldSpec`].
+const PROP_SCAFFOLD: &str = "scaffold";
+/// The anchor → scaffold edge. A plain `Custom` predicate, like the composition's own edges.
+pub const HAS_SCAFFOLD_SPEC: &str = "HAS_SCAFFOLD_SPEC";
+
+/// Persist the scaffold a tree was materialized from — the [`ScaffoldSpec`] the fill was handed,
+/// `files` and all — as a child of the project's anchor.
+///
+/// The anchor has to exist first, for the same reason [`store_design_record`] needs it: a scaffold
+/// describes *this* project's tree, and without a stored composition there is nothing for it to be
+/// about. A leg that runs after the fill (verify, repair) is the reader this exists for; it holds the
+/// tree and the composition, and the scaffold's own wiring cannot be recovered from either.
+///
+/// Upserted by `(node_type, subtype, name)`, so a re-materialized tree replaces the copy the last fill
+/// ran against rather than accumulating one per scaffold. Returns the stored node's id.
+pub async fn store_scaffold_spec(
+    mg_tx: &tokio::sync::mpsc::Sender<MemoryGraphMessage>,
+    project_name: &str,
+    spec: &ScaffoldSpec,
+) -> Option<String> {
+    let anchors = match query_nodes(
+        mg_tx,
+        Some(MG_NODE_TYPE),
+        Some(node::ANCHOR),
+        Some(project_name),
+        1,
+    )
+    .await
+    {
+        Ok(nodes) => nodes,
+        Err(e) => {
+            warn!("[CompositionPersist] anchor lookup failed for '{project_name}': {e}");
+            return None;
+        }
+    };
+    let Some(anchor) = anchors.into_iter().next() else {
+        warn!(
+            "[CompositionPersist] no composition is stored for '{project_name}', so there is no tree \
+             for a scaffold to describe; not stored"
+        );
+        return None;
+    };
+
+    let value = match serde_json::to_value(spec) {
+        Ok(value) => value,
+        Err(e) => {
+            warn!(
+                "[CompositionPersist] the scaffold for '{project_name}' could not be serialized: {e}"
+            );
+            return None;
+        }
+    };
+    let mut properties = encode_props(&[(PROP_SCAFFOLD.to_string(), value)]);
+    properties.insert(
+        PROP_LOGICAL.to_string(),
+        serde_json::json!(SCAFFOLD_SPEC_NAME),
+    );
+    let node = AttrNode {
+        id: uuid::Uuid::new_v4().to_string(),
+        node_type: SCAFFOLD_NODE_TYPE.to_string(),
+        subtype: Some(SCAFFOLD_SPEC_NAME.to_string()),
+        name: mem_name(project_name, SCAFFOLD_SPEC_NAME),
+        description: Some(format!(
+            "the scaffold written for '{project_name}': {} file(s)",
+            spec.files.len()
+        )),
+        properties,
+        embedding_id: None,
+        created_at: now(),
+        updated_at: now(),
+        version: 1,
+    };
+    let stored = match merge_node(mg_tx, node).await {
+        Ok(stored) => stored,
+        Err(e) => {
+            warn!("[CompositionPersist] scaffold store failed for '{project_name}': {e}");
+            return None;
+        }
+    };
+    if let Err(e) = create_rel(mg_tx, HAS_SCAFFOLD_SPEC, &anchor.id, &stored.id).await {
+        warn!(
+            "[CompositionPersist] scaffold {} not linked to the anchor for '{project_name}': {e}",
+            stored.id
+        );
+    }
+    info!(
+        "[CompositionPersist] stored the scaffold for '{project_name}': {} file(s), fill roots {:?}",
+        spec.files.len(),
+        spec.fill_roots
+    );
+    Some(stored.id)
+}
+
+/// Read back the scaffold the fill ran against.
+///
+/// `Ok(None)` means **nothing was ever stored** — the honest "this leg has no scaffold", which invites
+/// the caller to fall back. A node that is present and unreadable is an `Err`, never `None`: an absent
+/// scaffold and a corrupt one lead a caller to opposite decisions, and a reader that confused them
+/// would compare a tree against a scaffold it invented.
+pub async fn load_scaffold_spec(
+    mg_tx: &tokio::sync::mpsc::Sender<MemoryGraphMessage>,
+    project_name: &str,
+) -> Result<Option<ScaffoldSpec>, String> {
+    let nodes = query_nodes(
+        mg_tx,
+        Some(SCAFFOLD_NODE_TYPE),
+        Some(SCAFFOLD_SPEC_NAME),
+        Some(&mem_name(project_name, SCAFFOLD_SPEC_NAME)),
+        1,
+    )
+    .await?;
+    let Some(node) = nodes.into_iter().next() else {
+        return Ok(None);
+    };
+    let Some((_, value)) = decode_props(&node.properties)
+        .into_iter()
+        .find(|(k, _)| k == PROP_SCAFFOLD)
+    else {
+        return Err(format!(
+            "the stored scaffold for '{project_name}' is present but carries no `{PROP_SCAFFOLD}` \
+             property"
+        ));
+    };
+    serde_json::from_value::<ScaffoldSpec>(value)
+        .map(Some)
+        .map_err(|e| {
+            format!("the stored scaffold for '{project_name}' is present but unreadable: {e}")
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::composition_graph::{fingerprint, DesignSource};
     use super::*;
     use crate::build::application_spec::{examples, parse_spec};
+    use crate::build::ScaffoldFile;
+    use spire_core::build_types::ProjectStructure;
     use spire_core::models::memory_graph::GraphEdge;
     use std::sync::{Arc, Mutex};
     use tokio::sync::mpsc;
@@ -877,5 +1031,162 @@ mod tests {
                 .is_err(),
             "a broken record is never reported as merely undecided"
         );
+    }
+
+    /// The scaffold a fill is handed, wiring and all: a locked `main/main.cpp`, a fillable
+    /// `main/app.cpp`, and the permission set that goes with them.
+    fn scaffold() -> ScaffoldSpec {
+        ScaffoldSpec {
+            structural_files: vec![
+                "CMakeLists.txt".to_string(),
+                "main/CMakeLists.txt".to_string(),
+            ],
+            fill_roots: vec!["main".to_string()],
+            dependency_sections: vec!["REQUIRES".to_string()],
+            platform_targets: vec!["esp32c3".to_string()],
+            build_system: "ESP-IDF".to_string(),
+            files: vec![
+                ScaffoldFile {
+                    path: "main/main.cpp".to_string(),
+                    content:
+                        "extern \"C\" void app_main() { veml7700::Unit unit{board::open_i2c()}; }\n"
+                            .to_string(),
+                    structural: true,
+                    ..Default::default()
+                },
+                ScaffoldFile {
+                    path: "main/app.cpp".to_string(),
+                    content: "// the fill writes here\n".to_string(),
+                    structural: false,
+                    ..Default::default()
+                },
+            ],
+            structure: ProjectStructure::IdfApplication,
+            embedded: true,
+            design_warning: Some("the tree's design won".to_string()),
+            records_warning: Some("probe, veml7700".to_string()),
+        }
+    }
+
+    /// The point of the record: the emitted wiring comes back **verbatim**, because a later repair
+    /// compares a filled tree against it and a path alone would not tell it what to restore.
+    #[test]
+    fn the_scaffold_the_fill_ran_against_roundtrips_through_the_memory_graph() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let composition = pm25();
+        let g = composition_graph::decompose(&composition);
+        let (tx, fake) = fake_pair();
+        rt.block_on(store_composition_graph(&tx, "pm25-meter", &composition, &g))
+            .expect("the composition persisted");
+
+        let spec = scaffold();
+        let stored = rt.block_on(store_scaffold_spec(&tx, "pm25-meter", &spec));
+        let stored = stored.expect("a scaffold is stored beside the composition it describes");
+        assert!(
+            fake.edges().iter().any(|e| {
+                e.edge_type == RelationshipType::Custom(HAS_SCAFFOLD_SPEC.to_string())
+                    && e.to_id == stored
+            }),
+            "the scaffold hangs off the project's anchor"
+        );
+
+        let read = rt
+            .block_on(load_scaffold_spec(&tx, "pm25-meter"))
+            .expect("a stored scaffold reads")
+            .expect("…and it is there");
+        assert_eq!(read.files.len(), 2);
+        assert_eq!(read.files[0].path, "main/main.cpp");
+        assert_eq!(
+            read.files[0].content, spec.files[0].content,
+            "the wiring the scaffold emitted is the part a repair has to compare against"
+        );
+        assert!(read.files[0].structural);
+        assert!(!read.files[1].structural);
+        assert_eq!(read.structural_files, spec.structural_files);
+        assert_eq!(read.fill_roots, spec.fill_roots);
+        assert_eq!(read.dependency_sections, spec.dependency_sections);
+        assert_eq!(read.platform_targets, spec.platform_targets);
+        assert_eq!(read.build_system, spec.build_system);
+        assert_eq!(read.structure, ProjectStructure::IdfApplication);
+        assert!(read.embedded);
+        assert_eq!(read.design_warning, spec.design_warning);
+        assert_eq!(read.records_warning, spec.records_warning);
+    }
+
+    #[test]
+    fn a_project_with_no_stored_scaffold_answers_none_and_one_with_no_composition_stores_nothing() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, _fake) = fake_pair();
+
+        assert!(
+            matches!(
+                rt.block_on(load_scaffold_spec(&tx, "light-sensor")),
+                Ok(None)
+            ),
+            "nothing stored is 'this leg has no scaffold', not an error"
+        );
+
+        // A scaffold describes a tree a composition is stored for; without the anchor there is no such
+        // project, and an orphan copy is refused rather than kept.
+        assert!(
+            rt.block_on(store_scaffold_spec(&tx, "light-sensor", &scaffold()))
+                .is_none(),
+            "a scaffold with no composition to describe is not stored"
+        );
+        assert!(
+            matches!(
+                rt.block_on(load_scaffold_spec(&tx, "light-sensor")),
+                Ok(None)
+            ),
+            "…and nothing was left behind"
+        );
+    }
+
+    #[test]
+    fn a_stored_scaffold_that_cannot_be_read_is_an_error_not_an_absent_one() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let composition = pm25();
+        let g = composition_graph::decompose(&composition);
+        let (tx, fake) = fake_pair();
+        rt.block_on(store_composition_graph(&tx, "pm25-meter", &composition, &g))
+            .expect("the composition persisted");
+        rt.block_on(store_scaffold_spec(&tx, "pm25-meter", &scaffold()))
+            .expect("the scaffold persisted");
+
+        // Present but carrying no scaffold property: a reader must be told, because an absent
+        // scaffold invites a re-scaffold and a broken one does not.
+        {
+            let mut nodes = fake.nodes.lock().unwrap();
+            let node = nodes
+                .iter_mut()
+                .find(|n| n.node_type == SCAFFOLD_NODE_TYPE)
+                .expect("the scaffold node is stored");
+            node.properties.clear();
+        }
+        let err = rt
+            .block_on(load_scaffold_spec(&tx, "pm25-meter"))
+            .expect_err("present but unreadable is an error");
+        assert!(
+            err.contains("scaffold") && err.contains("`scaffold`"),
+            "the refusal names the record and the property it is missing: {err}"
+        );
+
+        // …and a property that decodes but is not a `ScaffoldSpec` is the same refusal, in its own
+        // words: a reader must never take a foreign value for the tree's scaffold.
+        {
+            let mut nodes = fake.nodes.lock().unwrap();
+            let node = nodes
+                .iter_mut()
+                .find(|n| n.node_type == SCAFFOLD_NODE_TYPE)
+                .expect("the scaffold node is stored");
+            node.properties.insert(
+                "json_scaffold".to_string(),
+                serde_json::json!("\"not a scaffold\""),
+            );
+        }
+        let err = rt
+            .block_on(load_scaffold_spec(&tx, "pm25-meter"))
+            .expect_err("a value that is not a scaffold is an error");
+        assert!(err.contains("unreadable"), "{err}");
     }
 }

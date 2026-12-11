@@ -18,12 +18,15 @@
 //! decided the skeleton and this table never did.
 //!
 //! Its [`Row::requirements`] are the exception, and deliberately so: what the *build* must be told —
-//! the `sdkconfig` lines, the host seam, a host test's include root — is read from here by the phase
-//! that writes `sdkconfig.defaults`, not from the graph. The graph holds the same three facts, because
-//! [`spec_from_row`] projects them and a spec can state them (so `ble`'s copy carries them beside the
-//! code), but it is a **record** of the requirement rather than the scaffold's input: `idf_projects`
-//! holds no store handle, and threading one in would make a build step open a library's graph to
-//! answer a question its own table answers.
+//! the `sdkconfig` lines, the host seam, a host test's include root — is read from here **ahead of**
+//! the graph, by the phase that writes `sdkconfig.defaults`. The graph holds the same three facts,
+//! because [`spec_from_row`] projects them and a spec can state them (so `ble`'s copy carries them
+//! beside the code), and a record of a component this table does not describe is where that
+//! component's requirement comes from — [`stated_requirements`] states the rule: the row is authority
+//! exactly where the catalogue speaks, the record where it is the only speaker. The scaffold itself
+//! reads neither store nor graph: the caller that holds the graph's handle resolves the records and
+//! hands them over, so a build step still never opens a library's store to answer a question a row
+//! answers.
 //!
 //! # One table, every project
 //!
@@ -451,6 +454,108 @@ pub fn requirements_for(id: &str) -> &'static Requirements {
         .unwrap_or(&EMPTY_REQUIREMENTS)
 }
 
+/// Put the catalogue's three **requirements** on `spec`, wherever `spec` came from.
+///
+/// These are the fields a build applies, and the row is the only thing that states them for the build:
+/// the scaffold's `sdkconfig` lines, the seam a unit that holds the component is handed, and the
+/// include roots the unit's own host test needs all read [`requirements_for`]. A spec that states them
+/// differently is therefore not a second opinion — it describes a build nobody gets — which is why
+/// [`crate::subsystems::project::component_provenance`] reports the difference and its repair applies
+/// this function rather than asking anybody which record they meant.
+///
+/// Nothing else moves. The prose, the invariants, the roles, the device and the facts are the
+/// project's to author, and a row states none of them *as a requirement*.
+///
+/// A component this table does not describe is left exactly as it is: no row means no second opinion,
+/// and that component's requirements are the project's own.
+pub fn state_requirements_on(spec: &mut ComponentSpec) {
+    let Some(row) = row_for(&spec.name) else {
+        return;
+    };
+    spec.kconfig = row
+        .requirements
+        .kconfig
+        .iter()
+        .map(|line| line.to_string())
+        .collect();
+    spec.seam = row.requirements.seam.map(HostSeam::to_spec);
+    spec.host_test_requires = row
+        .requirements
+        .host_test_requires
+        .iter()
+        .map(|root| root.to_string())
+        .collect();
+}
+
+/// What a component requires of the build, **as this project states it** — the row's three facts where
+/// the catalogue describes the component, the record's where it does not ([`stated_requirements`]).
+///
+/// Owned rather than static, because half of it is: a row's lines are `&'static str` and a record's are
+/// the strings it was rendered from, and the phase that writes the build files needs both in one form.
+/// The three fields are [`Requirements`]' own, in the order its doc names them.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct StatedRequirements {
+    /// The `sdkconfig` lines the component is not free without.
+    pub kconfig: Vec<String>,
+    /// The seam a unit that holds the component is handed, when it cannot construct it alone.
+    pub seam: Option<ComponentSeam>,
+    /// The include roots the component's host test needs on its path.
+    pub host_test_requires: Vec<String>,
+}
+
+impl StatedRequirements {
+    /// A row's three facts, copied into the owned form a build file is written from.
+    fn of_row(requirements: &Requirements) -> Self {
+        Self {
+            kconfig: requirements
+                .kconfig
+                .iter()
+                .map(|line| line.to_string())
+                .collect(),
+            seam: requirements.seam.map(HostSeam::to_spec),
+            host_test_requires: requirements
+                .host_test_requires
+                .iter()
+                .map(|root| root.to_string())
+                .collect(),
+        }
+    }
+
+    /// A record's three facts — the same fields, read from the spec a person wrote rather than from a
+    /// row.
+    fn of_record(spec: &ComponentSpec) -> Self {
+        Self {
+            kconfig: spec.kconfig.clone(),
+            seam: spec.seam.clone(),
+            host_test_requires: spec.host_test_requires.clone(),
+        }
+    }
+}
+
+/// **What the component `component` requires of this build** — the rule the scaffold applies.
+///
+/// The **row** where the table describes the component, the **record** `specs` holds where it does not.
+/// Not "the record always": a record of a component the catalogue describes may predate the row —
+/// [`state_requirements_on`] and its repair are what fix that — and letting the record win would drop a
+/// shipped component's `CONFIG_BT_*` from every build made from a library whose record was stale. Not
+/// "the row always" either: a component the table never heard of states its requirement in its own
+/// record, and a scaffold that read only the table would silently build it without one.
+///
+/// `specs` is the library's records, resolved by the caller that holds the graph's handle: the scaffold
+/// reads no store itself, so the plan phase still runs before a tree exists. A component neither
+/// describes requires nothing — the answer [`requirements_for`] gives it too.
+pub fn stated_requirements(component: &str, specs: &[ComponentSpec]) -> StatedRequirements {
+    if let Some(row) = row_for(component) {
+        return StatedRequirements::of_row(row.requirements);
+    }
+    let ident = ident_of(component);
+    specs
+        .iter()
+        .find(|spec| ident_of(&spec.name) == ident)
+        .map(StatedRequirements::of_record)
+        .unwrap_or_default()
+}
+
 /// Turn a row into the spec the graph stores. A driver's `part` is its own name: every driver here
 /// is looked up in `device-facts` by exactly the word its directory uses.
 ///
@@ -692,6 +797,100 @@ mod tests {
             "`ble_flatbuffers.hpp` includes a vendored header the chip build gets transitively"
         );
     }
+    /// **A requirement's truth, as far as a read can state it.** Two of the three fields name *files*,
+    /// and a file that moved is a fact the tree answers before any build does.
+    ///
+    /// Phase 17 closed with "its *authority* is settled; its *truth* is a compile's to check", and that
+    /// is still right about `kconfig`: no read here can say whether `CONFIG_BT_NIMBLE_ENABLED=y`
+    /// switches a stack on. But `seam` and `host_test_requires` are **paths in this tree**, and the
+    /// scaffold writes them into a header, a `main/` and a unit's test — so a renamed header or a moved
+    /// include root reaches a reader as a build error about a missing file, three layers away from the
+    /// catalogue row that is wrong. This is that check, at the row:
+    ///
+    /// - `seam.include` resolves in the component's `include/` (the abstract type) **and** in its
+    ///   `test/` (the fake) — the same spelling on both, which is what the seam relies on;
+    /// - `seam.real_include` resolves in `include/`, and the three headers declare the classes the seam
+    ///   names, so a rename is a finding here rather than a name nobody's `#include` resolves;
+    /// - each `host_test_requires` root is a directory **under `components/`**, which is how the
+    ///   scaffold puts it on a host test's include path;
+    /// - a `CONFIG_*` line has the shape `sdkconfig` reads: the prefix, one `=`, no space.
+    ///
+    /// A row for another project names another tree's files, so the rows this tree answers for are the
+    /// ones [`row_is_here`] names — the same gate the provenance check above uses, rather than a second
+    /// opinion about which rows are this tree's.
+    #[test]
+    fn every_requirement_the_catalogue_states_is_a_path_this_tree_has() {
+        let root = idf_root();
+        let components = root.join("components");
+        let mut stated = 0usize;
+        for row in rows() {
+            if !row_is_here(&root, row) {
+                continue;
+            }
+            for line in row.requirements.kconfig {
+                stated += 1;
+                assert!(
+                    line.starts_with("CONFIG_")
+                        && line.matches('=').count() == 1
+                        && !line.contains(' '),
+                    "{}: `{line}` is not a line `sdkconfig` reads — `CONFIG_NAME=value`, no space",
+                    row.name
+                );
+            }
+            if let Some(seam) = row.requirements.seam {
+                stated += 1;
+                let component = components.join(row.name);
+                let include = component.join("include");
+                for header in [seam.include, seam.real_include] {
+                    assert!(
+                        include.join(header).is_file(),
+                        "{}: the seam names `include/{header}`, and this tree does not have it",
+                        row.name
+                    );
+                }
+                assert!(
+                    component.join("test").join(seam.include).is_file(),
+                    "{}: the seam's own include is on a host test's path through `test/` as well, \
+                     and `test/{}` is not there to answer it",
+                    row.name,
+                    seam.include
+                );
+                // The three classes the seam names, in the three headers that declare them: the
+                // abstract type in `include/`, the real one beneath it in the same directory, and the
+                // fake in `test/`. A rename is a finding here rather than a name nobody's `#include`
+                // resolves.
+                for (header, type_name, at) in [
+                    (seam.include, seam.type_name, "include"),
+                    (seam.real_include, seam.real_type, "include"),
+                    (seam.include, seam.fake_type, "test"),
+                ] {
+                    let leaf = type_name.rsplit("::").next().unwrap_or_default();
+                    let path = component.join(at).join(header);
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    assert!(
+                        text.contains(&format!("class {leaf}"))
+                            || text.contains(&format!("struct {leaf}")),
+                        "{}: the seam names `{type_name}`, and `{at}/{header}` does not declare `{leaf}`",
+                        row.name
+                    );
+                }
+            }
+            for required in row.requirements.host_test_requires {
+                stated += 1;
+                assert!(
+                    components.join(required).is_dir(),
+                    "{}: the host test needs `{required}` on its path, and `components/{required}` \
+                     is not a directory this tree has",
+                    row.name
+                );
+            }
+        }
+        assert!(
+            stated > 0,
+            "not one requirement in {} names a path — this table is not describing this tree",
+            root.display()
+        );
+    }
 
     /// The seam crosses into a spec **unchanged** — the same seven names in the same places. One string
     /// rather than seven assertions, because the failure this guards is a transposition: a `fake_type`
@@ -781,5 +980,93 @@ mod tests {
         assert!(no_requirements.kconfig.is_empty());
         assert!(no_requirements.seam.is_none());
         assert!(no_requirements.host_test_requires.is_empty());
+    }
+
+    /// **The two doors that put the catalogue's requirements on a spec state one thing.** `spec_from_row`
+    /// mints a spec from the row it was handed; `state_requirements_on` writes them onto a spec somebody
+    /// else wrote, finding the row by the spec's own name. They have to agree for every row, or a repair
+    /// would correct a record into a shape the projection beside it would never produce.
+    ///
+    /// This is also the check that every row's `name` round-trips through the lookup: a row the table
+    /// holds but `row_for` cannot find by name would state nothing here.
+    #[test]
+    fn every_row_states_its_requirements_on_a_bare_spec() {
+        for row in ROWS {
+            let mut bare = ComponentSpec::new(row.name, row.kind);
+            state_requirements_on(&mut bare);
+            let projected = spec_from_row(row);
+            assert_eq!(bare.kconfig, projected.kconfig, "`{}`'s kconfig", row.name);
+            assert_eq!(bare.seam, projected.seam, "`{}`'s seam", row.name);
+            assert_eq!(
+                bare.host_test_requires, projected.host_test_requires,
+                "`{}`'s host-test include roots",
+                row.name
+            );
+        }
+    }
+
+    /// A component the table does not describe is left exactly as its author wrote it: no row means no
+    /// second opinion, and the catalogue must not read its own silence as an answer.
+    #[test]
+    fn a_component_the_table_does_not_describe_keeps_the_requirements_it_has() {
+        let mut mine = ComponentSpec::new("probe", ComponentKind::Library);
+        mine.kconfig = vec!["CONFIG_PROBE_ENABLED=y".to_string()];
+        mine.seam = Some(BLE_HOST_SEAM.to_spec());
+        mine.host_test_requires = vec!["probe/include".to_string()];
+
+        let mut stated = mine.clone();
+        state_requirements_on(&mut stated);
+        assert_eq!(stated.kconfig, mine.kconfig);
+        assert_eq!(stated.seam, mine.seam);
+        assert_eq!(stated.host_test_requires, mine.host_test_requires);
+    }
+
+    /// **The scaffold's resolver: the row where the table describes the component, the record where it
+    /// does not** — the one rule the three build files are written from.
+    ///
+    /// Both halves are asserted on the same call, because the failure this guards is the wrong half
+    /// winning: a record of a component the table describes must not be able to state a `kconfig` line
+    /// the build then honours (that is how a stale `ble` record drops the Bluetooth stack from a build
+    /// that compiled before), and a record of a component the table never heard of must be what the
+    /// build is written from (a scaffold reading only the table would build it without its settings
+    /// and report nothing).
+    #[test]
+    fn the_catalogue_answers_where_it_describes_the_component_and_the_record_where_it_does_not() {
+        let mut probe = ComponentSpec::new("probe", ComponentKind::Library);
+        probe.kconfig = vec!["CONFIG_PROBE_ENABLED=y".to_string()];
+        probe.seam = Some(BLE_HOST_SEAM.to_spec());
+        probe.host_test_requires = vec!["probe/include".to_string()];
+
+        let stated = stated_requirements("probe", std::slice::from_ref(&probe));
+        assert_eq!(
+            stated.kconfig, probe.kconfig,
+            "a component the table does not describe states its own `sdkconfig` lines"
+        );
+        assert_eq!(stated.seam, probe.seam, "and its own seam, all seven names");
+        assert_eq!(
+            stated.host_test_requires, probe.host_test_requires,
+            "and the include roots its own host test needs"
+        );
+
+        // A stale record of a component the catalogue **does** describe: every field contradicts the
+        // row, and the row wins on all three.
+        let mut stale = ComponentSpec::new("ble", ComponentKind::Library);
+        stale.kconfig = vec!["CONFIG_BT_ENABLED=n".to_string()];
+        stale.host_test_requires = vec!["elsewhere/include".to_string()];
+        let stated = stated_requirements("Ble", &[stale]);
+        let row = requirements_for("ble");
+        assert_eq!(
+            stated.kconfig,
+            row.kconfig.to_vec(),
+            "the row is authority where the catalogue speaks, under any spelling of the id"
+        );
+        assert_eq!(stated.seam, row.seam.map(HostSeam::to_spec));
+        assert_eq!(stated.host_test_requires, row.host_test_requires.to_vec());
+
+        // Neither speaker: the shared empty answer, not an error. `ble_publisher` is a *unit* of an
+        // application and not a component, so both authorities are silent about it.
+        let stated = stated_requirements("ble_publisher", &[]);
+        assert!(stated.kconfig.is_empty() && stated.seam.is_none());
+        assert!(stated.host_test_requires.is_empty());
     }
 }

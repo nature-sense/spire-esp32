@@ -100,6 +100,18 @@ pub struct ScaffoldSpec {
     /// built from another. `None` in the ordinary case, and absent from the wire when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub design_warning: Option<String>,
+    /// **A message for the person, when the library's records could not be read.**
+    ///
+    /// `Some` only when the caller had every fact it needed to read them — the library's root, an
+    /// ESP-IDF **application**, and the graph's handle — and the store still could not answer for at
+    /// least one component. That is the one case in which a requirement a person wrote is silently
+    /// absent from the build, so it is said rather than logged: the components are named, and the
+    /// sentence states what the build does not carry. `None` for every ordinary absence — a library
+    /// with no records, a flow with no graph handle, a structure that is not an application — because
+    /// those are what every scaffold emitted before a record could be read. The wizard shows this
+    /// verbatim, beside `design_warning`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub records_warning: Option<String>,
 }
 
 fn is_native_structure(s: &spire_core::build_types::ProjectStructure) -> bool {
@@ -207,6 +219,14 @@ pub enum BuildManagerMessage {
         /// writes the spec itself as `SPIRE.application.json`. `None` for every other structure, and
         /// for an application whose design has not run.
         application: Option<crate::build::application_spec::ApplicationSpec>,
+        /// The **component records** of the library an ESP-IDF application is built against, forwarded
+        /// to the build module's scaffold — the second speaker on a component's requirements, for a
+        /// component the catalogue does not describe.
+        ///
+        /// Resolved by the **caller**, which is the only side that knows both the library's root and
+        /// holds the graph's handle; this manager forwards it untouched. Empty for every other
+        /// structure.
+        components: Vec<crate::subsystems::project::component_spec::ComponentSpec>,
         reply_to: oneshot::Sender<Result<crate::build::ScaffoldOutput, String>>,
     },
     /// Attach the UI broadcast sender for streaming build events.
@@ -1744,6 +1764,9 @@ impl BuildManagerActor {
                 // For the same reason, no decomposition: it is a fact about an application's design,
                 // and this path does not know of one.
                 application: None,
+                // And no component records, for the same reason again: they are the library's, and this
+                // path names no library.
+                components: Vec::new(),
                 reply_to: tx,
             })
             .await
@@ -3159,9 +3182,17 @@ impl BuildManagerActor {
               }),
               &["rootDir"]),
             t("createProject/BuildComposition",
-              "Composition in, built application out: the design held against the tree, the manifest settled from it, and the build with the repair loop, in the one order they belong in. Refuses to build a tree that does not match its design.",
+              "Composition in, built application out: the design held against the tree, the manifest settled from it, and the build with the repair loop, in the one order they belong in. A gap that names a file is repaired first — the scaffold's own spec says what a model may rewrite — and a tree that still does not match its design is refused rather than built.",
               serde_json::json!({
-                  "rootDir": { "type": "string", "description": "The application root" }
+                  "rootDir": { "type": "string", "description": "The application root" },
+                  "refill": {
+                      "type": "boolean",
+                      "description": "Repair the files the gaps name before answering (default true). `false` returns the refusal as it stands and spends no model turn."
+                  },
+                  "force": {
+                      "type": "boolean",
+                      "description": "Build the tree as it stands, gaps and all (default false)"
+                  }
               }),
               &["rootDir"]),
         ]
@@ -3284,6 +3315,7 @@ impl Actor for BuildManagerActor {
                 embedded,
                 library,
                 application,
+                components,
                 reply_to,
             } => {
                 if let Some(tx) = self.router.get(&build_file).cloned() {
@@ -3298,6 +3330,7 @@ impl Actor for BuildManagerActor {
                             embedded,
                             library,
                             application,
+                            components,
                             reply_to: t,
                         })
                         .await;
@@ -3394,20 +3427,22 @@ mod tests {
     use spire_actor::ServiceRegistry;
     use std::sync::Arc;
 
-    /// **The key the wizard's banner decodes must not drift.**
+    /// **The keys the wizard's banner decodes must not drift.**
     ///
-    /// `ScaffoldSpec.design_warning` is read by the Swift model *by name*
-    /// (`Models/ScaffoldSpec.swift`) with `decodeIfPresent`, so a renamed or dropped key is not an
-    /// error there — it is a banner that never appears, which is exactly the silence this field exists
-    /// to end. So the wire shape is pinned here instead: snake_case, and absent when there is nothing
-    /// to say.
+    /// `ScaffoldSpec.design_warning` and its sibling `records_warning` are read by the Swift model
+    /// *by name* (`Models/ScaffoldSpec.swift`) with `decodeIfPresent`, so a renamed or dropped key is
+    /// not an error there — it is a banner that never appears, which is exactly the silence these
+    /// fields exist to end. So the wire shape is pinned here instead: snake_case, and absent when
+    /// there is nothing to say.
     #[test]
-    fn a_scaffold_report_crosses_the_wire_under_the_key_the_wizard_reads() {
+    fn a_scaffold_report_crosses_the_wire_under_the_keys_the_wizard_reads() {
         let quiet = serde_json::to_value(ScaffoldSpec::default()).unwrap();
-        assert!(
-            quiet.get("design_warning").is_none(),
-            "nothing to say is said by absence, not by null: {quiet}"
-        );
+        for key in ["design_warning", "records_warning"] {
+            assert!(
+                quiet.get(key).is_none(),
+                "nothing to say is said by absence, not by null: {quiet}"
+            );
+        }
 
         let told = ScaffoldSpec {
             design_warning: Some("the tree's design decides".to_string()),
@@ -3425,6 +3460,26 @@ mod tests {
                 .design_warning,
             told.design_warning,
             "and it round-trips, so the spec the fill hands back still carries it"
+        );
+
+        // The sibling sentence, the same way: a record the store could not answer for is said under
+        // its own key, and silence about it is absence.
+        let unread = ScaffoldSpec {
+            records_warning: Some("no record could be read for probe".to_string()),
+            ..ScaffoldSpec::default()
+        };
+        let unread_json = serde_json::to_value(&unread).unwrap();
+        assert_eq!(
+            unread_json["records_warning"].as_str(),
+            Some("no record could be read for probe"),
+            "the wizard reads this key by name too: {unread_json}"
+        );
+        assert_eq!(
+            serde_json::from_value::<ScaffoldSpec>(unread_json)
+                .unwrap()
+                .records_warning,
+            unread.records_warning,
+            "and it round-trips, so a spec handed back still carries it"
         );
 
         // A core older than the field — no key at all — still decodes, as `None`.

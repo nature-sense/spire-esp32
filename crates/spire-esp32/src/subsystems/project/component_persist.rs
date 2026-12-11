@@ -46,6 +46,7 @@ use spire_core::models::memory_graph::AttrNode;
 use spire_core::subsystems::graph::memory_graph::MemoryGraphMessage;
 use tracing::{info, warn};
 
+use super::component_rows;
 use super::component_spec::{
     self, edge, node, ComponentRecord, ComponentSource, ComponentSpec, DESIGN_RECORD_NAME, ROOT,
 };
@@ -290,6 +291,54 @@ pub async fn load_component_spec(
     component_spec::reconstruct(&g).map(Some)
 }
 
+/// **Every component record a library states**, in [`components_of`]'s order — the read a caller makes
+/// once, before asking the build module for a scaffold.
+///
+/// The scaffold itself may not read this: it is asked for by flows that hold no graph handle, and the
+/// plan phase runs before the tree it would read exists. So the caller that has both resolves it here
+/// and hands it to `ScaffoldBuildConfig`, which the build module reads where the catalogue does not
+/// describe a component (`component_rows::stated_requirements`).
+///
+/// A component with **no stored record is absent**, not empty: filling a library's blanks is
+/// `idf_add_component` and `idf_component_backfill`'s business, and a record implied here would be a
+/// requirement nobody wrote. A store that cannot be read is empty for the same reason a missing
+/// directory is: a build must not fail because an optional second speaker had nothing to say. Which
+/// components it *silently* lost is [`stated_component_specs_with_unreadable`]'s answer, for the
+/// caller that is about to write a build file and can say so.
+pub async fn stated_component_specs(
+    mg_tx: &tokio::sync::mpsc::Sender<MemoryGraphMessage>,
+    root: &Path,
+) -> Vec<ComponentSpec> {
+    stated_component_specs_with_unreadable(mg_tx, root).await.0
+}
+
+/// [`stated_component_specs`], with the components the store **could not answer for**.
+///
+/// The pair is one answer: a component whose record cannot be read is absent from the specs — the
+/// build must not fail because a second speaker had nothing to say — but the caller that is about
+/// to write a build file is told *which* ones, so a requirement a person wrote is reported rather
+/// than silently missing. [`stated_component_specs`] drops the names, because a reader that only
+/// wants the specs should not have to discard a second value.
+pub async fn stated_component_specs_with_unreadable(
+    mg_tx: &tokio::sync::mpsc::Sender<MemoryGraphMessage>,
+    root: &Path,
+) -> (Vec<ComponentSpec>, Vec<String>) {
+    let library = crate::build::edit_history::library_name(&root.to_string_lossy());
+    let mut specs = Vec::new();
+    let mut unreadable = Vec::new();
+    for name in super::component_status::components_of(root) {
+        match load_component_spec(mg_tx, &library, &name).await {
+            Ok(Some(spec)) => specs.push(spec),
+            Ok(None) => {}
+            Err(e) => {
+                warn!("[ComponentPersist] '{library}::{name}' not read for the scaffold: {e}");
+                unreadable.push(name);
+            }
+        }
+    }
+    (specs, unreadable)
+}
+
 /// Store the **decision** behind a component spec, linked to its anchor.
 ///
 /// Best-effort once the anchor is found, like the composition's record store: a lost note is not a
@@ -459,6 +508,12 @@ pub async fn decide_component_spec(
 /// falls back to name and kind rather than repeating a lie. No prose is ever invented — an absent
 /// copy is still an honest spec with nothing said.
 ///
+/// The **requirements** are the one thing the fallback adds, and they are not invented either: the
+/// catalogue row states them ([`component_rows::state_requirements_on`]) because the scaffold reads the
+/// row, so a minted spec that stayed silent about them would be a record disagreeing with the build on
+/// the day it was written. A copy that is there is left exactly as its author wrote it — including a
+/// stale requirement, which the audit reports and the repair corrects rather than this read settling.
+///
 /// A name with no directory is refused with the path it looked in, and a component whose manifest
 /// states no kind is refused by name, because the kind decides the skeleton and is not recoverable.
 pub fn implied_component_spec(root: &Path, name: &str) -> Result<ComponentSpec, String> {
@@ -489,7 +544,9 @@ pub fn implied_component_spec(root: &Path, name: &str) -> Result<ComponentSpec, 
         }
     }
 
-    Ok(ComponentSpec::new(&ident, kind))
+    let mut spec = ComponentSpec::new(&ident, kind);
+    component_rows::state_requirements_on(&mut spec);
+    Ok(spec)
 }
 
 /// The spec for a component, **backfilled** when the graph has none.

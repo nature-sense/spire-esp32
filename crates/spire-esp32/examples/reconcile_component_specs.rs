@@ -172,6 +172,7 @@ async fn main() -> Result<()> {
 /// Which correction ran, in the words the answer uses.
 fn repair_name(repair: Option<RepairKind>) -> &'static str {
     match repair {
+        Some(RepairKind::Requirements) => "requirements",
         Some(RepairKind::Facts) => "facts",
         Some(RepairKind::Adopt) => "adopt",
         Some(RepairKind::Decide) => "decide",

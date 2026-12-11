@@ -31,7 +31,9 @@
 //!
 //! `--force` builds a tree that does not match its design (the default refuses, and answers with the
 //! gaps), `--no-repair` asks for a plain build instead of the compile-and-fix loop, `--no-settle`
-//! leaves `main/idf_component.yml` alone, and `--rounds N` caps the repair loop.
+//! leaves `main/idf_component.yml` alone, `--rounds N` caps both loops that have one (the gap refill's
+//! and the compile-and-fix loop's), and `--no-refill` asks for a composition gap to be answered with the
+//! refusal as it stands rather than with a model's rewrite of the file it names.
 
 use chrono::Local;
 use std::path::{Path, PathBuf};
@@ -178,6 +180,7 @@ fn one_shot_from_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<
     let mut force = false;
     let mut settle = true;
     let mut repair = true;
+    let mut refill = true;
     let mut rounds: Option<u64> = None;
 
     while let Some(arg) = args.next() {
@@ -194,6 +197,7 @@ fn one_shot_from_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<
             "--force" => force = true,
             "--no-settle" => settle = false,
             "--no-repair" => repair = false,
+            "--no-refill" => refill = false,
             "--rounds" => {
                 let Some(value) = args.next() else {
                     return Err(
@@ -229,6 +233,9 @@ fn one_shot_from_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<
     }
     if !repair {
         params["repair"] = serde_json::json!(false);
+    }
+    if !refill {
+        params["refill"] = serde_json::json!(false);
     }
     if let Some(rounds) = rounds {
         params["maxRounds"] = serde_json::json!(rounds);
@@ -971,6 +978,7 @@ mod one_shot_tests {
             &root,
             "--force",
             "--no-repair",
+            "--no-refill",
             "--no-settle",
             "--rounds",
             "3",
@@ -981,10 +989,13 @@ mod one_shot_tests {
         assert_eq!(request.params["rootDir"], serde_json::json!(root));
         assert_eq!(request.params["force"], serde_json::json!(true));
         assert_eq!(request.params["repair"], serde_json::json!(false));
+        assert_eq!(request.params["refill"], serde_json::json!(false));
         assert_eq!(request.params["settle"], serde_json::json!(false));
         assert_eq!(request.params["maxRounds"], serde_json::json!(3));
 
-        // The defaults are the pipeline: force absent, settle and repair on, the loop's own cap.
+        // The defaults are the pipeline: force absent, settle and repair on, the refill on, the loop's
+        // own cap. A refill is a model writing inside a door the caller asked to *build*, so it is on by
+        // default only because the whole point of one call is that the ordinary answer is the pipeline.
         let plain = one_shot_from_args(args(&["--build-composition", &root]))
             .expect("the flag parses")
             .expect("a request");

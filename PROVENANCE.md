@@ -1091,3 +1091,403 @@ Gates at Phase 16:
 One rendered file changed in the whole phase — `idf/components/ble/SPIRE.component.yaml`, +13 lines —
 and no generated C++ moved. The seam, the `sdkconfig` lines and the host-test include were already
 correct; they now come from one statement of the fact rather than three spellings of it.
+
+## Phase 17 — a requirement is the catalogue's where it speaks, and the record's where it does not
+
+Phase 16 ended on a sentence this phase is the answer to, so it is worth quoting: *`idf_projects` holds
+no `ComponentSpec` and no store handle — it reads the catalogue — so the YAML is a record of the
+requirement, not the thing the scaffold reads.* True, and what it left unsaid is what that made the
+record: a second statement about the build that **nothing compared to the first**. `ble`'s copy could
+have said `CONFIG_BT_ENABLED=n` — or the seam's `fake_type` could have named a class that does not
+exist — and the audit, the row's mark and the shipped-spec test would all have called it clean, because
+every check read the spec and none read the table.
+
+The plan is `docs/graph-authoritative-scaffold-plan.md`. The decision it states is the one word that was
+missing: **who owns which field**.
+
+| Field | Authority | Why |
+| --- | --- | --- |
+| `kconfig`, `seam`, `host_test_requires` | the catalogue (`Row.requirements`) | the scaffold writes them into `sdkconfig`, the include path and both ends of the seam, so a record that states them differently describes a build nobody gets |
+| `description`, `provides`, `invariants`, `roles`, `device`, `facts`, `source` | the graph | a row seeds some at mint time and constrains none of them afterwards |
+| the rendered copy | neither — a projection | the graph is written by `write_component_spec_file`; drift is what `record_disagreements` reports |
+
+That table is also why the repair rules had to say one more thing. Rule 4 refuses to settle two records
+that each state a contract, because picking one would be the largest write in the app behind the
+smallest verb — but a **row is not an author's opinion**. It is the build's own behaviour, already
+applied, so the disagreement is computable rather than a judgement and the repair may settle it. It
+*has* to: `corrected_problems` re-checks every correction, and a finding no correction can clear would
+turn every repair on that component into a permanent refusal — the orange row the door exists to clear.
+
+**`component_rows::state_requirements_on`** (`:468`) is the projection *into* a record, beside the one
+*out* of a row (`spec_from_row`, `:459`). Both find the row by the component's own name (`row_for` →
+`ident_of`), and a test asserts they state one thing for every row — otherwise a repair could correct a
+record into a shape the projection beside it would never produce. A component the table does not describe
+is left exactly as it is: no row means no second opinion.
+
+**`component_provenance::catalogue_disagreements`** (`:292`) reports every way the three fields differ,
+as sentences in `field_disagreements`' shape, the row's side first. Pure — one table lookup, no read of
+the tree — and composed into `provenance_problems` (`:184`) rather than living beside it, so the audit,
+the repair's `problems`, the row's mark and the shipped-spec test all report it in one list, in one
+vocabulary. It is silent for a component the table does not describe, which is what keeps a library's own
+components from being told they require nothing.
+
+**`RepairKind::Requirements`** (`:710`) is tried **first**, and every other correction is built on
+`intended = spec + the row's requirements`: a document, an adopted record or a re-rendered copy that kept
+a stale requirement would be refused by `corrected_problems` for a field it was not correcting. The
+adopt branch re-states them on the copy it takes, because an adoption is the author's record of
+everything *but* the requirement. And the branch itself is held to `copy_states_nothing_new`, the guard
+every write that renders the copy is held to: a copy stating something the graph does not hold is never
+rendered over, so that case falls through to the adopt, which states the copy's words *and* the row's
+requirement — a correction never trades one for the other.
+
+**`implied_component_spec`** (`component_persist.rs:499`) mints with the row's three fields, because a
+spec this tool invents should not disagree with the build on the day it is written. A copy that *is*
+there is left exactly as its author wrote it — a stale one is reported and corrected, never rewritten by
+a read, which is the line Phase 16 drew around prose the author wrote.
+
+Nothing rendered changed. Only `ble` states a requirement, so a drift in it is the only one this class
+can report, and every other component's three fields are empty on both sides — which is also why no
+`SPIRE.component.yaml` moved.
+
+Tests written for it, each with the failure it exists to catch:
+
+| Test | What it pins |
+| --- | --- |
+| `every_row_states_its_requirements_on_a_bare_spec` | the two projections state one thing for every row — and every row's name round-trips through `row_for`, so a row the lookup cannot find fails here rather than silently stating nothing |
+| `a_component_the_table_does_not_describe_keeps_the_requirements_it_has` | the projection into a record writes nothing it was not told |
+| `a_record_that_states_the_catalogues_requirements_disagrees_about_nothing` | the check accepts the state every row-seeded spec is in, asserted *through* `spec_from_row` so the projection and the check cannot drift apart |
+| `a_record_that_states_other_requirements_is_reported_field_by_field` | three sentences, both sides named, in the row's direction |
+| `the_check_reports_the_requirement_beside_the_tree_and_the_corpus` | the composition: `provenance_problems` reports it, so every reader of that function does too |
+| `a_component_the_catalogue_does_not_describe_disagrees_about_nothing` | the catalogue's silence is not an answer |
+| `a_repair_takes_the_requirement_from_the_catalogue_the_build_applies` | the whole door, through the real actors: three findings, `repair: "requirements"`, the store and the rendered copy both carrying the row's lines, and a second audit clean |
+| `a_repair_that_adopts_the_trees_copy_still_states_the_catalogues_requirement` | the guard and the invariant together: a copy stating more is adopted rather than rendered over, and the write that adopts it states the author's invariant *and* the catalogue's `kconfig` in one record |
+
+Gates at Phase 17:
+
+| Gate | Result |
+| --- | --- |
+| `cargo test -p spire-esp32 --lib` | 748 passed, 0 failed, 7 ignored (742 at Phase 16 — six new tests) |
+| `cargo test -p spire-esp32` (every target) | 30 targets: 967 passed, 0 failed (959 at Phase 16 — eight new tests, two of them integration) |
+| `cargo check -p spire-esp32 --all-targets` | clean |
+| `cargo clippy -p spire-esp32 --lib` | the pre-existing set, unchanged: 16 `warning:` lines, Phase 16's count exactly (the crate reports 15 and then its own summary line); none in `component_rows.rs`, `component_persist.rs` or `component_provenance.rs` |
+| `rustfmt --edition 2021 --check` on the edited files | clean, run per file — the same discipline as Phase 16 |
+| rendered files | none changed: no renderer was edited, and every test that re-renders the shipped tree — the spec round-trips and the scaffold goldens — passes unchanged |
+
+**What is still not true, said as plainly as Phase 16 said its own.** The scaffold still reads the
+catalogue, not the graph: a library's own component that states a `CONFIG_*` line, a seam, or a
+host-test include root has the requirement **dropped from every build made from that library**, because
+`requirements_for` answers `EMPTY_REQUIREMENTS` for a name the table does not hold. Phase 17 makes that
+fact visible where it is written down; it does not make it apply. The plan's Move 2 — the row where it
+describes the component and the record otherwise, threaded through `ScaffoldBuildConfig` from the caller
+that holds `mg_tx` — is what would, and it is written down rather than done. Nothing here checks a row
+against the framework's own headers either: `flatbuffers/include` and `ble_host.hpp` are the catalogue's
+word against the tree's, so a requirement's *authority* is settled while its *truth* is one moved header
+away from being wrong.
+
+## Phase 18 — the scaffold applies the record where the catalogue is silent
+
+Phase 17 ended on the sentence its own plan's Move 2 was the answer to: *a library's own component that
+states a `CONFIG_*` line, a seam, or a host-test include root has the requirement dropped from every build
+made from that library*. This phase is that fact applied, and it is the first time the graph reaches the
+scaffold at all — not as an authority over the catalogue, and not as a store the scaffold opens, but as
+the second speaker on three fields, heard exactly where the catalogue is silent.
+
+**The rule, in one function.** `component_rows::stated_requirements(component, &specs)` (`:547`) — the
+**row** where the table describes the component, the **record** `specs` holds where it does not, nothing
+when neither speaks. Not *the record always*: a record of a component the catalogue describes may predate
+the row (Phase 17's repair is the fix), and letting it win would drop `ble`'s `CONFIG_BT_*` from every
+build made from a library whose record was stale. Not *the row always* either: a component the table never
+heard of states its requirement in its own record, and a scaffold reading only the table builds it without
+one and says nothing. It answers in a `StatedRequirements` (`:497`), owned on both sides — a row's
+`&'static str`, a record's `String` — because the phase that writes a build file needs one form.
+
+**The three sites read it.** `required_sdkconfig` (`idf_projects.rs:522`), `host_seam` (`:4549`, now
+returning an owned `ComponentSeam`) and `unit_test_manifest` (`:6266`): the same three sites Phase 16 put
+in one table, with `requirements_for` replaced by the resolver and one `&[ComponentSpec]` threaded down to
+each of them through the functions that write a header, a `main/` and a unit's test.
+
+**The records come from the caller.** `application_scaffold_with_answers` (`idf_projects.rs:661`) takes
+`ScaffoldAnswers { board, components }` (`:600`); `application_scaffold` and
+`application_scaffold_with_board` keep their signatures and hand the catalogue alone, which is why every
+golden renders byte for byte and the new capability is a function a caller has to ask for on purpose. Both
+`ScaffoldBuildConfig` messages (`build/mod.rs:224`, `build_manager.rs:217`) gained
+`components: Vec<ComponentSpec>`, resolved on the `project_creation` side
+(`library_component_specs`, `:1434`) through
+`component_persist::stated_component_specs_with_unreadable` (`:322`):
+`components_of(root)` in order, one `load_component_spec` each, and a component with no record **absent**
+rather than empty, because a record implied by a read would be a requirement nobody wrote. The router
+(`build_manager.rs:3278`) forwards the field untouched — it is the one place that could not resolve it,
+since a relative library path means nothing without the project root it is relative to.
+
+**The gate, now tested — and the one silence it used to keep.** `library_component_specs` decides *which*
+records a scaffold may read: the library's root, an `idf_application` structure, and the graph's handle.
+It had no test of its own — three eager refusals and one delegation, covered from the other side only. Three
+now hold it. `a_scaffold_without_the_three_facts_reads_records_from_nowhere` puts each refusal to an empty
+answer *and* to silence; `the_scaffolds_gate_hands_over_this_librarys_records_and_says_nothing_when_it_read_them`
+takes the same library, graph and structure a real plan hands over, and asserts what comes through the door
+is what the scaffold writes — the probe's `CONFIG_*` line and include root through `stated_requirements`,
+the catalogue still answering for `veml7700`, and a root with no components answering empty and quiet; and
+`a_store_that_cannot_answer_is_named_in_the_warning_the_scaffold_carries` reaches the one failing state the
+read has, with a graph channel that exists and cannot answer, and holds the sentence to naming *every*
+component it lost, in the tree's own order.
+
+The delegation is where this phase had left its only silence. `stated_component_specs` `warn!`ed and
+dropped a component whose record would not load: right for the build — a store must not fail a scaffold —
+and wrong for the person, because a requirement they wrote was then absent from their tree with nothing
+said anywhere but a log. So the read answers with two things now
+(`stated_component_specs_with_unreadable`, `component_persist.rs:322`): the specs, and the components it
+could not answer for. `library_component_specs` turns a non-empty second value into
+`ScaffoldSpec.records_warning` (`build_manager.rs:114`), the sibling of `design_warning` — the same wire
+shape (`#[serde(default, skip_serializing_if = "Option::is_none")]`), the same verbatim rendering in the
+wizard beside the design note, and the same hand-back in `SpireBridge.scaffoldSpecJSON`, so a run that
+plans, scaffolds and fills cannot lose the sentence in the middle. It is set on **one** condition, a failed
+read. A library with no records, an application with no library, and a flow with no graph handle stay
+silent, because those are the ordinary absences every scaffold had before a record could be read, and a
+banner for each of them would be noise that teaches a person to ignore the one that matters.
+
+**One check kept its old signature on purpose.** `spawn_argument_gaps` holds a written `spawn` to
+`expected_spawn_args`, and the seam's argument is caught by the constructor's own **arity** rather than by
+the expected list: a call that drops the host and a call that invents one both fail
+`constructor_arities`, with or without a record stating the seam. So that check resolves the catalogue
+alone (`expected_spawn_args(..., &[])`) rather than growing a second way to answer a question the header
+already answers.
+
+**Nothing rendered moved**, and the reason is the rule: `ble` is the only component stating a requirement,
+the catalogue describes it, so its requirement resolves to the row — exactly what the scaffold read
+before. The one output that changes is a library's own component, and there is none in this tree that
+states one.
+
+**The last thing Phase 17 left open, cut where a read can cut it.** Phase 17 closed on "its *authority* is
+settled; its *truth* is a compile's to check", and half of that is now a row's to check instead: `seam` and
+`host_test_requires` name **files in this tree**, so a row naming a header that is not there, or an include
+root that is not a directory under `components/`, is a finding at the row rather than a build error three
+layers from the line that is wrong — and the seam's three headers are held to declaring the three classes
+the seam names, so a rename is caught where it is written. `kconfig` keeps Phase 17's sentence: no read
+here can say whether a symbol switches a stack on.
+
+Tests written for it, each with the failure it exists to catch:
+
+| Test | What it pins |
+| --- | --- |
+| `the_catalogue_answers_where_it_describes_the_component_and_the_record_where_it_does_not` | the rule, both halves on one call: `probe`'s record is what the build is written from, and a stale `ble` record loses to the row on all three fields |
+| `a_component_the_catalogue_does_not_describe_states_its_requirements_in_the_build` | the three sites through the real scaffold — `CONFIG_PROBE_ENABLED=y` in `sdkconfig.defaults`, `probe::Host&` in the unit's header and `probe::RealHost` in `main/`, `probe_extras/include` on the unit test's path — and the same design with no records emitting none of them |
+| `the_scaffolds_records_are_this_librarys_stated_specs_and_nothing_else` (integration) | the read the scaffold's records come from, through a real graph: the tree's order, a component with a directory and no record **absent**, a component the catalogue describes still answering from the row, and another library with the same directory reading nothing |
+| `every_requirement_the_catalogue_states_is_a_path_this_tree_has` | the requirement's **truth**, where a read can reach it: `ble`'s seam resolves in `include/` *and* `test/`, its real header declares `NimbleHost`, the fake declares `FakeHost`, the abstract header declares `Host`, `flatbuffers/include` is a directory under `components/`, and every `CONFIG_*` line is a line `sdkconfig` reads |
+| `a_scaffold_without_the_three_facts_reads_records_from_nowhere` | the gate's three refusals and their **silence**: no library root, a structure that is not an application, and no graph handle each answer with no records and **no warning**, because an ordinary absence is not a fault |
+| `the_scaffolds_gate_hands_over_this_librarys_records_and_says_nothing_when_it_read_them` (integration) | the gate with all three facts real, through a real graph: the records the read returns, the probe's `CONFIG_*` line and include root through `stated_requirements`, the catalogue still answering for `veml7700`, `None` because nothing failed, and a root with no components answering empty and quiet |
+| `a_store_that_cannot_answer_is_named_in_the_warning_the_scaffold_carries` (integration) | the fail-open path, held open: a graph channel that exists and cannot answer yields no records — not invented ones — and the exact sentence naming `probe, veml7700`, the one `ScaffoldSpec.records_warning` carries and the wizard shows verbatim |
+
+Gates at Phase 18:
+
+| Gate | Result |
+| --- | --- |
+| `cargo test -p spire-esp32 --lib` | 752 passed, 0 failed, 7 ignored (751 when the phase's first half landed — one more, for the gate's three refusals) |
+| `cargo test -p spire-esp32` (every target) | 30 targets: 974 passed, 0 failed (971 at the phase's first half — three new tests: one in the library, two integration) |
+| `cargo test --all-targets` (the workspace) | 37 targets: 974 passed, 0 failed, `EXIT 0` |
+| `cargo check -p spire-esp32 --all-targets` | clean |
+| `cargo clippy -p spire-esp32 --lib` | the pre-existing set, unchanged: 15 `warning:` lines plus the crate's summary, Phases 16 and 17's count exactly; none in `component_rows.rs`, `component_persist.rs`, `project_creation.rs` or the lines this phase wrote in `idf_projects.rs` |
+| `rustfmt --edition 2021 --check` on the edited files | clean, run per file — the same discipline as Phases 16 and 17 |
+| `swift build` and `swift test` (`ui/swift`) | 163 tests passed, 0 failed, `EXIT 0`: `records_warning` decodes by its own key, round-trips through the bridge's spec JSON without turning `None` into `null`, and the wizard draws it beside `design_warning` |
+| rendered files | none changed: `ble` resolves to its row, and no other component states a requirement |
+
+**What is still not true, said as plainly as Phases 16 and 17 said their own.** Four things — one of them
+now closed as far as a read can close it, one of them no longer silent, none hidden by this phase:
+
+- **A caller that resolves nothing still gets the catalogue alone** — honest rather than degraded, and
+  unchanged: the *application* scaffolded through `application_scaffold` (the entry point every test uses)
+  can never apply a record, and the two production paths resolve records only when the graph handle and
+  the library root are both in hand. What is new is that the last of those is **said**: a store that could
+  not answer for a component reaches the wizard as `records_warning`, naming them. The tree is still built
+  without those requirements — a failed read is not a failed scaffold, and making it one would turn a
+  store's hiccup into a project nobody can create — but it is no longer built without anyone knowing;
+- **the warning is only as good as the caller that reads the spec.** `records_warning` rides on
+  `ScaffoldSpec`, which the plan and the scaffold both produce and the wizard draws; a caller that takes
+  the tree and discards the spec — a script driving the same handlers — still gets the behaviour this
+  phase started with: open, and silent;
+- **`spawn_argument_gaps` still answers from the catalogue.** Its seam question is settled by the
+  constructor's arity instead, which is why it did not grow the parameter — and that also means nothing
+  checks a *record's* seam against a written `spawn`; the header's constructor is what would disagree;
+- **the requirement's truth is checked where a read can reach it, and nowhere else.** Phase 17's sentence
+  stands for `kconfig` — no read here can say whether `CONFIG_BT_NIMBLE_ENABLED=y` switches a stack on, and
+  that is a compile's to check. The two **path** fields are now checked at the row
+  (`every_requirement_the_catalogue_states_is_a_path_this_tree_has`): the seam's three headers exist in
+  the two directories the include path reaches, each declares the class the seam names, and each
+  `host_test_requires` root is a directory under `components/`. What remains unseen is agreement *below*
+  the name: a header that still declares `ble::Host` but no longer what the unit holds it for is a
+  compile's finding, and nothing here reads a `sdkconfig` symbol.
+
+Move 3 — making the record authority *over* the row — remains unplanned, for the three reasons
+`docs/graph-authoritative-scaffold-plan.md` gives.
+
+## Phase 19 — a gap that names a file is repaired before the tree is refused
+
+`createProject/BuildComposition` answers a tree that disagrees with its `composition.spire` with a
+refusal: `phase: "composition"`, one sentence per file and line, `ok: false`. That is the right answer for
+a person with an editor beside the terminal and a **dead end for everything else** — the one-shot
+`--build-composition` process, a wizard's build button, a script in CI. An automated caller is told
+exactly what is wrong and handed no way to act: `force: true` builds a tree nobody designed, which is the
+opposite of a repair.
+
+What made the repair possible was already in the tree and unread at this door. The leg that materializes
+a tree stores the `ScaffoldSpec` it wrote from — its `fill_roots`, its `structural_files`, and the bytes
+of every file it emitted — beside the composition anchor
+(`composition_persist::store_scaffold_spec`, `:470`, read back by `load_scaffold_spec`, `:554`). That
+record is a **permission model** before it is anything else: it is what says which files a fill could
+have written, and therefore what a repair of a fill's work may write. The door for a compile's errors
+(`RepairFromBuild`) is handed a spec by its caller because it has just scaffolded; this door is asked
+about a tree that already exists, so the spec comes from the graph and the caller's copy is not
+consulted at all (`scaffold_for_refill`, `coordinator.rs:9923`). Its two non-answers are told apart
+because they are different facts: `Ok(None)` is a tree scaffolded before a spec was kept — or created by
+hand — and `Err` is a record that exists and cannot be read. Neither is repaired, and neither is silent:
+the first is an `info` line naming the tree, the second a `warn` naming the store error.
+
+**The loop asks the gate again rather than checking anything of its own.** `settle_composition_gaps`
+(`coordinator.rs:10025`) re-runs `verify_application_against` — the same `verify_application_against` the
+caller was refused by (`:9531`) — after every round, so "did the round help?" is answered by the check that
+refused, not by a second opinion that could disagree with it. It is **one helper for two doors**
+(`composition_gate_with_refill`, `:10129`, and `handle_verify_application`, `:9626`), because a repair
+measured by a different rule than the refusal that asked for it is a repair nobody can predict; what each
+door owns is only its answer — a gate that opens the build or refuses, and a verdict beside `freshness`.
+Extracting it also removed a staleness bug the two could have drifted into: the loop reads the tree through
+that check and never through a remembered gap list, so the gaps in its answer are the tree's, whichever way
+it ended. Four things bound it, and each stops before spending a call: `refill` refused for this call; a gap
+set that yields no target; `maxRounds` (default 1, clamped to 3, the same shape the compile loop takes); and
+**strict improvement** — a round that does not leave strictly fewer gaps is put back byte for byte
+(`restore_originals`, `:9773`), the report's `rewritten` list has those paths removed so the two lists stay
+disjoint, and the check is read **once more after the put-back**, because reporting the gaps of a state that
+is no longer on disk would name lines that are not there. A round that wrote nothing ends the loop too: every
+target was unreadable or answered unchanged, and the next round would put the same question to the same tree.
+
+**The unit of the rewrite is the file, not the gap** (`composition_refill_plan`,
+`generic_helpers.rs:1165`). A gap is a sentence that starts with its location
+(`main/main.cpp:12 still declares … as a value-initialised bus handle`), and `gap_file` (`:1139`) reads
+the first whitespace-separated token through `location_file` — so `path:line` and `path:line:col` both
+answer `path` — then insists the answer **is a file in this tree** before it counts. That last condition
+is what keeps a gap that merely *starts* with a word (`the composition was never written: …`) from being
+read as naming a file called `the`. Two gaps in one file are one `RefillTarget` with two sentences,
+because the write is whole-file: two targets for one path would be one answer overwriting the other.
+Everything the plan cannot target is returned in `unrepaired` in the same call — never dropped, because a
+gap that is neither targeted nor reported is the one failure this list exists to prevent — and its two
+shapes are different mistakes: a gap in a **locked** file (a `structural_file`, or anything under one) is
+the scaffold's own wiring or a build config, and a refill that could rewrite those could break the build
+it is repairing; a gap naming **no file at all** is `composition_gaps`'s "this tree is not that
+composition" sentence, whose repair is a fill or a change to `composition.spire`.
+
+**What the model is asked** (`composition_refill_prompt`, `generic_helpers.rs:1214`) is deliberately the
+shape `compile_fix_prompt` already has, because the reported lines are already the whole request: the
+gaps verbatim and numbered under a `File:` header, the design the file has to match
+(`composition.spire`, read **once per round**, so one round means one design even when a person is editing
+the file while it runs), and — only when the caller has a copy that **differs** from the file as it stands
+— what the scaffold wrote there. That third block is not a second instruction and its words say so: the
+scaffold wrote each constructor and the one `spawn` that calls it together, so its bytes are the wiring the
+rest of the tree was built against, "shown so you can put that agreement back, not so you can restore the
+file". A file the fill never touched teaches nothing twice, which is why the block is conditioned on a
+difference rather than on the record's existence.
+
+**The write is the fill's write.** Every answer goes through
+`idf_projects::prepare_filled_source` (`:7094`) — the same call the fill's step executor makes — so a
+refill cannot write what a fill could not have: the scaffold's `spawn` order restored, a placeholder it
+left replaced. Three answers are refused rather than written (`refill_composition_gaps`,
+`coordinator.rs:9804`): a proposal that does not parse (`llm_rewrite` already spent its one retry with the
+syntax error quoted back), an answer **identical** to the file as it stands (writing it would count as a
+rewrite and the round's verdict would be read off a write that changed nothing), and a read or write that
+failed. Each refusal is a `{ path, reason }` on the wire, so a caller is told which file the model failed
+on and why, rather than being told only that the tree still has gaps.
+
+**Every exit carries the same report** (`CompositionRefill`, `coordinator.rs:1380`): `rounds`,
+`gapsBefore`, `gapsAfter`, `rewritten` (written and left in place), `reverted` (written and put back),
+`refused`, `unrepaired`. `answer` returns `None` while `rounds == 0`, so a repair that never ran is an
+**absent field** rather than a report of a repair that wrote nothing — the two are the same JSON
+otherwise and they are different facts. `attach` builds the field once and is used by both exits, the
+build's answer and the refusal's (`:10139`, `:10261`), because a door that reports its own repair two ways
+is a door whose report cannot be trusted. `unrepaired` is a set: a gap that survives a round is reported
+in every round it survived, and a reader asking "what is left for me?" wants it once. `rewritten` is one too
+(`note_rewritten`, `:1437`): a second round on the same file is the same file **changed**, and a path
+repeated per round would make a caller count rounds rather than files.
+
+**The check grew the same repair, and that is what gives the wizard one.** `createProject/VerifyApplication`
+(`handle_verify_application`, `:9626`) is the leg the sheet already calls between the fill and the build, and
+it is the leg that knows *which file* is wrong — so it runs the shared rounds when the request says
+`refill: true`. **Off by default there, on by default at the build door**, and the asymmetry is the
+argument: a build's promise is a built application, so repairing is what it is *for*; a check that writes
+without being asked is one whose answer a caller can no longer compare against the tree it just named. The
+gaps it answers with are the tree's **after** the rounds, so `ok` stays the tree's verdict rather than the
+repair's — and `freshness`, the other half of that answer, is untouched by any of it.
+
+**The command line gained the knob, and that was the one thing missing on the side with no other
+caller.** `--no-refill` (`main.rs`) joins `--force`, `--no-repair`, `--no-settle` and `--rounds`, and
+`docs/end-to-end-workflow.md` §6.6 lists it. It matters more here than it would elsewhere: a refill is a
+model writing inside a door the caller asked to *build*, and the one-shot process is exactly the caller
+that may want the refusal without the spend. It is on by default for the reason the door exists at all —
+the ordinary answer is the whole pipeline — and off by one flag, which the parser test pins beside the
+defaults (`one_shot_tests::the_flags_become_the_requests_params`).
+
+**What it cost.** Both doors can now spend a model turn on a call that used to be pure verification, which
+is why every bound above is a *stop* rather than a budget: no target, no permission, no round left, or no
+improvement all end in the answer the caller would have got before, with `refill` saying what was tried. No
+rendered tree moved: a refill writes only into a tree that already disagrees with its design and only into
+the files its own scaffold left open, and the scaffold, the composition anchor and the stored spec are
+untouched by this phase.
+
+**The wizard reads it now, and that closed the gap the last draft of this phase named.** The sheet never
+calls `createProject/BuildComposition` — its tail is scaffold → fill → check → settle → build, with the fill
+and the toolchain its own — so the field it decodes had to come from the leg it *does* call.
+`SpireBridge.verifyComposition` therefore sends `refill: true` and decodes a `CompositionRefill`
+(`ui/swift/Sources/SpireUI/Models/CompositionRefill.swift`); `ApplicationAuthoring.run` names every file the
+core rewrote (`Repaired main/main.cpp: 1 file repaired: 2 gaps → 1`) and every one it put back, and a run
+that still stops on gaps goes through `unfinishedComposition` (`ApplicationAuthoring.swift`) so its message
+says a repair was tried and what it left, rather than telling a person to fix something nothing attempted. A
+report that fails to decode is not a failed check: the gaps are the answer, and the run keeps them.
+
+Tests written for it, each with the failure it exists to catch:
+
+| Test | What it pins |
+| --- | --- |
+| `a_composition_gap_is_a_rewrite_of_the_file_it_names` (`generic_helpers.rs:1866`) | the plan's grain: two gaps in `main/main.cpp` are **one** target carrying both sentences in the order the check reported them, and nothing is `unrepaired` |
+| `a_gap_that_names_a_column_still_names_its_file` (`:1900`) | `path:line:col` answers `path` — the column is not read as the location, the same reading `group_diagnostics` does for a compiler's own output |
+| `a_gap_in_a_locked_file_is_reported_rather_than_rewritten` (`:1918`) | both refusals of the permission model: a `structural_file` is not a target, and a file outside every `fill_root` is not one either — and in both cases the gap is `unrepaired`, not dropped |
+| `a_composition_gap_that_names_no_file_is_not_a_rewrite` (`:1951`) | the two sentences that name a whole tree ("was never written", "uses no `spire::Actor`") yield no target and both come back verbatim; the `the` they start with is not read as a path |
+| `the_refill_prompt_carries_the_gaps_the_design_and_the_scaffolds_copy` (`:1977`) | the prompt's four sections, and its **absences**: with no design and no differing scaffold copy neither block appears, so the prompt claims nothing about files it was not given |
+| `a_refill_report_is_absent_until_a_round_runs` (`coordinator.rs:12436`) | the field is absent at `rounds == 0`, carries the seven keys once a round ran, deduplicates `unrepaired`, and rides on a `phase: "composition"` refusal through `attach` |
+| `a_gap_that_names_a_file_is_repaired_and_the_gate_opens` (integration, `composition_refill_tool_tests.rs:206`) | the whole leg through the real coordinator, `LlmActor`, tree-sitter gate and memory graph: a real `examples::PM25_METER` scaffold with one `spawn`'s peers swapped, composition and scaffold stored, `repair: false`/`settle: false` so the only model turn is the refill's — the gate opens (`phase: "build"`), no gap starts with `main/main.cpp:`, the file is byte-identical to the model's answer after `prepare_filled_source`, `refill` reports `rounds: 1, gapsBefore: 1, gapsAfter: 0, rewritten: ["main/main.cpp"]` with `reverted`/`refused`/`unrepaired` empty, and the recorded HTTP body is **one** request carrying `File: main/main.cpp`, the gap's own sentence and the scaffold's copy |
+| `a_gap_is_not_repaired_when_no_scaffold_is_stored` (integration, `:353`) | the other permission answer: the same broken tree with a composition and **no** `ScaffoldSpec` is refused (`phase: "composition"`, the one `main/main.cpp:` gap), carries **no** `refill` key at all, and the file is left byte for byte |
+| `a_round_that_does_not_clear_the_gap_is_put_back` (integration, `:440`) | **the revert, end to end**: a tree whose gap is a bus handle `board.hpp` never opens — the one shape `prepare_filled_source` has no answer for — is answered with the same seam under a renamed handle. The file changes, the count does not, so the bytes are put back (`reverted: ["main/main.cpp"]`, `rewritten: []`, `gapsBefore`/`gapsAfter` both 1), the refusal stands, and its gap names `i2c_bus` — the handle that is back on disk, not the one the model wrote |
+| `a_second_round_repairs_what_the_first_left` (integration, `:543`) | **`maxRounds: 2`, measured**: two independent mistakes in one file (the swapped peers and the unopened seam), a first answer that clears only the first, a second that clears the rest — `rounds: 2`, `gapsBefore: 2`, `gapsAfter: 0`, `rewritten` naming the file **once**, the gate opening (`phase: "build"`), and the two recorded turns proving the second prompt carries the seam and **not** the gap the first round already settled |
+| `the_check_repairs_a_named_file_when_it_is_asked_to` (integration, `:645`) | the verify door's new knob: `refill: true` repairs the gap and answers `ok: true`, `gaps: []`, `freshness` untouched, the file back to the design's wiring, and `refill` reporting the round |
+| `the_check_writes_nothing_when_it_is_not_asked` (integration, `:708`) | the default that keeps the check a check: the same tree and a model scripted to repair it, with no `refill` in the request — the gap comes back, the file is byte-identical, and there is **no** `refill` key |
+| `theCheckRepairsANamedFileAndTheSheetSaysSo` (`ui/swift`, `ApplicationAuthoringTests.swift`) | the wizard's half, through a scripted `UIBackend`: the request carries `refill: true` and the project's name, the log names `Repaired main/main.cpp: …`, and the stop message names the remaining gap **and** the repair it survived |
+| `aGapWithNoRefillCarriesNoClaim` (`ui/swift`, same file) | the two wordings of that message, one argument apart: no refill means no claim that Spire tried, and a round that wrote and put back says `no file changed: 1 gap → 1, 1 put back` |
+
+Gates at Phase 19:
+
+| Gate | Result |
+| --- | --- |
+| `cargo test -p spire-esp32 --lib` | 764 passed, 0 failed, 7 ignored |
+| `cargo test -p spire-esp32` (every target) | 31 test results plus doc-tests: 992 passed, 0 failed, `EXIT 0` |
+| `cargo test -p spire-esp32 --test composition_refill_tool_tests` | 6 passed, 0 failed, in 4.1s — the two round verdicts and the verify knob run beside the originals, and the leg still includes the CMake the scaffold's own host tests need, so it is measured rather than mocked |
+| `cargo test -p spire-esp32 --bin spire-esp32` | 4 passed, 0 failed — `--no-refill` beside the door's other flags |
+| `cargo clippy -p spire-esp32 --lib --bin spire-esp32` | 16 lints plus the crate's summary: none in `generic_helpers.rs`, and in `coordinator.rs` only the three long-standing ones at `:443`, `:2805`, `:3784` — none on this phase's lines; the binary itself silent |
+| `rustfmt --edition 2021 --check` on `coordinator.rs`, `generic_helpers.rs`, `main.rs` and the new test | clean, run per file — the same discipline as Phases 16–18 |
+| `swift build` / `swift test` in `ui/swift` | builds clean, and the suite is 165 tests in 10 suites with 0 failures — the two new ones included |
+| rendered trees, goldens | untouched: no scaffold output and no golden changed |
+
+**What is still not true, said as plainly as Phases 16–18 said their own.** Three things, none hidden by
+this phase:
+
+- **a gap in a locked file stays a person's.** `main/main.cpp` becomes a `structural_file` once the
+  scaffold finished it (`main_is_locked_only_when_the_scaffold_finished_it`), so a wiring gap reported
+  against it is `unrepaired` by design. The honest question that leaves is whether that lock is too
+  coarse; this phase answers "not yet", because loosening it changes what a *fill* may write;
+- **a tree scaffolded before the spec was stored is never repaired.** No record means no permission model,
+  so the refusal is what such a tree gets — the same behaviour the door had before this phase, said in an
+  `info` line and by an absent `refill`. Backfilling a spec from the tree alone is not possible (the fill
+  has overwritten the bytes the record would hold), so this is a boundary rather than a bug;
+- **the sheet spends one round, and the build door's refill is still not on its path.** The wizard asks the
+  *check* to repair and sends no `maxRounds`, so it gets the default of one: a tree whose second round would
+  clear the last gap stops with that gap, named, and a person finishes it. The sheet never calls
+  `createProject/BuildComposition` at all — its build leg is `createProject/Build` plus `RepairFromBuild`,
+  which is why the compile-and-fix loop is where its toolchain repairs happen — so a *build-door* refill
+  reaches the CLI and API callers, not the wizard. Both are shapes of the same choice (each caller keeps the
+  loop it already owns) rather than gaps left unmeasured: the round verdicts, the revert and `maxRounds: 2`
+  are all driven end to end above.
+

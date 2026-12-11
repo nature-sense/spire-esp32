@@ -1411,6 +1411,59 @@ and NEVER repeat any line or block."
         }
     }
 
+    /// The component **records** of the library an ESP-IDF application is built against, resolved for
+    /// the scaffold request this actor is about to send.
+    ///
+    /// The scaffold may not read the store itself
+    /// ([`component_rows::stated_requirements`](crate::subsystems::project::component_rows::stated_requirements)):
+    /// it is asked for by flows that hold no graph handle, and the plan phase has to answer before the
+    /// project's tree exists. So the read happens here — one read per scaffold, not one per unit — with
+    /// the two things that decide which records they are: the **root** the library lives at (the store
+    /// namespace is `edit_history::library_name(root)`, so another root's answer is another library's
+    /// records) and this actor's graph handle.
+    ///
+    /// Empty unless the structure is an ESP-IDF **application** with a library named, and empty when
+    /// there is no graph handle. That is not a degraded answer: no records means the catalogue alone,
+    /// which is what every component the table describes resolves to anyway and what every scaffold
+    /// emitted before records could be read.
+    ///
+    /// Beside the records it answers with the one sentence worth **saying** rather than logging: the
+    /// components whose records the store could not read. Only that case — a failed read through a
+    /// caller that had the root, the structure and the handle — because every other empty answer is
+    /// the ordinary absence above and would be noise if it were reported.
+    pub async fn library_component_specs(
+        mg_tx: Option<&mpsc::Sender<MemoryGraphMessage>>,
+        structure: Option<spire_core::build_types::ProjectStructure>,
+        library_root: Option<&Path>,
+    ) -> (
+        Vec<crate::subsystems::project::component_spec::ComponentSpec>,
+        Option<String>,
+    ) {
+        let Some(root) = library_root else {
+            return (Vec::new(), None);
+        };
+        if structure != Some(spire_core::build_types::ProjectStructure::IdfApplication) {
+            return (Vec::new(), None);
+        }
+        let Some(mg_tx) = mg_tx else {
+            return (Vec::new(), None);
+        };
+        let (specs, unreadable) =
+            crate::subsystems::project::component_persist::stated_component_specs_with_unreadable(
+                mg_tx, root,
+            )
+            .await;
+        let warning = if unreadable.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "no record could be read for {} — whatever a record there states, and the catalogue does not, is not in this build",
+                unreadable.join(", ")
+            ))
+        };
+        (specs, warning)
+    }
+
     /// Return the `.gitignore` body for a build system. Every scaffolded
     /// project also ignores `.spire/` (project-local graph DB + logs) so it is
     /// never committed. Keyed on the build system (not a coarse language
@@ -1518,6 +1571,12 @@ and NEVER repeat any line or block."
     ) -> Result<crate::subsystems::build::build_manager::ScaffoldSpec, String> {
         let (build_file, library, _build_system, embedded) =
             Self::scaffold_routing(language, structure, embedded_root, embedded);
+        // The library's component records, resolved here because this side holds the graph handle and
+        // the library's root — see `library_component_specs`. They ride on the message rather than being
+        // read by the scaffold, which may not touch a store.
+        let (components, records_warning) =
+            Self::library_component_specs(self.memory_graph_tx.as_ref(), structure, embedded_root)
+                .await;
         let (t, r) = oneshot::channel();
         self.build_manager_tx
             .send(BuildManagerMessage::ScaffoldBuildConfig {
@@ -1529,6 +1588,7 @@ and NEVER repeat any line or block."
                 embedded,
                 library,
                 application,
+                components,
                 reply_to: t,
             })
             .await
@@ -1538,7 +1598,10 @@ and NEVER repeat any line or block."
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
 
-        Ok(spec_from_scaffold_output(out, language))
+        let mut spec = spec_from_scaffold_output(out, language);
+        // The one thing the scaffold cannot say for itself: a record it was never handed.
+        spec.records_warning = records_warning;
+        Ok(spec)
     }
 
     pub fn set_project_analyzer(&mut self, tx: mpsc::Sender<ProjectAnalyzerMessage>) {
@@ -2102,6 +2165,8 @@ Project:
                     embedded: false,
                     // A Spire app states no design and scaffolds nothing over one.
                     design_warning: None,
+                    // Nor does it read a library's records: it is not an ESP-IDF application.
+                    records_warning: None,
                 }
             });
 
@@ -2430,11 +2495,32 @@ Project:
                 // for `namespace clock_unit`, which a chip build refuses against `::clock` from
                 // `<time.h>`), and the closing brace of that namespace. None has more than one correct
                 // answer, so they are repaired here, over whatever the model wrote, rather than shipped
-                // and caught by a build. See `idf_projects::normalize_filled_cxx`.
-                if matches!(step.step_type, CreationStepType::WriteSourceFile)
-                    && is_cxx_source(&path)
-                {
-                    content = crate::build::idf_projects::normalize_filled_cxx(&path, &content);
+                // and caught by a build.
+                //
+                // The scaffold also wrote each constructor's parameters and the one `spawn` that matches
+                // it together, so they agree by construction; a fill rewrites a whole file and
+                // reliably swaps two arguments back — the `light-sensor` run's only unit that took
+                // both a peer and a device came back with them reversed, in the header and in
+                // `main/` — and a fill that rewrites a **writable** `main.cpp` (a sleeping unit's
+                // pump keeps it the fill's) drops the handle its own opener returned. The scaffold's
+                // own emitted files say the order and the arguments, so a swap is put back, and so is
+                // an argument whose name the fill still declares, rather than left for a compiler to
+                // report on a template argument.
+                //
+                // Both rules are `idf_projects::prepare_filled_source`, and they are one call because
+                // the composition refill (`createProject/BuildComposition`) writes model output through
+                // the same function: two legs that write a filled file must not disagree about what a
+                // filled file is. See `idf_projects::normalize_filled_cxx` and
+                // `idf_projects::reconcile_filled_with_scaffold`.
+                if matches!(step.step_type, CreationStepType::WriteSourceFile) {
+                    let rel = normalize_rel(&path);
+                    let scaffold: &[crate::build::ScaffoldFile] = self
+                        .active_spec
+                        .as_ref()
+                        .map(|spec| spec.files.as_slice())
+                        .unwrap_or(&[]);
+                    content =
+                        crate::build::idf_projects::prepare_filled_source(&rel, &content, scaffold);
                 }
                 info!(
                     "[ProjectCreation] TOOL call filesystem_write path={} content_len={}",
@@ -2979,6 +3065,16 @@ impl Actor for ProjectCreationActor {
                         // heals_composition`). Taken before `spec` is moved out of `design` below.
                         let heals_composition = design.heals_composition;
                         let application = design.spec;
+                        // The library's component records — the second speaker on a component's
+                        // requirements — resolved before the request is sent, for the reason
+                        // `library_component_specs` gives: the scaffold itself reads no store.
+                        let (components, records_warning) =
+                            ProjectCreationActor::library_component_specs(
+                                self.memory_graph_tx.as_ref(),
+                                structure,
+                                embedded_root.as_deref(),
+                            )
+                            .await;
                         let (t, r) = oneshot::channel();
                         self.build_manager_tx
                             .send(BuildManagerMessage::ScaffoldBuildConfig {
@@ -2990,6 +3086,7 @@ impl Actor for ProjectCreationActor {
                                 embedded,
                                 library,
                                 application,
+                                components,
                                 reply_to: t,
                             })
                             .await
@@ -3017,6 +3114,9 @@ impl Actor for ProjectCreationActor {
                             // wizard shows: the design just reviewed was not the one used — and
                             // when the library contradicted a `source`, that too.
                             design_warning: design_report,
+                            // The other sentence for the person: a record the store could not
+                            // answer for, which is the only absence worth saying.
+                            records_warning,
                         };
                         std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
                         materialize_scaffold_files(
@@ -3069,6 +3169,20 @@ impl Actor for ProjectCreationActor {
                                 );
                                 self.store_accepted_design(&project_name, accepted, source)
                                     .await;
+                            }
+                            // **The scaffold this tree was written from**, kept beside the design for
+                            // the same reason the record is: a leg that verifies or repairs the tree
+                            // later holds the composition and the filled files, and the scaffold's
+                            // own wiring — the board pins, the opened bus handles, the pump — is not
+                            // derivable from either. `spec` is exactly what was just materialized.
+                            // Best-effort, like the record: the tree is written either way.
+                            if let Some(mg_tx) = self.memory_graph_tx.as_ref() {
+                                super::composition_persist::store_scaffold_spec(
+                                    mg_tx,
+                                    &project_name,
+                                    &spec,
+                                )
+                                .await;
                             }
                         }
 
@@ -3293,16 +3407,6 @@ impl Actor for ProjectCreationActor {
     }
 }
 
-/// A path the C++ normalizer has anything to say about — a header or a source. Rust, Swift and a
-/// manifest are left exactly as written, so `normalize_filled_cxx` is never asked about them.
-fn is_cxx_source(path: &str) -> bool {
-    let lowered = path.to_ascii_lowercase();
-    lowered.ends_with(".hpp")
-        || lowered.ends_with(".h")
-        || lowered.ends_with(".cpp")
-        || lowered.ends_with(".cc")
-}
-
 /// Turn a scaffold spec's files into a creation plan: one write step per file (structural →
 /// build-config, fillable → source), then a parse and a **host** build.
 ///
@@ -3334,6 +3438,8 @@ fn spec_from_scaffold_output(
         embedded: out.embedded,
         // Nothing was resolved here: this is the shape of a scaffold, not a resolved design.
         design_warning: None,
+        // Nor a read: the caller that resolved the records sets this on the way out.
+        records_warning: None,
     };
     for f in &out.files {
         if f.structural {
@@ -3647,6 +3753,7 @@ mod tests {
             structure: spire_core::build_types::ProjectStructure::Embedded,
             embedded: true,
             design_warning: None,
+            records_warning: None,
         };
 
         let plan = scaffold_plan_from_spec(
@@ -3784,6 +3891,7 @@ mod tests {
             structure: spire_core::build_types::ProjectStructure::IdfApplication,
             embedded: true,
             design_warning: None,
+            records_warning: None,
         };
         // A root with no tree in it yet: planning happens before anything is written.
         let unborn = tempfile::tempdir().unwrap();
@@ -4975,6 +5083,7 @@ mod tests {
             structure: spire_core::build_types::ProjectStructure::default(),
             embedded: false,
             design_warning: None,
+            records_warning: None,
         });
         let step = CreationStep {
             id: "fill-1".to_string(),
@@ -5243,5 +5352,52 @@ mod tests {
         std::fs::set_permissions(&path, permissions).unwrap();
         materialize_scaffold_files(root.path(), &out.files, &mut spec, true)
             .expect("a composition that is already right is left alone, not rewritten");
+    }
+
+    /// **No records without all three facts, and no warning without a failed read.**
+    ///
+    /// The library's root, an ESP-IDF *application*, and the graph's handle are what say *which*
+    /// records a scaffold may read. Without any one of them the answer is empty — and silent, because
+    /// an ordinary absence is not a warning: a flow the wizard did not give a library is not a fault,
+    /// and neither is a scaffold that predates records. The positive direction (all three, a stored
+    /// record, and the warning still `None`) is asserted beside the read it delegates to, in
+    /// `tests/component_spec_tool_tests.rs`, because it needs a real store.
+    #[tokio::test]
+    async fn a_scaffold_without_the_three_facts_reads_records_from_nowhere() {
+        use spire_core::build_types::ProjectStructure;
+        let library = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::channel(4);
+
+        for (label, mg_tx, structure, root) in [
+            (
+                "no library root",
+                Some(&tx),
+                Some(ProjectStructure::IdfApplication),
+                None,
+            ),
+            (
+                "a library, not an application",
+                Some(&tx),
+                Some(ProjectStructure::IdfLibrary),
+                Some(library.path()),
+            ),
+            (
+                "no graph handle",
+                None,
+                Some(ProjectStructure::IdfApplication),
+                Some(library.path()),
+            ),
+        ] {
+            let (specs, warning) =
+                ProjectCreationActor::library_component_specs(mg_tx, structure, root).await;
+            assert!(
+                specs.is_empty(),
+                "{label}: nothing can be read, so the catalogue answers alone"
+            );
+            assert!(
+                warning.is_none(),
+                "{label}: an ordinary absence is not said — only a failed read is"
+            );
+        }
     }
 }

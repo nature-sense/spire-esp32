@@ -40,7 +40,8 @@ use crate::build::application_spec::{
 use crate::build::board_compat::{BoardReport, ResourceWiring};
 use crate::build::generic_helpers::run_cmd;
 use crate::build::{ScaffoldFile, ScaffoldOutput};
-use crate::subsystems::project::component_rows::{requirements_for, HostSeam};
+use crate::subsystems::project::component_rows::stated_requirements;
+use crate::subsystems::project::component_spec::{ComponentSeam, ComponentSpec};
 use spire_core::actors::rag::RagChunkResult;
 use spire_core::build_types::ProjectStructure;
 use std::collections::{BTreeMap, BTreeSet};
@@ -477,7 +478,10 @@ pub fn library_scaffold(
 /// `components/messages/`, because a sender holds the *receiver's* message type and a stage pushes what
 /// the next one pulls — the type belongs to the edge.
 ///
-/// `main/main.cpp` is the one non-structural file, and its **wiring is the scaffold's too**: the units
+/// `main/main.cpp` is the one file the scaffold writes that the fill may also write, and **only while a
+/// fact in it is still open**: a bus the board does not answer, a driver the fill still has to write, a
+/// unit that sleeps (its ticker is `main/`'s), or a part of the board whose BSP setup is `main/`'s.
+/// Otherwise it is locked, because its **wiring is the scaffold's too**: the units
 /// are spawned in an order that gives a receiver its actor before its sender, each with exactly the
 /// arguments its header's constructor declares — the peers it sends to, or the scheduler's registry
 /// where the design states a cycle, plus the bus handle `main/board.hpp` opened for a device it wraps.
@@ -498,8 +502,8 @@ pub fn application_scaffold(
     application_scaffold_with_board(project_name, platforms, library, application, None)
 }
 
-/// The `sdkconfig` lines a composition's **components require** of the silicon, read from each
-/// component's [`requirements_for`] entry rather than stated here.
+/// The `sdkconfig` lines a composition's **components require** of the silicon, resolved for each
+/// component by [`stated_requirements`] rather than stated here.
 ///
 /// A library that reaches a radio declares the requirement itself — `ble` needs the BLE stack
 /// compiled (`CONFIG_BT_ENABLED`) and nimBLE selected (`CONFIG_BT_NIMBLE_ENABLED`), which is what
@@ -509,20 +513,21 @@ pub fn application_scaffold(
 /// never the setting that would have declared it.
 ///
 /// So the requirement is held where the codegen can see it: the catalogue's
-/// [`crate::subsystems::project::component_rows::Requirements`], keyed by the component's own name.
-/// It is the component library's own fact, read by the one phase that writes `sdkconfig.defaults` —
-/// not a second statement of it, and a second component that states `kconfig` lines is picked up here
-/// with no change.
+/// [`Requirements`](crate::subsystems::project::component_rows::Requirements) for a component it
+/// describes, and the component's own **record** for one it does not (`components` — the library's
+/// specs, resolved by the caller that holds the graph's handle). It is read by the one phase that
+/// writes `sdkconfig.defaults`, so it is not a second statement of it, and a component that states
+/// `kconfig` lines is picked up here with no change.
 ///
 /// Only **stated** requirements are derived: they are the one class of setting whose absence is a
 /// compile error in a `main/` the design itself asked for. `radio.wifi` states none, because its stack
 /// links whether or not a composition uses it — enabling it is a decision, not a requirement.
-fn required_sdkconfig(application: &ApplicationSpec) -> Vec<String> {
+fn required_sdkconfig(application: &ApplicationSpec, components: &[ComponentSpec]) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for unit in &application.units {
-        for &line in requirements_for(&unit.id).kconfig {
-            if !lines.iter().any(|existing| existing.as_str() == line) {
-                lines.push(line.to_string());
+        for line in stated_requirements(&unit.id, components).kconfig {
+            if !lines.contains(&line) {
+                lines.push(line);
             }
         }
     }
@@ -537,7 +542,7 @@ fn required_sdkconfig(application: &ApplicationSpec) -> Vec<String> {
 /// adds to it, so the file is one template plus one block rather than a template and three appends in
 /// the middle of the scaffold. Empty for a scaffold with no design and nothing to add, which then
 /// keeps the template exactly as written.
-fn sdkconfig_block(application: Option<&ApplicationSpec>) -> String {
+fn sdkconfig_block(application: Option<&ApplicationSpec>, components: &[ComponentSpec]) -> String {
     let Some(spec) = application else {
         return String::new();
     };
@@ -566,7 +571,7 @@ fn sdkconfig_block(application: Option<&ApplicationSpec>) -> String {
     // [`required_sdkconfig`]): a composition that names a component needing a setting has it written
     // here, and the library declares e.g. `ble::NimbleHost` only beneath it. A line the design already
     // stated is not repeated — the design's own statement wins, and this is the floor beneath it.
-    for line in required_sdkconfig(spec) {
+    for line in required_sdkconfig(spec, components) {
         if spec
             .board
             .sdkconfig
@@ -585,6 +590,32 @@ fn sdkconfig_block(application: Option<&ApplicationSpec>) -> String {
     block
 }
 
+/// What the caller **resolved** for one scaffold, beside the design it transcribes.
+///
+/// Both fields answer a question this module may not ask itself, and both are handed in rather than
+/// read here for the same reason: a scaffold that resolved them would read this machine's board
+/// catalogue and the caller's graph on behalf of flows that have no business touching either, and a
+/// test that emitted what the machine happened to hold would be testing the machine.
+///
+/// `Default` is the scaffold a caller who resolved nothing gets — no wiring, no records — which is
+/// the catalogue alone.
+#[derive(Clone, Copy, Default)]
+pub struct ScaffoldAnswers<'a> {
+    /// The board's wiring: [`board_compat::check`](crate::build::board_compat::check)'s answer for
+    /// this design. `None` keeps every bus seam a marked placeholder.
+    pub board: Option<&'a BoardReport>,
+    /// The **records** of the components of the library this application is built against, read from
+    /// the store by the caller that holds the graph's handle.
+    ///
+    /// They are the second speaker on a component's three **requirements** — the `sdkconfig` lines,
+    /// the host seam and a host test's include roots — for a component the catalogue does not
+    /// describe, and they lose to the catalogue where it does
+    /// ([`stated_requirements`](crate::subsystems::project::component_rows::stated_requirements)).
+    /// Empty means "no records in hand", which resolves every component to what the catalogue says
+    /// and is byte for byte the scaffold that existed before a record could be read.
+    pub components: &'a [ComponentSpec],
+}
+
 /// [`application_scaffold`], with the **board's wiring** resolved for it.
 ///
 /// `board` is [`board_compat::check`](crate::build::board_compat::check)'s answer for this design
@@ -600,6 +631,10 @@ fn sdkconfig_block(application: Option<&ApplicationSpec>) -> String {
 /// [`unopened_bus_seams`] reports after the fill. It is `None` rather than "resolve it here" on
 /// purpose: this function is a pure transcription of a design, and a test that had to read
 /// `~/.spire` to know what it emits would be testing the machine rather than the scaffold.
+///
+/// The library's component **records** are not resolved here either — see [`ScaffoldAnswers`], whose
+/// full form [`application_scaffold_with_answers`] takes. A caller with none in hand gets the
+/// catalogue alone, which is what this function has always emitted.
 pub fn application_scaffold_with_board(
     project_name: &str,
     platforms: &[String],
@@ -607,6 +642,33 @@ pub fn application_scaffold_with_board(
     application: Option<&ApplicationSpec>,
     board: Option<&BoardReport>,
 ) -> Result<ScaffoldOutput, String> {
+    application_scaffold_with_answers(
+        project_name,
+        platforms,
+        library,
+        application,
+        ScaffoldAnswers {
+            board,
+            components: &[],
+        },
+    )
+}
+
+/// The application scaffold with **everything the caller resolved** handed to it — the board's wiring
+/// and the library's component records ([`ScaffoldAnswers`]).
+///
+/// The two resolved answers are the only facts here that are not the design's or the catalogue's, and
+/// handing both in one value is what keeps a caller from passing one and forgetting the other: the
+/// message that carries a scaffold request carries the records, and a scaffold without them is a build
+/// whose components the table does not describe state nothing.
+pub fn application_scaffold_with_answers(
+    project_name: &str,
+    platforms: &[String],
+    library: &str,
+    application: Option<&ApplicationSpec>,
+    answers: ScaffoldAnswers<'_>,
+) -> Result<ScaffoldOutput, String> {
+    let ScaffoldAnswers { board, components } = answers;
     let name = require_name(project_name, "an ESP-IDF application")?;
     let framework = framework_block(application.map(|application| application.framework));
     let library_section = library_block(library);
@@ -652,11 +714,44 @@ pub fn application_scaffold_with_board(
         "../../templates/esp-idf/application/main/main.cpp"
     ));
     let main_source = match application {
-        Some(spec) => application_main(spec, &main_source, board)
+        Some(spec) => application_main(spec, &main_source, board, components)
             .or_else(|| ramen_main(spec, &main_source, board))
             .unwrap_or(main_source),
         None => main_source,
     };
+
+    // **When the scaffold finished `main/main.cpp`, it is locked** — a model can no longer rewrite the
+    // spawn order, the constructor arguments or the board seam that were transcribed from the design.
+    // "Finished" is five facts, and each is a way the file is *not* yet the fill's to leave alone:
+    //
+    //  * the scaffold wrote the wiring rather than the template's blank entry point;
+    //  * `board_facts_block` left no [`UNANSWERED_BUS_TODO`] — every bus the design reaches was closed
+    //    by `board.hpp`;
+    //  * no unit reaches a driver the library does not carry. A `stub` driver's constructor is the
+    //    fill's to write, and only once it exists does the `spawn` that passes its handle become final,
+    //    so `main.cpp` has to stay writable while one is used ([`unit_unheld_devices`]);
+    //  * no unit **sleeps**, because a timed unit's tick is delivered by a periodic `spire::Task` that
+    //    `main/` writes and `application_main` does not — see the `actors` framework block's ticker
+    //    bullet. A sleeping unit makes `main/` unfinished, so its file stays the fill's;
+    //  * no resource is a **part of the board** (`via: board`), because the BSP that drives it is
+    //    `main/`'s dependency and its setup is `main/`'s to write.
+    //
+    // A `ramen` chain keeps its file writable either way: what pumps into a source stage is `main/`'s
+    // and only the fill can write it. Each exclusion under-locks on purpose: a file the fill may not
+    // need is cheaper than one it does.
+    let main_wiring_complete = application.is_some_and(|spec| {
+        spec.framework == ApplicationFramework::Actors
+            && main_source.contains("spire::Scheduler scheduler;")
+            && !main_source.contains(UNANSWERED_BUS_TODO)
+            && spec
+                .units
+                .iter()
+                .all(|unit| !unit.sleeps && unit_unheld_devices(spec, unit).is_empty())
+            && !spec
+                .resources
+                .iter()
+                .any(|resource| resource.via == Some(ResourceVia::Board))
+    });
 
     let templates: [(&str, &str); 4] = [
         (
@@ -689,7 +784,7 @@ pub fn application_scaffold_with_board(
                 rename(template)
             };
             if path == CONFIG_FILE {
-                let block = sdkconfig_block(application);
+                let block = sdkconfig_block(application, components);
                 if !block.is_empty() {
                     if !content.ends_with('\n') {
                         content.push('\n');
@@ -700,16 +795,22 @@ pub fn application_scaffold_with_board(
             ScaffoldFile {
                 path: path.to_string(),
                 content,
-                // **`main/main.cpp` is the product, not the scaffold.** The composition — the units, the
-                // wiring and the board facts the composition states — is written there, so it is the one
-                // file here that the fill phase must be able to write. Everything else in this list is the
-                // build's (`CMakeLists.txt`, `sdkconfig.defaults`, `main/CMakeLists.txt`) or the record's
-                // (`README.md`, `SPIRE.application.json`), and stays locked.
+                // **`main/main.cpp` is the product, not the scaffold — but only while a fact is still
+                // open in it.** The composition (the units, the wiring, the board facts) is written
+                // there, and the fill used to be the one phase asked to finish it: the first live run
+                // refused every write when the file was locked, leaving a scaffold that could never
+                // become an application. That was when the scaffold did not write the board seam itself.
                 //
-                // The first live run of the loop is why this is not a matter of taste: with the product
-                // file locked, the model's plan was executed and every write was refused with "a locked
-                // structural file", leaving a scaffold that could never become an application.
-                structural: path != "main/main.cpp",
+                // Now it does: `board_facts_block` opens every bus the board's catalogue entry answers
+                // and hands `main/` the handle, so the only thing left for a fill is a bus the board does
+                // not resolve — which `board_facts_block` marks with [`UNANSWERED_BUS_TODO`]. When that
+                // marker is absent the wiring is complete, and `main_wiring_complete` locks the file: a
+                // model can no longer rewrite the spawn order, the constructor arguments or the seam the
+                // scaffold transcribed from the design. A `ramen` chain is always writable (the pump is
+                // `main/`'s), and everything else in this list is the build's (`CMakeLists.txt`,
+                // `sdkconfig.defaults`, `main/CMakeLists.txt`) or the record's (`README.md`,
+                // `SPIRE.application.json`) and stays locked.
+                structural: path != "main/main.cpp" || main_wiring_complete,
                 ..Default::default()
             }
         })
@@ -760,7 +861,7 @@ pub fn application_scaffold_with_board(
     // Every build file among them is `structural` — the scaffold names `REQUIRES` and the harness from
     // the reviewed design, exactly as it does for `main/` — and the classes, sources and cases inside
     // them are the fill phase's. See [`unit_component_files`].
-    files.extend(unit_component_files(application, library));
+    files.extend(unit_component_files(application, library, components));
 
     // The **board facts** as a structural header: the addresses the reviewed design states, so the
     // fill is handed them rather than asked to reproduce them. See [`board_facts_file`].
@@ -828,6 +929,7 @@ fn application_main(
     application: &ApplicationSpec,
     text: &str,
     board_report: Option<&BoardReport>,
+    components: &[ComponentSpec],
 ) -> Option<String> {
     if application.framework != ApplicationFramework::Actors {
         return None;
@@ -871,7 +973,9 @@ fn application_main(
     // Whether any unit **takes a host seam** — the one case `main/` owns a host of its own and hands it
     // to the spawns that take it. One host for the whole application, declared before the scheduler so it
     // outlives the actors that hold a reference to it. See [`host_seam`].
-    let host = actors.iter().find_map(|unit| host_seam(application, unit));
+    let host = actors
+        .iter()
+        .find_map(|unit| host_seam(application, unit, components));
     // The handles the scaffold can **close itself** — see [`opened_buses`]. `board.hpp` opens each of
     // these buses from the board's own pins, so `main/` is emitted already holding what came back, and
     // a device the board's wiring cannot answer keeps the value-initialised placeholder it had before.
@@ -898,7 +1002,7 @@ fn application_main(
     for unit in actor_spawn_order(application, &actors) {
         let id = unit.id.as_str();
         let ident = component_ident(id);
-        let args = expected_spawn_args(application, unit);
+        let args = expected_spawn_args(application, unit, components);
         let call = format!(
             "{prefix}\"{id}\", 4096, 5, tskNO_AFFINITY{args})",
             prefix = spawn_call_prefix(unit),
@@ -926,7 +1030,7 @@ fn application_main(
     }
     // The real host's own header, when the design reaches the radio: `main/` owns the host the actors are
     // handed, and this is the one include that declares it on a chip.
-    if let Some(seam) = host {
+    if let Some(seam) = &host {
         includes.push_str(&format!("\n#include <{}>\n", seam.real_include));
     }
     if !devices.is_empty() {
@@ -961,7 +1065,7 @@ fn application_main(
     body.push_str(&board);
     // The real host, declared **before** the scheduler: the actors that hold a reference to it are stopped
     // by `scheduler.stop()`, and a reference that outlived its referent would be a dangling one.
-    if let Some(seam) = host {
+    if let Some(seam) = &host {
         body.push_str(&format!(
             concat!(
                 "    // **The BLE host seam.** One host for the whole application, declared before the\n",
@@ -1342,6 +1446,14 @@ fn ramen_chain_source(application: &ApplicationSpec) -> Option<String> {
         .map(|stage| component_ident(&stage.id))
 }
 
+/// The one marker `main/main.cpp` carries while a bus the board's catalogue entry does not answer is
+/// still the fill's to open — written by [`board_facts_block`].
+///
+/// Its presence is what keeps the file writable and its absence is what locks it
+/// ([`application_scaffold`]): the scaffold writes the whole wiring and every seam it can close, so a
+/// file without this marker has nothing left for a model to get wrong.
+const UNANSWERED_BUS_TODO: &str = "a bus this board's wiring does not answer";
+
 /// The **board facts** as `main/`'s seam: the handle (or mount point) each unit needs, stated where the
 /// pins, the bus and the mount point are known.
 ///
@@ -1371,12 +1483,15 @@ fn board_facts_block(devices: &[DeviceHandle], opened: &[OpenedBus], call_site: 
         .iter()
         .any(|device| !device.medium && !is_open(device))
     {
-        board.push_str(concat!(
-            "    // TODO: a placeholder below is a bus this board's wiring does not answer — open it here,\n",
-            "    // add the part at its address, and replace the placeholder with the handle that returns.\n",
-            "    // Until then the driver built from it is a null device: the tree compiles, and nothing\n",
-            "    // runs yet. What is left here is the pins, the bus and the address — facts about this\n",
-            "    // board, not about the composition.\n",
+        board.push_str(&format!(
+            concat!(
+                "    // TODO: a placeholder below is {marker} — open it here,\n",
+                "    // add the part at its address, and replace the placeholder with the handle that returns.\n",
+                "    // Until then the driver built from it is a null device: the tree compiles, and nothing\n",
+                "    // runs yet. What is left here is the pins, the bus and the address — facts about this\n",
+                "    // board, not about the composition.\n",
+            ),
+            marker = UNANSWERED_BUS_TODO,
         ));
     }
     for device in devices {
@@ -1416,7 +1531,11 @@ fn board_facts_block(devices: &[DeviceHandle], opened: &[OpenedBus], call_site: 
 /// two loops for the reason the scaffold writes the wiring at all: a header's constructor and the one
 /// call site that matches it are a single decision, and a list assembled in two places is two
 /// decisions free to drift.
-fn expected_spawn_args(application: &ApplicationSpec, unit: &Unit) -> Vec<String> {
+fn expected_spawn_args(
+    application: &ApplicationSpec,
+    unit: &Unit,
+    components: &[ComponentSpec],
+) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
     if is_on_a_cycle(application, unit) {
         // A cycle cannot be handed refs, so the registry is what `main/` passes: `init()` resolves each
@@ -1433,7 +1552,7 @@ fn expected_spawn_args(application: &ApplicationSpec, unit: &Unit) -> Vec<String
     // The **host seam**, when the unit reaches the radio: `main/` owns the one host the application has
     // and passes it at every spawn that takes it — after the peers and the handles, the order the header's
     // constructor and the unit's own test both use.
-    if host_seam(application, unit).is_some() {
+    if host_seam(application, unit, components).is_some() {
         args.push("host".to_string());
     }
     args
@@ -3235,7 +3354,11 @@ fn message_sets_of(
 /// `main/main.cpp` still names the units it spawns and wires, so `main/CMakeLists.txt` still `REQUIRES`
 /// them; what changes is that the unit's own dependencies are the unit component's to state, not
 /// `main/`'s.
-fn unit_component_files(application: Option<&ApplicationSpec>, library: &str) -> Vec<ScaffoldFile> {
+fn unit_component_files(
+    application: Option<&ApplicationSpec>,
+    library: &str,
+    components: &[ComponentSpec],
+) -> Vec<ScaffoldFile> {
     let Some(application) = application else {
         return Vec::new();
     };
@@ -3305,7 +3428,7 @@ fn unit_component_files(application: Option<&ApplicationSpec>, library: &str) ->
         // components use, so a unit is reached exactly the way a driver or a library is.
         files.push(unit_file(
             &format!("include/{ident}.hpp"),
-            unit_header(application, unit, kind),
+            unit_header(application, unit, kind, components),
             false,
         ));
         files.push(unit_file(
@@ -3317,12 +3440,12 @@ fn unit_component_files(application: Option<&ApplicationSpec>, library: &str) ->
         // exactly as its manifest names `REQUIRES` — see [`unit_test_manifest`].
         files.push(unit_file(
             "test/CMakeLists.txt",
-            unit_test_manifest(application, unit, library),
+            unit_test_manifest(application, unit, library, components),
             true,
         ));
         files.push(unit_file(
             &format!("test/{ident}_test.cpp"),
-            unit_test(application, unit, kind),
+            unit_test(application, unit, kind, components),
             false,
         ));
     }
@@ -3899,9 +4022,14 @@ fn unit_ports(unit: &Unit) -> Vec<UnitPort> {
 /// stage declares one port per edge, typed by the value on it. Neither computes anything — everything a
 /// unit *does* is the fill's — and what the scaffold can state is where the class goes, what it is
 /// called, and which types it is written against.
-fn unit_header(application: &ApplicationSpec, unit: &Unit, kind: ComponentKind) -> String {
+fn unit_header(
+    application: &ApplicationSpec,
+    unit: &Unit,
+    kind: ComponentKind,
+    components: &[ComponentSpec],
+) -> String {
     match kind {
-        ComponentKind::Actor => actor_unit_header(application, unit),
+        ComponentKind::Actor => actor_unit_header(application, unit, components),
         ComponentKind::Stage => stage_unit_header(application, unit),
         // A driver or a library is the **library's**: `unit_component_kind` maps neither to a unit, and
         // `component_files` is what writes those headers. Empty rather than a shape for a directory this
@@ -4462,19 +4590,23 @@ fn unit_held_components(application: &ApplicationSpec, unit: &Unit) -> Vec<HeldC
 /// no argument — and `idf.py build` never compiles `components/<unit>/test/`, so nothing said so. The
 /// test beside the header is the *first* caller of that constructor, and it is written here.
 ///
-/// The one fact it reads is the component's own `Requirements::seam` entry — the same
-/// [`requirements_for`] table [`required_sdkconfig`] reads `kconfig` from — so the `sdkconfig`, the
-/// actor's constructor and the unit's test are one statement in three places rather than three that
-/// can drift apart.
+/// The one fact it reads is the component's own requirement — the same [`stated_requirements`] table
+/// [`required_sdkconfig`] reads `kconfig` from, so the `sdkconfig`, the actor's constructor and the
+/// unit's test are one statement in three places rather than three that can drift apart. The catalogue
+/// describes `ble`; a component it does not describe states its own seam in its record, and `components`
+/// is where the caller put it.
 ///
 /// The **first** held component that states a seam is the one handed. Today at most one can — only
 /// `ble` states one — and a unit that ever held two would be taking two hosts through the one
 /// constructor argument the seam's `param` names.
-fn host_seam(application: &ApplicationSpec, unit: &Unit) -> Option<HostSeam> {
+fn host_seam(
+    application: &ApplicationSpec,
+    unit: &Unit,
+    components: &[ComponentSpec],
+) -> Option<ComponentSeam> {
     held_candidates(application, unit)
         .into_iter()
-        .find_map(|component| requirements_for(&component.id).seam)
-        .copied()
+        .find_map(|component| stated_requirements(&component.id, components).seam)
 }
 
 /// The wrapped components the header can **not** declare a member for: the design did not state their
@@ -4968,7 +5100,11 @@ fn ref_name(ident: &str) -> String {
 /// The lines that are not a stub are the framework's own: the message type is fixed by the design, and
 /// `on_message` runs on the actor's **own task** — which is the whole difference from a dataflow stage,
 /// where the producer runs the consumer.
-fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
+fn actor_unit_header(
+    application: &ApplicationSpec,
+    unit: &Unit,
+    components: &[ComponentSpec],
+) -> String {
     let ident = component_ident(&unit.id);
     let id = unit.id.as_str();
     let type_name = type_name(&ident);
@@ -5021,12 +5157,12 @@ fn actor_unit_header(application: &ApplicationSpec, unit: &Unit) -> String {
     // The **host seam**: a unit that holds a seam-bearing component is handed the host it reaches the
     // stack through, and its own host test is handed the fake. See [`host_seam`] for why the seam is
     // written here rather than left for the fill to add beside a test it forgets.
-    let host_seam = host_seam(application, unit);
+    let host_seam = host_seam(application, unit, components);
     // A component the seam is handed **is** held by the header — as the host — so the note that says
     // "no member holds it" would be the opposite of true.
     let unnameable: Vec<&str> = unit_unnameable_components(application, unit)
         .into_iter()
-        .filter(|id| host_seam.is_none() || requirements_for(id).seam.is_none())
+        .filter(|id| host_seam.is_none() || stated_requirements(id, components).seam.is_none())
         .collect();
     // The drivers it reads that this header **cannot** hold — a `stub` or `published` component, or a driver
     // with no bus — said in the class doc with the repair its own reason has. An actor that names a part and
@@ -5701,9 +5837,14 @@ public:
 /// stage: every port is there, carries the value that crosses that edge, and the links compile. Both
 /// are claims about the shape the scaffold wrote — the only thing it can claim — and both fail loudly
 /// when a rename on one side of a boundary is not matched on the other.
-fn unit_test(application: &ApplicationSpec, unit: &Unit, kind: ComponentKind) -> String {
+fn unit_test(
+    application: &ApplicationSpec,
+    unit: &Unit,
+    kind: ComponentKind,
+    components: &[ComponentSpec],
+) -> String {
     match kind {
-        ComponentKind::Actor => actor_unit_test(application, unit),
+        ComponentKind::Actor => actor_unit_test(application, unit, components),
         ComponentKind::Stage => stage_unit_test(application, unit),
         // A driver's test runs against a fake bus and a library's is a table of cases; `driver_files` and
         // `library_files` are what write those, and neither is a unit of a composition.
@@ -5721,7 +5862,11 @@ fn unit_test(application: &ApplicationSpec, unit: &Unit, kind: ComponentKind) ->
 ///
 /// A cyclic actor is the exception — it cannot be constructed with its cycle peer, so it keeps the
 /// argument-less stub and the fill resolves that peer by name in `init()`.
-fn actor_unit_test(application: &ApplicationSpec, unit: &Unit) -> String {
+fn actor_unit_test(
+    application: &ApplicationSpec,
+    unit: &Unit,
+    components: &[ComponentSpec],
+) -> String {
     let ident = component_ident(&unit.id);
     let id = unit.id.as_str();
     let type_name = type_name(&ident);
@@ -5734,7 +5879,7 @@ fn actor_unit_test(application: &ApplicationSpec, unit: &Unit) -> String {
     // header takes it — the same argument `main/` passes, one implementation over. Without it the header
     // takes a `ble::Host&` and this file still spawns the class with no argument, a disagreement
     // `idf.py build` never compiles `test/` to report.
-    let host_seam = host_seam(application, unit);
+    let host_seam = host_seam(application, unit, components);
 
     // One recording double per peer: an actor on that peer's message that counts what arrives, into a
     // counter **the test owns** — a `std::atomic<unsigned>` passed at the double's `spawn`. That is what
@@ -6171,7 +6316,12 @@ fn unit_test_why(kind: ComponentKind) -> &'static str {
 /// says the unit wraps comes in too, with its fake bus **ahead** on the include path, exactly as in that
 /// component's own test — because a unit that holds a driver is testable only if that driver's device is
 /// scripted the same way there.
-fn unit_test_manifest(application: &ApplicationSpec, unit: &Unit, library: &str) -> String {
+fn unit_test_manifest(
+    application: &ApplicationSpec,
+    unit: &Unit,
+    library: &str,
+    components: &[ComponentSpec],
+) -> String {
     let Some(kind) = unit_component_kind(unit) else {
         // A `component` is the library's, and its host test build is `component_files`' — the same
         // distinction `unit_component_manifest` draws, drawn once.
@@ -6200,13 +6350,12 @@ fn unit_test_manifest(application: &ApplicationSpec, unit: &Unit, library: &str)
     // through its sources: `ble`'s application-facing `ble_flatbuffers.hpp` includes
     // `<flatbuffers/flatbuffers.h>`. The chip build gets that transitively, because `ble`'s
     // `idf_component_register` names `REQUIRES ... flatbuffers`; a host test lists its include dirs by
-    // hand, so the same requirement is written here — from the component's own
-    // [`crate::subsystems::project::component_rows::Requirements::host_test_requires`] — otherwise the
-    // unit's own source (which is where `ble_flatbuffers.hpp` is included) fails with
-    // "flatbuffers/flatbuffers.h: No such file".
+    // hand, so the same requirement is written here — from the component's own requirement
+    // ([`stated_requirements`]) — otherwise the unit's own source (which is where `ble_flatbuffers.hpp`
+    // is included) fails with "flatbuffers/flatbuffers.h: No such file".
     for used in &uses {
-        for &root in requirements_for(used).host_test_requires {
-            headers.push_str(&component_dir(root));
+        for root in stated_requirements(used, components).host_test_requires {
+            headers.push_str(&component_dir(&root));
         }
     }
 
@@ -6693,6 +6842,11 @@ pub fn invented_bus_seams(root: &Path, application: &ApplicationSpec) -> Vec<Str
 /// (a line break inside the template arguments, say) would be reported as an absence it is not — a
 /// sentence about a unit the tree does spawn. Silence there is the honest answer; what refuses a tree
 /// whose composition is not this design's is [`composition_gaps`].
+///
+/// The **seam** is resolved from the catalogue alone here, and that is not a hole: an argument past the
+/// design's — which is exactly what a seam's host is — is checked by the constructor's own arity, so a
+/// call that drops it and a call that invents one are both reported whether or not this knew a seam was
+/// stated. What this holds to the design is the arguments' **names and order**.
 pub fn spawn_argument_gaps(root: &Path, application: &ApplicationSpec) -> Vec<String> {
     // A `ramen` design has no `spawn` at all — its stages are pumped, one task down the chain — so there
     // is no argument list here to compare with, and none this function knows how to read.
@@ -6721,7 +6875,7 @@ pub fn spawn_argument_gaps(root: &Path, application: &ApplicationSpec) -> Vec<St
         .filter(|unit| !message_type_name(unit.message.as_deref().unwrap_or_default()).is_empty())
     {
         let prefix = spawn_call_prefix(unit);
-        let expected = expected_spawn_args(application, unit);
+        let expected = expected_spawn_args(application, unit, &[]);
         // No call under those tokens: nothing to compare, and not this check's to report — see the doc
         // comment above for why a re-spelled call must not be read as an absent one.
         let Some(at) = source.find(&prefix) else {
@@ -6875,6 +7029,465 @@ fn top_level_arguments(list: &str) -> Vec<String> {
         arguments.push(last.to_string());
     }
     arguments
+}
+
+/// Reorder a filled C++ file's constructor or `spawn` arguments back to the order the scaffold wrote,
+/// when the fill's list is a **permutation** of it.
+///
+/// The scaffold decides a constructor's parameters and the one `spawn` that matches it together, so they
+/// agree by construction. A fill rewrites a whole file, and a live run swapped the two arguments of the
+/// only `light-sensor` unit that took **both** a peer and a device — in the header and in `main/` —
+/// leaving the compiler to report `no matching function` on a template argument rather than on the line
+/// that wrote it. The scaffold's own emitted files are handed in as `scaffold` (the `files` of the
+/// scaffold spec the fill runs against), so the correct order is not a second decision: it is the one
+/// the scaffold already made, and this reads it back.
+///
+/// The repair is deliberately narrow. Three shapes are rewritten, all ones the scaffold can prove:
+///
+///  * a list whose members are the scaffold's **same tokens** in a different order — the exact shape a
+///    swap produces;
+///  * a list that **drops** an argument the scaffold passed, when that argument is a bare identifier
+///    the fill still **declares** (`const veml7700::BusHandle veml7700_handle = board::open_veml7700();`
+///    for a device, `auto ble_publisher = scheduler.spawn<…>(…)` for a peer). The value is in scope and
+///    the scaffold states the wiring, so putting it back is restoring the scaffold's own answer rather
+///    than inventing one ([`restore_missing_arguments`]); and
+///  * a handle the fill left **value-initialised** where the scaffold opened its bus — the shape
+///    `unopened_bus_seams` reports after a fill, repaired here where it is written
+///    ([`restore_opened_bus_handles`]).
+///
+/// A fill that adds or retypes an argument, or drops one whose name it removed as well, is a different
+/// answer with no single correct replacement: it is left exactly as written and `spawn_argument_gaps`
+/// reports it. A handle whose bus `board.hpp` does not open has no opener to put back, so its placeholder
+/// stands and `unopened_bus_seams` says why. A file the scaffold did not emit is returned untouched.
+pub fn reconcile_filled_with_scaffold(
+    path: &str,
+    content: &str,
+    scaffold: &[crate::build::ScaffoldFile],
+) -> String {
+    let rel = path.trim_start_matches("./");
+    let Some(original) = scaffold.iter().find(|file| file.path == rel) else {
+        return content.to_string();
+    };
+    if rel == "main/main.cpp" {
+        let reordered = reconcile_spawn_calls(content, &original.content);
+        return restore_opened_bus_handles(&reordered, &original.content);
+    }
+    if rel.ends_with(".hpp") || rel.ends_with(".h") {
+        return reconcile_ctor_params(content, &original.content);
+    }
+    content.to_string()
+}
+
+/// **What a model-written source is brought back to before it is written** — the one rule both legs
+/// that write a filled file follow, so the second cannot write what the first could not have.
+///
+/// The **fill** (`project_creation`'s step executor) and the **composition refill**
+/// (`createProject/BuildComposition`'s gap leg) each hand a model a file and write back its whole
+/// answer. Both are repairing something the scaffold already got right: the framework's include
+/// spelling and a unit's namespace ([`normalize_filled_cxx`]), and the constructor arguments the
+/// scaffold's own wiring was transcribed from ([`reconcile_filled_with_scaffold`]). Those have one
+/// correct answer each, so a rewrite that reverts one is not a decision to review — it is a
+/// regression to catch. Applying them here means a refill cannot ship a file the fill would have
+/// corrected, and a change to either rule reaches both legs rather than one.
+///
+/// A file the scaffold did not emit, and anything that is not C++, is returned exactly as written.
+pub fn prepare_filled_source(
+    path: &str,
+    content: &str,
+    scaffold: &[crate::build::ScaffoldFile],
+) -> String {
+    if !is_cxx_source(path) {
+        return content.to_string();
+    }
+    reconcile_filled_with_scaffold(path, &normalize_filled_cxx(path, content), scaffold)
+}
+
+/// A path the C++ normalizers have anything to say about — a header or a source. Rust, Swift and a
+/// manifest are left exactly as written, so [`normalize_filled_cxx`] is never asked about them.
+///
+/// Moved here from the project-creation actor beside [`prepare_filled_source`]: the rule is about the
+/// normalizer, and it has two callers now.
+pub(crate) fn is_cxx_source(path: &str) -> bool {
+    let lowered = path.to_ascii_lowercase();
+    lowered.ends_with(".hpp")
+        || lowered.ends_with(".h")
+        || lowered.ends_with(".cpp")
+        || lowered.ends_with(".cc")
+}
+
+/// `filled` in `expected`'s order, or `None` when it is not a permutation of `expected`.
+///
+/// Whitespace is squashed for the comparison but the **original** tokens are returned, so a list that
+/// already agrees keeps the fill's own spacing and only a genuine reordering moves anything.
+fn reorder_permutation(filled: &[String], expected: &[String]) -> Option<Vec<String>> {
+    if filled.len() != expected.len() {
+        return None;
+    }
+    let mut remaining: Vec<&String> = filled.iter().collect();
+    let mut reordered: Vec<String> = Vec::with_capacity(expected.len());
+    for want in expected {
+        let want = squash_whitespace(want);
+        let at = remaining
+            .iter()
+            .position(|have| squash_whitespace(have.as_str()) == want)?;
+        reordered.push(remaining.remove(at).clone());
+    }
+    Some(reordered)
+}
+
+/// Every run of whitespace collapsed to one space, for comparing a parameter across two spellings.
+fn squash_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The **type** of a parameter declaration — everything before the trailing identifier.
+///
+/// `Some` only when the last whitespace-separated token is a bare identifier, which is what makes the
+/// type a thing to match a swapped parameter by when the fill also renamed it.
+fn parameter_type(parameter: &str) -> Option<String> {
+    let (head, name) = parameter.trim().rsplit_once(char::is_whitespace)?;
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some(squash_whitespace(head))
+}
+
+/// `filled` reordered so its parameters' **types** stand where `expected`'s do, or `None` when the two do
+/// not carry the same type multiset.
+///
+/// [`reorder_permutation`] is the primary repair and matches the whole token; this is the fallback for a
+/// fill that keeps a parameter's type but renames it (`publisher` for `ble_publisher`), where the order is
+/// still the design's to state but the token no longer matches.
+fn reorder_by_types(filled: &[String], expected: &[String]) -> Option<Vec<String>> {
+    if filled.len() != expected.len() {
+        return None;
+    }
+    let expected_types: Vec<String> = expected
+        .iter()
+        .map(|parameter| parameter_type(parameter))
+        .collect::<Option<Vec<_>>>()?;
+    let mut remaining: Vec<&String> = filled.iter().collect();
+    let mut reordered: Vec<String> = Vec::with_capacity(filled.len());
+    for want in &expected_types {
+        let at = remaining
+            .iter()
+            .position(|have| parameter_type(have.as_str()).as_deref() == Some(want.as_str()))?;
+        reordered.push(remaining.remove(at).clone());
+    }
+    Some(reordered)
+}
+
+/// Every `scheduler.spawn<...>(...)` call in `text`, as `(prefix, inner)`: `prefix` runs from
+/// `scheduler.spawn<` through the call's own `(`, and `inner` is the text between that `(` and its
+/// matching `)`.
+///
+/// A template argument list holds no `(`, so the first `(` after `scheduler.spawn<` is the call's own —
+/// which is what makes this a walk rather than an expression parser.
+fn spawn_calls(text: &str) -> Vec<(String, String)> {
+    let mut calls: Vec<(String, String)> = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("scheduler.spawn<") {
+        let head = &rest[at..];
+        let Some(paren) = head.find('(') else {
+            break;
+        };
+        let Some(closed) = matching_close_paren(&head[paren + 1..]) else {
+            break;
+        };
+        calls.push((
+            head[..=paren].to_string(),
+            head[paren + 1..paren + 1 + closed].to_string(),
+        ));
+        rest = &head[paren + 1 + closed + 1..];
+    }
+    calls
+}
+
+/// `filled`'s `spawn` arguments put back in the order the scaffold's own `main.cpp` passes them — and an
+/// argument the fill dropped put back where the scaffold passed it, when the fill still declares its name
+/// ([`restore_missing_arguments`]).
+fn reconcile_spawn_calls(filled: &str, scaffold: &str) -> String {
+    let mut out = filled.to_string();
+    for (prefix, inner) in spawn_calls(scaffold) {
+        // The constructor's arguments are what follows the four structural ones — the same split
+        // `spawn_argument_gaps` reads a call by.
+        let Some((_, expected_tail)) = inner.split_once("tskNO_AFFINITY") else {
+            continue;
+        };
+        let expected: Vec<String> = expected_tail
+            .split(',')
+            .map(str::trim)
+            .filter(|argument| !argument.is_empty())
+            .map(str::to_string)
+            .collect();
+        if expected.is_empty() {
+            continue;
+        }
+        let Some(at) = out.find(&prefix) else {
+            continue;
+        };
+        let inner_start = at + prefix.len();
+        let after = &out[inner_start..];
+        let Some(closed) = matching_close_paren(after) else {
+            continue;
+        };
+        let Some((structural, passed_tail)) = after[..closed].split_once("tskNO_AFFINITY") else {
+            continue;
+        };
+        let passed: Vec<String> = passed_tail
+            .split(',')
+            .map(str::trim)
+            .filter(|argument| !argument.is_empty())
+            .map(str::to_string)
+            .collect();
+        let Some(reordered) = reorder_permutation(&passed, &expected)
+            // A fill that dropped an argument is not a permutation, and the scaffold can still prove the
+            // value is in scope: see [`restore_missing_arguments`] for the one shape it repairs.
+            .or_else(|| restore_missing_arguments(&out, &passed, &expected))
+        else {
+            continue;
+        };
+        if reordered == passed {
+            continue;
+        }
+        let rebuilt = format!("{}tskNO_AFFINITY, {}", structural, reordered.join(", "));
+        out.replace_range(inner_start..inner_start + closed, &rebuilt);
+    }
+    out
+}
+
+/// Whether `name` is a **bare identifier** — the only shape an argument is put back in.
+///
+/// `veml7700_handle` is; `&host`, `std::move(peer)` and `nullptr` are not. An expression the scaffold
+/// wrote is not restoreable from here, because a fill that removed it may have removed what it names.
+fn is_bare_identifier(name: &str) -> bool {
+    let mut characters = name.trim().chars();
+    match characters.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
+/// Whether `text` **declares** `name` — a line of code that initialises or assigns it.
+///
+/// That is where the scaffold writes the handle a `board::open_…()` returned and the peer a `spawn`
+/// returned, so `name` being declared is what makes putting it back into a call a restoration rather
+/// than a reference to something that is not there. A line whose first token is `//` is a comment, and a
+/// name in one is not a declaration.
+fn declares_identifier(text: &str, name: &str) -> bool {
+    let name = name.trim();
+    text.lines().any(|line| {
+        let code = line.trim_start();
+        !code.starts_with("//")
+            && code.contains('=')
+            && code
+                .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+                .any(|token| token == name)
+    })
+}
+
+/// `passed` with the scaffold's **dropped** arguments put back, in the scaffold's order — or `None` when
+/// the two lists do not describe the same call.
+///
+/// The one case this repairs is the one the scaffold can prove: an argument the fill kept **in scope** but
+/// did not pass — the `board::open_…()` handle a rewritten `main.cpp` left declared and forgot in the
+/// `spawn`, or the peer whose own `spawn` is still there. Restoring it is the scaffold's own wiring, not a
+/// second decision, and it stops a compile error that names an argument count ("no matching function for
+/// call to `spawn<…>`") rather than the line that dropped it.
+///
+/// Refused, so that [`spawn_argument_gaps`] reports it instead of a guess: an argument the scaffold never
+/// passed (the fill's own), a list that is not shorter than the scaffold's, and a dropped name the fill no
+/// longer declares — restoring that one would name something the file removed.
+fn restore_missing_arguments(
+    filled: &str,
+    passed: &[String],
+    expected: &[String],
+) -> Option<Vec<String>> {
+    if passed.len() >= expected.len() {
+        return None;
+    }
+    let mut have: Vec<(String, String)> = passed
+        .iter()
+        .map(|argument| (squash_whitespace(argument), argument.clone()))
+        .collect();
+    // An argument the scaffold never passed is the fill's own: reordering it into the scaffold's list
+    // would be inventing wiring rather than restoring it.
+    if !have.iter().all(|(squashed, _)| {
+        expected
+            .iter()
+            .any(|want| squash_whitespace(want) == *squashed)
+    }) {
+        return None;
+    }
+    let mut rebuilt: Vec<String> = Vec::with_capacity(expected.len());
+    for want in expected {
+        let squashed = squash_whitespace(want);
+        if let Some(at) = have
+            .iter()
+            .position(|(candidate, _)| *candidate == squashed)
+        {
+            rebuilt.push(have.remove(at).1);
+            continue;
+        }
+        // Declared but not passed: the scaffold's own argument, put back where it was.
+        if !is_bare_identifier(want) || !declares_identifier(filled, want) {
+            return None;
+        }
+        rebuilt.push(want.clone());
+    }
+    Some(rebuilt)
+}
+
+/// Every handle the scaffold's `main.cpp` took from an **opener**, as `(handle, line)`.
+///
+/// The opener is `board::open_<id>()` — `main/board.hpp` is where a bus is opened and an address is
+/// stated, and the scaffold writes both files together, so the line that assigns the handle is the
+/// scaffold's answer to "how is this part reached".
+fn scaffold_openers(scaffold: &str) -> Vec<(String, String)> {
+    let mut openers: Vec<(String, String)> = Vec::new();
+    for line in scaffold.lines() {
+        if !line.contains("board::open_") {
+            continue;
+        }
+        let code = line.split("//").next().unwrap_or("").trim();
+        let Some((declared, _)) = code.split_once('=') else {
+            continue;
+        };
+        let handle = declared.split_whitespace().last().unwrap_or_default().trim();
+        if !is_bare_identifier(handle) {
+            continue;
+        }
+        openers.push((handle.to_string(), line.to_string()));
+    }
+    openers
+}
+
+/// A handle the fill left **value-initialised** where the scaffold opened its bus is put back to the
+/// scaffold's own opener line.
+///
+/// This is the shape [`unopened_bus_seams`] reports after a fill: `veml7700::BusHandle veml7700_handle{};`
+/// is a handle nothing ever opened, so the driver reads nothing — and the application still compiles,
+/// spawns every unit and starts, which is why nothing else catches it. The opener is in `main/board.hpp`,
+/// structural and the scaffold's, so *which call returns the handle* is not the fill's decision; the line
+/// put back is one the scaffold wrote, and only the fill's own placeholder is replaced.
+///
+/// A bus `board.hpp` does not open has no opener here, so its placeholder is left exactly as written: the
+/// `TODO` the scaffold left beside it is the fill's to close, and the seam check reports it if it does not.
+fn restore_opened_bus_handles(filled: &str, scaffold: &str) -> String {
+    let mut out = filled.to_string();
+    for (handle, opener) in scaffold_openers(scaffold) {
+        let Some(placeholder) = out
+            .lines()
+            .find(|line| {
+                declared_bus_handle(line).is_some_and(|declared| declared.handle == handle)
+            })
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let indent: String = placeholder
+            .chars()
+            .take_while(|character| character.is_whitespace())
+            .collect();
+        let restored = format!("{indent}{}", opener.trim_start());
+        if placeholder == restored {
+            continue;
+        }
+        out = out.replacen(&placeholder, &restored, 1);
+    }
+    out
+}
+
+/// The name of the first class **declared** in `text`: the identifier on a line whose first token is
+/// `class `, which is where a header declares the class `main/` spawns — never the word in a doc comment.
+fn first_class_name(text: &str) -> Option<String> {
+    for line in text.split_inclusive('\n') {
+        let Some(rest) = line.trim_start().strip_prefix("class ") else {
+            continue;
+        };
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// The byte offset of the line that declares `class <type_name>`, so a search for the constructor starts
+/// at the class rather than at an earlier mention of the name.
+fn class_body_at(text: &str, type_name: &str) -> Option<usize> {
+    let needle = format!("class {type_name}");
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix(&needle) {
+            let boundary = rest
+                .chars()
+                .next()
+                .map_or(true, |c| !c.is_ascii_alphanumeric() && c != '_');
+            if boundary {
+                return Some(offset + (line.len() - trimmed.len()));
+            }
+        }
+        offset += line.len();
+    }
+    None
+}
+
+/// The first class declared in `text` and its constructor's parameter list — the two facts a header's
+/// constructor repair needs.
+///
+/// The constructor is the first `<name>(` after the class head, which is where a header declares it
+/// (`explicit LightSensor(...)` included).
+fn class_ctor_params(text: &str) -> Option<(String, Vec<String>)> {
+    let name = first_class_name(text)?;
+    let class_at = class_body_at(text, &name)?;
+    let head = &text[class_at..];
+    let open = head.find(&format!("{name}("))?;
+    let params_start = open + name.len() + 1;
+    let params = &head[params_start..];
+    let closed = matching_close_paren(params)?;
+    Some((name, top_level_arguments(&params[..closed])))
+}
+
+/// `filled`'s class constructor put back in the order the scaffold's header declares it.
+fn reconcile_ctor_params(filled: &str, scaffold: &str) -> String {
+    let Some((type_name, expected)) = class_ctor_params(scaffold) else {
+        return filled.to_string();
+    };
+    if expected.is_empty() {
+        return filled.to_string();
+    }
+    let Some(class_at) = class_body_at(filled, &type_name) else {
+        return filled.to_string();
+    };
+    let head = &filled[class_at..];
+    let Some(open) = head.find(&format!("{type_name}(")) else {
+        return filled.to_string();
+    };
+    let params_start = class_at + open + type_name.len() + 1;
+    let params = &filled[params_start..];
+    let Some(closed) = matching_close_paren(params) else {
+        return filled.to_string();
+    };
+    let passed = top_level_arguments(&params[..closed]);
+    // The whole token first — the swap a fill makes when it keeps the scaffold's spelling — and then the
+    // parameter's type, for a fill that renames as well as reorders.
+    let Some(reordered) = reorder_permutation(&passed, &expected)
+        .or_else(|| reorder_by_types(&passed, &expected))
+    else {
+        return filled.to_string();
+    };
+    if reordered == passed {
+        return filled.to_string();
+    }
+    let mut out = filled.to_string();
+    out.replace_range(params_start..params_start + closed, &reordered.join(", "));
+    out
 }
 
 /// A `…::BusHandle` declaration found in `main/`, with the file and line it is on — what both the
@@ -7230,8 +7843,8 @@ pub fn framework_prompt_block(framework: Option<ApplicationFramework>) -> String
              `init()` and so fails `start()`.\n\
              - A **component** stays framework-agnostic — it holds a device or an algorithm and knows \
              no task, no mailbox and no framework. An actor wraps it.\n\
-             - **Every actor is a component of its own**: write the class to `components/<id>/include/<id>.hpp`, included as `#include <sampler.hpp>` for an actor named `sampler` — that component's `CMakeLists.txt` is already written and is structural, so do not edit it. The **message types are shared**: every actor's `message`, and every type posted along an edge, goes in `components/messages/include/messages.hpp` (`#include <messages.hpp>`), because a sender holds `ActorRef<Receiver::Message>` — the type belongs to the receiver, and one type may be two actors' message. `main/main.cpp` **spawns and wires only**: no actor class and no message type of its own.\n\
-             - **`app_main` is already written when the scaffold had a reviewed design** — the spawn order, each `scheduler.spawn<...>(...)` call and every argument it passes (a peer's ref, `*scheduler.registry()`, a bus handle) are transcribed from the design, and they match the headers' constructors one parameter at a time. Do **not** add, remove, reorder or retype a `spawn` argument, do not write a second `app_main`, and do not resolve in `main/` a peer the constructor already takes — or hand one over that it does not. What is left to write there is what the design cannot know: a bus whose pins the board's entry does not state is still a `TODO` — open it there and replace the value-initialised handle with the one it returned (a storage medium keeps the mount point `main/board.hpp` states) — and a loop if a unit needs one.\n\
+             - **Every actor is a component of its own**: the scaffold has already written the class's **header** — its constructor, the members it declares, the includes and the namespace — to `components/<id>/include/<id>.hpp`, included as `#include <sampler.hpp>` for an actor named `sampler`; keep that signature exactly as written and write the **method bodies** (`on_message`, `init`, `shutdown`) and any private **state members** the behaviour needs. The component's `CMakeLists.txt` is already written and is structural, so do not edit it. The **message types are shared**: every actor's `message`, and every type posted along an edge, goes in `components/messages/include/messages.hpp` (`#include <messages.hpp>`), because a sender holds `ActorRef<Receiver::Message>` — the type belongs to the receiver, and one type may be two actors' message. `main/main.cpp` **spawns and wires only**: no actor class and no message type of its own — and it is **locked**, because the scaffold already wrote every spawn and its arguments.\n\
+             - **`app_main` is already written when the scaffold had a reviewed design** — the spawn order, each `scheduler.spawn<...>(...)` call and every argument it passes (a peer's ref, `*scheduler.registry()`, a bus handle) are transcribed from the design, and they match the headers' constructors one parameter at a time. Do **not** add, remove, reorder or retype a `spawn` argument, do not write a second `app_main`, and do not resolve in `main/` a peer the constructor already takes — or hand one over that it does not. What is left is a bus whose pins the board's entry does not state: it stays a `TODO`, and only that one seam may change — open it there, replace the value-initialised handle with the one it returned (a storage medium keeps the mount point `main/board.hpp` states), and change nothing else; add a loop only if a unit needs one. Otherwise `main/main.cpp` is **locked** and you do not write it at all.\n\
              - **A driver is handed an open bus handle, and `main/` is what opens the bus.** A driver's \
              constructor takes its own `<ns>::BusHandle` and knows **no address**: the bus, the pins and \
              each device's address are the *application's* (`main/board.hpp` states them as \
@@ -13786,6 +14399,115 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
         }
     }
 
+    /// **`main/main.cpp` is locked exactly when the scaffold finished it, and only then.**
+    ///
+    /// The prevention the wiring errors asked for: the scaffold transcribes every `spawn`, its
+    /// arguments and the board seam from the design, so a fill that never sees the file cannot rewrite
+    /// them — the SEN66 run's namespace rename, its `&&` and its swapped arguments all begin with a
+    /// write to `main.cpp`. The lock must not overreach, though: a driver the fill still has to write (a
+    /// `stub`) gains a constructor parameter only once that constructor exists, so the `spawn` that will
+    /// pass its handle is not final and the file has to stay writable. This test holds both halves.
+    #[test]
+    fn main_is_locked_only_when_the_scaffold_finished_it() {
+        use crate::build::application_spec::{examples, parse_spec};
+        use crate::build::board_compat::PinSignal;
+
+        let main_file = |out: &ScaffoldOutput| {
+            out.files
+                .iter()
+                .find(|file| file.path == "main/main.cpp")
+                .expect("main/main.cpp is written")
+                .clone()
+        };
+
+        // **A stub driver keeps the file writable.** `sampler` reaches `sps30`/`sht20`, and both are the
+        // fill's to write, so the wiring is not final: the `spawn` that will pass a handle cannot exist
+        // until the fill has written the constructor that takes it.
+        let stub = parse_spec(examples::PM25_METER).expect("the worked example parses");
+        let writable = application_scaffold("pm25-meter", &[], "../sensors", Some(&stub))
+            .expect("the stub application scaffolds");
+        assert!(
+            !main_file(&writable).structural,
+            "a driver the fill still writes makes the wiring the fill's too"
+        );
+
+        // **A design the library already carries, on a board that answers every bus, is finished** — so
+        // the scaffold locks the file rather than handing a model the one thing it keeps getting wrong.
+        // The two drivers are flipped to the library's own, and the report closes their shared I²C bus
+        // from the pins it states.
+        let mut done = parse_spec(examples::PM25_METER).expect("the worked example parses");
+        for unit in &mut done.units {
+            if unit.id == "sps30" || unit.id == "sht20" {
+                unit.source = Some(UnitSource::Existing);
+            }
+        }
+        let wire = |signal: &str, pin: &str| PinSignal {
+            signal: signal.to_string(),
+            pin: pin.to_string(),
+        };
+        let report = BoardReport {
+            board: "m5stack-core-s3".to_string(),
+            resolved: true,
+            note: None,
+            problems: Vec::new(),
+            wiring: vec![
+                ResourceWiring {
+                    resource: "sps30".to_string(),
+                    roles: vec!["sensing.particulate".to_string()],
+                    via: "library".to_string(),
+                    bus: "grove.a".to_string(),
+                    pins: "sda=GPIO1, scl=GPIO2".to_string(),
+                    signals: vec![wire("sda", "GPIO1"), wire("scl", "GPIO2")],
+                    address: "0x69".to_string(),
+                },
+                ResourceWiring {
+                    resource: "sht20".to_string(),
+                    roles: vec!["sensing.temperature".to_string()],
+                    via: "library".to_string(),
+                    bus: "grove.a".to_string(),
+                    pins: "sda=GPIO1, scl=GPIO2".to_string(),
+                    signals: vec![wire("sda", "GPIO1"), wire("scl", "GPIO2")],
+                    address: "0x40".to_string(),
+                },
+            ],
+        };
+        let locked = application_scaffold_with_board(
+            "pm25-meter",
+            &[],
+            "../sensors",
+            Some(&done),
+            Some(&report),
+        )
+        .expect("the resolved application scaffolds");
+        let main = main_file(&locked);
+        assert!(
+            !main.content.contains(UNANSWERED_BUS_TODO),
+            "the board answered every bus, so nothing is left for the fill:\n{}",
+            main.content
+        );
+        assert!(
+            main.structural,
+            "a wiring the scaffold finished itself is not the fill's to rewrite"
+        );
+
+        // **A sleeping unit keeps it writable too.** Its tick is delivered by a periodic `spire::Task`
+        // that `main/` writes and the scaffold does not, so the file is not finished even though every
+        // bus is open and every driver is the library's.
+        for unit in &mut done.units {
+            if unit.id == "sampler" {
+                unit.sleeps = true;
+            }
+        }
+        let timed =
+            application_scaffold_with_board("pm25-meter", &[], "../sensors", Some(&done), Some(&report))
+                .expect("the timed application scaffolds");
+        assert!(
+            !main_file(&timed).structural,
+            "a timed unit's ticker is `main/`'s, so the wiring is still the fill's"
+        );
+    }
+
+
     /// The fill's **rewrite** of a `spawn` line, caught before a compiler sees it — and reported on the
     /// line that wrote it rather than on the constructor it does not match.
     ///
@@ -13864,6 +14586,216 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
             gaps[0]
         );
     }
+
+    /// **A fill's swap is put back before anything is built** — the `light-sensor` run, as a fixture.
+    ///
+    /// `light_sensor` is the one unit in that application that takes **both** a peer and a device, so it
+    /// is the one place a fill has two arguments of different kinds to reorder — and it did, in the header
+    /// and in `main/`, on attempt after attempt. The scaffold writes both files together and knows the
+    /// order, so the fill's list is read back against it: a permutation of the scaffold's own tokens is
+    /// written in the scaffold's order, and nothing else is touched.
+    #[test]
+    fn a_fill_that_swaps_a_constructors_arguments_is_put_back_in_the_scaffolds_order() {
+        let header = "components/light_sensor/include/light_sensor.hpp";
+        let main = "main/main.cpp";
+        let scaffold_header = r#"namespace light_sensor {
+
+class LightSensor final : public spire::Actor<messages::LightReading> {
+public:
+    explicit LightSensor(spire::ActorRef<messages::LightReading> ble_publisher, veml7700::BusHandle veml7700_handle)
+        : veml7700_handle_(veml7700_handle), ble_publisher_(ble_publisher) {}
+};
+
+}  // namespace light_sensor
+"#;
+        let scaffold_main = r#"extern "C" void app_main(void) {
+    auto sensor = scheduler.spawn<messages::LightReading, light_sensor::LightSensor>(
+        "light_sensor", 4096, 5, tskNO_AFFINITY, ble_publisher, veml7700_handle);
+}
+"#;
+        let scaffold = vec![
+            ScaffoldFile {
+                path: header.to_string(),
+                content: scaffold_header.to_string(),
+                structural: false,
+                ..Default::default()
+            },
+            ScaffoldFile {
+                path: main.to_string(),
+                content: scaffold_main.to_string(),
+                structural: false,
+                ..Default::default()
+            },
+        ];
+
+        // The fill re-derives both, in the other order, and adds a comment of its own.
+        let filled_header = r#"namespace light_sensor {
+
+class LightSensor final : public spire::Actor<messages::LightReading> {
+public:
+    // the fill's own words
+    explicit LightSensor(veml7700::BusHandle veml7700_handle, spire::ActorRef<messages::LightReading> ble_publisher)
+        : veml7700_handle_(veml7700_handle), ble_publisher_(ble_publisher) {}
+};
+
+}  // namespace light_sensor
+"#;
+        let repaired = reconcile_filled_with_scaffold(header, filled_header, &scaffold);
+        assert!(
+            repaired.contains(
+                "explicit LightSensor(spire::ActorRef<messages::LightReading> ble_publisher, veml7700::BusHandle veml7700_handle)"
+            ),
+            "the constructor's parameters are the scaffold's, in order:\n{repaired}"
+        );
+        assert!(
+            repaired.contains("// the fill's own words"),
+            "everything but the order is the fill's:\n{repaired}"
+        );
+
+        // A fill that renames the parameters as well as swapping them: the types still say which is
+        // which, so the peer is put first even when the fill called it `publisher`.
+        let renamed_header = r#"namespace light_sensor {
+
+class LightSensor final : public spire::Actor<messages::LightReading> {
+public:
+    explicit LightSensor(veml7700::BusHandle handle, spire::ActorRef<messages::LightReading> publisher)
+        : handle_(handle), publisher_(publisher) {}
+};
+
+}  // namespace light_sensor
+"#;
+        let repaired = reconcile_filled_with_scaffold(header, renamed_header, &scaffold);
+        assert!(
+            repaired.contains(
+                "explicit LightSensor(spire::ActorRef<messages::LightReading> publisher, veml7700::BusHandle handle)"
+            ),
+            "the types put the peer first even when the fill renamed it:\n{repaired}"
+        );
+
+        let filled_main = r#"extern "C" void app_main(void) {
+    auto sensor = scheduler.spawn<messages::LightReading, light_sensor::LightSensor>(
+        "light_sensor", 4096, 5, tskNO_AFFINITY, veml7700_handle, ble_publisher);
+}
+"#;
+        let repaired = reconcile_filled_with_scaffold(main, filled_main, &scaffold);
+        assert!(
+            repaired.contains("tskNO_AFFINITY, ble_publisher, veml7700_handle);"),
+            "the spawn passes what the header takes, in order:\n{repaired}"
+        );
+
+        // Already in the scaffold's order: left byte for byte, spacing and all.
+        assert_eq!(
+            reconcile_filled_with_scaffold(main, scaffold_main, &scaffold),
+            scaffold_main,
+            "an agreeing line is not rewritten"
+        );
+
+        // An argument dropped **with its name** is a different answer, not a reordering: left for
+        // `spawn_argument_gaps`, because putting `ble_publisher` back would name something this file
+        // does not declare.
+        let dropped = r#"extern "C" void app_main(void) {
+    auto sensor = scheduler.spawn<messages::LightReading, light_sensor::LightSensor>(
+        "light_sensor", 4096, 5, tskNO_AFFINITY, veml7700_handle);
+}
+"#;
+        assert_eq!(
+            reconcile_filled_with_scaffold(main, dropped, &scaffold),
+            dropped,
+            "a call that drops an argument nothing declares has no single correct replacement"
+        );
+
+        // An argument dropped but **still declared** is the scaffold's own wiring, put back where the
+        // scaffold passed it. This is the case a *writable* `main.cpp` still reaches — a sleeping unit's
+        // pump keeps the file the fill's — and it is the `light-sensor` failure the lock closes for a
+        // finished one: a fill that rewrites `main.cpp` from scratch, keeps the handle its opener returned
+        // and forgets to pass it, so the compiler reports an argument count two files away from the cause.
+        let forgotten = r#"extern "C" void app_main(void) {
+    auto ble_publisher = scheduler.spawn<messages::LightReading, ble_publisher::BlePublisher>(
+        "ble_publisher", 4096, 5, tskNO_AFFINITY, host);
+
+    const veml7700::BusHandle veml7700_handle = board::open_veml7700();
+    auto sensor = scheduler.spawn<messages::LightReading, light_sensor::LightSensor>(
+        "light_sensor", 4096, 5, tskNO_AFFINITY, veml7700_handle);
+}
+"#;
+        let repaired = reconcile_filled_with_scaffold(main, forgotten, &scaffold);
+        assert!(
+            repaired.contains("tskNO_AFFINITY, ble_publisher, veml7700_handle);"),
+            "the peer the fill declared is put back in the scaffold's order:\n{repaired}"
+        );
+        assert!(
+            repaired.contains("const veml7700::BusHandle veml7700_handle = board::open_veml7700();"),
+            "and nothing else in the file moves:\n{repaired}"
+        );
+    }
+    /// **A handle the fill left value-initialised is put back to the opener the scaffold wrote** — the
+    /// `unopened_bus_seams` shape, repaired where it is written rather than reported after the fill.
+    ///
+    /// This is the failure a *writable* `main.cpp` reaches: a sleeping unit's pump keeps the file the
+    /// fill's, so a fill that rewrites it from scratch and cannot open the bus writes
+    /// `veml7700::BusHandle veml7700_handle{};`. The application then compiles, spawns every unit and
+    /// starts, and reads nothing — no build error, no crash, nothing but the seam check to say so. The
+    /// opener is in `main/board.hpp`, which is structural: which call returns the handle is not the
+    /// fill's decision, so the scaffold's own line is put back.
+    #[test]
+    fn a_handle_the_fill_left_empty_is_put_back_to_the_scaffolds_opener() {
+        let main = "main/main.cpp";
+        let scaffold_main = r#"extern "C" void app_main(void) {
+    const veml7700::BusHandle veml7700_handle = board::open_veml7700();
+    auto sensor = scheduler.spawn<messages::LightReading, light_sensor::LightSensor>(
+        "light_sensor", 4096, 5, tskNO_AFFINITY, ble_publisher, veml7700_handle);
+}
+"#;
+        let scaffold = vec![ScaffoldFile {
+            path: main.to_string(),
+            content: scaffold_main.to_string(),
+            structural: false,
+            ..Default::default()
+        }];
+        // The fill rewrote the file and had no way to open the bus, so it left the placeholder.
+        let filled = r#"extern "C" void app_main(void) {
+    veml7700::BusHandle veml7700_handle{};
+    auto sensor = scheduler.spawn<messages::LightReading, light_sensor::LightSensor>(
+        "light_sensor", 4096, 5, tskNO_AFFINITY, ble_publisher, veml7700_handle);
+}
+"#;
+        let repaired = reconcile_filled_with_scaffold(main, filled, &scaffold);
+        assert!(
+            repaired.contains("const veml7700::BusHandle veml7700_handle = board::open_veml7700();"),
+            "the opener the scaffold wrote is put back:\n{repaired}"
+        );
+        assert!(
+            !repaired.contains("veml7700_handle{};"),
+            "and the placeholder is gone:\n{repaired}"
+        );
+        assert_eq!(
+            repaired.matches("board::open_veml7700()").count(),
+            1,
+            "once, not once per pass:\n{repaired}"
+        );
+
+        // A bus `board.hpp` does not open has no opener to put back: the placeholder stands, and the
+        // `TODO` the scaffold left beside it is the fill's to close.
+        let unanswered_main = r#"extern "C" void app_main(void) {
+    const veml7700::BusHandle veml7700_handle = {};
+    auto sensor = scheduler.spawn<messages::LightReading, light_sensor::LightSensor>(
+        "light_sensor", 4096, 5, tskNO_AFFINITY, ble_publisher, veml7700_handle);
+}
+"#;
+        let scaffold = vec![ScaffoldFile {
+            path: main.to_string(),
+            content: unanswered_main.to_string(),
+            structural: false,
+            ..Default::default()
+        }];
+        assert_eq!(
+            reconcile_filled_with_scaffold(main, filled, &scaffold),
+            filled,
+            "a bus the board does not answer keeps the fill's placeholder"
+        );
+    }
+
+
 
     /// A unit handed a **library's own object** is not a fill's mistake — and refusing `sen66-ble` on
     /// one was this check's.
@@ -17724,12 +18656,12 @@ gmake[2]: *** [CMakeFiles/sps30_test.dir/all] Error 2
             .expect("the example has an actor");
         spec.units[idx].id = "clock".to_string();
 
-        let header = actor_unit_header(&spec, &spec.units[idx]);
+        let header = actor_unit_header(&spec, &spec.units[idx], &[]);
         assert!(header.contains("namespace clock_unit {"), "{header}");
         assert!(!header.contains("namespace clock {"), "{header}");
         assert!(header.contains("class Clock final"), "{header}");
 
-        let test = actor_unit_test(&spec, &spec.units[idx]);
+        let test = actor_unit_test(&spec, &spec.units[idx], &[]);
         assert!(test.contains("clock_unit::Clock"), "{test}");
         assert!(!test.contains("clock::Clock"), "{test}");
         // The include is still the component's own file name — only the namespace moved.
@@ -18100,7 +19032,7 @@ units:
         .expect("the composition parses");
 
         assert_eq!(
-            required_sdkconfig(&spec),
+            required_sdkconfig(&spec, &[]),
             vec![
                 "CONFIG_BT_ENABLED=y".to_string(),
                 "CONFIG_BT_NIMBLE_ENABLED=y".to_string(),
@@ -18196,6 +19128,132 @@ units:
             main.contains("tskNO_AFFINITY, host)"),
             "and hands it over at the spawn:\n{main}"
         );
+    }
+
+    /// **All three places a requirement is applied, for a component the catalogue does not describe.**
+    ///
+    /// The requirement is the *record's* where the table is silent
+    /// ([`crate::subsystems::project::component_rows::stated_requirements`]), and the build files are
+    /// written from it exactly as they are for a row: the `sdkconfig` line, the seam the unit's header,
+    /// `main/` and its own host test all share, and the include root its host test compiles against.
+    ///
+    /// The second half is what makes this a test of the **plumbing** rather than of the scaffold: the same
+    /// design handed over with no records emits none of the three, because the catalogue has never heard of
+    /// `probe`. The difference between the two renders is entirely the `&[ComponentSpec]` the caller
+    /// resolved — which is what the message carries.
+    #[test]
+    fn a_component_the_catalogue_does_not_describe_states_its_requirements_in_the_build() {
+        let spec: ApplicationSpec = serde_yaml::from_str(
+            r#"
+framework: actors
+board:
+  chip: esp32c3
+messages:
+- id: ProbeReading
+  fields:
+  - name: value
+    type: float
+units:
+- id: probe
+  kind: component
+  role: library
+  source: existing
+- id: probe_publisher
+  kind: actor
+  message: ProbeReading
+  uses:
+  - probe
+"#,
+        )
+        .expect("the composition parses");
+
+        let mut probe = ComponentSpec::new("probe", ComponentKind::Library);
+        probe.kconfig = vec!["CONFIG_PROBE_ENABLED=y".to_string()];
+        probe.seam = Some(ComponentSeam {
+            include: "probe_host.hpp".to_string(),
+            type_name: "probe::Host".to_string(),
+            param: "host".to_string(),
+            member: "host_".to_string(),
+            fake_type: "probe::test::FakeHost".to_string(),
+            real_include: "probe_real.hpp".to_string(),
+            real_type: "probe::RealHost".to_string(),
+        });
+        // Deliberately not the component's own include directory: that one is on the path anyway
+        // (`unit_test_manifest` adds it for every used component), so it could not tell a stated root
+        // from a derived one.
+        probe.host_test_requires = vec!["probe_extras/include".to_string()];
+
+        let out = application_scaffold_with_answers(
+            "probe-meter",
+            &[],
+            "../sensors",
+            Some(&spec),
+            ScaffoldAnswers {
+                board: None,
+                components: std::slice::from_ref(&probe),
+            },
+        )
+        .expect("the application scaffolds");
+        let file = |files: &[ScaffoldFile], path: &str| {
+            files
+                .iter()
+                .find(|file| file.path == path)
+                .unwrap_or_else(|| panic!("{path} is emitted"))
+                .content
+                .clone()
+        };
+
+        let sdkconfig = file(&out.files, CONFIG_FILE);
+        assert!(
+            sdkconfig.contains("CONFIG_PROBE_ENABLED=y"),
+            "a component's record states the silicon it needs, and the build carries it:\n{sdkconfig}"
+        );
+
+        let header = file(
+            &out.files,
+            "components/probe_publisher/include/probe_publisher.hpp",
+        );
+        assert!(
+            header.contains("#include <probe_host.hpp>"),
+            "the header includes the seam its record states:\n{header}"
+        );
+        assert!(
+            header.contains("probe::Host& host") && header.contains("probe::Host& host_;"),
+            "and takes it as the constructor argument its record names:\n{header}"
+        );
+
+        let main = file(&out.files, "main/main.cpp");
+        assert!(
+            main.contains("#include <probe_real.hpp>") && main.contains("probe::RealHost host;"),
+            "`main/` owns the real host the record's seam names:\n{main}"
+        );
+
+        let manifest = file(&out.files, "components/probe_publisher/test/CMakeLists.txt");
+        assert!(
+            manifest.contains("${SPIRE_LIBRARY_DIR}/components/probe_extras/include"),
+            "the include root the record states is on the unit test's path:\n{manifest}"
+        );
+
+        // And with no records in hand: the catalogue alone, which is silent about `probe`.
+        let bare = application_scaffold("probe-meter", &[], "../sensors", Some(&spec))
+            .expect("the application scaffolds");
+        let bare_sdkconfig = file(&bare.files, CONFIG_FILE);
+        let bare_header = file(
+            &bare.files,
+            "components/probe_publisher/include/probe_publisher.hpp",
+        );
+        let bare_main = file(&bare.files, "main/main.cpp");
+        let bare_manifest = file(
+            &bare.files,
+            "components/probe_publisher/test/CMakeLists.txt",
+        );
+        assert!(
+            !bare_sdkconfig.contains("CONFIG_PROBE_ENABLED"),
+            "nothing states that line, so the build states nothing:\n{bare_sdkconfig}"
+        );
+        assert!(!bare_header.contains("probe_host.hpp"), "{bare_header}");
+        assert!(!bare_main.contains("probe::RealHost"), "{bare_main}");
+        assert!(!bare_manifest.contains("probe_extras"), "{bare_manifest}");
     }
 
     /// A colliding id's namespace is renamed `clock` → `clock_unit`, and the **closing comment** moves
@@ -20475,7 +21533,7 @@ struct Uuid;
             .find(|unit| unit.id == "air_quality")
             .expect("the example has the unit this split was measured on");
 
-        let header = actor_unit_header(&application, unit);
+        let header = actor_unit_header(&application, unit, &[]);
         let source = unit_source(&application, unit);
 
         // The contract: a declaration, so a second definition is not a redefinition of this one.
@@ -20545,7 +21603,7 @@ struct Uuid;
             .iter()
             .find(|unit| unit.id == "air_quality")
             .expect("the example has the actor that wraps a library component");
-        let header = actor_unit_header(&application, unit);
+        let header = actor_unit_header(&application, unit, &[]);
 
         // The component's own header, the member, and a doc that names it — all three, because a member a
         // fill cannot find in the class's own words is a member it declares for itself.
@@ -20589,7 +21647,7 @@ struct Uuid;
             .iter()
             .find(|unit| unit.id == "air_quality")
             .expect("the actor is still there");
-        let header = actor_unit_header(&unstated, unit);
+        let header = actor_unit_header(&unstated, unit, &[]);
         assert!(!header.contains("rolling_average_"), "{header}");
         assert!(
             header.contains("no member holds"),
@@ -20607,7 +21665,7 @@ struct Uuid;
             .iter()
             .find(|unit| unit.id == "view")
             .expect("the example has an actor that wraps nothing");
-        let header = actor_unit_header(&unstated, bare);
+        let header = actor_unit_header(&unstated, bare, &[]);
         assert!(!header.contains("rolling_average"), "{header}");
         assert!(!header.contains("private:"), "{header}");
     }
@@ -21734,7 +22792,7 @@ struct AbortOnStart {
             .iter()
             .find(|unit| unit.id == "air_quality")
             .expect("the actor");
-        let header = actor_unit_header(&actors, actor);
+        let header = actor_unit_header(&actors, actor, &[]);
         assert!(
             header.contains("it also **wraps `sensor`**, and **nothing here holds it**"),
             "the actor's class doc names the driver it cannot hold too:\n{header}"

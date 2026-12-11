@@ -1,11 +1,15 @@
 # Rationalising component requirements
 
 Status: **Landed — Phases A, B1 and B2**, and recorded in `PROVENANCE.md` under *Phase 16 — a
-requirement is stated on the component, once*. Move 1 has landed: the three inline `sdkconfig` appends
-in `application_scaffold_with_board` are now one `sdkconfig_block(application)` beside
-`requires_block`/`framework_block`/`library_block`, so every build file is a template plus a block
-function rather than a template plus appends. Move 2's Phase A landed next: the three
-component-requirement sites read one `requirements_for(id)` table in
+requirement is stated on the component, once*. Its successor — what that record is *authority* for, the
+check that it states what the build applies, and the repair that settles it — is
+`docs/graph-authoritative-scaffold-plan.md` (Phase 17), whose Move 1 landed next, and whose Move 2 landed
+after it (Phase 18): the scaffold now reads a component's **record** where the catalogue does not describe
+it. This plan's Move 1: the
+three inline `sdkconfig` appends in `application_scaffold_with_board` are now one
+`sdkconfig_block(application)` beside `requires_block`/`framework_block`/`library_block`, so every build
+file is a template plus a block function rather than a template plus appends. Move 2's Phase A landed
+next: the three component-requirement sites read one `requirements_for(id)` table in
 `subsystems/project/component_rows.rs`, and `idf_projects.rs` no longer names a component. B1 gave a
 component spec the shape to *state* its requirements, in the graph and in the YAML, with no output
 change. B2 put the requirement on `Row` itself and re-rendered `ble`'s copy, so the requirement is now
@@ -321,3 +325,14 @@ B2 (the projection) — **landed**:
    tests (959 across the workspace's 30 test binaries), one rendered copy changed (`ble`).
 5. ~~Delete `provides_bluetooth` once nothing but `requirements_for` calls it.~~ Landed — it had one
    caller left (the unnameable-components filter) and that now asks the seam for itself.
+6. **Moves 2 and 3 of `docs/graph-authoritative-scaffold-plan.md`.** Move 1 there — the check that a
+   record states what the catalogue states, and the repair that settles it — is landed (Phase 17 in
+   `PROVENANCE.md`). Move 2, threading the project's component specs into the scaffold so a component the
+   catalogue does not describe can state a requirement that is *applied*, is landed too (Phase 18):
+   `component_rows::stated_requirements(component, &specs)` answers the row where the table describes the
+   component and the record where it does not, `ScaffoldBuildConfig` carries the library's records, and the
+   caller that holds the graph resolves them through one helper (`library_component_specs`) whose three
+   refusals are tested and whose one *failure* — a record the store could not read — is carried to the
+   wizard as `ScaffoldSpec.records_warning` rather than only logged. Move 3 — making the record authority
+   over the row — is still not planned, for the three reasons that document gives.
+

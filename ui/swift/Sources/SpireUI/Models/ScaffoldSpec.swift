@@ -17,8 +17,8 @@ struct ScaffoldFile: Codable, Identifiable, Hashable {
 ///
 /// Rust serializes this with snake_case keys; the CodingKeys map them to the
 /// camelCase properties used by the UI. `structure`/`embedded`/`fillRole` are
-/// newer fields whose presence is optional for backward compatibility, as is
-/// `designWarning`.
+/// newer fields whose presence is optional for backward compatibility, as are
+/// `designWarning` and `recordsWarning`.
 struct ScaffoldSpec: Codable {
     let structuralFiles: [String]
     let fillRoots: [String]
@@ -41,6 +41,15 @@ struct ScaffoldSpec: Codable {
     /// shows it verbatim rather than composing its own. Optional, and absent from the wire when there
     /// is nothing to say, which is the ordinary case.
     let designWarning: String?
+    /// **The core's own report, when the library's component records could not be read.**
+    ///
+    /// `Some` only when the scaffold had everything it needed to read them — the library's root, an
+    /// ESP-IDF application, and the graph's handle — and the store still could not answer for a
+    /// component. That is the one silence worth ending: a requirement a person wrote is absent from
+    /// the build, and the core names the components. `None` for every ordinary absence (a library
+    /// with no records, a flow with no library), which is what every scaffold had before records
+    /// could be read.
+    let recordsWarning: String?
 
     enum CodingKeys: String, CodingKey {
         case structuralFiles = "structural_files"
@@ -52,6 +61,7 @@ struct ScaffoldSpec: Codable {
         case structure
         case embedded
         case designWarning = "design_warning"
+        case recordsWarning = "records_warning"
     }
 
     init(from decoder: Decoder) throws {
@@ -65,6 +75,7 @@ struct ScaffoldSpec: Codable {
         structure = try c.decodeIfPresent(String.self, forKey: .structure) ?? "native"
         embedded = try c.decodeIfPresent(Bool.self, forKey: .embedded) ?? false
         designWarning = try c.decodeIfPresent(String.self, forKey: .designWarning)
+        recordsWarning = try c.decodeIfPresent(String.self, forKey: .recordsWarning)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -78,5 +89,6 @@ struct ScaffoldSpec: Codable {
         try c.encode(structure, forKey: .structure)
         try c.encode(embedded, forKey: .embedded)
         try c.encodeIfPresent(designWarning, forKey: .designWarning)
+        try c.encodeIfPresent(recordsWarning, forKey: .recordsWarning)
     }
 }

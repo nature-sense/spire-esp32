@@ -140,6 +140,12 @@ final class ApplicationAuthoring {
     /// that outlives it.
     private(set) var designWarning: String?
 
+    /// **The core's own words, when the library's component records could not be read.** Not a failure
+    /// either: the scaffold states the catalogue's answer and carries on. But a requirement a person
+    /// wrote is then absent from the build, and the core names the components it lost — so it is said
+    /// in [`designWarning`]'s voice, beside it, and kept in [`creationLog`], for the same reason.
+    private(set) var recordsWarning: String?
+
     /// **What the composition's own file has to say** — that the composed design was written into the
     /// tree, or the core's note naming the file a person has to edit because *theirs* was kept.
     ///
@@ -177,6 +183,7 @@ final class ApplicationAuthoring {
     func openComposition(bridge: SpireBridge, text: String, name: String) async -> Bool {
         failure = nil
         designWarning = nil
+        recordsWarning = nil
         // A design opened from a file is one the file already holds; the note is about a *write*.
         compositionNote = nil
         creationLog = []
@@ -253,6 +260,7 @@ final class ApplicationAuthoring {
     ) async -> Bool {
         failure = nil
         designWarning = nil
+        recordsWarning = nil
         compositionNote = nil
         creationLog = []
         let started = open("Composing the design…")
@@ -342,6 +350,7 @@ final class ApplicationAuthoring {
         }
         failure = nil
         designWarning = nil
+        recordsWarning = nil
         creationLog = []
         let started = open("Reading the composition the conversation wrote…")
         let justification = design.justification?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -407,6 +416,7 @@ final class ApplicationAuthoring {
         reviewed = nil
         failure = nil
         designWarning = nil
+        recordsWarning = nil
         compositionNote = nil
         // A design sent back is not the file that was opened: the next one comes from a file, so what
         // that file carried is cleared with it.
@@ -491,6 +501,7 @@ final class ApplicationAuthoring {
         // A run is its own report: any warning from a previous one is about a tree that is not this
         // one. The next scaffold says what *it* found, and the notice cannot outlive the attempt.
         designWarning = nil
+        recordsWarning = nil
         isCreating = true
         // A run that came through a review keeps the log the review already started, so the whole
         // story reads in one place. A run with no design is its own story.
@@ -588,6 +599,15 @@ final class ApplicationAuthoring {
                 kind: .phase
             )
         }
+        // **The other silence worth ending: a record the core could not read.** Same rule, same voice,
+        // and the same reason for saying it rather than logging it — the scaffold writes the answer the
+        // catalogue states, which for a component the catalogue does not describe is no answer at all,
+        // and a requirement a person wrote is then missing from their build. The core names the
+        // components, so its sentence is the log line as well as the notice.
+        if let warning = bridge.scaffoldSpec?.recordsWarning {
+            recordsWarning = warning
+            appendLogLine(warning, kind: .phase)
+        }
 
         // The **fill**: the model writes the composition into the tree that now exists, told the
         // decomposition, the framework and the components' own headers. Skipped when there is no design
@@ -650,7 +670,7 @@ final class ApplicationAuthoring {
                 let verifyStarted = open("Checking the tree against the design…")
                 // The name the scaffold was handed travels with the check: the core files the design's
                 // decision under *that*, and a fixed location means the folder is not the name.
-                let (gaps, error) = await bridge.verifyComposition(
+                let (gaps, refill, error) = await bridge.verifyComposition(
                     root: root,
                     application: spec,
                     projectName: projectName
@@ -662,6 +682,25 @@ final class ApplicationAuthoring {
                         "The tree was filled, but it could not be checked against the design: \(error)"
                     )
                 }
+                // **What the check repaired on its way to the verdict.** A refill writes files inside a
+                // phase the log calls "Checking…", so every file it changed is named here: a tree that no
+                // longer holds what the fill wrote, with nothing saying why, is the one thing a repair must
+                // not leave behind. The paths come from the core — they are the only record of what a model
+                // actually wrote.
+                if let refill {
+                    for path in refill.rewritten {
+                        appendLogLine("Repaired \(path): \(refill.summary)", kind: .phase)
+                    }
+                    for path in refill.reverted {
+                        appendLogLine(
+                            "Put \(path) back: the rewrite did not clear a gap",
+                            kind: .phase
+                        )
+                    }
+                    if refill.rewritten.isEmpty, !refill.reverted.isEmpty {
+                        appendLogLine("Refill: \(refill.summary)", kind: .phase)
+                    }
+                }
                 if !gaps.isEmpty {
                     progress = nil
                     finish(
@@ -669,16 +708,13 @@ final class ApplicationAuthoring {
                         since: verifyStarted,
                         kind: .failed
                     )
-                    return stop(
-                        "The tree was filled, but the composition is not finished:\n• "
-                            + gaps.joined(separator: "\n• ")
-                            + "\n\nEach gap names the file and the line it is on, and every one is a "
-                            + "line of `main/`: a bus handle is the value the bus's open-and-add call "
-                            + "returned, and a handle a published component does not have is a line to "
-                            + "delete. Fix them, then check the tree again."
-                    )
+                    return stop(Self.unfinishedComposition(gaps: gaps, refill: refill))
                 }
-                finish("Composition matches the design", since: verifyStarted)
+                finish(
+                    refill.map { "Composition matches the design — \($0.summary)" }
+                        ?? "Composition matches the design",
+                    since: verifyStarted
+                )
             }
             // **The managed dependencies, settled now that they can be.** The scaffold pinned the
             // board's BSP before the composition existed; a composition that reaches for no board
@@ -906,6 +942,31 @@ final class ApplicationAuthoring {
     }
 
     // MARK: - Rules, as pure functions
+
+    /// **The message a run stops on when the check still answers gaps** — with what the repair already
+    /// tried, when it tried anything.
+    ///
+    /// The two wordings are different facts for the person reading them. Spire now attempts the file's own
+    /// edit before it hands over a line number, so a message that said "fix them" for a gap it *failed* to
+    /// fix would read as though nothing had been attempted — and the count it names is the honest one:
+    /// `rounds` model turns, and what they left. Pure, so both wordings are pinned without a view.
+    nonisolated static func unfinishedComposition(
+        gaps: [String],
+        refill: CompositionRefill?
+    ) -> String {
+        var text = "The tree was filled, but the composition is not finished:\n• "
+            + gaps.joined(separator: "\n• ")
+        if let refill, refill.rounds > 0 {
+            text += "\n\nSpire asked the model to rewrite the file each gap names: \(refill.summary)."
+            if !refill.unrepaired.isEmpty {
+                text += " \(refill.unrepaired.count) gap(s) name no file a repair may write."
+            }
+        }
+        text += "\n\nEach gap names the file and the line it is on, and every one is a line of `main/`: "
+            + "a bus handle is the value the bus's open-and-add call returned, and a handle a published "
+            + "component does not have is a line to delete. Fix them, then check the tree again."
+        return text
+    }
 
     /// `2 added, 3 already there` — what applying the design did to the library.
     nonisolated static func addedSummary(_ result: [String: Any]?) -> String {

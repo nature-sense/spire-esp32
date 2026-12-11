@@ -1018,7 +1018,8 @@ The writing pass is over and the tree compiles? Then the interesting question be
 FreeRTOS poll loop compiles**. A live run was handed the reviewed `actors` decomposition, the framework's own
 idiom and the library's headers, and answered with one flat loop and its own `Sps30`/`Sht20` classes —
 and nothing caught it. So `createProject/VerifyApplication` checks the five things that *are* checkable
-without reading the code as a person would (`coordinator.rs:7714`) — from four pure checks:
+without reading the code as a person would (`handle_verify_application`, `coordinator.rs:9605`) — from four
+pure checks:
 
 | Check | Catches |
 |---|---|
@@ -1058,8 +1059,29 @@ recorded behind that design still describes it — a fact about the project's hi
 broken record is `unknown`, with the reason. Editing the composition is the supported way to change a
 design, so a stale design is not a broken tree, and a caller that confused the two could act on neither.
 
-This pass writes nothing and repairs nothing. What to do about a gap is the caller's, and a second
-writing pass is not obviously the answer.
+This pass writes nothing and repairs nothing **of its own**: what to do about a gap is the caller's, and a
+second writing pass is not obviously the answer. But the caller holding this answer is often the one that
+*cannot* act on it — a sheet has no editor to hand a person, and the gap is one edit away from cleared — so
+the door can run the repair itself, and only when it is asked:
+
+```json
+{ "rootDir": "…/sen66-ble", "application": { … }, "projectName": "sen66-ble", "refill": true }
+```
+
+`refill: true` runs the **same rounds** §6.5 describes — the scaffold's `fill_roots` are the permission, the
+write goes through the fill's own normalizer, a round is kept only when the gaps strictly fall, and one that
+does not is put back byte for byte — and answers with `refill: { rounds, gapsBefore, gapsAfter, rewritten,
+reverted, refused, unrepaired }` beside the same `ok`, `gaps` and `freshness` it always carried. The `gaps`
+in the answer are the tree's **after** the rounds, so `ok` stays the tree's verdict rather than the repair's.
+
+**Off by default here, on by default at the build door**, and the asymmetry is the decision: a build's promise
+is a built application, so repairing is what it is *for*; a check that writes without being asked is one whose
+answer a caller can no longer compare against the tree it just named. `refill` is absent from an answer whose
+rounds never ran — a tree with no gaps, or one with no stored scaffold to say what a model may rewrite.
+
+The wizard uses this: `SpireBridge.verifyComposition` sends `refill: true` and names each file the core
+rewrote in the run's log (`Repaired main/main.cpp: 1 file repaired: 2 gaps → 1`), and a run that still stops
+on gaps says the repair was tried, so the message never tells a person to fix something nothing attempted.
 
 ### 6.2 The manifest, corrected against what the writing pass actually wrote
 
@@ -1092,7 +1114,7 @@ subtler than text, and the next stage's only strict requirement is that the text
 
 ### 6.4 The repair loop
 
-`createProject/Repair` (`handle_create_project_repair_from_build`, `coordinator.rs:7896`) is a rewrite pass
+`createProject/Repair` (`handle_create_project_repair_from_build`, `coordinator.rs:10259`) is a rewrite pass
 over whichever files the compiler named, and it demands three things because each is a permission or a
 truth:
 
@@ -1135,14 +1157,17 @@ than a promise.
 
 Sections 6.1–6.4 are four legs in a row, and every caller that wanted a *built* application had to hold
 them in the right order itself — the SwiftUI sheet did, and a person at a terminal could not. So the four
-are also one door, `createProject/BuildComposition` (`handle_build_composition`, `coordinator.rs:7960`):
+are also one door, `createProject/BuildComposition` (`handle_build_composition`, `coordinator.rs:10114`):
 
 ```json
-{ "rootDir": "…/sen66-ble", "force": false, "settle": true, "repair": true, "rounds": 2 }
+{ "rootDir": "…/sen66-ble", "force": false, "settle": true, "repair": true, "maxRounds": 2 }
 ```
 
-It answers with `ok`, the `phase` that answered — **`composition` | `manifest` | `built` | `build`**, which
-says *which leg refused* — and `gaps`, `platform`, `manifest`, `build` as each leg produced them.
+It answers with `ok`, the `phase` that answered — **`composition` | `manifest` | `build` | `host-tests` |
+`built`**, which says *which leg refused* — and `gaps`, `platform`, `manifest`, `build`, `hostTests` as each
+leg produced them. `maxRounds` is the one cap shared by both loops that have one: the gap refill's (default
+1, clamped to 3) and the compile-and-fix loop's (default 5, clamped to 10), so a caller that sets it sets
+both.
 
 The order is the point, and two of the choices in it are refusals:
 
@@ -1151,12 +1176,30 @@ The order is the point, and two of the choices in it are refusals:
   the only way past it, and it is the caller *saying* they know;
 - **settle the manifest second**, because `finalize_application_manifest` decides from the sources as they
   are — after a repair, not before;
-- **build third, repair fourth, and re-verify between rounds** — the repair loop is bounded by `rounds`
+- **build third, repair fourth, and re-verify between rounds** — the repair loop is bounded by `maxRounds`
   here rather than by a caller's judgement, and a round that does not move the compiler's error count ends
   the loop instead of spending the next one on the same text.
 
 `repair: false` stops at the first build's verbatim output, which is what a caller who wants to read it
 themselves asks for — the same `build_build` leg, no pass over it.
+
+**A gap that names a file is repaired before the refusal is final.** The `ScaffoldSpec` the tree was
+written from was kept beside its design when it was scaffolded (`composition_persist`), so this leg reads
+back what the scaffold left open and asks a model for a whole-file rewrite of each file a gap names —
+`main/main.cpp:12 still declares … as a value-initialised bus handle` is one edit away from cleared, and a
+refusal that only a person with an editor can act on is a dead end for everything else. The scaffold's
+`fill_roots` / `structural_files` are the permission, the answer goes through the fill's own normalizer
+(`idf_projects::prepare_filled_source`), and a round that does not strictly reduce the gap count is put
+back byte for byte. The answer — or the refusal — carries `refill: { rounds, gapsBefore, gapsAfter,
+rewritten, reverted, refused, unrepaired }`. `refill: false` asks for the refusal as it stands, and a gap
+that names **no** file (`the composition uses no spire::Actor`) is never attempted: settling that is a
+fill's work, and the report says so instead of spending a model turn on one file of a whole tree.
+
+The rounds are one shared helper (`settle_composition_gaps`, `coordinator.rs:10025`), and that is more than
+tidiness: this door and §6.1's check judge a round by the **same** call — `verify_application_against`, the
+check the caller was refused by — so a repair cannot be measured by a second opinion that could disagree with
+the refusal that asked for it. What each door owns is only its answer: this one wraps the rounds in a gate
+that either opens the build or refuses, and the check wraps them in the verdict it already had.
 
 ### 6.6 A command that needs no client
 
@@ -1169,11 +1212,12 @@ so a run that took the ordinary startup path would sit silent and forever at a s
 open.
 
 ```
-spire-esp32 --build-composition ../sen66-ble                  # verify, settle, build, repair up to 2 rounds
+spire-esp32 --build-composition ../sen66-ble                  # verify, settle, build, repair with the defaults
 spire-esp32 --build-composition ../sen66-ble --force          # build even though the tree has gaps
 spire-esp32 --build-composition ../sen66-ble --no-repair      # stop at the first build's output
 spire-esp32 --build-composition ../sen66-ble --no-settle      # leave the manifest exactly as written
-spire-esp32 --build-composition ../sen66-ble --rounds 4       # more repair rounds before giving up
+spire-esp32 --build-composition ../sen66-ble --no-refill      # a gap is refused, not handed to a model
+spire-esp32 --build-composition ../sen66-ble --rounds 4       # more rounds for both loops before giving up
 ```
 
 `ok: false` exits `1` and the answer is still printed, because the gaps are the useful part of a failure.

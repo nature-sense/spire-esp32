@@ -117,6 +117,16 @@ struct CreateProjectSheet: View {
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
                     }
+                    // **The core could not read a component's record.** The same amber and the same
+                    // reason: not a failure, but a requirement a person wrote is not in this build and
+                    // the core names which components lost one.
+                    if let recordsWarning = authoring.recordsWarning {
+                        Text(recordsWarning)
+                            .font(.appMicro)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
                 }
             }
             .frame(maxHeight: .infinity)

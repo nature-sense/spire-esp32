@@ -1324,6 +1324,123 @@ impl CoordinatorActor {
     }
 }
 
+/// **What a gate refusal is**, in the two shapes the composition leg can answer in — which go over the
+/// wire as one shape and must not be confused here.
+///
+/// `NotAnApplication` is a tree that is not this design's application: no root to build, no
+/// `composition.spire`, or a design that does not hold together. Nothing inside the tree can be
+/// rewritten to make it one — the answer is in the request or in the design, not in a file.
+///
+/// `Gaps` is the application, with the facts that disagree with its composition. Each of those is a file
+/// and a line, and rewriting the file a gap names is exactly what clears it — so this carries the root
+/// the gaps are relative to, rather than making the leg that repairs them read the tree again to learn
+/// what it was just told.
+#[derive(Debug)]
+enum CompositionRefusal {
+    /// Not this design's application. Carries the answer as it goes over the wire.
+    NotAnApplication(serde_json::Value),
+    /// The application, and the gaps that disagree with its composition.
+    Gaps {
+        root: std::path::PathBuf,
+        gaps: Vec<String>,
+    },
+}
+
+impl CompositionRefusal {
+    /// The answer on the wire: **one shape**, whatever the gate decided, because a caller reading `phase`
+    /// must not have to know which of the two it got (see [`CoordinatorActor::composition_build_gate`]).
+    ///
+    /// Used by the tests that read a refusal, and by nothing else: the door itself always has a repair to
+    /// report beside the gaps, so it builds the answer with
+    /// [`CompositionRefill::attach`](CompositionRefill) instead.
+    #[cfg(test)]
+    fn into_answer(self) -> serde_json::Value {
+        match self {
+            Self::NotAnApplication(answer) => answer,
+            Self::Gaps { gaps, .. } => CoordinatorActor::gaps_refusal(gaps),
+        }
+    }
+}
+
+/// What a build of a composition gets once the gate has opened: the three things the legs below need, and
+/// **what the gap repair did** when it ran (absent when it did not).
+struct OpenedComposition {
+    root: std::path::PathBuf,
+    spec: crate::build::application_spec::ApplicationSpec,
+    gaps: Vec<String>,
+    refill: Option<serde_json::Value>,
+}
+
+/// **What the gap leg did**, accumulated across rounds and reported in one field on whichever answer the
+/// call earns — the build's, or the refusal's.
+///
+/// A model rewrote files inside a door the caller asked to *build*; the caller is told so in the answer it
+/// already decodes rather than in a log line it may never read.
+#[derive(Debug, Default)]
+struct CompositionRefill {
+    /// Rounds that reached a model. Zero means the repair never ran, which is when the field is absent.
+    rounds: usize,
+    /// The gaps the first round was handed — the "from" of the only number that says whether the repair
+    /// helped.
+    gaps_before: usize,
+    /// Files this repair wrote and **left in place**, relative to the project root. A file whose round was
+    /// put back is in `reverted` and not here: the two lists are read as "what changed" and "what was
+    /// changed back", so a path must not be in both.
+    rewritten: Vec<String>,
+    /// Files put back because their round did not make the tree strictly nearer its design.
+    reverted: Vec<String>,
+    /// The files whose rewrite was refused, each with the reason — a proposal that did not parse, a file
+    /// that could not be read or written, an answer that changed nothing.
+    refused: Vec<serde_json::Value>,
+    /// The gaps no file of the model's answers: a locked file's, or one that names no file at all.
+    unrepaired: Vec<String>,
+}
+
+impl CompositionRefill {
+    /// The wire shape, or `None` when no round ran — an absent field rather than a report of a repair
+    /// that never happened.
+    fn answer(&self, gaps_now: usize) -> Option<serde_json::Value> {
+        if self.rounds == 0 {
+            return None;
+        }
+        Some(serde_json::json!({
+            "rounds": self.rounds,
+            "gapsBefore": self.gaps_before,
+            "gapsAfter": gaps_now,
+            "rewritten": self.rewritten,
+            "reverted": self.reverted,
+            "refused": self.refused,
+            "unrepaired": self.unrepaired,
+        }))
+    }
+
+    /// The same answer attached to a refusal, built in one place so the refusal and the build's answer
+    /// cannot report the repair differently.
+    fn attach(&self, mut answer: serde_json::Value, gaps_now: usize) -> serde_json::Value {
+        if let Some(refill) = self.answer(gaps_now) {
+            answer["refill"] = refill;
+        }
+        answer
+    }
+
+    /// Record a gap no rewrite answers, once — a gap that survives a round is reported in every round it
+    /// survived, and the list is read as a set.
+    fn note_unrepaired(&mut self, gap: &str) {
+        if !self.unrepaired.iter().any(|known| known == gap) {
+            self.unrepaired.push(gap.to_string());
+        }
+    }
+
+    /// Record a file this repair wrote, once. A second round on the same file is the same file **changed**,
+    /// and `rewritten` is read as the set of what is different now — a path repeated per round would make
+    /// the caller count rounds rather than files.
+    fn note_rewritten(&mut self, path: &str) {
+        if !self.rewritten.iter().any(|known| known == path) {
+            self.rewritten.push(path.to_string());
+        }
+    }
+}
+
 /// Bridges the actor-free autofix loop ([`crate::build::autofix`]) to the real
 /// LLM and build actors.
 struct CoordinatorAutofix<'a> {
@@ -6663,11 +6780,7 @@ impl CoordinatorActor {
                 return self.memory_graph_tx.clone();
             }
         }
-        let Some(library_graph) = self
-            .ffi
-            .as_ref()
-            .map(|d| d.library_graph_tx.clone())
-        else {
+        let Some(library_graph) = self.ffi.as_ref().map(|d| d.library_graph_tx.clone()) else {
             return self.memory_graph_tx.clone();
         };
         // A missing library has no `components/` to describe and no store to read; creating the
@@ -6964,7 +7077,9 @@ impl CoordinatorActor {
                     .await;
                 // Populate first-class target nodes so the graph can be queried
                 // via project/getBuildTarget (deps/platform/files).
-                let _ = populate_target_graph(deps.memory_graph_tx.clone(), &analysis.build_systems).await;
+                let _ =
+                    populate_target_graph(deps.memory_graph_tx.clone(), &analysis.build_systems)
+                        .await;
                 // Boards are deliberately NOT reached here. Only one board tends
                 // to be up (the one being developed), and the MCP client's
                 // mailbox is serial, so dialing the others would queue-delay the
@@ -9399,8 +9514,9 @@ impl CoordinatorActor {
     /// constructor it calls (see `idf_projects::spawn_argument_gaps`). The caller is told rather than
     /// handed a plausible wrong application.
     ///
-    /// It writes nothing and repairs nothing: what to do about a gap is the caller's, and a second fill is
-    /// not obviously the answer (see `idf_projects::composition_gaps`).
+    /// The check itself writes nothing and repairs nothing: what to do about a gap is the caller's, and a
+    /// second fill is not obviously the answer (see `idf_projects::composition_gaps`). The **door** can
+    /// repair one when it is asked to — see [`CoordinatorActor::handle_verify_application`].
     ///
     /// The design is the tree's, and the caller's copy only for a tree that states none — see
     /// [`CoordinatorActor::application_for_pass`] — which is what lets a project whose composition was
@@ -9496,13 +9612,33 @@ impl CoordinatorActor {
     /// reason) and `ok` is left exactly as the structural check left it. A stale design is not a broken
     /// tree — editing the composition is the supported way to change a design — so a caller that could
     /// not tell the two apart could act on neither.
+    ///
+    /// **`refill: true` asks the check to clear what it finds, first.** A gap that names a file is one edit
+    /// away from cleared, and the caller holding this answer is often the one that cannot make it — a sheet
+    /// that has just watched a fill write the tree has nothing to offer a person but a line number and an
+    /// editor, and everything it needs to try the fix itself. So this leg can run the same rounds the build
+    /// door runs ([`Self::settle_composition_gaps`]) and answer with `refill` saying what they did.
+    ///
+    /// **Off by default**, unlike the build door, and the asymmetry is the point: a build's promise is a
+    /// built application, so repairing is what it is *for*; a check that writes without being asked is one
+    /// whose answer a caller can no longer compare against the tree it just named. The gaps in the answer
+    /// are always the tree's gaps **after** the rounds, so `ok` stays the tree's verdict rather than the
+    /// repair's.
     async fn handle_verify_application(&self, params: &serde_json::Value) -> serde_json::Value {
         let (root, spec, gaps) = match Self::verify_application_against(params) {
             Ok(checked) => checked,
             Err(error) => return error,
         };
+        let mut report = CompositionRefill::default();
+        let gaps = if gaps.is_empty() || !Self::refill_requested(params, false) {
+            gaps
+        } else {
+            self.settle_composition_gaps(params, &root, gaps, &mut report, true)
+                .await
+        };
         let freshness = self.design_freshness(params, &root, &spec).await;
-        Self::verify_application_answer(&gaps, freshness)
+        let gaps_now = gaps.len();
+        report.attach(Self::verify_application_answer(&gaps, freshness), gaps_now)
     }
 
     /// **Does the decision behind a design still describe it?** — read out of the memory graph, as this
@@ -9591,6 +9727,13 @@ impl CoordinatorActor {
     /// a tree that carries gaps is not built. Splitting it out is what lets the refusal be tested
     /// without a toolchain — the reason `verify_application_against` is static in the first place — and
     /// keeps the handler to the order of the legs.
+    ///
+    /// The refusal is returned as [`CompositionRefusal`] rather than as the answer on the wire, because
+    /// the two shapes it can take are **not the same refusal**: a tree that is not this design's
+    /// application is a wrong request or a wrong design, while a tree that carries gaps is that
+    /// application with a file's worth of disagreement in it. A caller decodes one shape either way
+    /// ([`CompositionRefusal::into_answer`]); only this side has to tell them apart, and the leg that
+    /// repairs the gaps needs the second one's files.
     fn composition_build_gate(
         params: &serde_json::Value,
     ) -> Result<
@@ -9599,7 +9742,7 @@ impl CoordinatorActor {
             crate::build::application_spec::ApplicationSpec,
             Vec<String>,
         ),
-        serde_json::Value,
+        CompositionRefusal,
     > {
         let (root, spec, gaps) = match Self::verify_application_against(params) {
             Ok(checked) => checked,
@@ -9609,12 +9752,12 @@ impl CoordinatorActor {
             // phase; the reason is in `gaps` and in `error` so neither reader has to look twice.
             Err(reason) => {
                 let message = reason.get("error").cloned().unwrap_or(reason);
-                return Err(serde_json::json!({
+                return Err(CompositionRefusal::NotAnApplication(serde_json::json!({
                     "ok": false,
                     "phase": "composition",
                     "gaps": [message.clone()],
                     "error": message,
-                }));
+                })));
             }
         };
         // A caller that has seen the gaps and still wants the compiler's opinion says so. The default
@@ -9624,19 +9767,414 @@ impl CoordinatorActor {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         if !gaps.is_empty() && !force {
-            return Err(serde_json::json!({
-                "ok": false,
-                "phase": "composition",
-                "gaps": gaps,
-                "error": format!(
-                    "the tree does not match its composition: {} gap(s), and each one names the file \
-                     and the line it is on. Nothing was built — fix them, then ask again; \
-                     `force: true` builds the tree as it stands.",
-                    gaps.len()
-                ),
-            }));
+            return Err(CompositionRefusal::Gaps { root, gaps });
         }
         Ok((root, spec, gaps))
+    }
+
+    /// The answer a tree that carries gaps gets, built in one place so the gate and the leg that gives up
+    /// on repairing it cannot answer in two different shapes.
+    fn gaps_refusal(gaps: Vec<String>) -> serde_json::Value {
+        let count = gaps.len();
+        serde_json::json!({
+            "ok": false,
+            "phase": "composition",
+            "gaps": gaps,
+            "error": format!(
+                "the tree does not match its composition: {count} gap(s), and each one names the file \
+                 and the line it is on. Nothing was built — fix them, then ask again; \
+                 `force: true` builds the tree as it stands.",
+            ),
+        })
+    }
+
+    /// Put a round back, byte for byte, and answer the files that were put back.
+    ///
+    /// A write that cannot be undone is logged and left out of the list rather than reported as reverted:
+    /// the caller reads `reverted` to know what is **not** changed, and a file that is still rewritten
+    /// under that heading would be the one lie this report could tell.
+    fn restore_originals(
+        root: &std::path::Path,
+        originals: &[(std::path::PathBuf, String)],
+    ) -> Vec<String> {
+        let mut reverted: Vec<String> = Vec::new();
+        for (path, original) in originals {
+            match std::fs::write(path, original) {
+                Ok(()) => reverted.push(
+                    path.strip_prefix(root)
+                        .map(|rel| rel.to_string_lossy().to_string())
+                        .unwrap_or_else(|_| path.to_string_lossy().to_string()),
+                ),
+                Err(e) => tracing::warn!(
+                    "[COORDINATOR] a composition refill could not be put back: {}: {e}",
+                    path.display()
+                ),
+            }
+        }
+        tracing::info!(
+            "[COORDINATOR] composition refill round put back {} file(s): {reverted:?}",
+            reverted.len()
+        );
+        reverted
+    }
+
+    /// **One round of the gap repair**: every file the gaps name, rewritten once, written as a fill would
+    /// have written it.
+    ///
+    /// Answers the bytes each write replaced, so the loop can put a round back that did not help; the
+    /// per-file refusals and the gaps no file answers are recorded in `report` as they are found. The
+    /// permission model has already been applied
+    /// ([`crate::build::generic_helpers::composition_refill_plan`]) — every target here is a file the
+    /// scaffold left open — so this loop's only decision is what to do with each answer.
+    ///
+    /// The write goes through [`crate::build::idf_projects::prepare_filled_source`], the same call the
+    /// fill's executor makes: a refill must not be able to write what a fill could not have.
+    async fn refill_composition_gaps(
+        &self,
+        root: &std::path::Path,
+        spec: &crate::subsystems::build::build_manager::ScaffoldSpec,
+        gaps: &[String],
+        report: &mut CompositionRefill,
+    ) -> Vec<(std::path::PathBuf, String)> {
+        use crate::build::generic_helpers::{composition_refill_plan, composition_refill_prompt};
+
+        let plan = composition_refill_plan(root, &spec.fill_roots, &spec.structural_files, gaps);
+        for gap in &plan.unrepaired {
+            report.note_unrepaired(gap);
+        }
+        let mut originals: Vec<(std::path::PathBuf, String)> = Vec::new();
+        if plan.targets.is_empty() {
+            return originals;
+        }
+        // The design the files have to match, read once for the round: one read means one design, even
+        // when a person is editing `composition.spire` while this runs.
+        let design =
+            std::fs::read_to_string(root.join(crate::build::idf_projects::COMPOSITION_FILE)).ok();
+        self.activity(
+            "llm",
+            "verify",
+            "info",
+            format!(
+                "Composition gaps: {} across {} file(s) — repairing",
+                gaps.len(),
+                plan.targets.len()
+            ),
+            None,
+        );
+
+        for target in &plan.targets {
+            let relative = target
+                .path
+                .strip_prefix(root)
+                .map(|path| path.to_string_lossy().to_string())
+                .unwrap_or_else(|_| target.path.to_string_lossy().to_string());
+            let content = match std::fs::read_to_string(&target.path) {
+                Ok(content) => content,
+                Err(e) => {
+                    report.refused.push(serde_json::json!({
+                        "path": relative,
+                        "reason": format!("cannot read it: {e}"),
+                    }));
+                    continue;
+                }
+            };
+            // What the scaffold wrote here, when it differs from what stands there now: the wiring the
+            // rest of the tree agrees with. Absent for a file no fill touched, and for one the scaffold
+            // never emitted — both of which teach the model nothing.
+            let scaffold = spec
+                .files
+                .iter()
+                .find(|file| file.path == relative)
+                .map(|file| file.content.as_str())
+                .filter(|written| *written != content);
+            let prompt = composition_refill_prompt(
+                &relative,
+                &content,
+                &target.gaps,
+                design.as_deref(),
+                scaffold,
+            );
+            match self.llm_rewrite(&relative, prompt).await {
+                Ok((proposed, syntax_ok, _usage)) if syntax_ok => {
+                    let proposed = crate::build::idf_projects::prepare_filled_source(
+                        &relative,
+                        &proposed,
+                        &spec.files,
+                    );
+                    // An answer identical to the file is not a rewrite. Writing it would still count as
+                    // one, and the round's verdict ("did it help?") would be read off a write that
+                    // changed nothing.
+                    if proposed == content {
+                        report.refused.push(serde_json::json!({
+                            "path": relative,
+                            "reason": "the rewrite changed nothing, so nothing was written",
+                        }));
+                        continue;
+                    }
+                    if let Err(e) = std::fs::write(&target.path, &proposed) {
+                        report.refused.push(serde_json::json!({
+                            "path": relative,
+                            "reason": format!("cannot write it: {e}"),
+                        }));
+                        continue;
+                    }
+                    report.note_rewritten(&relative);
+                    originals.push((target.path.clone(), content));
+                }
+                // A proposal that does not parse is refused rather than written — `llm_rewrite` already
+                // spent a second attempt on it with the syntax error quoted back.
+                Ok(_) => report.refused.push(serde_json::json!({
+                    "path": relative,
+                    "reason": "the rewrite did not parse, so it was not written",
+                })),
+                Err(e) => report.refused.push(serde_json::json!({
+                    "path": relative,
+                    "reason": e,
+                })),
+            }
+        }
+        originals
+    }
+
+    /// The **scaffold spec the tree was written from**, read out of the memory graph — the permission a
+    /// refill has, and the reason one was stored (see `composition_persist`'s module doc).
+    ///
+    /// The two answers that are not a spec are told apart because they are different facts: a store that
+    /// was never written (`Ok(None)` — a tree scaffolded before a spec could be kept, or one created by
+    /// hand) and a store that cannot be read (`Err` — a record that exists and is broken). Neither is
+    /// repaired: a refill with no permission model would be a model writing into a tree nobody told it
+    /// the shape of.
+    ///
+    /// `spec` in the request is **not** consulted here. Unlike `createProject/RepairFromBuild` — where
+    /// the caller holds the spec because it has just scaffolded — this door is asked about a tree that
+    /// already exists, and a caller's copy could be any spec at all.
+    async fn scaffold_for_refill(
+        &self,
+        params: &serde_json::Value,
+        root: &std::path::Path,
+    ) -> Result<Option<crate::subsystems::build::build_manager::ScaffoldSpec>, String> {
+        let Some(project_name) = Self::params_project_name(params, root) else {
+            return Err(
+                "the tree's root has no name, so there is nothing to look its scaffold up by"
+                    .to_string(),
+            );
+        };
+        match crate::subsystems::project::composition_persist::load_scaffold_spec(
+            &self.memory_graph_tx,
+            &project_name,
+        )
+        .await
+        {
+            Ok(stored) => Ok(stored),
+            Err(why) => Err(format!(
+                "the scaffold for '{project_name}' is stored and cannot be read: {why}"
+            )),
+        }
+    }
+
+    /// Whether this call may spend a model turn on a gap at all — `refill`, with the default the **door's
+    /// own promise** implies.
+    ///
+    /// The two doors that repair answer differently, and both defaults are the honest one for their job:
+    /// the build door repairs unless told not to, because its promise is a built application and a refusal
+    /// only a person with an editor could clear is a dead end for it; the verify door repairs only when
+    /// asked, because a *check* that writes without being asked is one whose answer a caller cannot
+    /// compare against the tree it just named.
+    fn refill_requested(params: &serde_json::Value, default: bool) -> bool {
+        params
+            .get("refill")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(default)
+    }
+
+    /// How many rounds a refill may take: the `maxRounds` the compiler loop takes, clamped tighter —
+    /// because a round here rewrites **every** file the gaps name, so a second one only helps when the
+    /// first changed the tree in a way its own gaps did not predict.
+    fn refill_rounds(params: &serde_json::Value) -> usize {
+        params
+            .get("maxRounds")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1)
+            .clamp(1, 3) as usize
+    }
+
+    /// **The refill loop, shared by the two doors that run it** — rewrite every file the gaps name, ask the
+    /// same check again, and keep only a round that strictly reduced the count.
+    ///
+    /// Answers the gaps the tree carries once the loop stops, and fills `report` as it goes. A round is
+    /// judged by [`Self::verify_application_against`] re-run over the same request — the check the caller
+    /// was refused by, and the one the build door's gate adds nothing to but its own decision to refuse.
+    /// **The permission is the scaffold's, which is why one is kept.** The spec stored when this tree was
+    /// scaffolded is read back here ([`Self::scaffold_for_refill`]) and its `fill_roots` /
+    /// `structural_files` decide what may be rewritten — the same rule the fill's executor applies, so a
+    /// refill is confined to what a fill could have written. A tree whose scaffold was never stored, or
+    /// one whose record is unreadable, is repaired **not at all**.
+    ///
+    /// Four things bound the loop, and each is a way it stops before spending a call:
+    ///
+    ///  * `refill_allowed` — false is the caller saying no model turn belongs in this call;
+    ///  * no target — every gap names a locked file, or none names a file at all (`composition_gaps`'s
+    ///    "this tree is not that composition" sentences). There is nothing to rewrite, and the refusal is
+    ///    the honest answer;
+    ///  * `maxRounds` — see [`Self::refill_rounds`];
+    ///  * **strict improvement**, the rule every model write in a build loop here follows: a round that
+    ///    does not leave strictly fewer gaps is put back byte for byte and the loop stands. A loop that
+    ///    could keep a non-improving round is one that could walk a tree downhill a round at a time.
+    ///
+    /// `report.rounds == 0` when it returns is the loop saying it never reached a model, which is what
+    /// makes the field absent from the answer rather than a report of a repair that never happened.
+    async fn settle_composition_gaps(
+        &self,
+        params: &serde_json::Value,
+        root: &std::path::Path,
+        mut gaps: Vec<String>,
+        report: &mut CompositionRefill,
+        refill_allowed: bool,
+    ) -> Vec<String> {
+        let rounds = Self::refill_rounds(params);
+        // The bytes the round in flight replaced, so a round that did not help can be put back. Cleared —
+        // not reverted — the moment a round earns them.
+        let mut originals: Vec<(std::path::PathBuf, String)> = Vec::new();
+        let mut gaps_before = 0usize;
+        let mut stopped = false;
+        loop {
+            // **Did the round in flight help?** Only a read of the files can say, so the caller's own check
+            // is run again here: its answer is what the next round is handed — or, when the loop stops,
+            // what the caller is finally told.
+            if !originals.is_empty() {
+                gaps = match Self::verify_application_against(params) {
+                    Ok((_, _, read)) => read,
+                    // A tree that is no longer this design's application ends the loop on the gaps it last
+                    // read: mid-round that can only happen if a rewrite broke the tree's own design, which
+                    // no target of `composition_refill_plan` can reach.
+                    Err(_) => return gaps,
+                };
+                if gaps.len() < gaps_before {
+                    originals.clear();
+                } else {
+                    report.reverted = Self::restore_originals(root, &originals);
+                    // What was written and then put back is not a change: the caller reads these two lists
+                    // as "what is different now" and "what was undone", so a path belongs to one of them.
+                    report
+                        .rewritten
+                        .retain(|path| !report.reverted.iter().any(|back| back == path));
+                    originals.clear();
+                    self.activity(
+                        "llm",
+                        "verify",
+                        "warning",
+                        format!(
+                            "✗ Composition refill: {} gap(s) after the rewrite, {} before — put back",
+                            gaps.len(),
+                            gaps_before
+                        ),
+                        None,
+                    );
+                    // The gaps the caller is told have to describe the tree that is on disk **now** — the
+                    // one the put-back restored — because the gaps of the state that was just undone name
+                    // a line nobody can find. A check that cannot answer falls back to the read above.
+                    gaps = match Self::verify_application_against(params) {
+                        Ok((_, _, read)) => read,
+                        Err(_) => gaps,
+                    };
+                    return gaps;
+                }
+            }
+
+            if stopped || !refill_allowed || report.rounds >= rounds {
+                return gaps;
+            }
+            let stored = match self.scaffold_for_refill(params, root).await {
+                Ok(stored) => stored,
+                Err(why) => {
+                    tracing::warn!("[COORDINATOR] composition refill refused: {why}");
+                    return gaps;
+                }
+            };
+            let Some(spec) = stored else {
+                tracing::info!(
+                    "[COORDINATOR] composition gaps in {} left alone: the scaffold this tree was written \
+                     from was never stored, so nothing says what a model may rewrite",
+                    root.display()
+                );
+                return gaps;
+            };
+            report.rounds += 1;
+            if report.gaps_before == 0 {
+                report.gaps_before = gaps.len();
+            }
+            gaps_before = gaps.len();
+            originals = self
+                .refill_composition_gaps(root, &spec, &gaps, report)
+                .await;
+            // A round that wrote nothing cannot have helped, and the next one would put the same question
+            // to the same tree: every target was unreadable or answered unchanged, so the loop is done.
+            if originals.is_empty() {
+                stopped = true;
+            }
+        }
+    }
+
+    /// **The gate, and the one repair a refusal may ask for before it is final.**
+    ///
+    /// The gaps [`Self::verify_application_against`] finds are facts about *files*: a bus handle still
+    /// value-initialised at `main/main.cpp:12`, a `spawn` whose arguments disagree with the constructor
+    /// beside it. A caller refused the build of its own application is holding a sentence it can act on
+    /// only if it is a person with an editor — so the leg that can write a file asks a model for the
+    /// rewrite instead, once per file the gaps name, and asks the gate again. The rounds are
+    /// [`Self::settle_composition_gaps`], shared with [`Self::handle_verify_application`]; what is this
+    /// door's own is the two answers it wraps around them — an opened build, or the refusal.
+    ///
+    /// `force: true` never reaches any of this: the gate opens, the tree is built as it stands, and no
+    /// model is asked.
+    async fn composition_gate_with_refill(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<OpenedComposition, serde_json::Value> {
+        let (root, gaps) = match Self::composition_build_gate(params) {
+            // Opened first time: either the tree had nothing to repair, or the caller forced the build
+            // past gaps it knows about. Either way no round ran, and the report is the absent one.
+            Ok((root, spec, gaps)) => {
+                return Ok(OpenedComposition {
+                    refill: CompositionRefill::default().answer(gaps.len()),
+                    root,
+                    spec,
+                    gaps,
+                })
+            }
+            Err(CompositionRefusal::NotAnApplication(answer)) => return Err(answer),
+            // The spec the gate carried is not the one a refill may use: that one comes from the store
+            // (`scaffold_for_refill`), because a tree that already exists is not necessarily the tree the
+            // caller has a spec for.
+            Err(CompositionRefusal::Gaps { root, gaps }) => (root, gaps),
+        };
+
+        let mut report = CompositionRefill::default();
+        // The gate is asked once more rather than the loop's own last read being trusted: it is the same
+        // call that refused the tree, so the answer below is about the tree on disk **now**, whichever way
+        // the rounds ended.
+        let _ = self
+            .settle_composition_gaps(
+                params,
+                &root,
+                gaps,
+                &mut report,
+                Self::refill_requested(params, true),
+            )
+            .await;
+        match Self::composition_build_gate(params) {
+            Ok((root, spec, gaps)) => Ok(OpenedComposition {
+                refill: report.answer(gaps.len()),
+                root,
+                spec,
+                gaps,
+            }),
+            Err(CompositionRefusal::NotAnApplication(answer)) => Err(answer),
+            Err(CompositionRefusal::Gaps { gaps, .. }) => {
+                let gaps_now = gaps.len();
+                Err(report.attach(Self::gaps_refusal(gaps), gaps_now))
+            }
+        }
     }
 
     /// `createProject/BuildComposition` — **a composition in, a compiled application out.**
@@ -9665,13 +10203,25 @@ impl CoordinatorActor {
     /// wrong answer to give. The gaps come back with `phase: "composition"`, and `force: true` builds
     /// anyway for a caller that wants the compiler's opinion of a tree it knows is imperfect.
     ///
+    /// **A gap that names a file is repaired before the tree is refused.** The composition's own spec was
+    /// kept when this tree was scaffolded, so the build door no longer hands an automated caller a
+    /// refusal only a person with an editor could clear: it asks a model to rewrite the file each gap
+    /// names, puts the round back if the gaps did not strictly fall, and answers with what it did in
+    /// `refill` ([`Self::composition_gate_with_refill`]). `refill: false` asks for the refusal as it
+    /// stands and spends no model turn.
+    ///
     /// `settle: false` skips the manifest pass, and `repair: false` asks for a plain build
     /// (`build_build`) instead of the repair loop. Neither is off by default: the point of one call is
     /// that the ordinary answer is the whole pipeline. The answer carries `ok`, the phase that decided
     /// it, the gaps, the manifest's dependencies and the build's own report.
     async fn handle_build_composition(&self, params: &serde_json::Value) -> serde_json::Value {
-        let (root, spec, gaps) = match Self::composition_build_gate(params) {
-            Ok(checked) => checked,
+        let OpenedComposition {
+            root,
+            spec,
+            gaps,
+            refill,
+        } = match self.composition_gate_with_refill(params).await {
+            Ok(opened) => opened,
             Err(refusal) => return refusal,
         };
 
@@ -9695,12 +10245,18 @@ impl CoordinatorActor {
                 "application": application,
             }));
             if let Some(error) = reply.get("error") {
-                return serde_json::json!({
+                let mut answer = serde_json::json!({
                     "ok": false,
                     "phase": "manifest",
                     "gaps": gaps,
                     "error": error,
                 });
+                // The gap leg ran before this one, so its report belongs here too: a caller reading the
+                // manifest's refusal is still looking at a tree a model may have rewritten.
+                if let Some(refill) = refill.clone() {
+                    answer["refill"] = refill;
+                }
+                return answer;
             }
             reply
         } else {
@@ -9767,7 +10323,7 @@ impl CoordinatorActor {
                 })
             })
             .collect();
-        serde_json::json!({
+        let mut answer = serde_json::json!({
             "ok": built && tests_ok,
             "phase": phase,
             // The composition's gaps and the tests' gaps are the same field because they refuse the
@@ -9778,7 +10334,14 @@ impl CoordinatorActor {
             "manifest": manifest,
             "build": build,
             "hostTests": host_tests,
-        })
+        });
+        // What the gap leg did, when it ran at all: a model rewrote files inside a call the caller asked
+        // to *build*, so it is told in the answer it already decodes. Absent when no round ran — there
+        // were no gaps, the caller forced the build, or it asked for no refill.
+        if let Some(refill) = refill {
+            answer["refill"] = refill;
+        }
+        answer
     }
 
     /// `createProject/RepairFromBuild` — a **build's errors back to the model**, as fill steps.
@@ -11924,7 +12487,8 @@ wiring:
         let refusal = CoordinatorActor::composition_build_gate(&serde_json::json!({
             "rootDir": root.path().to_string_lossy(),
         }))
-        .expect_err("a tree with a gap is not built");
+        .expect_err("a tree with a gap is not built")
+        .into_answer();
 
         assert_eq!(
             refusal.get("phase").and_then(|v| v.as_str()),
@@ -11967,13 +12531,54 @@ wiring:
         assert_eq!(spec.board.chip, "esp32p4", "and the board is the design's");
     }
 
+    /// **A repair that never ran is absent, and one that ran says what it did.** The field is read beside
+    /// the gaps by a caller deciding whether to look at the files again, so `rounds: 0` must not appear as
+    /// a report of a repair that wrote nothing — an absent field and "nothing was rewritten" are the same
+    /// JSON otherwise, and they are different facts.
+    #[test]
+    fn a_refill_report_is_absent_until_a_round_runs() {
+        let untouched = CompositionRefill::default();
+        assert!(
+            untouched.answer(2).is_none(),
+            "no round ran, so there is nothing to report"
+        );
+
+        let mut report = CompositionRefill {
+            rounds: 1,
+            gaps_before: 2,
+            ..CompositionRefill::default()
+        };
+        report.rewritten.push("main/main.cpp".to_string());
+        report.note_unrepaired("the composition uses no `spire::Actor`");
+        // Twice, because a gap that survives a round is reported in every round it survived.
+        report.note_unrepaired("the composition uses no `spire::Actor`");
+
+        let answer = report.answer(1).expect("a round ran");
+        assert_eq!(answer["rounds"], 1);
+        assert_eq!(answer["gapsBefore"], 2);
+        assert_eq!(answer["gapsAfter"], 1);
+        assert_eq!(answer["rewritten"][0], "main/main.cpp");
+        assert_eq!(
+            answer["unrepaired"].as_array().map(|gaps| gaps.len()),
+            Some(1),
+            "a repeated gap is one entry: {answer}"
+        );
+
+        // The same report rides on a refusal, so one answer says what is left and what it cost.
+        let refusal = report.attach(CoordinatorActor::gaps_refusal(vec!["left".to_string()]), 1);
+        assert_eq!(refusal["phase"], "composition");
+        assert_eq!(refusal["refill"]["rounds"], 1);
+        assert_eq!(refusal["gaps"][0], "left");
+    }
+
     /// **The request has to name a tree, and the tree a design.** Neither is a gap in the tree, so neither
     /// arrives as a list of gaps: the reason is a sentence, the phase says which leg said it, and a caller
     /// can tell "I was asked wrongly" from "the tree is wrong" before reading a word of it.
     #[test]
     fn a_build_of_a_composition_needs_a_tree_and_a_design() {
         let no_root = CoordinatorActor::composition_build_gate(&serde_json::json!({}))
-            .expect_err("no tree to build");
+            .expect_err("no tree to build")
+            .into_answer();
         assert_eq!(
             no_root.get("phase").and_then(|v| v.as_str()),
             Some("composition"),
@@ -12005,7 +12610,8 @@ wiring:
         let no_design = CoordinatorActor::composition_build_gate(&serde_json::json!({
             "rootDir": root.path().to_string_lossy(),
         }))
-        .expect_err("a tree with no composition");
+        .expect_err("a tree with no composition")
+        .into_answer();
         assert_eq!(
             no_design.get("phase").and_then(|v| v.as_str()),
             Some("composition"),

@@ -74,6 +74,7 @@ async fn scaffold(
             embedded: true,
             library: library.map(str::to_string),
             application: application.cloned(),
+            components: Vec::new(),
             reply_to: r_tx,
         })
         .await

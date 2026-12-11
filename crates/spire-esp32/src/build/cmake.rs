@@ -206,6 +206,7 @@ impl Actor for CmakeBuildModule {
                 embedded: _,
                 library: _library,
                 application: _application,
+                components: _components,
                 reply_to,
             } => {
                 let bc = r#"cmake_minimum_required(VERSION 3.16)

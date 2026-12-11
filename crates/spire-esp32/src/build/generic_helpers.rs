@@ -1102,11 +1102,160 @@ pub fn warning_edit_prompt(
     out
 }
 
+/// One file a **composition gap** names, with every gap that names it.
+///
+/// The unit is the file, not the gap, because the write is: a repair rewrites a whole file, so two
+/// gaps in one file are one rewrite, and two rewrites of the same file in one round would be one
+/// overwriting the other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefillTarget {
+    /// The file, resolved against the project root (`<root>/main/main.cpp`).
+    pub path: PathBuf,
+    /// Every gap that named it, verbatim, in the order the composition check reported them.
+    pub gaps: Vec<String>,
+}
+
+/// What a set of composition gaps can be repaired **with**: the files to rewrite, and the gaps no
+/// rewrite of a file can answer.
+///
+/// Both lists are always produced together — the caller reports `unrepaired` beside whatever the
+/// targets earned — so a gap cannot be dropped by being neither targeted nor reported.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RefillPlan {
+    /// The files a model may rewrite, each with the gaps that named it.
+    pub targets: Vec<RefillTarget>,
+    /// The gaps that stay a person's: no file of theirs to rewrite. Each is the gap verbatim.
+    pub unrepaired: Vec<String>,
+}
+
+/// The **file a composition gap names** — the leading `path:line` of a gap that carries a location, and
+/// nothing else.
+///
+/// A gap is a sentence, and the ones that name a place start with it (`main/main.cpp:12 passes …`).
+/// The place is the first whitespace-separated token, read through [`location_file`] so `path:line:col`
+/// and `path:line` both answer `path`; the token then has to be **a file in this tree** before it
+/// counts, which is what keeps a gap that merely *starts* with a word (`the composition was never
+/// written: …`) from being read as one that named `the`.
+fn gap_file(gap: &str, root: &Path) -> Option<String> {
+    let token = gap.split_whitespace().next()?;
+    let relative = location_file(token);
+    if relative.is_empty() || Path::new(&relative).is_absolute() {
+        return None;
+    }
+    root.join(&relative).is_file().then_some(relative)
+}
+
+/// **The gaps a fill can clear, sorted into the files that would clear them.**
+///
+/// The permission model is the scaffold's, and it is the whole reason the caller has to have kept the
+/// spec: a refill may rewrite a file under a `fill_root` and may not rewrite a `structural_file` — the
+/// same rule `project_creation`'s step executor enforces on a fill's writes, applied *before* a model is
+/// asked rather than after it answers. The two are written the same way on purpose, down to the
+/// empty-`fill_roots` case (empty means "no restriction", which is the opposite of what it reads as).
+///
+/// Every gap that no file of the model's answers goes to `unrepaired`, and its two shapes are different
+/// mistakes worth telling apart here rather than on the wire:
+///
+///  * **the gap names a locked file** — the scaffold's own wiring, or a build config. A refill that could
+///    rewrite those would be a refill that could break the build it is repairing;
+///  * **the gap names no file at all** — `composition_gaps`'s shapes: the composition was never written,
+///    it uses none of the framework, or it re-declares a component the library owns. No rewrite of one
+///    file settles "this tree is a bare loop rather than the reviewed composition": that is a **fill**,
+///    or a change to `composition.spire`, and the refusal says so.
+pub fn composition_refill_plan(
+    root: &Path,
+    fill_roots: &[String],
+    structural_files: &[String],
+    gaps: &[String],
+) -> RefillPlan {
+    let mut plan = RefillPlan::default();
+    for gap in gaps {
+        let Some(relative) = gap_file(gap, root) else {
+            plan.unrepaired.push(gap.clone());
+            continue;
+        };
+        let path = root.join(&relative);
+        let locked = structural_files.iter().any(|structural| {
+            structural.as_str() == relative.as_str()
+                || relative.starts_with(&format!("{}/", structural.trim_end_matches('/')))
+        });
+        let writable = fill_roots.is_empty()
+            || fill_roots
+                .iter()
+                .any(|fill_root| path.starts_with(root.join(fill_root)));
+        if locked || !writable {
+            plan.unrepaired.push(gap.clone());
+            continue;
+        }
+        match plan.targets.iter_mut().find(|target| target.path == path) {
+            Some(target) => target.gaps.push(gap.clone()),
+            None => plan.targets.push(RefillTarget {
+                path,
+                gaps: vec![gap.clone()],
+            }),
+        }
+    }
+    plan
+}
+
+/// Prompt for one file a **composition gap** named: clear the gaps by rewriting the whole file.
+///
+/// Deliberately the same shape as [`compile_fix_prompt`], and for the same reason: the reported lines
+/// are the whole request. A composition gap is already a sentence that names the place, says what is
+/// wrong with it, and — for a seam or an argument list — says what the fix is; what a model cannot see
+/// from the gap alone is the file it is in, the design the file has to match, and, when a fill has
+/// rewritten it, what the scaffold had written there before.
+///
+/// That last block is not a second instruction. The scaffold wrote each constructor and the one `spawn`
+/// that calls it together, so its bytes are the wiring the rest of the tree agrees with; shown beside a
+/// fill's rewrite, the disagreement a gap reports is visible in one look. It is shown only when the
+/// caller has a copy that **differs** from the file as it stands, because a file the fill never touched
+/// teaches nothing twice.
+pub fn composition_refill_prompt(
+    path: &str,
+    content: &str,
+    gaps: &[String],
+    design: Option<&str>,
+    scaffold: Option<&str>,
+) -> String {
+    let mut out = String::new();
+    out.push_str(
+        "Clear the COMPOSITION gaps in this C/C++ file by rewriting the WHOLE file. Each gap is a fact \
+         about the tree disagreeing with the application's design, and this file is where one of them \
+         lives.\n",
+    );
+    out.push_str(&format!("\nFile: {path}\n\nGaps:\n"));
+    for (i, gap) in gaps.iter().enumerate() {
+        out.push_str(&format!("{}. {}\n", i + 1, gap));
+    }
+    if let Some(design) = design {
+        out.push_str(&format!(
+            "\nThe composition this file has to match (`composition.spire`):\n```spire\n{design}\n```\n"
+        ));
+    }
+    if let Some(scaffold) = scaffold {
+        out.push_str(
+            "\nWhat the scaffold wrote for this file, before a fill rewrote it. Where the two disagree, \
+             the scaffold's signatures, argument order and names are the ones the rest of the tree was \
+             built against — shown so you can put that agreement back, not so you can restore the file:\n",
+        );
+        out.push_str(&format!("```cpp\n{scaffold}\n```\n"));
+    }
+    out.push_str(&format!("\nCurrent content:\n```cpp\n{content}\n```\n"));
+    out.push_str(
+        "\nReturn ONLY the complete corrected file inside a single ```cpp block.\n\
+         Change ONLY what is required to clear the gaps above, and keep the rest of the file — its \
+         includes, its other functions, its behaviour — byte-identical: this is a repair, not a fill, \
+         so do NOT re-architect the file, do NOT add a unit or a component the design does not state, \
+         do NOT reformat, do NOT reorder includes, and add no commentary outside the code block.",
+    );
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// `cpp_syntax_check` validates a header structurally (tree-sitter CST).
     #[test]
     fn cpp_syntax_check_reports_structural_errors() {
         let ok_content = "namespace demo { struct A { virtual void f() = 0; }; }";
@@ -1709,5 +1858,149 @@ ninja: build stopped: subcommand failed.";
         // With no related files the prompt is exactly the single-file shape the dashboard flow uses.
         let bare = compile_fix_prompt("/tmp/app/main/power.hpp", "// an actor\n", &[], &[]);
         assert!(!bare.contains("Do NOT rewrite these"), "{bare}");
+    }
+
+    /// **A gap is repaired in the file it names**, and two gaps in one file are one rewrite — the write
+    /// is per file, so a plan that listed the file twice would have the second answer overwrite the first.
+    #[test]
+    fn a_composition_gap_is_a_rewrite_of_the_file_it_names() {
+        let root = tempfile::tempdir().expect("a temp dir");
+        std::fs::create_dir_all(root.path().join("main")).unwrap();
+        std::fs::write(root.path().join("main/main.cpp"), "// the wiring\n").unwrap();
+        let fill_roots = vec!["main".to_string(), "components".to_string()];
+
+        let seam =
+            "main/main.cpp:12 still declares `sen66_handle` as a value-initialised bus handle — \
+                    the scaffold's placeholder, not a handle any bus returned."
+                .to_string();
+        let spawn =
+            "main/main.cpp:31 passes (handle, peer) to `hub::Hub`, but its constructor takes \
+                     (peer, handle)"
+                .to_string();
+        let plan = composition_refill_plan(
+            root.path(),
+            &fill_roots,
+            &["main/CMakeLists.txt".to_string()],
+            &[seam.clone(), spawn.clone()],
+        );
+
+        assert_eq!(plan.unrepaired, Vec::<String>::new(), "{plan:#?}");
+        assert_eq!(plan.targets.len(), 1, "one file, one rewrite: {plan:#?}");
+        assert_eq!(plan.targets[0].path, root.path().join("main/main.cpp"));
+        assert_eq!(
+            plan.targets[0].gaps,
+            vec![seam, spawn],
+            "and both gaps are carried in the order the check reported them"
+        );
+    }
+
+    /// **`path:line:col` is a location too**, and the column is not mistaken for a line — the same
+    /// reading `group_diagnostics` does for a compiler's own output.
+    #[test]
+    fn a_gap_that_names_a_column_still_names_its_file() {
+        let root = tempfile::tempdir().expect("a temp dir");
+        std::fs::create_dir_all(root.path().join("main")).unwrap();
+        std::fs::write(root.path().join("main/main.cpp"), "// the wiring\n").unwrap();
+        let plan = composition_refill_plan(
+            root.path(),
+            &["main".to_string()],
+            &[],
+            &["main/main.cpp:9:5 declares `radio::BusHandle radio_handle`".to_string()],
+        );
+        assert_eq!(plan.targets.len(), 1, "{plan:#?}");
+        assert_eq!(plan.targets[0].path, root.path().join("main/main.cpp"));
+    }
+
+    /// **A gap in a locked file is reported, never rewritten.** The scaffold locks `main/main.cpp` once
+    /// the wiring is complete, and a refill that could rewrite it would be one that could undo the spawn
+    /// order the design was transcribed into.
+    #[test]
+    fn a_gap_in_a_locked_file_is_reported_rather_than_rewritten() {
+        let root = tempfile::tempdir().expect("a temp dir");
+        std::fs::create_dir_all(root.path().join("main")).unwrap();
+        std::fs::write(root.path().join("main/main.cpp"), "// the wiring\n").unwrap();
+        let gap =
+            "main/main.cpp:31 passes (handle) to `hub::Hub`, but its constructor takes (peer)"
+                .to_string();
+
+        let locked = composition_refill_plan(
+            root.path(),
+            &["main".to_string()],
+            &["main/main.cpp".to_string()],
+            &[gap.clone()],
+        );
+        assert!(locked.targets.is_empty(), "nothing to rewrite: {locked:#?}");
+        assert_eq!(locked.unrepaired, vec![gap], "and it is not swallowed");
+
+        // A file outside every fill root is the other way a file is not the model's.
+        let outside = composition_refill_plan(
+            root.path(),
+            &["components".to_string()],
+            &[],
+            &["main/main.cpp:4 opens `spawn<…>` and never closes it".to_string()],
+        );
+        assert!(outside.targets.is_empty(), "{outside:#?}");
+        assert_eq!(outside.unrepaired.len(), 1);
+    }
+
+    /// **A gap that names no file is not a rewrite.** "The composition uses no `spire::Actor`" is a fact
+    /// about the whole tree: a model asked to add the markers to one file would have to write an
+    /// architecture, which is a fill's work and not a repair's — so it comes back for a person, and for a
+    /// refusal that says so, rather than for a model turn.
+    #[test]
+    fn a_composition_gap_that_names_no_file_is_not_a_rewrite() {
+        let root = tempfile::tempdir().expect("a temp dir");
+        let gaps = vec![
+            "the composition was never written: neither `main/` nor `components/` has a source"
+                .to_string(),
+            "the composition uses no `spire::Actor / spire::Scheduler / spire::Registry`: it was \
+             written as something other than the reviewed framework — a bare loop, say — rather than \
+             with it"
+                .to_string(),
+        ];
+        let plan = composition_refill_plan(
+            root.path(),
+            &["main".to_string(), "components".to_string()],
+            &[],
+            &gaps,
+        );
+        assert!(
+            plan.targets.is_empty(),
+            "there is no file to rewrite: {plan:#?}"
+        );
+        assert_eq!(plan.unrepaired, gaps, "and neither gap is dropped");
+    }
+
+    /// The prompt carries **the gaps verbatim**, the design, and the scaffold's copy only when the caller
+    /// has one that differs — and it asks for the whole file either way.
+    #[test]
+    fn the_refill_prompt_carries_the_gaps_the_design_and_the_scaffolds_copy() {
+        let gaps = vec!["main/main.cpp:12 still declares `sen66_handle`".to_string()];
+        let prompt = composition_refill_prompt(
+            "main/main.cpp",
+            "// the fill's wiring\n",
+            &gaps,
+            Some("framework: actors\nunits:\n  - id: sen66\n"),
+            Some("// the scaffold's wiring\n"),
+        );
+        assert!(
+            prompt.contains("main/main.cpp:12 still declares"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("framework: actors"), "{prompt}");
+        assert!(prompt.contains("// the scaffold's wiring"), "{prompt}");
+        assert!(prompt.contains("// the fill's wiring"), "{prompt}");
+        assert!(
+            prompt.contains("Return ONLY the complete corrected file"),
+            "{prompt}"
+        );
+
+        // No design and no differing scaffold copy: neither section appears, so the prompt claims nothing
+        // about files it was not given.
+        let bare =
+            composition_refill_prompt("main/main.cpp", "// as it stands\n", &gaps, None, None);
+        assert!(!bare.contains("composition.spire"), "{bare}");
+        assert!(!bare.contains("What the scaffold wrote"), "{bare}");
+        assert!(!bare.contains("not so you can restore the file"), "{bare}");
     }
 }

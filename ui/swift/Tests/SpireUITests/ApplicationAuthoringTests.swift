@@ -530,3 +530,123 @@ func aFinishedScaffoldEndsTheReview() {
             "the log is the account of the run, not the review's")
 }
 
+/// A `createProject/Fill` answer with nothing to write — the run is walked to the check, and the plan's own
+/// steps are not what it is about.
+private let emptyFillPlanReply = """
+{"goal":"read the sensor","language":"cpp","root_dir":"/tmp/spire-repaired","steps":[],
+ "is_template":false}
+"""
+
+/// The gap the repair could not clear: a bus handle `board.hpp` never opens, so no rewrite of the file has
+/// an answer for it.
+private let unopenedSeamGap = "main/main.cpp:47 still declares `i2c_bus` as a value-initialised bus "
+    + "handle — the scaffold's placeholder, not a handle any bus returned."
+
+/// A `createProject/VerifyApplication` answer where the **refill** cleared one of the two gaps and left the
+/// other: the shape of a check that tried, half-succeeded, and still has something to say.
+///
+/// Built as a dictionary rather than typed as JSON, because the gap sentence is long and a line continuation
+/// inside a multi-line literal would put a newline inside a JSON string.
+private func halfRepairedVerifyReply() throws -> String {
+    let answer: [String: Any] = [
+        "ok": false,
+        "gaps": [unopenedSeamGap],
+        "freshness": ["state": "fresh"],
+        "refill": [
+            "rounds": 1,
+            "gapsBefore": 2,
+            "gapsAfter": 1,
+            "rewritten": ["main/main.cpp"],
+            "reverted": [String](),
+            "refused": [[String: Any]](),
+            "unrepaired": [String](),
+        ],
+    ]
+    return String(
+        data: try JSONSerialization.data(withJSONObject: answer),
+        encoding: .utf8
+    ) ?? "{}"
+}
+
+/// **The check asks for the repair, and the sheet says what it did.**
+///
+/// The sheet is the caller that found the gap and cannot act on it: it has no editor to hand a person, and
+/// it already holds the scaffold the core needs as the permission. So it asks the check to repair — the
+/// request carries `refill: true` — and then names the file the core rewrote, instead of reporting a clean
+/// verdict over a tree that a model changed underneath it.
+///
+/// The run stops on the gap that remained, and the message is the one a person reads: it says the repair
+/// was tried, and what it left, rather than telling them to fix something nothing had attempted.
+@Test("The check repairs a named file, and the sheet says so")
+@MainActor
+func theCheckRepairsANamedFileAndTheSheetSaysSo() async throws {
+    let backend = ScriptedBackend()
+    backend.replies["createProject/Scaffold"] = emptyScaffoldReply
+    backend.replies["createProject/Fill"] = emptyFillPlanReply
+    backend.replies["createProject/ExecutePlan"] = "[]"
+    backend.replies["createProject/VerifyApplication"] = try halfRepairedVerifyReply()
+    let bridge = SpireBridge(backend: backend)
+    let authoring = ApplicationAuthoring()
+    let reviewed = try reviewedFixture()
+
+    let outcome = await authoring.run(
+        bridge: bridge,
+        root: "/tmp/spire-repaired",
+        projectName: "repaired",
+        structure: "idf_application",
+        libraryRoot: "/tmp/library",
+        design: reviewed
+    )
+
+    // The repair is **asked for**: a check that had to be talked into writing would be one this sheet
+    // could not use, because there is no second call to make.
+    let verify = backend.params(of: "createProject/VerifyApplication") ?? [:]
+    #expect(verify["refill"] as? Bool == true,
+            "the sheet asks the check to repair: \(String(describing: verify["refill"]))")
+    #expect(verify["projectName"] as? String == "repaired",
+            "and carries the name the decision is filed under")
+
+    // What it did is in the log, by path — the only record of what a model wrote into the tree.
+    let lines = authoring.creationLog.map(\.text)
+    #expect(lines.contains { $0.hasPrefix("Repaired main/main.cpp:") },
+            "the file the core rewrote is named: \(lines)")
+
+    // And the stop is about the gap that is left, with the repair it survived.
+    #expect(outcome == .stopped)
+    let failure = try #require(authoring.failure)
+    #expect(failure.contains("main/main.cpp:47"), "the remaining gap, verbatim: \(failure)")
+    #expect(failure.contains("Spire asked the model to rewrite the file each gap names"),
+            "the message says a repair was tried: \(failure)")
+    #expect(failure.contains("1 file repaired: 2 gaps → 1"),
+            "and what it left: \(failure)")
+}
+
+/// **A check that repaired nothing says nothing about a repair.**
+///
+/// The wording is pure and the two cases are different facts: with no refill in the answer there was no
+/// round — the tree had no gaps, the caller asked for none, or nothing was stored to say what a model may
+/// write — so the message must not claim Spire tried. The same function, one argument apart.
+@Test("A composition gap with no refill carries no claim that one ran")
+@MainActor
+func aGapWithNoRefillCarriesNoClaim() {
+    let gaps = ["main/main.cpp:12 still declares `bus` as a value-initialised bus handle"]
+    let plain = ApplicationAuthoring.unfinishedComposition(gaps: gaps, refill: nil)
+    #expect(plain.contains(gaps[0]))
+    #expect(!plain.contains("Spire asked the model"),
+            "nothing was attempted, so nothing is claimed: \(plain)")
+
+    let tried = CompositionRefill(
+        rounds: 1,
+        gapsBefore: 1,
+        gapsAfter: 1,
+        rewritten: [],
+        reverted: ["main/main.cpp"],
+        refused: [],
+        unrepaired: []
+    )
+    let attempted = ApplicationAuthoring.unfinishedComposition(gaps: gaps, refill: tried)
+    #expect(attempted.contains("Spire asked the model to rewrite the file each gap names"))
+    #expect(attempted.contains("no file changed: 1 gap → 1, 1 put back"),
+            "the report is the honest one — a rewrite was written and put back: \(attempted)")
+}
+

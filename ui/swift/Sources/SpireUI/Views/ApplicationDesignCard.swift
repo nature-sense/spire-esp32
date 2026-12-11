@@ -244,6 +244,15 @@ struct ApplicationDesignCard: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
         }
+        // The same for the other core note — a component record it could not read, so a requirement a
+        // person wrote is not in the build and the components that lost one are named.
+        if let recordsWarning = authoring.recordsWarning {
+            Text(recordsWarning)
+                .font(.appMicro)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        }
 
         creationLogView
 

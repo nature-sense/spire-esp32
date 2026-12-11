@@ -1118,3 +1118,177 @@ async fn a_repair_decides_the_kept_fill_that_was_never_recorded() {
     .await;
     assert_eq!(again["clean"], 1, "{again}");
 }
+
+/// **A record the catalogue has outgrown is corrected to the row, not settled with a person.** The three
+/// requirement fields are what the scaffold applies — `ble`'s `CONFIG_BT_*` lines, the host seam, and the
+/// flatbuffers include root its own public header reaches for — so a record that states them differently
+/// describes a build nobody gets. Unlike two authored records, there is nothing here to choose: the row
+/// is the build's behaviour, so the audit reports the disagreement and the repair takes the row's answer.
+#[tokio::test]
+async fn a_repair_takes_the_requirement_from_the_catalogue_the_build_applies() {
+    let library_dir = scratch_library();
+    let root = library_dir.path().to_string_lossy().to_string();
+    let component = library_dir.path().join("components/ble");
+    std::fs::create_dir_all(&component).unwrap();
+    std::fs::write(
+        component.join("CMakeLists.txt"),
+        format!("{}\n", component_kind_line(ComponentKind::Library)),
+    )
+    .unwrap();
+
+    let graph = fresh_graph(library_dir.path()).await;
+    let (bm, bm_rx) = mpsc::channel(64);
+    let _bm = BuildManagerActor::new(graph.clone()).spawn(bm_rx);
+    let library = edit_history::library_name(&root);
+
+    // A record written before the row stated its requirement — and rendered beside the component, so the
+    // fixture is one record written twice and the requirement is the only thing wrong with it.
+    let stale = ComponentSpec::new("ble", ComponentKind::Library);
+    component_persist::store_component_spec(&graph, &library, &stale)
+        .await
+        .unwrap();
+    component_persist::write_component_spec_file(library_dir.path(), "ble", &stale)
+        .expect("the copy the add rendered");
+
+    let audited = call(
+        &bm,
+        "idf_component_audit",
+        serde_json::json!({ "root": root, "name": "ble" }),
+    )
+    .await;
+    let problems = problems_of(&audited, "ble");
+    assert_eq!(problems.len(), 3, "{problems:?}");
+    assert!(
+        problems.iter().all(|p| p.contains("catalogue's row")),
+        "one sentence per requirement the build applies: {problems:?}"
+    );
+
+    let repaired = call(
+        &bm,
+        "idf_component_repair",
+        serde_json::json!({ "root": root, "name": "ble" }),
+    )
+    .await;
+    assert!(repaired.get("error").is_none(), "{repaired}");
+    assert_eq!(repaired["repaired"], 1, "{repaired}");
+    assert_eq!(repaired["refused"], 0, "{repaired}");
+    let outcome = &repaired["components"][0];
+    assert_eq!(outcome["outcome"], "repaired");
+    assert_eq!(
+        outcome["repair"], "requirements",
+        "the correction is named for what it moved: {repaired}"
+    );
+    assert_eq!(
+        outcome["problems"][0], problems[0],
+        "the repair reports what the audit found, in the same words"
+    );
+
+    // The row's answer, in the graph and in the copy beside it.
+    let spec = component_persist::load_component_spec(&graph, &library, "ble")
+        .await
+        .unwrap()
+        .expect("stored");
+    assert_eq!(
+        spec.kconfig,
+        vec![
+            "CONFIG_BT_ENABLED=y".to_string(),
+            "CONFIG_BT_NIMBLE_ENABLED=y".to_string()
+        ]
+    );
+    assert_eq!(
+        spec.host_test_requires,
+        vec!["flatbuffers/include".to_string()]
+    );
+    assert!(spec.seam.is_some(), "the row's seam comes with it");
+    let yaml = std::fs::read_to_string(component.join("SPIRE.component.yaml")).unwrap();
+    assert!(yaml.contains("CONFIG_BT_NIMBLE_ENABLED=y"), "{yaml}");
+    assert!(yaml.contains("flatbuffers/include"), "{yaml}");
+
+    // And the finding it was made for is gone: a correction leaves the record followable, not less wrong.
+    let again = call(
+        &bm,
+        "idf_component_audit",
+        serde_json::json!({ "root": root, "name": "ble" }),
+    )
+    .await;
+    assert_eq!(again["problems"], 0, "{again}");
+}
+
+/// **A correction made for another reason still states the catalogue's requirement.** The adopted copy
+/// is the author's record of everything *but* the requirement, so an adoption that kept the copy's stale
+/// `kconfig` would write back the very claim the audit reported — and every write in a repair has to
+/// leave a record `corrected_problems` accepts, or it would refuse itself.
+#[tokio::test]
+async fn a_repair_that_adopts_the_trees_copy_still_states_the_catalogues_requirement() {
+    let library_dir = scratch_library();
+    let root = library_dir.path().to_string_lossy().to_string();
+    let component = library_dir.path().join("components/ble");
+    std::fs::create_dir_all(&component).unwrap();
+    std::fs::write(
+        component.join("CMakeLists.txt"),
+        format!("{}\n", component_kind_line(ComponentKind::Library)),
+    )
+    .unwrap();
+
+    let graph = fresh_graph(library_dir.path()).await;
+    let (bm, bm_rx) = mpsc::channel(64);
+    let _bm = BuildManagerActor::new(graph.clone()).spawn(bm_rx);
+    let library = edit_history::library_name(&root);
+
+    // The graph holds less than the tree does — the copy states an invariant nothing in the graph does —
+    // and both are silent about all three requirement fields.
+    let stored = ComponentSpec::new("ble", ComponentKind::Library);
+    component_persist::store_component_spec(&graph, &library, &stored)
+        .await
+        .unwrap();
+    let mut copy = stored.clone();
+    copy.invariants = vec!["it owns no radio, no pins and no board facts".to_string()];
+    component_persist::write_component_spec_file(library_dir.path(), "ble", &copy)
+        .expect("the copy the author wrote");
+
+    let repaired = call(
+        &bm,
+        "idf_component_repair",
+        serde_json::json!({ "root": root, "name": "ble" }),
+    )
+    .await;
+    assert_eq!(repaired["repaired"], 1, "{repaired}");
+    let outcome = &repaired["components"][0];
+    assert_eq!(outcome["outcome"], "repaired");
+    assert_eq!(
+        outcome["repair"], "adopt",
+        "the copy states more, so adopting it is the correction: {repaired}"
+    );
+
+    // The author's word survives, and the requirement is the row's: no correction writes one without the
+    // other, which is what `corrected_problems` refuses a record for.
+    let spec = component_persist::load_component_spec(&graph, &library, "ble")
+        .await
+        .unwrap()
+        .expect("stored");
+    assert_eq!(
+        spec.invariants,
+        vec!["it owns no radio, no pins and no board facts".to_string()]
+    );
+    assert_eq!(
+        spec.kconfig,
+        vec![
+            "CONFIG_BT_ENABLED=y".to_string(),
+            "CONFIG_BT_NIMBLE_ENABLED=y".to_string()
+        ]
+    );
+    let yaml = std::fs::read_to_string(component.join("SPIRE.component.yaml")).unwrap();
+    assert!(yaml.contains("CONFIG_BT_NIMBLE_ENABLED=y"), "{yaml}");
+    assert!(
+        yaml.contains("it owns no radio, no pins and no board facts"),
+        "{yaml}"
+    );
+
+    let again = call(
+        &bm,
+        "idf_component_audit",
+        serde_json::json!({ "root": root, "name": "ble" }),
+    )
+    .await;
+    assert_eq!(again["problems"], 0, "{again}");
+}

@@ -1251,15 +1251,18 @@ func fillPlanBuildStepsAreDeferred() {
     #expect(nothing == 0)
 }
 
-/// **The core's report when a scaffold did not use the design it was handed**, as the wizard receives
-/// it — and the shape it has when there is nothing to say.
+/// **The core's reports**, as the wizard receives them — and the shape they have when there is nothing
+/// to say.
 ///
-/// The rule is the core's (`idf_projects::design_for_scaffold`): a tree that already states a design in
-/// `composition.spire` decides, because a design changes by editing that file. So the decomposition the
-/// wizard reviewed can be dropped, and the core says so in the spec it returns. It is optional in both
+/// Two, and they are the same kind of thing. `designWarning`: the rule is the core's
+/// (`idf_projects::design_for_scaffold`), and a tree that already states a design in
+/// `composition.spire` decides, because a design changes by editing that file — so the decomposition
+/// the wizard reviewed can be dropped, and the core says so in the spec it returns.
+/// `recordsWarning`: the library's component records could not be read, so a requirement a person
+/// wrote is absent from the build and the core names the components. Both are optional in both
 /// directions, and that is the part worth pinning: a field that stopped decoding would be `nil`, and a
 /// `nil` warning is the *ordinary* case — the notice would never appear, with nothing to point at.
-@Test("A dropped design arrives as the core's own sentence, and its absence as nothing")
+@Test("A dropped design and an unread record arrive as the core's own sentences, and their absence as nothing")
 func aScaffoldReportDecodesAndReEncodes() throws {
     let reported = """
     {
@@ -1271,12 +1274,15 @@ func aScaffoldReportDecodesAndReEncodes() throws {
       "files": [],
       "structure": "idf_application",
       "embedded": true,
-      "design_warning": "the design in composition.spire decides — the design passed in was not used"
+      "design_warning": "the design in composition.spire decides — the design passed in was not used",
+      "records_warning": "no record could be read for probe"
     }
     """
     let spec = try JSONDecoder().decode(ScaffoldSpec.self, from: Data(reported.utf8))
     #expect(spec.designWarning?.contains("composition.spire") == true,
             "the core's wording is shown verbatim: \(spec.designWarning ?? "nil")")
+    #expect(spec.recordsWarning == "no record could be read for probe",
+            "and the second sentence verbatim too: \(spec.recordsWarning ?? "nil")")
     #expect(spec.structure == "idf_application", "and the fields around it still decode")
     #expect(spec.fillRoots == ["main"])
 
@@ -1295,15 +1301,19 @@ func aScaffoldReportDecodesAndReEncodes() throws {
     """
     let quietSpec = try JSONDecoder().decode(ScaffoldSpec.self, from: Data(quiet.utf8))
     #expect(quietSpec.designWarning == nil)
+    #expect(quietSpec.recordsWarning == nil)
     #expect(quietSpec.files.isEmpty, "and the fields with defaults still default")
 
-    // What the bridge hands back to the core carries it only when there is one — the round trip the
+    // What the bridge hands back to the core carries them only when there is one — the round trip the
     // fill and a repair make, where a warning turned into `null` would say something the core never did.
     let back = try JSONDecoder().decode(ScaffoldSpec.self, from: try JSONEncoder().encode(spec))
     #expect(back.designWarning == spec.designWarning)
+    #expect(back.recordsWarning == spec.recordsWarning)
     let quietJSON = String(decoding: try JSONEncoder().encode(quietSpec), as: UTF8.self)
-    #expect(!quietJSON.contains("design_warning"),
-            "nothing to say is sent as nothing: \(quietJSON)")
+    for key in ["design_warning", "records_warning"] {
+        #expect(!quietJSON.contains(key),
+                "nothing to say is sent as nothing: \(quietJSON)")
+    }
 }
 
 /// The edit-history record, as `component_edit_history` emits it.
