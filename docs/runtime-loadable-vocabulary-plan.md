@@ -1,7 +1,11 @@
 # A capability name is a line in a file, not a rebuild
 
-Status: **Proposed — Phase 21.** Written against `7db5aa4` in this repo and `97386ad` in `spire-core`. Line
-numbers are the ones the plan was written against — this repo's unless a path says otherwise.
+Status: **Landed — Phase 21.** Written against `7db5aa4` in this repo and `97386ad` in `spire-core`; landed
+as this repo's commit beside `spire-core`'s `594fe85`. Line numbers are the ones the plan was written
+against — this repo's unless a path says otherwise — so `PROVENANCE.md`'s Phase 21 section carries the ones
+the code now has. The gates below are the plan's expectations; what they actually said is recorded there,
+which is why two of the numbers differ (the `spire-esp32` unit test split into two, both pure, so the lib
+gained two rather than one).
 
 This is the deferred half of two notes that were written as promises rather than plans.
 `docs/in-app-board-authoring.md` §"The one architectural decision" calls it *"the fork in the road"*, and
@@ -169,11 +173,22 @@ forgets the overlay still answers — from the grammar, with last run's names mi
 | Test | What it pins |
 | --- | --- |
 | `an_overlay_adds_names_and_never_takes_one_away` (`spire-core`, unit, on `merged`) | every row of the rule table, and `merged(grammar, {}) == grammar` — an empty overlay is the grammar, not an empty grammar |
-| `a_refused_overlay_installs_nothing_and_the_floor_stands` (`spire-core`, unit) | all-or-nothing: a file whose second entry is refused leaves the first one uninstalled, `io.usb` still known and `sensing.pressure` still unknown, and `install` returns the paths |
-| `an_installed_name_reaches_every_reader_at_once` (`spire-core`, unit, scoped guard) | `is_known_path`, `categorized_paths`, `capability_catalog` (with the shape rendered) and `unknown_device_roles` — one tree, so a picker cannot offer what a validator refuses and a prompt cannot suggest a name that is refused |
-| `the_overlay_is_read_from_the_file_a_person_edits` (`spire-esp32`, unit, `$SPIRE_VOCABULARY_FILE` scoped) | the path resolution and the read, and that an **absent** file installs nothing rather than an empty grammar |
+| `a_refused_overlay_installs_nothing_and_the_floor_stands` (`spire-core`, integration, `tests/capability_overlay_tests.rs`) | all-or-nothing: a file whose second entry is refused leaves the first one uninstalled, `io.usb` still known and `sensing.pressure` still unknown, and `install` returns the paths |
+| `an_installed_name_reaches_every_reader_at_once` (`spire-core`, integration, same file) | `is_known_path`, `categorized_paths`, `capability_catalog` (with the shape rendered) and `unknown_device_roles` — one tree, so a picker cannot offer what a validator refuses and a prompt cannot suggest a name that is refused |
+| `the_overlay_is_named_in_the_config_directory_unless_a_file_says_otherwise` + `the_overlay_is_read_from_the_file_a_person_edits` (`spire-esp32`, unit, on the **pure** path rule and the read) | the precedence (`$SPIRE_VOCABULARY_FILE` set / blank / unset) and the read, and that an **absent** file is `None` rather than an empty overlay while an unreadable path is an `Err`. Both pure, so they install nothing: see the note below. Split in two because they are two rules — where the file is, and what reading it answers |
 | `a_board_that_needs_a_new_capability_is_refused_and_then_accepted` (`spire-esp32`, integration, `platform/validate`) | **the phase**, through the door a person uses: a BMP280 board with `roles: [sensing.pressure]` is refused with the path named, then accepted after the overlay is installed. Refused **first**, so the test cannot pass on a grammar that already has the name |
 | `a_reload_picks_up_a_name_added_while_the_app_was_running` (`spire-esp32`, integration, `tests/platform_reload_tests.rs`) | the live half: the overlay is re-read by `platforms/reload`, so "restart the app" is not part of adding a capability |
+
+**Why the two `install` tests are integration tests, and not unit tests beside the module.** Measured, not
+preferred, and the measurement is the mechanism rather than a preference: `install()` writes a process-global, and
+the lib's unit tests share one process. The core library's own `the_catalogue_carries_each_paths_shape`
+(`app_model/capability_vocabulary.rs:1720`) takes a catalogue and then asks `is_known_path` about every path in it,
+so an install landing between those two reads makes a single test observe two grammars — and its test binary's
+module doc says so in the same words (`spire-core`'s `tests/capability_overlay_tests.rs:4`–`14`). A test binary of
+its own is the remedy, and it is this repository's own precedent: `tests/docs_examples.rs:28`–`31` serializes its
+example for the same reason, over `$SPIRE_CONFIG_DIR`. The merge rule stays a unit test in the core because `merged`
+is pure — which is why the split is clean rather than a workaround, and also why the `spire-esp32` unit tests above
+are written against a pure path rule and a pure read instead of against an install.
 
 No `ui/swift` test belongs to this phase, and that is a claim rather than an omission: the
 `capabilities/vocabulary` envelope is unchanged (`{ categories: [{ category, capabilities }] }`,
@@ -207,10 +222,10 @@ grammar, and it is the only coordination this phase needs.
 
 | Gate | What it must say |
 | --- | --- |
-| `cargo test -p spire-core --lib` | 180 + the three new unit tests, 0 failed |
-| `cargo test -p spire-core` (every target) | every result `ok`, 0 failed, `EXIT 0` |
-| `cargo test -p spire-esp32 --lib` | 766 + the one new unit test, 0 failed, 7 ignored |
-| `cargo test -p spire-esp32` (every target) | 997 + this phase's three (one unit, two integration), 0 failed, `EXIT 0` |
+| `cargo test -p spire-core --lib` | 180 + the one new unit test (181 total, 2 ignored), 0 failed |
+| `cargo test -p spire-core` (every target) | every result `ok`, 0 failed, `EXIT 0` — including the new `capability_overlay_tests` target with its 2 |
+| `cargo test -p spire-esp32 --lib` | 766 + the phase's unit tests (two rather than the planned one — the path and the read are separate pure rules), 0 failed, 7 ignored |
+| `cargo test -p spire-esp32` (every target) | 997 + this phase's four (two unit, two integration), 0 failed, `EXIT 0` |
 | `cargo test -p spire-esp32 --test platform_reload_tests` | 2 + 1, 0 failed |
 | `cargo test -p spire-esp32 --bin spire-esp32` | 4 passed, 0 failed — unchanged |
 | `cargo clippy` in both repos, `--all-targets` | no lint on a line this phase writes |

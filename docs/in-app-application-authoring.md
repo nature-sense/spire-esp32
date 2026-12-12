@@ -255,8 +255,10 @@ the brief is separate from the spec: they are different answers to different que
   (Gap 0) so a person can start from words. That closes the loop from description to a reviewable
   composition, with `ApplicationAuthoring`'s existing apply/scaffold/fill/verify/build path unchanged behind it.
 - **Later:** a runtime-loaded capability vocabulary, so a board that needs a new capability name stops
-  being a Rust recompile — the same fork as the board note, and `docs/runtime-loadable-vocabulary-plan.md`
-  is the proposed Phase 21 that takes it.
+  being a Rust recompile — the same fork as the board note. Phase 21 took it as an additive overlay
+  (`capabilities.yaml` in the app's config directory, read at startup and on `platforms/reload`), so a
+  new *name* is a person's line in a file and a new *shape* is still a rebuild;
+  `docs/runtime-loadable-vocabulary-plan.md` is the plan that landed.
 
 ## Risks and mitigations
 

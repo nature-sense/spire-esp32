@@ -1590,3 +1590,137 @@ One consequence belongs beside the win: the guard makes the *write* safe, not th
 a finished tree is still a whole-file rewrite by a model, and this phase's answer to that is the one Phase
 19's rounds already gave — a round is kept only if the gaps strictly fall — plus, for the file the
 exception reaches, a comparison against the wiring the answer may not take away.
+
+## Phase 21 — a capability name is a line in a file a person can open
+
+Phase 20 closed a wall a **refill** hit. This closes the one a **person** hits with a board that is
+correct. The vocabulary's own file draws the rule (`capabilities.yaml:11`–`13`): *"Open on vocabulary. A
+new name under a category is legal … adding a capability is appending a line here, never a change to the
+loader."* The loader, though, was `include_str!`, so appending that line meant a checkout, a rebuild and a
+release — and the only sentence a person was handed, `component_spec.rs:398`, named
+`schema/capabilities.yaml`, **a path ADR 0001 removed**. A board with a BMP280 and
+`roles: [sensing.pressure]` was refused with a remedy that does not exist.
+
+The fork is taken additively, and that asymmetry is the whole design. Embedded stays the **floor**: a file
+a person writes can add a name, an `enum[...]` option or a category, and can never retype, remove or narrow
+anything the binary validates against. So the module's original reason — *"the file and the loader can
+never be different versions"* (`capability_vocabulary.rs:14`–`15`) — is **narrowed rather than deleted**: a
+file written against an older release can only ask for more than the running binary knows, never for less,
+and a grammar that could be weakened from outside would make every "strict on shape" guarantee local to the
+machine it was checked on. The split is therefore *a new **name** is a person's line; a new **shape** is
+still a rebuild*.
+
+**What landed.**
+
+- **the shared half, first and separately** — `spire-core`'s `merged` / `install` and the `RwLock`-guarded
+  tree behind them (private `vocabulary()`, the embedded `OnceLock` beneath it); that repository's commit
+  `594fe85`, recorded in its `docs/app-model-roadmap.md` under **Phase 3 progress (landed & verified) — the
+  vocabulary takes a runtime overlay**. It had to be first: this repo depends on `spire-core` by path, so a
+  call to `install` compiles only against the newer core. Both apps' `capability_vocabulary.rs` shims glob
+  re-export it (`pub use spire_core::app_model::capability_vocabulary::*`) and gained the functions for
+  free — which is also why `spire-code`'s shim needed no edit at all;
+- **`capability_overlay.rs` (new)** — *where* the file is, and what a bad one does. `vocabulary_file()` is
+  `$SPIRE_VOCABULARY_FILE` when set, else `capabilities.yaml` in the config directory, the one `boards/`,
+  `chips/` and `platforms/` already live in; `file_from_override` is that precedence as a **pure** function,
+  so the rule is testable without touching a process-global, and a blank variable is **unset** rather than a
+  path named `""` (the reading `Platform::default_platform_dir` gives its own). A *file* override rather
+  than a store *directory*, which is where the boards/chips precedent stops applying: the overlay is one
+  grammar layered over another, not a set of independent entries that could be resolved one by one;
+- **`read` keeps absent and unreadable apart** (`:68`) — `None` for `NotFound`, `Err` for anything else —
+  which is the distinction `Platform::load_registry` already draws, for the same reason: *"I have no
+  additions"* and *"I could not read my additions"* must not become one silence, so a directory or a
+  permission bit where the file belongs is loud instead of passing for "no overlay";
+- **`Overlay` is the answer as a value** (`:50`) — `Absent` / `Installed` / `Refused(Vec<String>)`, with an
+  `Err` for unreadable — so the call sites report rather than decide. `install_at` makes **absent restore
+  the floor** by installing an empty document, because the file is one a person may *delete*: "gone" has to
+  mean "gone" rather than "last time's names", and without that a removed overlay would survive in the
+  `RwLock` until the process exited;
+- **`install_and_report` is the single entry point** (`:101`) — install, then log at `debug`/`info`/`warn`
+  with the path and the refused entries named — so the startup phase, the FFI and `platforms/reload` cannot
+  disagree about which file is read or what a refusal means, and a refusal is never fatal: startup must not
+  fail over a file a person may fix;
+- **three call sites, one behaviour.** `VocabularyInstallPhase` (`startup_phases.rs:422`) is registered
+  **first** in `parallel_init` (`:2748`), which is load-bearing rather than tidy — `PhaseGroup` awaits its
+  sub-phases in order, so this precedes `PlatformBootstrapPhase`, and the seeder reads the vocabulary to sort
+  a board's names into known and unknown. It needs the graph for nothing and publishes at `10.0`, between
+  `GraphInitPhase`'s `5.0` and `EmbedderInitPhase`'s `15.0`. The **FFI** installs it in `build_app_state`
+  (`ffi.rs:372`) before it seeds the platform graph, because that path never sends
+  `SystemMessage::Initialize` and so never runs a phase at all. `platforms/reload` (`platform_tools.rs:141`)
+  installs **before** `seed_platforms` in the same call, which is what makes the live case one sentence:
+  add the name, reload, and the board that needs it seeds — a restart is not part of adding a name;
+- **the reload reply stays additive** — a `vocabulary` key appears only when there is something to say
+  (`"installed"`, `{refused: […]}` or `{error: …}`), so an install with no overlay answers exactly as it did
+  before, and the tool description says what the new key means instead of leaving it to be discovered;
+- **the sentences that sent a person to the repository now name the file they can edit**:
+  `component_spec.rs:398`'s refusal, `component_rows.rs`, `examples/backfill_component_specs.rs`'s module
+  doc, and the three docs that promised this phase — `docs/in-app-board-authoring.md` §"The one
+  architectural decision", which called it *"the fork in the road"*, `docs/in-app-application-authoring.md`'s
+  MVP/later list, and `docs/composition-format.md`'s `roles` paragraph.
+
+One thing the plan got wrong, recorded because the correction is the interesting half: it claimed *"one
+registration covers both binaries, because the CLI drives the same state machine (`main.rs:719`)"*. The CLI
+does. The **FFI** does not — it never sends `SystemMessage::Initialize` (`ffi.rs:377`, `:438`), so no phase
+runs on that path at all, and a Swift app would have started with the embedded floor and no overlay while
+the CLI had the person's names. It installs in `build_app_state` instead, before it seeds the platform
+graph, which is the same ordering claim made at the seam that actually exists rather than one phase earlier
+than it.
+
+Tests written for it, each with the failure it exists to catch — the phase's failure modes are all *quiet*: a
+merge that drops a line still parses, an overlay that is never installed still compiles, and a reload that
+forgets the overlay still answers, from the grammar, with last run's names missing.
+
+| Test | What it pins |
+| --- | --- |
+| `the_overlay_is_named_in_the_config_directory_unless_a_file_says_otherwise` (`capability_overlay.rs:136`) | the precedence on the pure function: unset, blank and set — no process environment touched |
+| `the_overlay_is_read_from_the_file_a_person_edits` (`:157`) | the read, and the difference that matters: absent is `None`, a **directory** where the file belongs is `Err`. Nothing here installs, which is why the two `install` tests are a test binary of their own |
+| `a_board_that_needs_a_new_capability_is_refused_and_then_accepted` (integration, `tests/capability_overlay_tests.rs:79`) | **the phase, through the door a person uses.** `platform/validate` refuses the BMP280 board with `bmp280 (role sensing.pressure)` named — and the echoed catalogue does not offer the name the validator just refused, which is what a second grammar would look like from outside; then, after the overlay is written and installed, the board is accepted, the seeder's own `preview.devices[].roles` carries the role, and the catalogue offers it. **Refused first**, so a grammar that already had the name cannot satisfy the middle step alone. Third leg: `unit: psi` is refused with the options named — a name a person added is checked as strictly as `media.display.interface` |
+| `a_reload_picks_up_a_name_added_while_the_app_was_running` (integration, `platform_reload_tests.rs:247`) | the live half, on the handler the tool is: with the overlay **absent** the reply carries no `vocabulary` key and a profile seeded from a `sensing.pressure` board knows no `pressure`; the file is then written and `platforms/reload` answers `vocabulary: "installed"`, with the profile coming back carrying `sensing.pressure` |
+
+The two `install` tests are integration tests rather than unit tests beside the module, and that is measured
+rather than preferred: `install` writes a process-global and the lib's unit tests share one process, so a
+test binary of its own is the remedy — the repository's own precedent (`tests/docs_examples.rs:28`–`31`
+serializes its example over `$SPIRE_CONFIG_DIR` for the same reason), and the reason the module's own unit
+test above is written against the **pure** read instead of against an install.
+
+Gates at Phase 21:
+
+| Gate | Result |
+| --- | --- |
+| `cargo test -p spire-esp32 --lib` | 768 passed, 0 failed, 7 ignored — Phase 20's 766 plus this phase's two unit tests |
+| `cargo test -p spire-esp32` (every target) | 32 test results plus doc-tests: 1001 passed, 0 failed, 21 ignored, `EXIT 0` — Phase 20's 997 plus this phase's four (two unit, two integration) |
+| `cargo test -p spire-esp32 --test platform_reload_tests --test capability_overlay_tests` | 3 and 1 passed, 0 failed — Phase 20's two reload tests plus this phase's third, and the new target |
+| `cargo test -p spire-esp32 --bin spire-esp32` | 4 passed, 0 failed — unchanged |
+| `cargo clippy -p spire-esp32 --all-targets` | `EXIT 0`. Not one of the warnings names a file this phase wrote: the lib's sixteen are all pre-existing (five *doc list item overindented* in `idf_projects.rs` alone), and `platform_reload_tests` gains a third `await_holding_lock` at `:248` — the same deliberate shape as `:65` and `:144` beside it, because the fixture's stores are process-global and the lock is held across the awaits on purpose |
+| `rustfmt --edition 2021 --check` | clean on every file this phase wrote or touched. `startup_phases.rs` still reports **nine** hunks, and `git show HEAD:`'s copy reports the same nine — none is this phase's, and `:431` (this phase's line) is not among them |
+| `cargo check --all-targets` in `spire-code` | `EXIT 0`, unchanged: the shim inherits `install`, and the *call* is a named follow-up rather than a silent no-op claimed here |
+| `cargo check --all-targets` in `spire-core` | `EXIT 0` — the shared half's own gates are in that repository's record |
+| `swift build` / `swift test` in `ui/swift` | not run, and that is the claim rather than an omission: the `capabilities/vocabulary` envelope is unchanged (`{ categories: [{ category, capabilities }] }`), so the picker shows an added name with no Swift change, and no Swift file was touched |
+| rendered trees, goldens | untouched: no scaffold output and no golden changed, because no scaffold changed |
+
+**What is still not true.** Four boundaries, and the first is the one the phase's own asymmetry creates:
+
+- **a new *shape* is still a rebuild.** The overlay may add a name, widen an `enum[...]`, add a category; a
+  board whose camera reports `ports` as a string is asking to change the grammar, and that is refused rather
+  than merged. Stated plainly because the temptation is to read "runtime vocabulary" as "the file is the
+  schema" — it is not, and it cannot become one without losing the guarantee that a shape checked here is
+  checked everywhere;
+- **`spire-code`'s call is a phase of its own.** The capability is shared and `install` is inherited, but the
+  config dir is per app, so `spire-code` still ships the floor only. That is a one-line phase, named here
+  rather than quietly implied by the shim;
+- **nothing writes the overlay but a person.** A `platform/`-scoped write confined to the config dir is the
+  board authoring note's own item 5 and a **different authority** from this one: an agent that could append
+  to the grammar could also invent a capability and then satisfy itself. The refusal naming a file a person
+  can open is the MVP;
+- **no copy is seeded into the config dir**, on purpose: a seeded copy is a second grammar — the drift
+  `Platform::default_platform_dir` names — and it is the copy that conflicts with every upgrade. An additive
+  file holds only what a person added, so an upgrade can never be at odds with its contents.
+
+One consequence belongs beside the win: the vocabulary is now **two trees that must be read as one**, so
+"which names exist" depends on a file outside the binary — and that is exactly why the merge is
+one-directional and all-or-nothing. A grammar that could be narrowed from outside would not be one grammar,
+and a grammar that could be half-installed would make "my capability is refused" depend on which *other*
+line a person got wrong first.
+
+The claim, now that it lands: **a capability name is a line in a file a person can open, and the only thing
+a rebuild is still needed for is a shape.**
+

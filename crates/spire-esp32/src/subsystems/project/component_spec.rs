@@ -395,9 +395,10 @@ impl ComponentSpec {
             .find(|path| !capability_vocabulary::is_known_path(path))
         {
             return Err(format!(
-                "'{unknown}' is not a capability path the vocabulary knows — add it to \
-                 schema/capabilities.yaml or correct the spelling; a role nobody named would read \
-                 as this component providing nothing"
+                "'{unknown}' is not a capability path the vocabulary knows — add it to the \
+                 overlay, {}, or correct the spelling; a role nobody named would read as this \
+                 component providing nothing",
+                crate::capability_overlay::vocabulary_file().display()
             ));
         }
         match (&self.device, self.kind) {

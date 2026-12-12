@@ -363,6 +363,14 @@ fn build_app_state() -> AppState {
             let _ = r.await;
         }
 
+        // ── The capability overlay ──
+        // A person's `capabilities.yaml`, before anything resolves a capability name. The CLI does
+        // this in `VocabularyInstallPhase`; the FFI never sends `SystemMessage::Initialize`, so it
+        // installs here — and the seed below reads the vocabulary to sort a board's names into known
+        // and unknown, so a name the overlay adds has to be in force by then. `install_and_report`
+        // logs every outcome and never fails the boot: absent is the normal case.
+        let _ = crate::capability_overlay::install_and_report();
+
         // ── Seed the platform + capability graph ──
         // The registry (boards + chips) is user-level, so it belongs in the shared knowledge store
         // rather than a project graph. The CLI runs this through `PlatformBootstrapPhase`; the FFI

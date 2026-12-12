@@ -10,7 +10,7 @@
 
 use spire_core::actors::{Actor, MemoryGraphActor, MemoryGraphMessage};
 use spire_esp32::actors::platform_codec::{platform_json_to_spire, seed_platforms};
-use spire_esp32::actors::platform_tools::set_board_image;
+use spire_esp32::actors::platform_tools::{reload_handler, set_board_image};
 use spire_esp32::capabilities::resolved_profile;
 use tokio::sync::{mpsc, oneshot};
 
@@ -233,4 +233,98 @@ async fn a_chosen_picture_is_copied_beside_the_board_and_reads_back_from_the_gra
         1,
         "the image line accumulated instead of being replaced: {yaml}"
     );
+}
+
+/// **A name added while the app was running is picked up by the next reload** — the live half of the
+/// phase: `platforms/reload` re-reads the overlay beside `seed_platforms`, so "restart the app" is
+/// not part of adding a capability.
+///
+/// Driven through the **handler**, not `seed_platforms`, because the claim is about the tool a capture
+/// calls: before the file exists the seeder drops `sensing.pressure` (it is not a name the vocabulary
+/// knows, and a dropped name reads exactly like a board with no pressure sensor), and after it exists
+/// — with no re-spawn and no restart — the same call returns the profile with the capability in it.
+#[tokio::test]
+async fn a_reload_picks_up_a_name_added_while_the_app_was_running() {
+    let _lock = spire_esp32::PLATFORM_DIR_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (boards, chips, platforms) = (
+        tmp.path().join("boards"),
+        tmp.path().join("chips"),
+        tmp.path().join("platforms"),
+    );
+    for dir in [&boards, &chips, &platforms] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    // The overlay starts **absent**, which is the normal case and the honest "before".
+    let overlay = tmp.path().join("capabilities.yaml");
+    assert!(
+        !overlay.exists(),
+        "the fixture must start without an overlay"
+    );
+    let _env = StoreGuard::set(&[
+        ("SPIRE_BOARD_DIR", &boards),
+        ("SPIRE_CHIP_DIR", &chips),
+        ("SPIRE_PLATFORM_DIR", &platforms),
+        ("SPIRE_VOCABULARY_FILE", &overlay),
+    ]);
+
+    std::fs::write(
+        chips.join("esp32p4.yaml"),
+        "id: esp32p4\nname: ESP32-P4\nos: esp-idf\n",
+    )
+    .unwrap();
+    // A board with a BMP280 on its internal bus: a real part whose role the grammar does not name.
+    std::fs::write(
+        boards.join("env.yaml"),
+        "id: env\nname: Environmental sense\nos: esp-idf\nchip: esp32p4\n\
+         devices:\n  bmp280: { role: sensing.pressure, part: BMP280, bus: i2c_internal }\n",
+    )
+    .unwrap();
+
+    let graph = spawn_graph("overlay").await;
+    let reload = reload_handler(graph.clone());
+    let args = serde_json::json!({ "board": "env" });
+
+    let before = reload(args.clone()).await.expect("reload");
+    assert_eq!(before["ok"], true, "the reload failed: {before}");
+    assert_eq!(before["count"], 2, "one board and one chip");
+    assert!(
+        before.get("vocabulary").is_none(),
+        "an absent overlay must reply exactly as before: {before}"
+    );
+    assert!(
+        !mentions_pressure(&before["profile"]),
+        "the unknown role was stored before the name existed: {before}"
+    );
+
+    // Write the overlay the way a person does — while the app is running.
+    std::fs::write(
+        &overlay,
+        "categories:\n  sensing:\n    pressure: { unit: \"enum[kpa, hpa]\" }\n",
+    )
+    .unwrap();
+
+    // The same call again, with no restart in between: it re-reads the file, then seeds.
+    let after = reload(args).await.expect("reload after the overlay");
+    assert_eq!(
+        after["vocabulary"], "installed",
+        "the reload did not install the overlay it was handed: {after}"
+    );
+    assert!(
+        mentions_pressure(&after["profile"]),
+        "the reload did not pick up the name added while the app was running: {after}"
+    );
+
+    // Leave the process as it was found.
+    spire_esp32::capability_overlay::install_at(&tmp.path().join("absent.yaml"))
+        .expect("restore the floor");
+}
+
+/// Whether a resolved profile carries `sensing.pressure` — as a device role or a capability, whichever
+/// the projection calls it, so the assertion is about the name being present and not about its key.
+fn mentions_pressure(profile: &serde_json::Value) -> bool {
+    profile.to_string().contains("sensing.pressure")
 }

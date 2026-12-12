@@ -98,7 +98,10 @@ pub fn reload_tool_definition() -> ToolInfo {
                       Idempotent: the previous platform, capability, pin and device nodes are \
                       replaced. Pass `board` to get that board's resolved profile back in the same \
                       call — the read-back a capture uses to prove the entry it just wrote resolves \
-                      as intended."
+                      as intended. Re-reads the capability overlay \
+                      (`capabilities.yaml` in the app's config directory) first, so a capability \
+                      name added there is in force for this seed — and a refused overlay comes \
+                      back as `vocabulary: {refused: [...]}` rather than a failure."
             .to_string(),
         input_schema: json!({
             "type": "object",
@@ -132,8 +135,25 @@ pub fn reload_handler(graph_tx: mpsc::Sender<MemoryGraphMessage>) -> ToolHandler
     Arc::new(move |args| {
         let tx = graph_tx.clone();
         Box::pin(async move {
+            // The vocabulary first, and in this same call: a board naming a capability added to the
+            // overlay while the app was running is seeded and profiled below, so "add the name and
+            // reload" is the whole of it — a restart is not part of adding a name.
+            let vocabulary = crate::capability_overlay::install_and_report();
+
             let count = crate::actors::platform_codec::seed_platforms(&tx).await?;
             let mut out = json!({ "ok": true, "count": count });
+            // Reported only when there is something to say, so an install with no overlay replies
+            // exactly as it did before: additive, never a new key saying "nothing happened".
+            match vocabulary {
+                Ok(crate::capability_overlay::Overlay::Absent) => {}
+                Ok(crate::capability_overlay::Overlay::Installed) => {
+                    out["vocabulary"] = json!("installed");
+                }
+                Ok(crate::capability_overlay::Overlay::Refused(refusals)) => {
+                    out["vocabulary"] = json!({ "refused": refusals });
+                }
+                Err(err) => out["vocabulary"] = json!({ "error": err }),
+            }
             if let Some(board) = arg_str(&args, "board") {
                 match crate::capabilities::resolved_profile(&tx, &board).await {
                     Ok(profile) => out["profile"] = profile,

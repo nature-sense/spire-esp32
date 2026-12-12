@@ -98,17 +98,19 @@ converge on its own.
 
 The capability vocabulary is `include_str!("capabilities.yaml")` in
 `spire_core::app_model::capability_vocabulary` — **compiled into the binary**
-(the yaml sits beside the module in `spire-core/src/app_model/`). Adding a
-board/chip *within the existing vocabulary* (like the ESP32-C6) is
-data-only, no rebuild. Adding a genuinely new capability *name* requires editing
-the schema **and rebuilding Rust**.
+(the yaml sits beside the module in `spire-core/src/app_model/`), and that copy is the
+**floor**. Adding a board/chip *within the existing vocabulary* (like the ESP32-C6) is
+data-only, no rebuild. Adding a genuinely new capability *name* is a line in
+`capabilities.yaml` in the app's config directory: Phase 21 made the vocabulary
+runtime-loadable as an **additive overlay**, so "one line in the vocabulary" is a data
+write + re-seed instead of a recompile.
 
-For the flow to be fully self-contained, the vocabulary eventually needs to move to a
-runtime-loaded file (like the boards/chips YAML already are), so "one line in the
-vocabulary" becomes a data write + re-seed instead of a recompile. Not needed for an MVP;
-it is the fork in the road. `docs/runtime-loadable-vocabulary-plan.md` is the proposed
-Phase 21 that takes it, and it keeps this sentence's job — a new capability name is appending
-a line — while refusing a user file that would *weaken* a shape the binary validates against.
+The overlay is read at startup (`VocabularyInstallPhase`) and again on `platforms/reload`
+(`capability_overlay.rs`), and it may add a name, an `enum[...]` option or a category —
+never remove or re-shape what the binary validates against, because a file that could
+weaken a shape would make every "strict on shape" guarantee local to the machine it was
+checked on. So a new *name* is a person's to add; a new *shape* is still a rebuild.
+`docs/runtime-loadable-vocabulary-plan.md` is the plan that took the fork.
 
 ## MVP vs later
 
