@@ -1704,9 +1704,12 @@ Gates at Phase 21:
   than merged. Stated plainly because the temptation is to read "runtime vocabulary" as "the file is the
   schema" — it is not, and it cannot become one without losing the guarantee that a shape checked here is
   checked everywhere;
-- **`spire-code`'s call is a phase of its own.** The capability is shared and `install` is inherited, but the
-  config dir is per app, so `spire-code` still ships the floor only. That is a one-line phase, named here
-  rather than quietly implied by the shim;
+- **`spire-code`'s call was a phase of its own, and has since landed.** The capability is shared and `install`
+  is inherited, but the config dir is per app, so at the close of this phase `spire-code` still shipped the
+  floor only — a one-line phase, named here rather than quietly implied by the shim. It now installs its own
+  overlay, in a `VocabularyInstallPhase` and in the FFI's own boot (`spire-code` `12af321`). What did not
+  change is the shape of the answer: one grammar, two products, each reading the file in its own config
+  directory, so a name added for a board in one is not in force in the other until it is written there too;
 - **nothing writes the overlay but a person.** A `platform/`-scoped write confined to the config dir is the
   board authoring note's own item 5 and a **different authority** from this one: an agent that could append
   to the grammar could also invent a capability and then satisfy itself. The refusal naming a file a person
