@@ -106,7 +106,9 @@ the schema **and rebuilding Rust**.
 For the flow to be fully self-contained, the vocabulary eventually needs to move to a
 runtime-loaded file (like the boards/chips YAML already are), so "one line in the
 vocabulary" becomes a data write + re-seed instead of a recompile. Not needed for an MVP;
-it is the fork in the road.
+it is the fork in the road. `docs/runtime-loadable-vocabulary-plan.md` is the proposed
+Phase 21 that takes it, and it keeps this sentence's job — a new capability name is appending
+a line — while refusing a user file that would *weaken* a shape the binary validates against.
 
 ## MVP vs later
 
