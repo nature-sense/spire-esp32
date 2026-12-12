@@ -31,7 +31,7 @@
 //! in `esp-idf-lib`, only `sht3x` — a different device with different commands) and because the
 //! bytes live in the `components/*/*.c` files those manifests exclude. So the two are asked
 //! **together**, and the seam labels which section is which: the facts for the bytes, `esp-idf-lib`
-//! for the shape.
+//! for the structure.
 //!
 //! `include_str!` rather than a directory scan: the point is to ship exactly these manifests (and
 //! the `device-facts` documents), and a file that sits in the directory without an entry here is not
@@ -140,7 +140,7 @@ pub const DEVICE_FACTS_CORPUS: &str = "device-facts";
 ///
 /// The last four are the protocol of drivers this tree already contains, transcribed from their own
 /// `.cpp` — `axp2101`, `bm8563`, `bmi270` and `ili9342` — so a regeneration can consult a part's
-/// registers when the header states only the shape. `st7789` is the fifth and the odd one out, and
+/// registers when the header states only the structure. `st7789` is the fifth and the odd one out, and
 /// says so in its own text: its driver is still a stub, so there is nothing of its own to transcribe,
 /// and the document is derived from the **vendored LVGL MIPI driver** (`lv_st7789.c`, whose init table
 /// is LovyanGFX's, and `lv_lcd_generic_mipi.c`) plus this component's header. That is the honest

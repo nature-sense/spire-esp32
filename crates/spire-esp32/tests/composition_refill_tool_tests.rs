@@ -128,7 +128,7 @@ fn write_tree(root: &std::path::Path, out: &spire_esp32::build::ScaffoldOutput) 
     }
 }
 
-/// The `ScaffoldSpec` the fill phase would have kept for this tree — the same shape
+/// The `ScaffoldSpec` the fill phase would have kept for this tree — the same structure
 /// `project_creation::spec_from_scaffold_output` builds, since the permission a refill has is exactly the
 /// one a fill had.
 fn scaffold_spec(out: &spire_esp32::build::ScaffoldOutput) -> ScaffoldSpec {
@@ -153,7 +153,7 @@ fn scaffold_spec(out: &spire_esp32::build::ScaffoldOutput) -> ScaffoldSpec {
 
 /// **The mistake a live fill made**: the two peers a `spawn` takes, handed over in the wrong order.
 ///
-/// It is a gap that names `main/main.cpp:NN` and nothing else — the shape a refill exists for, and the
+/// It is a gap that names `main/main.cpp:NN` and nothing else — the structure a refill exists for, and the
 /// exact one a headless recreate of the SEN66 reader came back with. The design states `touch` sends to
 /// `view` then `sampler`, so the scaffold writes them in that order and a swap is the tree disagreeing
 /// with its own design.
@@ -269,7 +269,7 @@ async fn remember_the_tree(
     );
 }
 
-/// What the door is asked, shaped as the UI sends it.
+/// What the door is asked, structured as the UI sends it.
 ///
 /// `settle: false` skips the manifest pass and `repair: false` asks for a plain build rather than the
 /// repair loop — so the only model turn this run can spend is the refill's, which is what makes "one
@@ -283,7 +283,7 @@ fn request(root: &std::path::Path, project: &str) -> serde_json::Value {
     })
 }
 
-/// What the sheet asks its **check**, shaped as the bridge sends it: the tree, the name its decision is
+/// What the sheet asks its **check**, structured as the bridge sends it: the tree, the name its decision is
 /// filed under, the design it is holding, and — when it wants the repair — `refill: true`.
 ///
 /// `refill` is left **out** for `None` rather than sent as `false`: absent is the door's default (a check
@@ -694,7 +694,7 @@ async fn a_round_that_drops_a_spawn_is_refused_and_the_file_left_alone() {
 ///
 /// Both handles came from `main/board.hpp`, which is the board's answer for this part; the answer points
 /// one of them at the other's opener, so the application would read one device twice and the other never.
-/// The code's shape says nothing about it — a `board::open_…` still returns a handle — so, like a deleted
+/// The code's structure says nothing about it — a `board::open_…` still returns a handle — so, like a deleted
 /// `spawn`, only the comparison sees it.
 #[tokio::test]
 async fn a_round_that_moves_the_boards_opener_is_refused_and_the_file_left_alone() {

@@ -72,7 +72,7 @@ struct BusWiring {
 /// A board states its wiring as `pins: { i2c: { sda: GPIO7, scl: GPIO8 } }`, and the two facts in
 /// each entry are what a bus has to be opened *with*: `sda` and `scl` are not interchangeable, so a
 /// caller handed the line `sda=GPIO7, scl=GPIO8` and nothing else would have to take it apart again.
-/// This is that entry, kept apart — emptied when the bus is written in a shape whose wires the
+/// This is that entry, kept apart — emptied when the bus is written in a structure whose wires the
 /// catalogue does not name (an SDIO link's six lines, say), because a guess about which wire is which
 /// is worse than no statement at all.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -197,7 +197,7 @@ impl BoardFacts {
     /// `timekeeping.rtc` — or one of its fitted parts **is** (`devices.audio.role`).
     ///
     /// A `realized:` value is a leaf when it holds no nested object (`display: {interface: mipi-dsi}`
-    /// *is* `media.display`), which is the shape the catalogue writes; the walk stops there rather
+    /// *is* `media.display`), which is the structure the catalogue writes; the walk stops there rather
     /// than inventing `media.display.interface` as a capability.
     fn realizes(&self, role: &str) -> bool {
         let role = role.trim();
@@ -676,7 +676,7 @@ pub struct ResourceWiring {
     /// The assignment, `sda=GPIO7, scl=GPIO8`.
     pub pins: String,
     /// That same assignment **per wire**, for a caller that writes code from it rather than reads it —
-    /// empty when the board states the bus in a shape whose wires it does not name.
+    /// empty when the board states the bus in a structure whose wires it does not name.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub signals: Vec<PinSignal>,
     /// Its address, when it has one.
@@ -884,7 +884,7 @@ mod tests {
     use crate::build::application_spec::parse_composition;
 
     /// The **WIFI6 board**, as its catalogue entry states it — abbreviated to the facts these tests
-    /// resolve against, and written in the shape the entry is written in (so `capability_blocks`
+    /// resolve against, and written in the structure the entry is written in (so `capability_blocks`
     /// would hand back the same tree).
     ///
     /// About five wires matter here: a shared internal I²C (GPIO7/8) with the ES8311 fitted on it at
@@ -991,7 +991,7 @@ mod tests {
     /// assignment as data, for the caller that writes `config.sda_io_num = 7;` rather than reading a
     /// review. The two are not interchangeable: an I²C part added to a bus opened with `sda` and `scl`
     /// swapped answers nothing, and neither the compiler nor a host test notices. So the order the
-    /// entry states is carried as data — and a bus whose shape names no wires says **nothing**, because
+    /// entry states is carried as data — and a bus whose structure names no wires says **nothing**, because
     /// a wrong pin in generated code is worse than a seam the fill is asked to close.
     #[test]
     fn a_bus_is_read_wire_by_wire_when_its_entry_names_them() {
@@ -1036,7 +1036,7 @@ mod tests {
     }
 
     /// **A pair under the bus's own `pins:` key** — how the XIAO's entry states the one I²C bus its
-    /// header carries (`i2c_internal: { pins: [GPIO5, GPIO6] }`), and the shape that left every
+    /// header carries (`i2c_internal: { pins: [GPIO5, GPIO6] }`), and the structure that left every
     /// application on that board with a `TODO` where its bus should have been opened.
     ///
     /// The entry names the **bus** (`i2c_internal`) and then its wires as a pair, rather than naming a

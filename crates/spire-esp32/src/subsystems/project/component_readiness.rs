@@ -13,7 +13,7 @@
 //! That is how it was in fact discovered. A consumer fill wrote its files, the host test did not
 //! build, **no compiler error named a file**, and every file was rolled back byte-for-byte: the tree
 //! was exactly as it had been, and the run had failed for a reason nothing in its output named. The
-//! mechanism is worth stating, because the gate is shaped by it — a missing piece of scaffolding is
+//! mechanism is worth stating, because the gate is structured by it — a missing piece of scaffolding is
 //! **not a compiler error at all**:
 //!
 //! * a target whose header is not there is a *configure* failure (`cmake` cannot resolve the
@@ -95,7 +95,7 @@ pub struct LibraryGap {
 /// its own: `implied_component_spec` refuses such a component by name, so no fill can ever complete
 /// it and no reader can tell a driver from a library.
 ///
-/// A **framework** component is shipped complete and is not a fill target, so its shape is not this
+/// A **framework** component is shipped complete and is not a fill target, so its structure is not this
 /// question's; [`unit_gaps`] does not ask it of one.
 pub fn tree_gaps(library_root: &Path, name: &str) -> Vec<String> {
     let ident = ident_of(name);

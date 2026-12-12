@@ -192,7 +192,7 @@ fn a_component_the_design_asks_to_be_written_is_asked_about() {
     );
 }
 
-/// The **test design**, in the shape a person writes one: two library drivers, a stub the design asks
+/// The **test design**, in the structure a person writes one: two library drivers, a stub the design asks
 /// to be written, a part of the board, a registry dependency, and the actors that reach them — every
 /// way a `uses` can resolve, so one test can pin all of them.
 const DESIGN: &str = r#"

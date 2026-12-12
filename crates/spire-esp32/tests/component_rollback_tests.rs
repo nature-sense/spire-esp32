@@ -13,7 +13,7 @@
 //! the real `run_code_modify` spine, the real `cmake`/`ctest` gate, and the real apply/verify/revert
 //! path. The "model" returns the component's own three files with one planted bug in the source — the
 //! Sensirion CRC seed changed to the SHT2x's `0x00` — which **compiles** and is caught by the test. So
-//! the rollback is triggered by the test leg, not by a compiler error, which is the shape a silent
+//! the rollback is triggered by the test leg, not by a compiler error, which is the structure a silent
 //! protocol mistake actually takes.
 //!
 //! What is asserted afterwards is both halves of the promise: the report says what happened

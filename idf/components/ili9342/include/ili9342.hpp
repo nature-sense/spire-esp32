@@ -30,7 +30,7 @@ enum class Revision {
 /// and the addressing window a rectangle of pixels goes into. It does not know what is drawn, whose
 /// buffer the pixels came from, or that anything above it exists.
 ///
-/// What is fixed here is the shape, and the shape is worth keeping:
+/// What is fixed here is the structure, and the structure is worth keeping:
 ///
 ///  * it owns its **bus handle** and takes no board facts — the reset line, the data/command line, the
 ///    backlight, the panel-enable line and the clock speed are the *board's*, and it is the application

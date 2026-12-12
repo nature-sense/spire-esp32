@@ -2,7 +2,7 @@ import Foundation
 
 /// One row in the welcome screen's **New project** list.
 ///
-/// A flat list, deliberately. The shape of a project is one of a handful of things, and a wizard
+/// A flat list, deliberately. The structure of a project is one of a handful of things, and a wizard
 /// that asks three questions to arrive at one of them is a wizard to get past — so the row is the
 /// decision, and the list is drawn without a group heading over it.
 struct ProjectType: Identifiable, Hashable {

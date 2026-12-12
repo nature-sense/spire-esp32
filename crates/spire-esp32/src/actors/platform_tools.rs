@@ -34,11 +34,11 @@ pub fn static_tool_definitions() -> Vec<ToolInfo> {
             name: "platform/validate".to_string(),
             description: "Validate a board or chip definition *before* writing it. Pass either `yaml` \
                           (inline) or `path` (a file) — not both. Checks the YAML parses, the typed \
-                          `Platform` shape is complete (`id`, `name`, `os`), every capability and \
+                          `Platform` structure is complete (`id`, `name`, `os`), every capability and \
                           device role is in the vocabulary, and every stated capability property \
-                          matches its shape (type and `enum` options). Returns `{ok, refusals, \
+                          matches its structure (type and `enum` options). Returns `{ok, refusals, \
                           schema_error, parse_error, preview}` — and, when anything is refused, \
-                          `vocabulary`: the allowed categories, paths and shapes, so the next attempt \
+                          `vocabulary`: the allowed categories, paths and structures, so the next attempt \
                           can be a correction rather than another guess. `preview` is exactly what the \
                           graph seeder would store, so a refusal here is the same refusal the \
                           catalogue would give."
@@ -200,7 +200,7 @@ fn read_input(args: &Value) -> Result<(String, String), String> {
 /// Validate one document and return the diagnostic the tool surfaces.
 ///
 /// This is the same check the seeder performs, in the same order: a YAML syntax error, then the
-/// typed `Platform` shape, then the vocabulary. The `preview` is the seeder's own input
+/// typed `Platform` structure, then the vocabulary. The `preview` is the seeder's own input
 /// ([`seeder_input`]), so a value the model inspects here is the value the graph will hold.
 fn validate_text(kind_hint: Option<&str>, text: &str) -> Value {
     let doc: Value = match serde_yaml::from_str(text) {
@@ -230,7 +230,7 @@ fn validate_text(kind_hint: Option<&str>, text: &str) -> Value {
     for key in ["capabilities", "realized"] {
         if let Some(block) = doc.get(key) {
             // Two halves of one discipline: the *name* has to be in the vocabulary, and the *value*
-            // has to have the shape the vocabulary gives that name.
+            // has to have the structure the vocabulary gives that name.
             refusals.extend(
                 unknown_names(block)
                     .into_iter()
@@ -264,8 +264,8 @@ fn validate_text(kind_hint: Option<&str>, text: &str) -> Value {
         "preview": preview,
     });
     // A refusal is only useful if the next attempt can succeed: echo the vocabulary the names and
-    // shapes are checked against, in the same envelope as `capabilities/vocabulary`, so the model
-    // corrects the spelling or the shape from the answer instead of guessing again.
+    // structures are checked against, in the same envelope as `capabilities/vocabulary`, so the model
+    // corrects the spelling or the structure from the answer instead of guessing again.
     if refused {
         result["vocabulary"] = vocabulary_reply();
     }
@@ -304,7 +304,7 @@ fn entry_kind(doc: &Value, hint: Option<&str>) -> &'static str {
     }
 }
 
-/// The capability blocks of a parsed document, in the shape [`seeder_input`] consumes.
+/// The capability blocks of a parsed document, in the structure [`seeder_input`] consumes.
 fn blocks_of(doc: &Value) -> Value {
     let mut out = serde_json::Map::new();
     for key in CAPABILITY_BLOCKS {
@@ -587,7 +587,7 @@ fn arg_str(args: &Value, key: &str) -> Option<String> {
 
 /// The **prose** half of the guidance appended to the chat system prompt when the matched intent is
 /// `board/capture`. [`board_capture_guidance`] puts the capability vocabulary beneath it, so the
-/// names and shapes this prose refers to are in the prompt rather than a guess.
+/// names and structures this prose refers to are in the prompt rather than a guess.
 ///
 /// The failure mode this exists for is **invented pins**: a plausible-looking GPIO table is worse
 /// than an absent one, because it builds and then does not work. Every rule here is a way to make
@@ -746,11 +746,11 @@ Do not report success until `platform/write` returned `written: true`. If a valu
 which one and why.
 "#;
 
-/// The capability vocabulary a capture must write in — every path with its shape, grouped by
+/// The capability vocabulary a capture must write in — every path with its structure, grouped by
 /// category and generated from the embedded vocabulary so the prompt and the validator cannot drift.
 ///
-/// The model is handed the names *and* their shapes because the failure this exists for is a guess:
-/// a capture that invents `connectivity.wifi` or shapes `io.usb` as `{ device: true }` spends rounds
+/// The model is handed the names *and* their structures because the failure this exists for is a guess:
+/// a capture that invents `connectivity.wifi` or structures `io.usb` as `{ device: true }` spends rounds
 /// on refusals one table would have prevented.
 fn capability_vocabulary_section() -> String {
     use std::fmt::Write as _;
@@ -764,11 +764,11 @@ fn capability_vocabulary_section() -> String {
          category, so `platform/validate` refuses it as an unknown category. A device's `roles:`\n\
          is the exception — it takes the dotted path as a **string** (`roles: [\"media.display\"]`).\n\n\
          A property is optional (absence is omission); a property you *do* state must match the\n\
-         shape beside it, and a property the shape does not list is refused. `via:` (a chip id)\n\
+         structure beside it, and a property the structure does not list is refused. `via:` (a chip id)\n\
          and `firmware:` may be added to any capability.\n\n",
     );
     let mut category = String::new();
-    for (path, shape) in crate::capability_vocabulary::capability_catalog() {
+    for (path, structure) in crate::capability_vocabulary::capability_catalog() {
         let group = path.split('.').next().unwrap_or(&path);
         if group != category.as_str() {
             if !category.is_empty() {
@@ -777,7 +777,7 @@ fn capability_vocabulary_section() -> String {
             let _ = writeln!(out, "- **{group}**");
             category = group.to_string();
         }
-        let _ = writeln!(out, "  - `{path}` {shape}");
+        let _ = writeln!(out, "  - `{path}` {structure}");
     }
     out
 }
@@ -830,7 +830,7 @@ nobody named is one whose buses, addresses and pins would be invented.
    read into capabilities, suggested units and the six points (`purpose`, `senses`, `acts_on`,
    `reacts_to`, `timing`, `missing`). Its `decided` cells are the reading the design carries, so read
    the brief back in a sentence or two — the summary, the capabilities, and anything you decided for
-   the person — and let them correct it before you compose. Its `contracts` are the message shapes it
+   the person — and let them correct it before you compose. Its `contracts` are the message structures it
    decided; pass them on verbatim and do not restate them.
 
 2. **`createProject/ComposeApplication { brief, board, name }`** → `{ spec, composition, marker,
@@ -864,9 +864,9 @@ tree the person has not asked for.
   never invent a board, a bus, a pin or an address — the composition is resolved against the board's
   own wiring, and a guessed one is refused.
 - **The brief is the design's memory.** Carry its `decided` cells into the composition; do not
-  re-decide a point the person has already seen and accepted. Its `contracts` — the message shapes it
+  re-decide a point the person has already seen and accepted. Its `contracts` — the message structures it
   decided — are carried for you: `ComposeApplication` puts them into `messages:` before the design is
-  checked, so pass the brief **verbatim** and do not retype a shape it already states.
+  checked, so pass the brief **verbatim** and do not retype a structure it already states.
 - **The composition is the application.** Do not add a device, a unit or an edge the brief did not ask
   for. A superset is not a richer design; it is a different one.
 - **The on-chip radio is a capability, not a part.** `radio.wifi` and `radio.bluetooth` come from the
@@ -1022,7 +1022,7 @@ which one and why — and never claim a driver works because its skeleton exists
 /// component the add reported, and the rules below are what make a fill land rather than be claimed.
 pub const COMPONENT_FILL_GUIDANCE: &str = r#"### A skeleton is not the component
 
-`idf_add_component` wrote a template: a header with the shape, a source that returns nothing, and a
+`idf_add_component` wrote a template: a header with the structure, a source that returns nothing, and a
 host test that pins that nothing. Nothing in it computes anything yet. Do not describe it as
 working, and do not answer "done" for a turn that only added it — the fill is the work, and the
 component is what exists when its host test proves it.
@@ -1157,7 +1157,7 @@ that's fine" is an answer: give the record's report and stop.
 "#;
 
 /// The audit section for **one** component: [`COMPONENT_AUDIT_GUIDANCE`], behind a first line naming
-/// the component, its kind and the library it lives in — the same shape as
+/// the component, its kind and the library it lives in — the same structure as
 /// [`component_fill_guidance`], for the same reason. The turn that follows a kept fill can be
 /// "thanks" or "is its record complete?", and only the flow's state knows which component is meant.
 pub fn component_audit_guidance(name: &str, kind: &str, root: &str) -> String {
@@ -1404,10 +1404,10 @@ pub fn application_create_intent() -> Value {
 mod tests {
     use super::*;
 
-    /// The router only reaches the capture discipline through a *chat-shaped* intent, so the shape
+    /// The router only reaches the capture discipline through a *chat-structured* intent, so the structure
     /// is the contract: an empty handler and patterns a person would actually type.
     #[test]
-    fn the_board_capture_intent_is_chat_shaped() {
+    fn the_board_capture_intent_is_chat_structured() {
         let intent = board_capture_intent();
         assert_eq!(intent["name"], "board/capture");
         assert_eq!(intent["handler"], "");
@@ -1423,10 +1423,10 @@ mod tests {
         }
     }
 
-    /// The chip intent is the board intent's twin: same shape (empty handler, priority 6), its own
+    /// The chip intent is the board intent's twin: same structure (empty handler, priority 6), its own
     /// name and action, and patterns a person would type for a chip rather than a board.
     #[test]
-    fn the_chip_capture_intent_is_chat_shaped() {
+    fn the_chip_capture_intent_is_chat_structured() {
         let intent = chip_capture_intent();
         assert_eq!(intent["name"], "chip/capture");
         assert_eq!(intent["handler"], "");
@@ -1457,11 +1457,11 @@ mod tests {
         }
     }
 
-    /// The component intent has the same chat shape and its own action; the prompt the **Add
+    /// The component intent has the same chat structure and its own action; the prompt the **Add
     /// component…** button sends is one of its patterns, so the button lands in this flow — and so
     /// does the way a person asks for a component they already know the kind of.
     #[test]
-    fn the_component_create_intent_is_chat_shaped() {
+    fn the_component_create_intent_is_chat_structured() {
         let intent = component_create_intent();
         assert_eq!(intent["name"], "component/create");
         assert_eq!(intent["handler"], "");
@@ -1587,11 +1587,11 @@ mod tests {
         }
     }
 
-    /// The application intent has the same chat shape, and the prompt the **New application…** action
+    /// The application intent has the same chat structure, and the prompt the **New application…** action
     /// sends is one of its patterns — so the button lands in the compose flow rather than in ordinary
     /// chat with a create tool somewhere on the belt.
     #[test]
-    fn the_application_create_intent_is_chat_shaped() {
+    fn the_application_create_intent_is_chat_structured() {
         let intent = application_create_intent();
         assert_eq!(intent["name"], "application/create");
         assert_eq!(intent["handler"], "");
@@ -1818,7 +1818,7 @@ mod tests {
         );
     }
 
-    /// The guidance names the vocabulary — the exact paths and their shapes — and says a capability
+    /// The guidance names the vocabulary — the exact paths and their structures — and says a capability
     /// is **nested by category** in `capabilities:`/`realized:`, so a capture writes
     /// `radio: { wifi: }` rather than the refused flat key `radio.wifi: { ... }`. Both captures get
     /// the same table.
@@ -1833,12 +1833,12 @@ mod tests {
             }
             assert!(
                 guidance.contains("ports: int, role: enum[host, device, otg]"),
-                "the shape travels with the name: {guidance}"
+                "the structure travels with the name: {guidance}"
             );
         }
     }
 
-    /// The table gives names, but it is the *shape of the key* the model got wrong: it wrote the
+    /// The table gives names, but it is the *structure of the key* the model got wrong: it wrote the
     /// dotted path as one key and was refused as an unknown category. So the guidance has to say the
     /// nesting out loud — category outer, capability beneath — with an example, for both captures.
     #[test]
@@ -1850,7 +1850,7 @@ mod tests {
             );
             assert!(
                 guidance.contains("radio: { wifi:"),
-                "a nested example shows the key shape: {guidance}"
+                "a nested example shows the key structure: {guidance}"
             );
             assert!(
                 guidance.contains("one dotted key") && guidance.contains("unknown category"),
@@ -1883,22 +1883,22 @@ mod tests {
         );
     }
 
-    /// A capability of the wrong **shape** is refused too — the half the vocabulary's own header
-    /// calls "strict on shape". `io.usb` takes `ports`/`role`, not `device`.
+    /// A capability of the wrong **structure** is refused too — the half the vocabulary's own header
+    /// calls "strict on structure". `io.usb` takes `ports`/`role`, not `device`.
     #[test]
-    fn a_capability_of_the_wrong_shape_is_refused() {
+    fn a_capability_of_the_wrong_structure_is_refused() {
         let yaml = valid_board().replace("usb: { role: device }", "usb: { device: true }");
         let out = validate_text(Some("board"), &yaml);
         assert_eq!(out["ok"], json!(false), "{out}");
-        let shape_refused = out["refusals"].as_array().unwrap().iter().any(|r| {
+        let structure_refused = out["refusals"].as_array().unwrap().iter().any(|r| {
             r.as_str()
                 .unwrap_or("")
                 .contains("io.usb: unknown property `device`")
         });
-        assert!(shape_refused, "{out}");
+        assert!(structure_refused, "{out}");
         assert!(
             out["vocabulary"]["categories"].as_array().is_some(),
-            "a shape refusal echoes the vocabulary too: {out}"
+            "a structure refusal echoes the vocabulary too: {out}"
         );
     }
 

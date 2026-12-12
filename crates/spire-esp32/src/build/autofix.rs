@@ -104,7 +104,7 @@ pub fn errors_matching_build(build_ok: Option<bool>, errors: ErrorsByFile) -> Er
     }
 }
 
-/// Warning lines grouped by file (same shape as [`ErrorsByFile`]).
+/// Warning lines grouped by file (same structure as [`ErrorsByFile`]).
 pub type WarningsByFile = ErrorsByFile;
 
 /// Warning tags that are mechanically safe to fix automatically.
@@ -2051,7 +2051,7 @@ mod tests {
     /// **A build that never completed is not a clean tree.** `success` is `errors_after == 0`, and a
     /// build that fails before it reads a file leaves no error to count — a missing toolchain, an
     /// unconfigured tree, `cmake --build build` where `idf.py build` was wanted. The report carries
-    /// the build's own exit as well, and the summary leads with it: this is the shape a run with no
+    /// the build's own exit as well, and the summary leads with it: this is the structure a run with no
     /// `build/` directory anywhere produced, and it read "✓ compiles".
     #[test]
     fn a_build_that_never_completed_is_not_reported_as_compiles() {

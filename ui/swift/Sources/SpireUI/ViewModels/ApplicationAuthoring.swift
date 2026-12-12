@@ -241,7 +241,7 @@ final class ApplicationAuthoring {
     /// [`compositionNote`] — a design that is *not* in the tree is a thing its owner has to know before
     /// they scaffold it, because the scaffold reads the tree.
     ///
-    /// Returns whether there is now something to review — the same answer, in the same shape, as
+    /// Returns whether there is now something to review — the same answer, in the same structure, as
     /// [`openComposition`], so a caller's two doors differ only in where the design came from.
     ///
     /// **The card no longer calls this.** Its describe step seeds the assistant instead

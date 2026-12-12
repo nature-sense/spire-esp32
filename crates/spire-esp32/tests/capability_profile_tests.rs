@@ -16,7 +16,7 @@ use spire_esp32::capabilities::resolved_profile;
 use spire_esp32::platform::Platform;
 use tokio::sync::{mpsc, oneshot};
 
-/// A `MemoryGraphActor` over a fresh in-memory graph — the same shape spire-core's own seeder test
+/// A `MemoryGraphActor` over a fresh in-memory graph — the same structure spire-core's own seeder test
 /// uses. The store is removed first: `InitializeInMemory` recovers an existing snapshot, so a
 /// leftover directory would make a re-run read the previous run's graph.
 async fn spawn_graph() -> mpsc::Sender<MemoryGraphMessage> {
@@ -85,7 +85,7 @@ async fn the_resolved_profile_reads_the_seeded_capability_graph() {
     .unwrap();
 
     // A second board on the same host chip, taking its radio from a **different** companion: the
-    // real shape of the family, where the P4-Nano carries a C5 and the P4-WIFI6 a C6. Both boards
+    // real structure of the family, where the P4-Nano carries a C5 and the P4-WIFI6 a C6. Both boards
     // realize `radio.wifi`, and the seeder stores `via` on the capability rather than on the board,
     // so this is what makes two `via` edges sit on one node.
     std::fs::write(

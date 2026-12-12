@@ -102,7 +102,7 @@ struct Pill: View {
 /// announces what it is in the voice the bar above already uses, and it is white on the `surface`
 /// bar rather than the theme's text colour: the header is chrome that belongs to the window, not a
 /// card inside the pane. Library's path and the Boards/Tools/Knowledge one-liners are the subtitle,
-/// so every screen opens with the same shape — a name, a fact under it, and its actions at the right.
+/// so every screen opens with the same structure — a name, a fact under it, and its actions at the right.
 struct FoundationHeader<Trailing: View>: View {
     @Environment(AppTheme.self) private var theme
 
@@ -218,7 +218,7 @@ struct SearchField: View {
 /// The well a bare text field sits in: `textBackground` inside the shared corner and hairline.
 ///
 /// `SearchField` draws it, and so does the chat composer. Both are text beside `surface` rows rather
-/// than another card, so the shape is one modifier instead of two copies that could drift.
+/// than another card, so the structure is one modifier instead of two copies that could drift.
 struct FieldWell: ViewModifier {
     @Environment(AppTheme.self) private var theme
 

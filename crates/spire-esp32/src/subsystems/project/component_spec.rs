@@ -99,7 +99,7 @@ const P_CORPUS: &str = "corpus";
 const P_SOURCE: &str = "source";
 /// What the build must be told for this component — the lines, the seam and the host test's roots.
 /// All three ride on the anchor: they describe the component itself, and pointing at them from a node
-/// of their own would be a shape with nothing on the other end.
+/// of their own would be a structure with nothing on the other end.
 const P_KCONFIG: &str = "kconfig";
 const P_HOST_TEST_REQUIRES: &str = "host_test_requires";
 const P_SEAM: &str = "seam";
@@ -503,7 +503,7 @@ fn seam_names(seam: &ComponentSeam) -> [(&'static str, &str); 7] {
     ]
 }
 
-/// Whether `line` is a `CONFIG_NAME=value` line — the only shape a requirement may take.
+/// Whether `line` is a `CONFIG_NAME=value` line — the only structure a requirement may take.
 ///
 /// Verbatim is the point: the line is written into `sdkconfig.defaults` exactly as the component states
 /// it, so it has to be a line `idf.py` reads. A malformed one is silently ignored, which would leave a
@@ -641,7 +641,7 @@ pub fn reconstruct(g: &ComponentGraph) -> Result<ComponentSpec, String> {
         })
         .collect::<Result<Vec<_>, String>>()?;
 
-    // The seam is one JSON object, serialised and read back by the same `serde` shape the rendered
+    // The seam is one JSON object, serialised and read back by the same `serde` structure the rendered
     // copy uses, so the key spelling inside it is stated once. A block that is there but unreadable is
     // refused rather than dropped: a spec that had a seam and silently lost it would hand a unit's
     // host test a fake nobody builds. An absent property is a component with no seam, which is most
@@ -952,9 +952,9 @@ mod tests {
         assert_eq!(reconstruct(&g), Ok(spec), "the contract survives the graph");
     }
 
-    /// **A requirement survives both shapes a spec is stored in** — the graph the store holds and the
+    /// **A requirement survives both structures a spec is stored in** — the graph the store holds and the
     /// copy beside the component. What a build file has to be told about a component is the one thing
-    /// that cannot be re-derived from the code: a seam that survived one shape and not the other would
+    /// that cannot be re-derived from the code: a seam that survived one structure and not the other would
     /// be a header nobody's host test builds.
     #[test]
     fn a_spec_that_states_a_requirement_survives_its_graph() {
@@ -1023,7 +1023,7 @@ seam:
     }
 
     #[test]
-    fn the_shape_is_the_taxonomy_and_nothing_else() {
+    fn the_structure_is_the_taxonomy_and_nothing_else() {
         let g = decompose(&sps30());
         assert_eq!(count(&g, node::ANCHOR), 1);
         assert_eq!(count(&g, node::DEVICE), 1);
@@ -1179,7 +1179,7 @@ seam:
     }
 
     /// **A line `idf.py` does not read is worse than no line**: the requirement reads as stated and the
-    /// build never sees it. The scaffold writes these verbatim, so the shape is checked where the spec is
+    /// build never sees it. The scaffold writes these verbatim, so the structure is checked where the spec is
     /// stored rather than at the write.
     #[test]
     fn a_kconfig_line_that_is_not_a_config_line_is_refused() {

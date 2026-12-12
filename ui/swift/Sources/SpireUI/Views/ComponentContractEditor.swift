@@ -266,7 +266,7 @@ struct ComponentContractEditor: View {
         }
     }
 
-    /// Text one entry per line, trimmed, with the empty lines dropped. Static so the shape can be
+    /// Text one entry per line, trimmed, with the empty lines dropped. Static so the structure can be
     /// checked without a view: what is sent is what the core validates, and a stray blank line reads
     /// to the core as an invariant nobody can follow.
     static func lines(_ text: String) -> [String] {

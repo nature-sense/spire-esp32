@@ -51,7 +51,7 @@ The failures we have seen are not one kind of problem, so no single tool fixes a
 | Failure mode | Real example | Who fixes it |
 |---|---|---|
 | **Knowledge gap** — the model doesn't know a fact or API and invents one | `#include <spire/actor.hpp>` | **RAG** (board YAML + device facts) |
-| **Convention drift** — the model doesn't know the house style | reading `p.seen` off a ref, wrong harness shape | **fine-tuned model (LoRA)** |
+| **Convention drift** — the model doesn't know the house style | reading `p.seen` off a ref, wrong harness structure | **fine-tuned model (LoRA)** |
 | **Exactness error** — the model is asked to be byte-right and guesses | `static_assert(sizeof(SampleRecord) == 48)` | **scaffold/library** — the model is not asked |
 
 This is why the scaffold is the load-bearing piece: it is the *only* layer that can make the exactness
@@ -104,7 +104,7 @@ teaching a model to do the old, larger job — including the very bug we are eli
 
 These are the numbers to collect, not assume:
 
-- a new composition of the same shape compiles **first-try at a high rate**;
+- a new composition of the same structure compiles **first-try at a high rate**;
 - behaviour is **correct on held-out review**, not just "passes its own tests";
 - a failure is **cheap** — one clear error, one retry, nothing silent.
 

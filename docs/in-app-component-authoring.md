@@ -3,7 +3,7 @@
 How "add a driver for the SHT20" becomes a component in the library without Cline writing the
 files — and how the sentence that follows it, "now write the code", becomes the *fill*.
 
-The flow has three stages and one shape. **Phase 1 (landed)** is the *create*: the conversation
+The flow has three stages and one structure. **Phase 1 (landed)** is the *create*: the conversation
 reaches the component discipline, the model researches and calls `idf_add_component`, and a
 skeleton appears in the library. **Phase 2 (landed)** is the *fill*: the same conversation
 continues into `idf_component_edit` and ends when the component's own host test passes. **Phase 3
@@ -13,7 +13,7 @@ question — whether the record the fill left can be followed.
 Its twins are `docs/in-app-board-authoring.md` and `docs/in-app-application-authoring.md`. A
 board captures facts into the platform catalogue, an application design becomes a composition,
 and a component becomes code with a test that runs on this machine. All three are the same
-shape — one chat-shaped intent, one guidance document, one narrowed tool surface, one artifact
+structure — one chat-structured intent, one guidance document, one narrowed tool surface, one artifact
 that says the turn is over — which is why they are worth reading together.
 
 ## Why this exists
@@ -108,7 +108,7 @@ The discriminating fact is not in the words. It is *which component this convers
 flow has to survive the add rather than close on it.
 
 **Landed** as an arrangement, not a new pattern: no `component/create` pattern was added, and the
-`component_turn` gate is unchanged in shape.
+`component_turn` gate is unchanged in structure.
 
 ### 3. The navigator could not say "a skeleton, not yet written"
 
@@ -146,7 +146,7 @@ told apart from a sentence about the first.
 **Landed**: the boolean is gone; `component_flow` holds the add's `component`, `kind` and `root`,
 and the transition is one pure function the tests can drive without a model.
 
-## The shape of phase 2
+## The structure of phase 2
 
 Replace the boolean with the component it is about:
 
@@ -164,7 +164,7 @@ pub enum ComponentFlow {
 component_flow: Option<ComponentFlow>,
 ```
 
-`component_turn` keeps its shape — `chat_intent == "component/create" || component_flow.is_some()`.
+`component_turn` keeps its structure — `chat_intent == "component/create" || component_flow.is_some()`.
 
 The stages are an enum with data rather than one struct with a stage field, because `Adding` has no
 component to name yet: a struct would carry three empty strings and invite a reader to believe them.
@@ -497,13 +497,13 @@ the scratch library with nothing else configured.
 Nothing here needs a new intent or a bigger tool budget, and the one tool it does need — revising the
 contract after the add — is `idf_component_spec`, beside the fill rather than instead of it: the fill
 was built before the conversation that reaches it, which is exactly why the work left is
-conversation-shaped. The pane's **Contract** card is that tool with no conversation in front of it
+conversation-structured. The pane's **Contract** card is that tool with no conversation in front of it
 (`SpireBridge.reviseComponentSpec`), which is what keeps a wrong word in a spec from costing a turn —
 and from being a model's to guess at: the card opens on what the record says, so the words being
 revised are the words being read. It sends **every field it shows** rather than a diff, because a
 re-statement is itself an action — it is what turns a spec the tree merely implies into one stated
 here — so the answer says the contract was *recorded*, not that it changed. A driver's device is the
-same shape one field down: the bus segments are the three names plus the record's own word, because
+same structure one field down: the bus segments are the three names plus the record's own word, because
 the core takes any non-empty bus word and the shipped `sd_card` sits on `sdmmc` — a picker with no
 segment selected would hide the bus the record states and invite a click that rewrites it. Emptying
 is the inverse of stating: the decision is not rewritten, but a spec with no words in any of the five

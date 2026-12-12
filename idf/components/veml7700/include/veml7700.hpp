@@ -17,7 +17,7 @@ namespace veml7700 {
 /// integration time, power mode or interrupt thresholds — the part's power-on defaults are assumed,
 /// and a read never puts the part into shutdown as a side effect.
 ///
-/// What is fixed here is the shape, and the shape is worth keeping:
+/// What is fixed here is the structure, and the structure is worth keeping:
 ///
 ///  * it owns its **bus handle** and takes no board facts — pins, ports and addresses are the
 ///    application's to supply, because they are the board's, and a protocol that hardcodes them is

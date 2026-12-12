@@ -329,7 +329,7 @@ final class SpireBridge {
                         self.selectedBuildTarget = nil
                     }
                 }
-                // The row list just changed shape (and a filled/fresh dot may have moved with
+                // The row list just changed structure (and a filled/fresh dot may have moved with
                 // it); the navigator keys its status read on the tick, so bump it.
                 self.componentStatusTick &+= 1
             }
@@ -1623,7 +1623,7 @@ final class SpireBridge {
         guard let json = await callBuildTool("idf_component_edit", args: args) else {
             return (nil, "core unavailable")
         }
-        // This tool answers in its own shape (`success`/`error`), not with an `error` key only — so the
+        // This tool answers in its own structure (`success`/`error`), not with an `error` key only — so the
         // failure path is a `success == false`, and the message is in `error` when there is one.
         //
         // The tick moves **before** the check, on purpose: a refused run is reverted byte-for-byte, but
@@ -1821,7 +1821,7 @@ final class SpireBridge {
 
     /// Call a project-query tool over `tools/call` and unwrap the reply. The coordinator returns the
     /// tool's payload directly; older paths wrap it in the tool-module envelope
-    /// (`{"result":{"content":[{"type":"text","text":"{…}"}]}}`), so both shapes are accepted — the
+    /// (`{"result":{"content":[{"type":"text","text":"{…}"}]}}`), so both structures are accepted — the
     /// same handling `ProjectService.fetchBuildTarget` needs.
     private func callProjectTool(_ tool: String, args: [String: Any]) async -> [String: Any]? {
         guard let json = await callRawMethod(
@@ -1948,7 +1948,7 @@ final class SpireBridge {
     /// them. It joins them in the **core**, deliberately: a Swift compose would be a second prompt and
     /// a second set of rules, drifting from the ones a file on a tree is read with.
     ///
-    /// `board` is `{board, chip, bsp}` — the shape the catalogue and `Platform` already speak. Required,
+    /// `board` is `{board, chip, bsp}` — the structure the catalogue and `Platform` already speak. Required,
     /// because the design is checked against *that* board's wiring (`board_compat::check`) and the door
     /// stamps it onto the result; a composition held against no board is a design no build can target.
     ///
@@ -2289,7 +2289,7 @@ final class SpireBridge {
             // handed back untouched: the scaffold states the framework, carries the decomposition as
             // `SPIRE.application.json`, names the design's components in the application's own
             // `REQUIRES`, and hands the fill phase the units, the wiring and the board facts. An
-            // application scaffolded without one is the older shape — a blank `app_main` and no
+            // application scaffolded without one is the older structure — a blank `app_main` and no
             // stated framework — which is why the parameter is optional and omitted, not empty.
             if let application {
                 params["application"] = application
@@ -2363,7 +2363,7 @@ final class SpireBridge {
 
     /// The `ScaffoldSpec` as the Rust side reads it.
     ///
-    /// Hand-built rather than `JSONEncoder`-ed, because the wire shape is not the Swift shape: Rust's
+    /// Hand-built rather than `JSONEncoder`-ed, because the wire structure is not the Swift structure: Rust's
     /// `ScaffoldSpec` uses snake_case keys and requires a `content` on **every** file — without it the
     /// guard would deserialize an all-empty spec and lose the structural contract the fill (and a
     /// repair) has to respect.

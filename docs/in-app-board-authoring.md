@@ -69,7 +69,7 @@ converge on its own.
 ## What needs building (effort order)
 
 1. **`platform/validate` tool (highest leverage).** Parse the YAML, run `unknown_names`
-   (and ideally the shape checks that today live only as prose in
+   (and ideally the structure checks that today live only as prose in
    `schema/capabilities.yaml`), return the *named* refusal, and preview the resolved
    profile (`platform_seed_payload` → `seeder_input` → `resolved_profile`) so the agent
    sees the same `realizes`/`provides`/`carries`/`devices`/`pins` codegen will. This is
@@ -107,9 +107,9 @@ write + re-seed instead of a recompile.
 
 The overlay is read at startup (`VocabularyInstallPhase`) and again on `platforms/reload`
 (`capability_overlay.rs`), and it may add a name, an `enum[...]` option or a category —
-never remove or re-shape what the binary validates against, because a file that could
-weaken a shape would make every "strict on shape" guarantee local to the machine it was
-checked on. So a new *name* is a person's to add; a new *shape* is still a rebuild.
+never remove or change the structure of what the binary validates against, because a file that could
+weaken a structure would make every "strict on structure" guarantee local to the machine it was
+checked on. So a new *name* is a person's to add; a new *structure* is still a rebuild.
 `docs/runtime-loadable-vocabulary-plan.md` is the plan that took the fork.
 
 ## MVP vs later
@@ -172,7 +172,7 @@ The three primitives the workflow needed are tools on the agent's own registry
 
 | Tool | What it does |
 |---|---|
-| `platform/validate` | `{yaml}` or `{path}` (mutually exclusive), optional `kind`. Parses the YAML, checks the typed `Platform` shape, runs the vocabulary (`unknown_names`, `unknown_device_roles`), and returns `{ok, refusals, schema_error, parse_error, preview}`. `preview` is `seeder_input` — exactly what the graph will store. |
+| `platform/validate` | `{yaml}` or `{path}` (mutually exclusive), optional `kind`. Parses the YAML, checks the typed `Platform` structure, runs the vocabulary (`unknown_names`, `unknown_device_roles`), and returns `{ok, refusals, schema_error, parse_error, preview}`. `preview` is `seeder_input` — exactly what the graph will store. |
 | `platform/write` | `{kind, content, id?, overwrite?}`. Validates first and refuses anything `platform/validate` would refuse. Writes `<id>.yaml` to `boards/` or `chips/` (respecting `$SPIRE_BOARD_DIR`/`$SPIRE_CHIP_DIR`), refuses separators/`..`, and will not replace an existing file without `overwrite: true`. |
 | `platforms/reload` | Re-runs the startup seed (`platform_codec::seed_platforms`) against the **same** graph the startup phase seeded, then optionally resolves `{board}` and returns its profile. Idempotent: `BootstrapPlatforms` deletes and rewrites the platform/capability/pin/device nodes. |
 

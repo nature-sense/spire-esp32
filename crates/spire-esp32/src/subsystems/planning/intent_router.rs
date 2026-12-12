@@ -508,7 +508,7 @@ impl IntentRouterActor {
             }
             _ => {
                 // Default to Chat for unrecognized handlers — carrying the intent name, because an
-                // empty handler is how a chat-shaped intent (`board/capture`) asks for discipline.
+                // empty handler is how a chat-structured intent (`board/capture`) asks for discipline.
                 RouteResult::Chat {
                     intent_name: Some(intent_name.to_string()),
                 }
@@ -583,7 +583,7 @@ mod tests {
         (IntentRouterActor::new(tx), rx)
     }
 
-    /// An intent whose `handler` is empty is **chat-shaped**, and the name it carries is how the
+    /// An intent whose `handler` is empty is **chat-structured**, and the name it carries is how the
     /// prompt gains intent-specific discipline — `board/capture` is why `Chat` carries a name.
     #[test]
     fn an_empty_handler_returns_chat_carrying_the_intent_name() {

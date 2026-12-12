@@ -46,7 +46,7 @@ step 4 — it *consumes* a design and cannot yet *make* one.
 **Mostly present; the generative middle is missing.**
 
 *(As written — the middle has since been built: see "What is built now" below. There is no gap still
-open in it, and Gap 4, the brief's `decided` shape promoted into `messages:`, is closed: a brief now
+open in it, and Gap 4, the brief's `decided` structure promoted into `messages:`, is closed: a brief now
 states a message's fields in `contracts`, and the compose leg carries them into the decomposition.)*
 
 Everything deterministic already exists and is in use: the brief (a validated, six-point LLM pass), the
@@ -71,7 +71,7 @@ a composition.
 | "write it, then fix what it refuses" | `spec_gen::emit_valid_spec` + `build_repair_prompt` | Pattern exists, aimed at `AppSpec` only |
 | describe → `composition.spire` | `createProject/ComposeApplication` → `compose_application` (brief + board's facts → `parse_spec` → `validate` → repair) | Exists — reachable from chat, and from the card's inline conversation |
 | the board's real devices/pins/companions in front of the designer | `board_compat::BoardFacts::design_block` in the compose prompt | Exists |
-| the shape of a message, decided once | `DesignBrief.contracts` (a `message` + `MessageField`s) → `promote_contracts` → `messages[].fields` | Exists — the brief's decision is carried into the file, not retyped in the fill |
+| the structure of a message, decided once | `DesignBrief.contracts` (a `message` + `MessageField`s) → `promote_contracts` → `messages[].fields` | Exists — the brief's decision is carried into the file, not retyped in the fill |
 | edit → validate → edit, in one place | `CompositionViewer` (editor) → `createProject/ParseComposition` after every pause, `createProject/SaveComposition` to write | Exists — the panel edits, refuses beside the box, and saves only what holds |
 | generate the tree from the reviewed design | `createProject/Scaffold`/`Fill`/`VerifyApplication`, `design_for_scaffold` | Exists |
 
@@ -125,7 +125,7 @@ typing tool names is `ApplicationDesignCard`.
 - **The repair pattern, proven** — `subsystems/project/spec_gen.rs::emit_valid_spec`: LLM → parse →
   `validate` → `build_repair_prompt` carrying the concrete violations → repeat, bounded. The generic
   `createProject/GenerateSpec` door runs this path (`ProjectCreationMessage::GenerateAppSpec`), aimed at
-  the SwiftUI/Rust `AppSpec` — a different artifact from `composition.spire`, but the same shape of
+  the SwiftUI/Rust `AppSpec` — a different artifact from `composition.spire`, but the same structure of
   loop this workflow needs.
 - **The design panel, and the write it saves with** — `project/applicationDesign` → `CompositionViewer`,
   which shows the design and the composition as **the file holds it** (its own bytes, comments and all;
@@ -188,8 +188,8 @@ is why it is separate from the compose door's "keep a person's file" rule), and 
 follows, so the tree's statements of its design cannot disagree. Nothing about YAML, a bus or a unit is
 decided in Swift.
 
-**Gap 4 — the brief's message shape, carried into `messages:`.** This was the open half of
-`docs/composition-stages.md`: the shape of a message was decided at brief time in prose, named at
+**Gap 4 — the brief's message structure, carried into `messages:`.** This was the open half of
+`docs/composition-stages.md`: the structure of a message was decided at brief time in prose, named at
 decomposition time, and re-decided by hand in the fill. It is **closed**, and closed the way that note's
 discipline asks for — as one schema carried, not as a second validator:
 
@@ -215,7 +215,7 @@ question, and a contract naming a set's id is refused with the kinds it has to c
 
 ## The one architectural decision
 
-**Where board facts enter the pipeline.** Two shapes are available, and only one keeps the discipline
+**Where board facts enter the pipeline.** Two structures are available, and only one keeps the discipline
 `composition-stages.md` states — *prose is carried, never validated; structure is validated, never
 paraphrased*:
 
@@ -244,7 +244,7 @@ paraphrased*:
 The second fork is procedural, not structural: **is `compose` a new door, or `GenerateSpec` widened?**
 `createProject/GenerateSpec` already runs the full emit-and-repair loop, but against the SwiftUI/Rust
 `AppSpec` and with no board in its prompt. Widening it means one door that answers two different
-questions (a bridge app, or an ESP-IDF composition) and an `AppSpec`-shaped prompt that must branch;
+questions (a bridge app, or an ESP-IDF composition) and an `AppSpec`-structured prompt that must branch;
 a separate door means the composition's rules stay where `parse_composition` and
 `design_that_holds_together` already live. The recommendation is the separate door, for the same reason
 the brief is separate from the spec: they are different answers to different questions.
@@ -257,7 +257,7 @@ the brief is separate from the spec: they are different answers to different que
 - **Later:** a runtime-loaded capability vocabulary, so a board that needs a new capability name stops
   being a Rust recompile — the same fork as the board note. Phase 21 took it as an additive overlay
   (`capabilities.yaml` in the app's config directory, read at startup and on `platforms/reload`), so a
-  new *name* is a person's line in a file and a new *shape* is still a rebuild;
+  new *name* is a person's line in a file and a new *structure* is still a rebuild;
   `docs/runtime-loadable-vocabulary-plan.md` is the plan that landed.
 
 ## Risks and mitigations
@@ -266,12 +266,12 @@ the brief is separate from the spec: they are different answers to different que
    Mitigate with the `board_facts` block and by letting `design_that_holds_together` be the refusal,
    not the discovery: a composed pin or companion that the board does not have must fail the first
    parse, not the first build.
-2. **The prose decision evaporating between stages** — a brief's `decided` message shape was prose, the
+2. **The prose decision evaporating between stages** — a brief's `decided` message structure was prose, the
    composition kept only the name, and the fill re-decided it. **Closed** by `DesignBrief.contracts` +
-   `promote_contracts`: the shape is stated once, in the schema a `messages:` declaration uses, and
+   `promote_contracts`: the structure is stated once, in the schema a `messages:` declaration uses, and
    carried into the file before the design is validated. The residual risk is the one this cannot
-   remove — a brief that states no contract still leaves its shape to the fill, which is why the brief
-   prompt asks for the shape beside the `decided` cell rather than as a separate question.
+   remove — a brief that states no contract still leaves its structure to the fill, which is why the brief
+   prompt asks for the structure beside the `decided` cell rather than as a separate question.
 3. **Two authorities for one design** — `composition.spire` and `SPIRE.application.json`. The rule is
    already stated and tested (`design_for_scaffold`: the file decides, the record follows); a compose
    door must write the file and let the record follow it, never the other way round.
@@ -318,7 +318,7 @@ It is additive: the wizard's deterministic path (`CreateProjectSheet`, then `App
 `ApplicationAuthoring.compose` run the same handlers the chat reaches, so a design composed in the
 pane and one composed by chat are composed by one implementation.
 
-- **`application/create`** — a built-in, chat-shaped intent (`platform_tools::application_create_intent`),
+- **`application/create`** — a built-in, chat-structured intent (`platform_tools::application_create_intent`),
   seeded with the other foundation intents. Its patterns ("create an application", "new application",
   "create an app", "a firmware app", …) do not overlap a board capture or a component create.
 - **`createProject/BriefApplication`** is now reachable from chat: the intent's tool surface
@@ -346,7 +346,7 @@ pane and one composed by chat are composed by one implementation.
   component and the unit that uses it are **two units with two ids**, because every unit id is
   declared once across the whole composition — so the first answer carries the rule the refusal
   enforces, and the repair turn is what a mistake gets rather than what the rule gets.
-- **Gap 4.** The brief states the shape of a message in `contracts` — a `message` name and its
+- **Gap 4.** The brief states the structure of a message in `contracts` — a `message` name and its
   `fields`, in the same schema a declaration uses — and `compose_application` carries it into the
   decomposition with `promote_contracts`, before `validate` sees the design. A message the answer named
   but did not declare arrives with the brief's fields and line; one it declared is refined (a field

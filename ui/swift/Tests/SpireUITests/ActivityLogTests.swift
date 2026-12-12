@@ -10,7 +10,7 @@ import Testing
 /// and a plain build's silence still is. Both are pinned here, plus the two windows they sit on.
 @MainActor
 struct ActivityLogTests {
-    /// A line as the coordinator emits it: the build-event wire shape, source and phase included.
+    /// A line as the coordinator emits it: the build-event wire structure, source and phase included.
     private func line(
         _ text: String,
         level: String = "info",

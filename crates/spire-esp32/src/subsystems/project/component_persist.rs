@@ -764,7 +764,7 @@ pub async fn backfill_from_rows(
 /// Beside [`backfill_from_rows`] rather than in either caller, for the same reason
 /// [`super::component_provenance::audit_answer`] is beside its check: the tool router (a model's
 /// `idf_component_backfill`) and the coordinator (the sheet's `idf-component/backfill`) hand back one
-/// shape, and the graph they read is the caller's choice — a library nobody has opened is backfilled
+/// structure, and the graph they read is the caller's choice — a library nobody has opened is backfilled
 /// from the library's own store, not from the unopened project's.
 pub async fn backfill_answer(
     mg_tx: &tokio::sync::mpsc::Sender<MemoryGraphMessage>,
@@ -797,7 +797,7 @@ pub async fn backfill_answer(
 /// exactly as the add validated it.
 ///
 /// It lives here rather than in either caller for the reason [`backfill_answer`] does: the build
-/// manager's `tools/call` handler and the coordinator's `tools/call` intercept hand back one shape,
+/// manager's `tools/call` handler and the coordinator's `tools/call` intercept hand back one structure,
 /// and **which graph** the record lives in is the caller's choice — the library's own store for a
 /// library nobody has opened as a project, the project graph for the open one. The answer names the
 /// root it revised, so a caller can tell which store it wrote.

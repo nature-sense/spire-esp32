@@ -12,7 +12,7 @@ namespace sd_card {
 
 /// An **SD card**: the medium a recording session is written to.
 ///
-/// It is the driver behind a recorder, and it is shaped by the one thing a card does that a sensor does
+/// It is the driver behind a recorder, and it is defined by the one thing a card does that a sensor does
 /// not — it *keeps* what it is given, and it can lose it. So the class answers three questions a recorder
 /// has to ask and cannot answer itself:
 ///

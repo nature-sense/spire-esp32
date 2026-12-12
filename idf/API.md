@@ -38,7 +38,7 @@ Each driver reaches its device through a handful of free functions declared in i
 the **only** place IDF's driver API appears: a host test compiles the same header against a *fake* with
 the same names, records what the protocol wrote and answers from a script — no board, no chip, no IDF.
 
-There are two shapes, one per bus. The I²C parts (`sht20`, `sps30`, `bm8563`, `axp2101`, `bmi270`,
+There are two structures, one per bus. The I²C parts (`sht20`, `sps30`, `bm8563`, `axp2101`, `bmi270`,
 `ft6336`) declare:
 
 ```cpp
@@ -700,7 +700,7 @@ public:
 - **A stub, deliberately.** This header's `init()` carries a `TODO`: the command words, the parameter each
   one carries, the delay between them, and the frame the panel is left in are the panel's own and come off
   its datasheet. The signature, the geometry and the colour contract are settled; the command table is not.
-  This is the one driver here whose body is still to be written, and the shape above is what it will keep.
+  This is the one driver here whose body is still to be written, and the structure above is what it will keep.
 
 ### `ili9342::Ili9342` — SPI panel
 
@@ -758,7 +758,7 @@ public:
 
 A FocalTech **FT6336** capacitive touch controller over I²C, as fitted to the CoreS3's panel. It reports
 **one point** — whether a finger is down and, when it is, its coordinate — and recognises no gestures on its
-own: a tap, a swipe or a long press is a shape in a *stream* of these reports, and the timing that tells one
+own: a tap, a swipe or a long press is a pattern in a *stream* of these reports, and the timing that tells one
 from another lives above this layer. `#include <ft6336.hpp>`
 
 ```cpp

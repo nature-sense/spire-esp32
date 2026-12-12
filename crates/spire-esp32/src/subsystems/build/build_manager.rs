@@ -83,7 +83,7 @@ pub struct ScaffoldSpec {
     /// `structural_files`/`fill_roots`).
     #[serde(default)]
     pub files: Vec<crate::build::ScaffoldFile>,
-    /// Structural shape the scaffold was emitted for (SingleSource / Native).
+    /// Structure the scaffold was emitted for (SingleSource / Native).
     /// The fill guard uses `fill_roots` regardless.
     #[serde(default, skip_serializing_if = "is_native_structure")]
     pub structure: spire_core::build_types::ProjectStructure,
@@ -1787,7 +1787,7 @@ impl BuildManagerActor {
     /// Dispatch a generic tool to the module that owns `build_system` by
     /// wrapping `BuildModuleMessage::CallTool`. Unwraps the module's
     /// MCP-style reply envelope (`{ result: { content, isError } }`) into a
-    /// plain JSON value so callers (project_* actors) get the same shape
+    /// plain JSON value so callers (project_* actors) get the same structure
     /// they previously received from MCP servers.
     async fn call_module_tool(
         &self,
@@ -1819,7 +1819,7 @@ impl BuildManagerActor {
             .await
             .map_err(|e| format!("Module response lost: {}", e))?;
 
-        // Modules reply with an MCP-shaped envelope; some (node/meson stubs)
+        // Modules reply with an MCP-structured envelope; some (node/meson stubs)
         // reply with a bare `{ "error": "…" }` instead.
         if let Some(err_text) = reply.get("error").and_then(|v| v.as_str()).or_else(|| {
             reply
@@ -2418,7 +2418,7 @@ impl BuildManagerActor {
             }
 
             // Adding a **component** to an ESP-IDF component library: its skeleton, as a stub whose
-            // code the model fills in. The **kind** is stated by the caller and decides the shape —
+            // code the model fills in. The **kind** is stated by the caller and decides the structure —
             // a `driver` is a device on a bus and gets a seam, a `library` is pure code and gets a
             // plain unit test. A `bus` is required only for a driver, and means nothing for a
             // library: a bus passed for a library would be a contract that lies.
@@ -3038,7 +3038,7 @@ impl BuildManagerActor {
 
         vec![
             // ESP-IDF component library: the two operations that grow and shrink it.
-            t("idf_add_component", "Add a component to an ESP-IDF component library: its skeleton, as a typed stub whose code the model fills in, and its spec — the fill prose, the device a driver drives and the roles the component provides. The kind is stated and decides the shape — a `driver` (a device on a bus) gets a bus seam, a fake bus and a host-test harness, and its protocol is written from the device's datasheet; a `library` (pure code: an algorithm, a filter, a codec) gets a plain unit test and no bus at all. A component the library already has is refused rather than written over: its files are written, not merged, so an add would replace a working component with an empty stub — an existing one is filled with `idf_component_edit`.",
+            t("idf_add_component", "Add a component to an ESP-IDF component library: its skeleton, as a typed stub whose code the model fills in, and its spec — the fill prose, the device a driver drives and the roles the component provides. The kind is stated and decides the structure — a `driver` (a device on a bus) gets a bus seam, a fake bus and a host-test harness, and its protocol is written from the device's datasheet; a `library` (pure code: an algorithm, a filter, a codec) gets a plain unit test and no bus at all. A component the library already has is refused rather than written over: its files are written, not merged, so an add would replace a working component with an empty stub — an existing one is filled with `idf_component_edit`.",
               serde_json::json!({
                   "root": { "type": "string", "description": "The component library directory (the project whose CMakeLists.txt says `set(SPIRE_PROJECT_STRUCTURE idf_library)`). Omitted, the vendored component library — the home the **Add component…** chat flow writes to." },
                   "name": { "type": "string", "description": "The component, e.g. sps30 or rolling_average — becomes the component directory, its namespace and its class; for a driver, the device it speaks to" },
@@ -3127,13 +3127,13 @@ impl BuildManagerActor {
 
         vec![
             t("createProject/BriefApplication",
-              "Read a description of an ESP-IDF application into a **design brief**, before a board is chosen: the capabilities it needs (as vocabulary paths), the units it implies, and the description read against six fixed points (`purpose`, `senses`, `acts_on`, `reacts_to`, `timing`, `missing`) — each with what the text `said` and what was `decided` where it said nothing — plus `contracts`, the shape of a message it decided (a name and its fields). Returns `{brief}`. Reads nothing on disk and writes nothing; every `requires` path is checked against the shared vocabulary, so a path the brief carries is one the rest of the system knows.",
+              "Read a description of an ESP-IDF application into a **design brief**, before a board is chosen: the capabilities it needs (as vocabulary paths), the units it implies, and the description read against six fixed points (`purpose`, `senses`, `acts_on`, `reacts_to`, `timing`, `missing`) — each with what the text `said` and what was `decided` where it said nothing — plus `contracts`, the structure of a message it decided (a name and its fields). Returns `{brief}`. Reads nothing on disk and writes nothing; every `requires` path is checked against the shared vocabulary, so a path the brief carries is one the rest of the system knows.",
               serde_json::json!({
                   "description": { "type": "string", "description": "The application in the person's own words — what it does, what it senses, what it acts on" }
               }),
               &["description"]),
             t("createProject/ComposeApplication",
-              "Compose the **composition** of an ESP-IDF application from a design brief and a board: the resources, the units, the messages and the wiring, in the shape `composition.spire` parses. Checked before it comes back — the structural rules *and* the board's own wiring, buses and addresses — and repaired up to three times, so a `spec` here is one a tree can be built from rather than a draft. The brief's `contracts` (the message shapes it decided) are carried into `messages:` before the check, so pass the brief verbatim rather than retyping a shape it states. Returns `{spec, composition, marker, board, board_resolved, note, wiring}`: `composition` is the YAML a person opens, `wiring` is the board's pins for each resource. The board must be in this machine's catalogue.",
+              "Compose the **composition** of an ESP-IDF application from a design brief and a board: the resources, the units, the messages and the wiring, in the structure `composition.spire` parses. Checked before it comes back — the structural rules *and* the board's own wiring, buses and addresses — and repaired up to three times, so a `spec` here is one a tree can be built from rather than a draft. The brief's `contracts` (the message structures it decided) are carried into `messages:` before the check, so pass the brief verbatim rather than retyping a structure it states. Returns `{spec, composition, marker, board, board_resolved, note, wiring}`: `composition` is the YAML a person opens, `wiring` is the board's pins for each resource. The board must be in this machine's catalogue.",
               serde_json::json!({
                   "brief": { "type": "object", "description": "The brief `createProject/BriefApplication` returned, passed verbatim" },
                   "description": { "type": "string", "description": "Alternative to `brief`: a description to read into a brief in the same call" },
@@ -3432,7 +3432,7 @@ mod tests {
     /// `ScaffoldSpec.design_warning` and its sibling `records_warning` are read by the Swift model
     /// *by name* (`Models/ScaffoldSpec.swift`) with `decodeIfPresent`, so a renamed or dropped key is
     /// not an error there — it is a banner that never appears, which is exactly the silence these
-    /// fields exist to end. So the wire shape is pinned here instead: snake_case, and absent when
+    /// fields exist to end. So the wire structure is pinned here instead: snake_case, and absent when
     /// there is nothing to say.
     #[test]
     fn a_scaffold_report_crosses_the_wire_under_the_keys_the_wizard_reads() {

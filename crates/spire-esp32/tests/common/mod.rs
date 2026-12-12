@@ -200,7 +200,7 @@ fn read_request(stream: &mut std::net::TcpStream) -> Option<String> {
 
 /// A fake endpoint that **refuses** its first `refuse` connections, then serves `replies`.
 ///
-/// A refusal here is accepted-and-dropped without a word — the transport shape of a server
+/// A refusal here is accepted-and-dropped without a word — the transport structure of a server
 /// that is not answering *yet*, which is what a Mac Mini coming out of sleep presents to the
 /// first request. The returned counter is incremented on every connection, so a test can
 /// prove the actor resent the request rather than the first one having quietly worked.

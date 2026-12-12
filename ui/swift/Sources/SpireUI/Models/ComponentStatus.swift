@@ -209,7 +209,7 @@ extension ComponentStatus {
                 return "\(name) is still a stub: its last fill was refused and reverted, so its code "
                      + "is still the skeleton."
             }
-            // Described and not written: the same shape as `filled`, with the other half missing —
+            // Described and not written: the same structure as `filled`, with the other half missing —
             // the prose is there, the code is the template, and neither state may imply the other.
             switch freshness {
             case .current:

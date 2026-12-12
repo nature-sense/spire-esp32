@@ -46,7 +46,7 @@ Git already gives the `diff`; the two-commit boundary gives before/after; the
 commit message gives the `why`. No new tooling is needed to start.
 
 Commit-message template, matching the style guide's "do / don't / consequence"
-shape:
+structure:
 
 ```
 fix(fill): <one line: what was wrong> — <the rule it violates>

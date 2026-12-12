@@ -665,7 +665,7 @@ pub fn keep_rejected_rewrite_under(
         if check.ok { "passed" } else { "failed" }
     );
     if let Some(why) = describe_collapse(stripped) {
-        notes.push_str(&format!("\nshape: decoding collapsed — {why}\n"));
+        notes.push_str(&format!("\nstructure: decoding collapsed — {why}\n"));
     }
     if check.errors.is_empty() {
         notes.push_str("\nno tree-sitter error was reported\n");
@@ -789,12 +789,12 @@ impl BuildDiagnostic {
             .collect()
     }
 
-    /// Whether this is an overload-resolution failure — the one error shape whose fix is genuinely
+    /// Whether this is an overload-resolution failure — the one error structure whose fix is genuinely
     /// ambiguous between the two files it names.
     ///
     /// `no matching function for call to 'app::Power::Power(…)'` over a `candidate:` note that says
     /// `no known conversion for argument 1 from 'ActorRef<app::Report>' to 'ActorRef<app::Battery>'`
-    /// is a shape a live build produced: the spawn site passed `ActorRef<Report>` and the constructor
+    /// is a structure a live build produced: the spawn site passed `ActorRef<Report>` and the constructor
     /// wanted `ActorRef<Battery>`, and **either** could be the mistake. A repair that fixed only the
     /// first fillable candidate — the call site, which the include chain reaches before the note —
     /// looped forever, because `main.cpp` cannot be made to match a declaration that is itself wrong.
@@ -917,7 +917,7 @@ fn location_file(location: &str) -> String {
 /// The one exception is an overload-resolution failure ([`BuildDiagnostic::is_overload_mismatch`]),
 /// whose fix can sit at the call site **or** in the declaration the compiler offered as a `candidate:`.
 /// There every fillable candidate gets a repair step, so the pass reaches the header the error was
-/// really about instead of rewriting the call site into the same wrong shape forever.
+/// really about instead of rewriting the call site into the same wrong structure forever.
 pub fn repairable_sources(
     root: &std::path::Path,
     fill_roots: &[String],
@@ -1205,13 +1205,13 @@ fn transcribed_source(relative: &str, fill_roots: &[String]) -> bool {
 /// the wiring the scaffold decided is compared as a set before the write
 /// ([`crate::build::idf_projects::wiring_removed`]).
 ///
-/// Every gap that no file of the model's answers goes to `unrepaired`, and its two shapes are different
+/// Every gap that no file of the model's answers goes to `unrepaired`, and its two structures are different
 /// mistakes worth telling apart here rather than on the wire:
 ///
 ///  * **the gap names a locked file** — the scaffold's header, a build config, the compile check, or a
 ///    composition a person owns. A refill that could rewrite those would be a refill that could break
 ///    the build it is repairing, or one that wrote a design instead of matching it;
-///  * **the gap names no file at all** — `composition_gaps`'s shapes: the composition was never written,
+///  * **the gap names no file at all** — `composition_gaps`'s structures: the composition was never written,
 ///    it uses none of the framework, or it re-declares a component the library owns. No rewrite of one
 ///    file settles "this tree is a bare loop rather than the reviewed composition": that is a **fill**,
 ///    or a change to `composition.spire`, and the refusal says so.
@@ -1255,7 +1255,7 @@ pub fn composition_refill_plan(
 
 /// Prompt for one file a **composition gap** named: clear the gaps by rewriting the whole file.
 ///
-/// Deliberately the same shape as [`compile_fix_prompt`], and for the same reason: the reported lines
+/// Deliberately the same structure as [`compile_fix_prompt`], and for the same reason: the reported lines
 /// are the whole request. A composition gap is already a sentence that names the place, says what is
 /// wrong with it, and — for a seam or an argument list — says what the fix is; what a model cannot see
 /// from the gap alone is the file it is in, the design the file has to match, and, when a fill has
@@ -1448,7 +1448,7 @@ mod tests {
         assert!(!kept.contains("struct"), "{kept:?}");
     }
 
-    /// The two shapes a collapsed reply took in a live run, both of which used to be described to
+    /// The two structures a collapsed reply took in a live run, both of which used to be described to
     /// the model as "C++ syntax errors at line 10 col 1".
     ///
     /// `sht20.cpp` came back as `​```cpp using BlockMarker... ` 600 times; `sht20_test.cpp` came
@@ -1474,7 +1474,7 @@ mod tests {
 
     /// Byte share, not line length: a **good** rewrite of this very file carried a 1 214-byte line
     /// (an inlined table) at 31% of its bytes, and parsed. Calling that a loop would have told a
-    /// correct answer to try again in a different shape.
+    /// correct answer to try again in a different structure.
     /// The reply that got past the old 50% rule: 88 lines, one of them 2,351
     /// chars, because the model kept repeating a clang-tidy suppression comment
     /// and could not emit a newline to end the line (frequency_penalty 0.3 made
@@ -1570,7 +1570,7 @@ mod tests {
     /// cleaned-up copy would answer the one question the copy exists for: whether the model, or the
     /// fence-stripper, is what broke it.
     ///
-    /// This fixture is a real shape, not a synthetic one: a reply arrives with the model's own
+    /// This fixture is a real structure, not a synthetic one: a reply arrives with the model's own
     /// narration in front of the fence, and the code behind it is what the check judges. The kept
     /// files have to show both — the raw reply, and the text the check actually saw.
     #[test]
@@ -1680,7 +1680,7 @@ mod tests {
 
     /// The diagnostics of a **real failing build** of a generated application, verbatim.
     ///
-    /// Every part of the shape is here because it was here in the log: the error is reported inside the
+    /// Every part of the structure is here because it was here in the log: the error is reported inside the
     /// **library's** `scheduler.hpp` while the mistake is the spawn call in `main.cpp`, the notes name
     /// the file that carries the fix and say what the compiler expected, and an include chain sits above
     /// each of them. A parser that read only `error:` lines would send a repair at a header the
@@ -1843,7 +1843,7 @@ ninja: build stopped: subcommand failed.";
         assert_eq!(found.len(), 1, "{found:#?}");
         assert!(
             found[0].is_overload_mismatch(),
-            "the shape is what makes this repair reach past the call site:\n{found:#?}"
+            "the structure is what makes this repair reach past the call site:\n{found:#?}"
         );
 
         let repairable = repairable_sources(root, &fill_roots, &found);
@@ -1910,7 +1910,7 @@ ninja: build stopped: subcommand failed.";
             "{prompt}"
         );
 
-        // With no related files the prompt is exactly the single-file shape the dashboard flow uses.
+        // With no related files the prompt is exactly the single-file structure the dashboard flow uses.
         let bare = compile_fix_prompt("/tmp/app/main/power.hpp", "// an actor\n", &[], &[]);
         assert!(!bare.contains("Do NOT rewrite these"), "{bare}");
     }
@@ -1998,7 +1998,7 @@ ninja: build stopped: subcommand failed.";
         }
 
         // One gap per file, so a single call answers both halves: what moved, and what did not. A gap
-        // naming a header or a config is the shape a check would have to report for these to be reached
+        // naming a header or a config is the structure a check would have to report for these to be reached
         // — and none does, which is the point of the second half of the assertion.
         let gaps: Vec<String> = structural
             .iter()

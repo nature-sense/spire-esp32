@@ -107,7 +107,7 @@ struct UnitFillContext {
     peers: Vec<PeerSurface>,            // ActorRef<Message> signatures only
     devices: Vec<DeviceSurface>,
     component_apis: String,             // uses_apis
-    on_a_cycle: bool,                   // picks ctor invariant + test shape
+    on_a_cycle: bool,                   // picks ctor invariant + test structure
     message_kinds: Vec<String>,         // for a message *set*
     port_types: (Option<String>, Option<String>), // stage: (pulls, pushes)
     what_the_user_says: String,
@@ -457,9 +457,9 @@ cause, and this stage fixes the causes rather than adding a reminder to the prom
 | --- | --- |
 | `rolling_average::run` / `rolling_average::RollingAverage::run` — the wrapped type's qualified name | `qualified_types(header)` reads the class and namespace **out of the wrapped header** and `wrapped_components_section` prints `` `ble` → `ble::Peripheral`, `{instance}.method()` ``; the id no longer predicts the type |
 | `view_->post(…)` / `view_.post(…)` — an `ActorRef` is a value, and its method is `send` | the design block's peer line now says `` sends … with `ref.send(message)` `` instead of "posts", and the static tier has a `` `ref.send(…)`, never `ref.post(…)` `` rule |
-| `#pragma once` atop the `.cpp`, and a second `class AirQuality` — the *type* mistake | `redeclared_contract(ident, source)` (a third leg beside compile and test), the request's closing section names both shapes, and `normalize_filled_cxx` still repairs the include and namespace a fill reverts |
+| `#pragma once` atop the `.cpp`, and a second `class AirQuality` — the *type* mistake | `redeclared_contract(ident, source)` (a third leg beside compile and test), the request's closing section names both structures, and `normalize_filled_cxx` still repairs the include and namespace a fill reverts |
 | runaway generation: 8194 tokens against an 8192 window | `spire-afm-bridge` now applies the profile's `max_tokens` and `temperature` as `GenerationOptions(temperature:maximumResponseTokens:)` |
-| the retry the plan asked for and nothing performed | one capped second turn: `retry_prompt` appends the gate's own `error:` lines (or the shape's sentence) to the request, and the harness reports `retried: n/m accepted on the second attempt` |
+| the retry the plan asked for and nothing performed | one capped second turn: `retry_prompt` appends the gate's own `error:` lines (or the structure's sentence) to the request, and the harness reports `retried: n/m accepted on the second attempt` |
 
 The third leg is the one that matters most, because it is the only check that could have
 caught Stage 4b's dead code. `the_compile_gate_judges_the_filled_source` now carries a source
@@ -522,14 +522,14 @@ facts were still wrong".
   test builds the *header's* class while the compiler builds this second one, and it reads
   `implemented=false` for the only reason that matters. The Stage 3 report would have shown
   `compiled=1/1 test-passed=1/1` and called it a good answer.
-- **The prompt facts took effect; the shape survived them.** All three bounded answers now
+- **The prompt facts took effect; the structure survived them.** All three bounded answers now
   `#include <air_quality.hpp>` (Stage 4b's include-path mistake is gone) and call
   `rolling_average::RollingAverage` and `view_.send(...)` (the qualified-name and `post` mistakes
   are gone) — and then declare `class AirQuality` *under* their own include, which is a hard
   `error: redefinition of 'AirQuality'`. Correct facts turned a silent wrong answer into a loud
   one: `compiled` went 2/3 → 0/3 and `implemented` stayed 0/3. That is the measurement becoming
   honest, not the model becoming better.
-- **The retry does not repair the shape — it hides it.** All three retries came back
+- **The retry does not repair the structure — it hides it.** All three retries came back
   `compiled=true test-passed=true` and still re-declared: told not to, the model moved the class
   to global scope and dropped the `namespace air_quality {` (`b-bounded-1.retry.cpp`), so the
   redefinition error vanished and the answer returned to green-and-dead. `retried: 0/3`. A refusal
@@ -541,7 +541,7 @@ facts were still wrong".
   sent `messages::Report()` — the only value an empty struct admits. So a sentence about *what the
   code does* lands, and a sentence about *what the file looks like* does not. That splits the work
   cleanly, and it is the reason the next step below is a transformer rather than a bigger prompt:
-  content is a second turn's job, shape is the tool's.
+  content is a second turn's job, structure is the tool's.
 - **The full arm no longer fits the window at all.** Two of three *identical* requests were
   refused before the model ran: `Content contains 8193 tokens … 8192`. The local estimate said
   6840 because `estimate_tokens` is chars/4 and C++ tokenizes ~20% denser, so the full request sits
@@ -552,7 +552,7 @@ facts were still wrong".
   `compiled=0/3` restates the standing fact that tree-sitter is a floor.
 
 **So the next fix is mechanical, not rhetorical.** A request sentence is a fact the model may
-ignore; the shape has to be repaired in code, the way `normalize_filled_cxx` already repairs a
+ignore; the structure has to be repaired in code, the way `normalize_filled_cxx` already repairs a
 reverted include and namespace. Two changes, in this order:
 
 1. **Fold an inline class into out-of-line definitions.** When a fill's source defines the unit's
@@ -560,8 +560,8 @@ reverted include and namespace. Two changes, in this order:
    against the header's declarations; refuse, naming the member, only if it declares state the
    header does not (`rollingaverage_` in `b-bounded-1.retry.cpp` is that case). The kept answers in
    `SPIRE_FILL_ANSWER_DIR` are this transformer's fixtures: three failures and three retries, one
-   of each shape.
-2. **Ask for a shape, not a rule.** A skeleton of the whole expected file — licence line, the one
+   of each structure.
+2. **Ask for a structure, not a rule.** A skeleton of the whole expected file — licence line, the one
    include, `namespace air_quality {`, the out-of-line definitions with empty bodies, the closing
    brace — is what a small model copies. "Do not re-declare the class" is what it ignored three
    times out of three, and what it ignored again when the retry repeated it.
@@ -596,7 +596,7 @@ scaffold's **actor header defined the whole unit**: the constructor (with its in
 check"). So for an actor, "the source is the unit" was **not a prompt sentence the model ignored; it
 was impossible**: any out-of-line definition of `on_message` was a redefinition of the header's, and
 `implemented=` could not clear zero for *any* answer, with or without the fold. Stage 5's 0/6 is
-explained by that, not only by the shape failures — and the scaffold contradicted the prompt it
+explained by that, not only by the structure failures — and the scaffold contradicted the prompt it
 ships (`idf_projects.rs:9597`: "a constructor's *body*, the body of `on_message`, goes in
 `components/{ident}/src/{ident}.cpp`").
 
@@ -621,7 +621,7 @@ b-bounded-*.retry.cpp folded=refused (declares the state `rollingaverage_`) comp
 ```
 
 Against the pre-registered rule — *"fold moves 0/3 → ≥2/3 pass is success"* — this is **not a
-success by the letter**: the fold moved **2/3** first-attempt bounded answers into the right shape,
+success by the letter**: the fold moved **2/3** first-attempt bounded answers into the right structure,
 and **1/3** then cleared `implemented=`. But it is the first run in four stages in which
 `implemented=` is not zero, and the reason is now precise:
 
@@ -631,7 +631,7 @@ and **1/3** then cleared `implemented=`. But it is the first run in four stages 
   host test passes. Before, the same answer was `compiled=0/3` — `error: redefinition of
   'AirQuality'`. The fold's output *is* the file the prompt asked for, and it is now the file the
   scaffold accepts.
-- **`b-bounded-1` fails on content, not shape**: `rollingaverage.value()` — a member the stub
+- **`b-bounded-1` fails on content, not structure**: `rollingaverage.value()` — a member the stub
   `rolling_average.hpp` does not have (`bool run();`). That is the degenerate fixture, and it now
   costs exactly one answer instead of all of them.
 - **`b-bounded-3` and all three retries fail on *state***: they declare
@@ -648,7 +648,7 @@ and **1/3** then cleared `implemented=`. But it is the first run in four stages 
 So the answer to the experiment's question is: **a small model does not fill a component by being
 asked, but a mechanical fold plus a scaffold that actually splits contract from code makes a model's
 answer *fillable* — 0/6 → 1/6 implemented on the same bytes, with every remaining failure attributable
-to a named cause rather than to "the shape again".** The fold is kept: it is what makes those causes
+to a named cause rather than to "the structure again".** The fold is kept: it is what makes those causes
 visible, and it is the difference between "the model cannot" and "nothing could".
 
 **What was deliberately not done.** The plan's second Day-2 item — a real `rolling_average.hpp`
@@ -719,7 +719,7 @@ prose is not a declaration) and says the source may name only those and cannot d
 fold's refusal names them too, so a retry is given the repair (`the members it does declare are
 …`) rather than only the mistake.
 
-**What is measured.** The gate has a new control, `HELD_STATE_FILL` — the Stage 5 shape exactly, with
+**What is measured.** The gate has a new control, `HELD_STATE_FILL` — the Stage 5 structure exactly, with
 the header's own member name — and it must `folded=yes`, `compiled=1`, `test-passed=1`,
 `implemented=1`; `FOLDABLE_FILL` now *calls* the held member (`rolling_average_.run()`), so the fold's
 output is judged against a body that uses the contract rather than one that ignores it; and
@@ -842,7 +842,7 @@ controls, `an_actor_holds_the_component_it_wraps` included, pass unmodified.
 **A source stage has no in-port to put the calls in**, and the TODO says that rather than pointing at a
 body that is not there: *"…have no in-port to go in: this stage only pushes, so nothing in this class is
 called by the chain yet. The member is where the work will live, and what calls it is `main/`, which owns
-whatever drives a source stage."* That is the seam's rule about a stated gap, applied to the shape
+whatever drives a source stage."* That is the seam's rule about a stated gap, applied to the structure
 instead of the content.
 
 **The control** is `a_stage_holds_the_component_it_wraps`, on the ramen example with `esp_dl` stated as
@@ -969,7 +969,7 @@ of the device — is the fill's. So `app_main` ends at the wiring, and returns: 
 task would have to stay alive for. (A design with no source stage gets the other sentence: *"no stage here
 is a source, so every value enters from outside this function"*.) The template's paragraph about **spawns**
 is likewise rewritten to the chain's — a stage is not spawned, and a sentence that says it is would be a
-false sentence in a file the fill reads as the truth about its own shape. *(Stage 7i replaced this
+false sentence in a file the fill reads as the truth about its own structure. *(Stage 7i replaced this
 paragraph with the pump itself — a design that states a period, or a source stage at all, now gets a loop
 `main/` runs, and `app_main` parks instead of returning. The sample above is what 7c wrote, kept because it
 is what 7e and 7i were measured against.)*
@@ -1202,7 +1202,7 @@ asked of anything — and then:
   `bus_write_read`"*, and no composition in sight;
 - and the framework is still refused **before** the kind is asked. That one has to be asked of the library
   tree, because an application depends on the framework rather than carrying a copy of it — and it is a
-  second hole of the same shape: no test asserted this refusal either, so the ordering that makes it
+  second hole of the same structure: no test asserted this refusal either, so the ordering that makes it
   reachable (`components/ramen` exists, and *then* the name is refused) had nothing holding it.
 
 **Why pin today's answer instead of the better one.** A control that asserts what *should* be true pins the
@@ -1228,7 +1228,7 @@ This is that change, and that control now says the opposite: `the_product_asks_a
   difference asserted too, because "smaller" is the whole point and not a side effect;
 - a unit is still not a device (a reference corpus and spec invariants change nothing, and neither sentence
   appears), the same door still gives a driver *"A register read is `bus_write_read`"* with no fence, and the
-  framework is still refused before the kind is asked. The half of 7g that was about the **branch's shape**
+  framework is still refused before the kind is asked. The half of 7g that was about the **branch's structure**
   is unchanged; only the answer it returns is.
 
 **Why it is the right answer, in one line.** The full request is the prompt the on-device model refused
@@ -1242,7 +1242,7 @@ assembles both arms from one tree, and a comparison needs both), and the assembl
 that nothing in the product calls it.
 
 **What this cost downstream.** Three controls had pinned sentences only the **full** prompt carries — the
-cycle rule's long form, *"never the initialiser alone"*, the host-test-shape rules — and one had pinned the
+cycle rule's long form, *"never the initialiser alone"*, the host-test-structure rules — and one had pinned the
 composition's `yaml` fence for a *unit*. All four now assert the bounded prompt's own words for the same
 claims (the projection states the cycle, the member rule and the check in its own sentences), plus the new
 fact that the composition as a whole is **not** in a unit's prompt while the **edges that unit is on** are.
@@ -1362,7 +1362,7 @@ the normalizer ran only in `project_creation`, and the fold only in the harness.
 `repair_filled_file(file, content, ident, header)` in `idf_projects`, called from the component
 backend's `plan()`, so the bytes the spine writes are the bytes the gate measures — the same function,
 in the same order (`normalize_filled_cxx`, then `fold_inline_class`), that the harness already used.
-A shape that can be repaired mechanically is repaired; only an answer that is *still* not the unit
+A structure that can be repaired mechanically is repaired; only an answer that is *still* not the unit
 after that is refused.
 
 **The behavior change, stated as one.** A user's component edit can now be rolled back for something
@@ -1417,7 +1417,7 @@ the request and the gate did not change between the two, only the model and its 
 ### Stage 7l, built (2026-04-12) — the deep fixture, and the value the bounded request cannot carry
 
 **The shallow fixture's degeneracy, made explicit.** `rolling_average` was a `bool run()` stub and
-`messages::Report` was empty, so a unit could only prove its *shape*: it could call `run()` and send
+`messages::Report` was empty, so a unit could only prove its *structure*: it could call `run()` and send
 nothing, and both were "implemented". The deep fixture is the same application with the two things that
 make a value real:
 
@@ -1499,7 +1499,7 @@ the include set the same way** — one fact further along the same discipline.
 
 **The stage arm is the weakest (1/3).** Its failures are device-API guesses (`sen66_.value_->probe()`,
 `Readings::read(…)`) — the model does not know `sen66::Sen66`'s surface or the `optional` wrapper it is
-held in. The header carries the device; its call shape should too.
+held in. The header carries the device; its call structure should too.
 
 **The caveats, stated as they bound the claim.** One 3-answer sample per arm on one machine; the model is
 non-deterministic (`repeatable=false` at temperature 0.2), so `B` at 2/3 could be 1/3 or 3/3 on another
@@ -1541,7 +1541,7 @@ refused, not answered).
 The big-window A/B has since been run, on `deepseek-chat` (3 answers per arm, shallow `air_quality` fixture,
 real gate), and it **falsified the "shrinking should hurt" prediction**: bounded was 38% of full's prompt
 tokens and still better on structure — first-pass syntax 3/3 vs 0/3, and 3/3 vs 0/3 correct after one retry.
-A's failures were task shape (one answer came back as DeepSeek tool-call syntax, the others as malformed C++),
+A's failures were task structure (one answer came back as DeepSeek tool-call syntax, the others as malformed C++),
 not window pressure. The shallow fixture declares no message fields, so this run did **not** exercise the
 `{declared_message_types}` carry.
 
@@ -1555,30 +1555,30 @@ three runs. Stage 7l's hole is closed against a real model. Numbers and reading:
 **And the confound in that 0/3 → 3/3 has since been retired.** Those two runs differed in both model and block.
 Re-running the same AFM model on the same deep fixture *with* the block, three answers: compiled · test-passed ·
 implemented **2/3 · 2/3 · 2/3 first pass** (3/3 after the capped retry), `pm_2_5` named **2/3** where it had been
-0/3 — with the block as the only change. The one failure was shape, not naming: the answer re-declared the class
+0/3 — with the block as the only change. The one failure was structure, not naming: the answer re-declared the class
 in the source, the build said `redefinition of 'AirQuality'`, and the retry returned the bodies-only file. So on
-the 8K target the field problem is closed, and what remains is a shape problem the request names and the retry
+the 8K target the field problem is closed, and what remains is a structure problem the request names and the retry
 repairs. n=3 at temperature 0.2, so the direction is the claim, not the rate.
 
 **The A/B has since been run where the facts are equal on both sides.** The shallow run could not reach the
 carry — its design declares no fields — so the comparison was repeated on the **deep fixture**, where both arms
-carry `pm_2_5` and only size and shape differ. On `deepseek-chat`: full **22,302** prompt tokens → first-pass
-syntax **0/3**, every failure the same shape (`<｜｜DSML｜｜ invoke name="bash">` reaching for `find` instead of
+carry `pm_2_5` and only size and structure differ. On `deepseek-chat`: full **22,302** prompt tokens → first-pass
+syntax **0/3**, every failure the same structure (`<｜｜DSML｜｜ invoke name="bash">` reaching for `find` instead of
 writing the file); bounded **8,208** (**37%**) → **3/3** first pass, **3/3** implemented, and 3/3 for full only
 after the capped retry. On `apple_foundation_models`, the same pair against the 8,192-token window: full
 **refused 2/3** with `Content contains 8193 tokens, which exceeds the maximum allowed context size of 8192` — one
 token over — while bounded answered, compiled **3/3** first pass, and implemented 1/3 → **3/3** after the retry
-(the two failures the familiar `redefinition of 'AirQuality'` shape). The same pair says the same thing from both
+(the two failures the familiar `redefinition of 'AirQuality'` structure). The same pair says the same thing from both
 ends: on the device the full request cannot be sent at all, and on a model with room to spare it is answered
 worse. Either way the bounded request is the one to send, and it is not for the reason Stage 7h gave.
 
 **And the stage arm's `implemented=3/3` measured less than it looked.** The ramen stage answered 3/3, compiled and
 passed — with a body that built nothing: `messages::Readings readings{};` and then `out_readings(readings)`, the
 message pushed as the zeroes it was declared with. The gate could not say so, because a stage's scaffolded host
-test claims the **shape** — every port the design named, the `>>` links, `pump`'s signature — and leaves the value
+test claims the **structure** — every port the design named, the `>>` links, `pump`'s signature — and leaves the value
 cases as a `TODO` for the fill. The harness now reports a column of its own, `pushes-a-built-value`
 (`pushes_a_built_value`), and the measured answer scores **0/3**: `compiled=3/3 test-passed=3/3 implemented=3/3`
-and nothing read. That is not a fact about the model — it is what a verifier built out of shape claims can and
+and nothing read. That is not a fact about the model — it is what a verifier built out of structure claims can and
 cannot prove, which is why the stage's value cases are the next thing the fill should be asked for.
 
 **And that `0/3` was half the fixture.** `RAMEN_STAGE_CHAIN` declares no `messages` and its `sen66` is a
@@ -1592,6 +1592,6 @@ declares `Readings.temperature`, ships a filled `sen66` with `float temperature(
 extra blank line. The same request machinery, the shallow `0/3` and the deep `3/3` with the two facts as the only
 change: the fill builds a value when it is given something to build from. `SPIRE_FILL_FIXTURE=deep` selects it
 (the knob the actor arms already read); `the_deep_stage_fixture_shows_what_the_bounded_request_keeps` and
-`the_deep_stage_gate_judges_the_scaffolds_own_source` keep it honest offline. The gate is still a shape claim — a
+`the_deep_stage_gate_judges_the_scaffolds_own_source` keep it honest offline. The gate is still a structure claim — a
 body that pushes the zeroes still reports `implemented` — so making the stage's host test assert a value case per
 declared field remains the open change. Numbers and reading: `docs/small-model-fill-lessons.md`.

@@ -16,7 +16,7 @@ message, the peers it names, the header the scaffold wrote, and the device handl
 proposal was to have a **small on-device model** fill the `TODO`s in that unit's source under a hard gate
 (compile + host test, fold, repair, capped retry), so the change is accepted only if it is genuinely the unit.
 
-Two request shapes were built and compared from one tree:
+Two request structures were built and compared from one tree:
 
 - **Full request** (`unit_edit_request`) — the whole composition as YAML, the framework's rules in full prose,
   every invariant. ~7,201 estimated tokens.
@@ -90,10 +90,10 @@ the whole composition plus every rule in prose — reads as **a task to investig
 smaller prompt changes".
 
 The bound is the fixture, not the model. The shallow example declares no message fields, so this A/B exercises
-size, structure and task shape — **not** the `{declared_message_types}` carry. Arm B still invented member names
+size, structure and task structure — **not** the `{declared_message_types}` carry. Arm B still invented member names
 on its first pass (`report.pm25`, then `message.value`) and was closed only by the retry, whose prompt is the
 compiler's own sentence: 3/3 of those retries then compiled, passed the host test and implemented the body. So
-the two facts hold together on a big-window model — a file-shaped request is answered as one first time (3/3 vs
+the two facts hold together on a big-window model — a file-structured request is answered as one first time (3/3 vs
 0/3), and a fact the design did not state is still guessed until the verifier says its name. The deep fixture is
 where that last point is tested with the carry in place — the run below.
 
@@ -139,7 +139,7 @@ being that the request now carries `{declared_message_types}`:
 - The one failure was **not** a field name: answer #1 re-declared the whole class in the source, so the build
   refused it with `redefinition of 'AirQuality'`, the fold refused it in words ("every member is a declaration,
   and the declarations are `include/air_quality.hpp`'s"), and the retry returned the bodies-only answer. What
-  is left on AFM is a *shape* problem the request already names and the retry already repairs — the field
+  is left on AFM is a *structure* problem the request already names and the retry already repairs — the field
   problem is gone.
 
 At 8K the whole bounded request estimates 2,700 tokens including the block's 59, so the fact fits with room to
@@ -172,7 +172,7 @@ was `bool Read::pump()` guarding the handle, calling `sen66_->probe()`, and then
 
 It declares the message with `{}` — every field zeroed — and pushes it unchanged. Nothing was read; the sensor is
 only probed. All three answers were identical (`repeatable=true`), so this is not a draw that went wrong: it is
-what the model writes when the prompt names the ports and the gate asks for shape. And the gate passed it, because
+what the model writes when the prompt names the ports and the gate asks for structure. And the gate passed it, because
 a stage's scaffolded host test claims exactly that — the ports the design named, a value on each edge, the `>>`
 links compiling in the direction the value travels, `pump`'s signature — and leaves the value cases as a `TODO`
 ("the cases that matter — what this stage makes of a value it pulls, and what it pushes on"), since only the fill
@@ -183,7 +183,7 @@ answer for a message declared with `{}` and asks whether any field of it is ever
 `readings.pm_2_5 = …` counts, `readings.pm_2_5 == 0.0f` does not, an aggregate built with values or a message taken
 from the driver whole counts. The column is reported, not asserted, for the same reason every other rate is: 0/3 is
 the finding. Its control (`an_empty_message_pushed_onward_is_not_a_fill`) feeds it the measured answer — which must
-say **no** — beside shapes that do build a value and one that only compares, so the column cannot quietly become a
+say **no** — beside structures that do build a value and one that only compares, so the column cannot quietly become a
 check that cannot fail.
 
 ### The stage arm on a fixture with a value to carry (deepseek-chat, 2026-06-12)
@@ -225,7 +225,7 @@ machinery, the shallow `0/3` → deep `3/3` with the two facts as the only chang
 3,303 deep against 3,401 shallow, within noise): the tree gained a field and an accessor, and the request lost the
 shallow stub's prose, so the fact was nearly free.
 
-The reading: a stage's `implemented` is a shape claim whichever fixture it is measured on; `pushes-a-built-value`
+The reading: a stage's `implemented` is a structure claim whichever fixture it is measured on; `pushes-a-built-value`
 is the meaning, and it moves when the fill is **given something to build from**. A prompt rule alone would have
 been a sentence with no field to apply it to. `the_deep_stage_fixture_shows_what_the_bounded_request_keeps` pins
 both facts in the bounded request, and `the_deep_stage_gate_judges_the_scaffolds_own_source` keeps the fixture
@@ -236,7 +236,7 @@ itself buildable — so the `3/3` is about a fill, not a tree that only compiles
 The shallow A/B above could not reach the `{declared_message_types}` carry: its design declares no message fields, so
 the composition arm A renders and the block arm B carries both end up stating none — neither arm has a fact to be
 right or wrong about. Running the same pair on the **deep fixture** holds the facts equal on both sides and leaves
-size and shape as the only variables — the control for "does shrinking help" that the shallow run could not be.
+size and structure as the only variables — the control for "does shrinking help" that the shallow run could not be.
 `SPIRE_FILL_FIXTURE=deep` selects it; the premise needs no new test, because
 `the_deep_fixture_shows_what_the_bounded_request_keeps` already asserts that both requests carry `pm_2_5`.
 
@@ -247,7 +247,7 @@ size and shape as the only variables — the control for "does shrinking help" t
 
 The direction is the same as on the shallow fixture, and now it cannot be attributed to the fields: the two arms
 carry the same facts. What arm A does **with** the larger request is the finding — all three answers began "I'll
-write the `air_quality` actor. Let me first look at the existing files to understand the exact shape." and then sent
+write the `air_quality` actor. Let me first look at the existing files to understand the exact structure." and then sent
 DeepSeek's tool-call dialect (`<｜｜DSML｜｜ invoke name="bash">` around a `find` of the tree). That is not malformed C++,
 it is the wrong *kind of turn*: handed the whole composition and every rule in prose, the model answers as an agent
 that investigates; handed the unit's slice, it writes the file. The gate then refused the markup
@@ -256,7 +256,7 @@ wrote", carrying the compiler's sentence — returned the bodies 3/3.
 
 Two things worth keeping from this run. First: `describe_collapse` is a **loop** detector and said `collapsed=0/3`
 for A, correctly — a reply that narrates and calls a tool is not a repetition loop, so the tally that reads
-`syntax_ok=0/3 collapsed=0` is the honest one. Every answer is kept (`a-full-N.cpp`), so the shape is documented
+`syntax_ok=0/3 collapsed=0` is the honest one. Every answer is kept (`a-full-N.cpp`), so the structure is documented
 rather than inferred. Second: B was **not** byte-identical here — two of three answers wrote `#include
 <air_quality.hpp>`, one `#include "air_quality.hpp"`, both compiling (`repeatable=false`). Reproducibility of a
 *correct* answer is not the same as reproducibility of a reply; the shallow arm's byte-identical run was the
@@ -273,13 +273,13 @@ refusal:
 - **B/bounded: 3/3 answered, 3/3 first-pass syntax, compiled 3/3**, implemented **1/3** first pass and **3/3** after
   the capped retry. Both failures were the fold's refusal — the answer re-declared the class ("the class it declares
   has no member body to move: every member is a declaration, and the declarations are `include/air_quality.hpp`'s —
-  this file is where their bodies go") and the build said `redefinition of 'AirQuality'`: the shape problem the
+  this file is where their bodies go") and the build said `redefinition of 'AirQuality'`: the structure problem the
   request names and the retry repairs, unchanged from the earlier AFM run.
 
 So the two providers say the same thing from opposite ends. On the device the full request **cannot be sent**; on a
 model with room to spare it is sent and answered **worse** (0/3 first pass against 3/3). Neither result is window
-pressure alone and neither is omission alone: it is the shape a request has when it is the whole design, set against
-the shape it has when it is one file's worth of facts.
+pressure alone and neither is omission alone: it is the structure a request has when it is the whole design, set against
+the structure it has when it is one file's worth of facts.
 
 The AFM run also turned up a reporting bug worth fixing rather than reading around: the refusal line was cut to 160
 characters mid-word, so it printed `pire/spire-esp32/tools/afm-bridge/spire-afm-bridge` exited exit status: 1:` — a
@@ -308,13 +308,13 @@ leads with `…`.
 6. **The provider abstraction makes the backend a swap, not a rewrite.** The role pointers (`coding` vs
    `base`) already point generation at a config URL; moving where generation runs is an edit to `LLMConfig`,
    not to the fill pipeline.
-7. **Match the interaction pattern to the task shape.** A fill is a one-shot completion judged by a
+7. **Match the interaction pattern to the task structure.** A fill is a one-shot completion judged by a
    deterministic gate — it is a projection of known facts, not a search. Chat, capture and add are
    tool-calling. Using one pattern everywhere is what makes the wrong part expensive.
 8. **A verifier is only as strong as the assertions it carries.** The stage arm's answers compiled, passed the
    stage's own host test and were reported `implemented=3/3` while building nothing — `messages::Readings
    readings{}` pushed onward as the zeroes it was declared with. The gate was not lying: its value cases are a
-   `TODO` the fill is meant to write, so what it could claim was the **shape**, and the shape held. A gate's
+   `TODO` the fill is meant to write, so what it could claim was the **structure**, and the structure held. A gate's
    `implemented` means "everything this gate asserts", which is a smaller claim than the word suggests; say which
    assertions back a number before trusting it.
 
@@ -346,7 +346,7 @@ count what the gate could not, is how the seam was caught.
   `pm25`. The block was load-bearing; the projection had dropped it.
 - **Point `coding` at the local server; leave `base` — a config edit, not part of this change.** With the
   window no longer the constraint, generation is meant to reach a local OpenAI-compatible endpoint
-  (`LLMConfig` documents the shape, e.g. `http://10.0.10.131:8000/v1/chat/completions`). This is deferred
+  (`LLMConfig` documents the structure, e.g. `http://10.0.10.131:8000/v1/chat/completions`). This is deferred
   until that box is reachable, and **nothing above depends on it**: the declared-fields fix is ordinary
   prompt content and ships whichever model answers. Until then generation stays on whatever the configured
   profile already points at.
@@ -357,7 +357,7 @@ count what the gate could not, is how the seam was caught.
 ### Next (measured, not applied)
 
 - ~~**Ask a stage's fill for its value cases.**~~ **Addressed by giving the fill facts, and measured.** A stage's
-  scaffolded host test still leaves the value cases as a `TODO`, so `implemented` is a shape claim on any fixture.
+  scaffolded host test still leaves the value cases as a `TODO`, so `implemented` is a structure claim on any fixture.
   But the column that measures the meaning, `pushes-a-built-value`, went **0/3 → 3/3** when the deep stage fixture
   declared `Readings.temperature` and gave `sen66` a `float temperature() const`, and the stage rules added "a
   value it pushes is one it builds … one assignment per line". The `0/3` was half the shallow fixture's omission —
@@ -389,13 +389,13 @@ The prediction to **falsify, not assume** was: against a big-window model (`deep
 context), the shrink should *hurt* — A/full should be at least B/bounded, because omission costs accuracy and
 the window pressure is gone. It has been run, and it is **falsified** (see *The big-window A/B* above): the
 bounded request was 62% smaller and still better on structure — first-pass 3/3 against 0/3, and 3/3 vs 0/3
-correct after one retry. The shrink is not only an 8K workaround; a request shaped like the file it asks for is
+correct after one retry. The shrink is not only an 8K workaround; a request structured like the file it asks for is
 answered as one. And the declared-fields carry, which the shallow A/B could not reach, was run on its own deep
 fixture: with the block present the fill named `pm_2_5` and used the library **3/3**, first pass and
 byte-identically — the hole Stage 7l found is closed against a real model.
 
 The A/B itself was then repeated **on that deep fixture**, so that the fields are equal on both arms and only size
-and shape differ: full 22,302 prompt tokens against bounded 8,208 (**37%**), and first-pass structure 0/3 against
+and layout differ: full 22,302 prompt tokens against bounded 8,208 (**37%**), and first-pass structure 0/3 against
 **3/3** on `deepseek-chat`. On the 8K provider the same pair stops being a comparison at all — the full request is
 **refused at 8,193 tokens against an 8,192 window** (one token over) while the bounded one answers, compiles 3/3
 first pass and fills after the retry. Both ends of the window range agree, and neither agreement is about size: a

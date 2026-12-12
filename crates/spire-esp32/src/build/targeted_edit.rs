@@ -145,7 +145,7 @@ pub fn targeted_edit(source: &str, line: usize, col: usize, replacement: &str) -
 /// Deleting a node with a byte-exact span leaves its indentation and its newline behind — a
 /// line of whitespace, which the printer keeps as a blank line. One deletion is a cosmetic
 /// blank; a file with a dozen dead stores ends up with a dozen. When the node is alone on
-/// its line, which is the usual shape of the statement a diagnostic points at, taking the
+/// its line, which is the usual structure of the statement a diagnostic points at, taking the
 /// line too is what an author would do by hand, and it makes the diff `-1` instead of
 /// `-1/+1`.
 ///
@@ -326,7 +326,7 @@ mod tests {
     }
 
     /// A blank replacement deletes the node **and its line**, so the file has no blank line
-    /// where the dead code used to be — the shape a hand edit takes, and a `-1` diff.
+    /// where the dead code used to be — the structure a hand edit takes, and a `-1` diff.
     #[test]
     fn deleting_a_statement_takes_its_line_with_it() {
         let source = "void run() {\n    int a = 1;\n    int dead = 2;\n    return;\n}\n";

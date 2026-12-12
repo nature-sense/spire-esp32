@@ -21,7 +21,7 @@ The vocabulary is one parsed tree and four decisions read from it, and three of 
 | --- | --- | --- |
 | `capability_vocabulary.rs:535` `is_known_path` | whether a `role:`/`roles:`/`provides:` names a thing that exists — at **any** depth | `component_spec.rs:395`, `spire-core`'s `application.rs:1813` and `:2743` |
 | `:65` `unknown_names` | whether a board's `capabilities:`/`realized:` names exist under a category it has | the board validator, `seeder_input` (`:1027`) |
-| `:643` `malformed_capabilities` | whether a *stated* property matches the shape | the same two doors |
+| `:643` `malformed_capabilities` | whether a *stated* property matches the structure | the same two doors |
 | `:548` `categorized_paths`, `:565` `capability_catalog` | what a picker offers and what a prompt is allowed to suggest | `platform_tools.rs:260` and `:735`, `coordinator.rs:5389`, `SpireBridge.swift:1460` |
 
 So the wall is one file, and it is met by the ordinary case. `sensing` holds `imu`, `temperature`,
@@ -87,15 +87,15 @@ The merge rule, one-directional — it can add and it can never subtract:
 | The overlay writes | Result |
 | --- | --- |
 | a **category** the grammar does not have | added, with everything under it |
-| a **name** under a category it has | added, with its shape |
+| a **name** under a category it has | added, with its structure |
 | an **`enum[...]`** on a known name that lists options the grammar does not | unioned into the grammar's list |
 | a known name whose **property type** differs (`usb: { ports: str }`) | the whole file refused, the path and the property named |
 | a known name with a **property the grammar does not have** | the whole file refused, the path and the property named |
 | anything at all, to **remove** a name, a property or an option | not expressible: absence is not an instruction |
 
 **Why enums are the one exception.** An `enum[...]` in this file is a list of *names* —
-`interface: "enum[mipi-csi, parallel, usb]"` — and a property list is a *shape*. The file's own header draws
-that line (`capabilities.yaml:25`–`27`: the shorthand *"fixes the shape; the validator that enforces it is a
+`interface: "enum[mipi-csi, parallel, usb]"` — and a property list is a *structure*. The file's own header draws
+that line (`capabilities.yaml:25`–`27`: the shorthand *"fixes the structure; the validator that enforces it is a
 separate piece"*), and it is the same line the two rules are named on. A board whose camera is a `dvp`
 parallel interface is asking for a **name**; a board whose `ports` is a string is asking to change the
 grammar, which is a rebuild and should stay one.
@@ -103,7 +103,7 @@ grammar, which is a rebuild and should stay one.
 **Why nothing may be subtracted** — this is the module's own reason, inverted. `capability_vocabulary.rs`
 `:14`–`15` says the vocabulary is embedded *"so the file and the loader can never be different versions"*. An
 additive-only overlay keeps that guarantee while the file is on a disk: the floor ships with the code, so a
-file written against an older release can add a name the running binary knows, and can never remove a shape
+file written against an older release can add a name the running binary knows, and can never remove a structure
 the running binary validates against. The doc comment is **narrowed, not deleted** — it becomes the statement
 of the floor rather than of the ceiling, and the skew it was bought for still cannot happen.
 
@@ -114,12 +114,12 @@ makes "my capability is refused" depend on which *other* line a person got wrong
 
 The installed tree is parsed once and kept, so `vocabulary()` clones a tree instead of parsing a document and
 `is_known_path` stops paying for a YAML parse per call. Tests install into it through a scoped guard that puts
-back what was there on drop — the shape `SeedDirGuard` already uses for `$SPIRE_PLATFORM_DIR`
+back what was there on drop — the structure `SeedDirGuard` already uses for `$SPIRE_PLATFORM_DIR`
 (`platform.rs:620`–`650`) — so an overlay cannot leak from one test into another's expectations.
 
 **The overlay is written in the same shorthand as the file it layers over** — `str`, `int`, `bool`, a list, an
-`enum[...]`, a nested block. It is not a second format: `render_shape` (`:582`) prints an added name's shape
-into the capture prompt unchanged, and `validate_leaf` (`:699`) refuses a stated property the shape does not
+`enum[...]`, a nested block. It is not a second format: `render_structure` (`:582`) prints an added name's structure
+into the capture prompt unchanged, and `validate_leaf` (`:699`) refuses a stated property the structure does not
 take, so a capability a person added is checked exactly as strictly as one that shipped. What the merge checks
 is *structural agreement* with what the binary already knows; what the shorthand means is not re-decided at
 load time, which is what keeps one grammar rather than a grammar and a dialect.
@@ -174,14 +174,14 @@ forgets the overlay still answers — from the grammar, with last run's names mi
 | --- | --- |
 | `an_overlay_adds_names_and_never_takes_one_away` (`spire-core`, unit, on `merged`) | every row of the rule table, and `merged(grammar, {}) == grammar` — an empty overlay is the grammar, not an empty grammar |
 | `a_refused_overlay_installs_nothing_and_the_floor_stands` (`spire-core`, integration, `tests/capability_overlay_tests.rs`) | all-or-nothing: a file whose second entry is refused leaves the first one uninstalled, `io.usb` still known and `sensing.pressure` still unknown, and `install` returns the paths |
-| `an_installed_name_reaches_every_reader_at_once` (`spire-core`, integration, same file) | `is_known_path`, `categorized_paths`, `capability_catalog` (with the shape rendered) and `unknown_device_roles` — one tree, so a picker cannot offer what a validator refuses and a prompt cannot suggest a name that is refused |
+| `an_installed_name_reaches_every_reader_at_once` (`spire-core`, integration, same file) | `is_known_path`, `categorized_paths`, `capability_catalog` (with the structure rendered) and `unknown_device_roles` — one tree, so a picker cannot offer what a validator refuses and a prompt cannot suggest a name that is refused |
 | `the_overlay_is_named_in_the_config_directory_unless_a_file_says_otherwise` + `the_overlay_is_read_from_the_file_a_person_edits` (`spire-esp32`, unit, on the **pure** path rule and the read) | the precedence (`$SPIRE_VOCABULARY_FILE` set / blank / unset) and the read, and that an **absent** file is `None` rather than an empty overlay while an unreadable path is an `Err`. Both pure, so they install nothing: see the note below. Split in two because they are two rules — where the file is, and what reading it answers |
 | `a_board_that_needs_a_new_capability_is_refused_and_then_accepted` (`spire-esp32`, integration, `platform/validate`) | **the phase**, through the door a person uses: a BMP280 board with `roles: [sensing.pressure]` is refused with the path named, then accepted after the overlay is installed. Refused **first**, so the test cannot pass on a grammar that already has the name |
 | `a_reload_picks_up_a_name_added_while_the_app_was_running` (`spire-esp32`, integration, `tests/platform_reload_tests.rs`) | the live half: the overlay is re-read by `platforms/reload`, so "restart the app" is not part of adding a capability |
 
 **Why the two `install` tests are integration tests, and not unit tests beside the module.** Measured, not
 preferred, and the measurement is the mechanism rather than a preference: `install()` writes a process-global, and
-the lib's unit tests share one process. The core library's own `the_catalogue_carries_each_paths_shape`
+the lib's unit tests share one process. The core library's own `the_catalogue_carries_each_paths_structure`
 (`app_model/capability_vocabulary.rs:1720`) takes a catalogue and then asks `is_known_path` about every path in it,
 so an install landing between those two reads makes a single test observe two grammars — and its test binary's
 module doc says so in the same words (`spire-core`'s `tests/capability_overlay_tests.rs:4`–`14`). A test binary of
@@ -206,9 +206,9 @@ PROVENANCE has to say so.
   `pub use` shim — so `install()` is inherited by both apps, while the *call* is per app, because the config
   dir is. This phase wires `spire-esp32` and names `spire-code` as a one-line phase of its own, rather than
   pretending the workspace is two repositories;
-- **not a shape a person may redefine.** A user file that restates `io.usb` with `ports: str` is refused, and
+- **not a structure a person may redefine.** A user file that restates `io.usb` with `ports: str` is refused, and
   stating that is the point: the alternative is a grammar that can be weakened from outside, which would make
-  every "strict on shape" guarantee local to the machine it was checked on;
+  every "strict on structure" guarantee local to the machine it was checked on;
 - **not a seeded copy of the vocabulary** in the config dir, for the drift reason above;
 - **not the wizard.** `createProject/ComposeSpec`, the brief screen and `BoardFacts` are a separate track and
   none of them is touched: this phase changes *which names exist*, not how a design is proposed.
@@ -253,6 +253,6 @@ Two files of production code changed and one new one:
   keeps its record.
 
 The claim, once it lands: **a capability name is a line in a file a person can open, and the only thing a
-rebuild is still needed for is a shape.** That is a smaller promise than the one the two notes imply — and it
+rebuild is still needed for is a structure.** That is a smaller promise than the one the two notes imply — and it
 is the one that can be kept without letting an outside file weaken a grammar the validators depend on.
 

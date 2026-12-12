@@ -41,7 +41,7 @@ agreeing are all ordinary, and all of them end at `main.cpp`:
   will not touch;
 - a **person edits `composition.spire`** between rounds — the supported way to change a design — and the
   tree's wiring is now a design behind;
-- **a check learns to see a new shape** in the wiring, which is how this codebase has arrived at
+- **a check learns to see a new structure** in the wiring, which is how this codebase has arrived at
   `invented_bus_seams` and `spawn_argument_gaps` themselves: a tree that was clean when it was built is
   a gap the door now reports and cannot repair;
 - a **person's own edit** to `main.cpp`, which is the case the lock was never about.
@@ -191,8 +191,8 @@ the phase changed the wire and PROVENANCE has to say so.
   bought; this plan only says a *repair* is a different authority;
 - **not `main_wiring_complete`.** Flipping it off would re-open the fill's door to the wiring, and the
   whole reason the lock exists is that a fill re-derived it wrong;
-- **not a new field in the stored spec.** A `repairable_files` on `ScaffoldSpec` would change the shape
-  of a record already written beside every existing tree, and a record whose shape moved is a permission
+- **not a new field in the stored spec.** A `repairable_files` on `ScaffoldSpec` would change the structure
+  of a record already written beside every existing tree, and a record whose structure moved is a permission
   nobody can read — the same boundary Phase 19's second bullet already refuses to cross;
 - **not a header unlock.** A construction gap whose only fix is in a declaration stays a person's, and
   the answer says so in `unrepaired`. If that turns out to be the next wall, it gets its own phase;

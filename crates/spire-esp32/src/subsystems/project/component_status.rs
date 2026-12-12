@@ -105,7 +105,7 @@ pub struct ComponentStatus {
     /// and it is the one failure a row must not describe as "still the skeleton". `false` for a
     /// component never written (there is no run) and for a refused one (its code was put back).
     pub record_undecided: bool,
-    /// Whether the record still ratifies the spec beside it — the same shape
+    /// Whether the record still ratifies the spec beside it — the same structure
     /// `project/componentSpec` answers, so a reader decodes one model. `absent` for a component with
     /// no stored spec, which is the honest "nobody has decided this yet".
     pub freshness: serde_json::Value,

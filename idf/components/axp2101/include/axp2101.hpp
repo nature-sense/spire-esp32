@@ -16,7 +16,7 @@ namespace axp2101 {
 /// putting back, the battery's own gauge. This driver carries the part's **measurements and states**,
 /// and the state machine that makes them mean something is the product's.
 ///
-/// What is fixed here is the shape, and the shape is worth keeping:
+/// What is fixed here is the structure, and the structure is worth keeping:
 ///
 ///  * it owns its **bus handle** and takes no board facts — the bus, the address and the pins are the
 ///    *board's*, supplied by the application. It takes the **handle**, not the address: opening the

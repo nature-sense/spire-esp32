@@ -11,14 +11,14 @@ three inline `sdkconfig` appends in `application_scaffold_with_board` are now on
 file is a template plus a block function rather than a template plus appends. Move 2's Phase A landed
 next: the three component-requirement sites read one `requirements_for(id)` table in
 `subsystems/project/component_rows.rs`, and `idf_projects.rs` no longer names a component. B1 gave a
-component spec the shape to *state* its requirements, in the graph and in the YAML, with no output
+component spec the structure to *state* its requirements, in the graph and in the YAML, with no output
 change. B2 put the requirement on `Row` itself and re-rendered `ble`'s copy, so the requirement is now
 written on the component in three places that are one fact: the code table, the graph, and the file a
 person opens.
 
 ## The problem
 
-The scaffold already has the right shape — *one fact, one renderer, read by many*. What is left is a
+The scaffold already has the right structure — *one fact, one renderer, read by many*. What is left is a
 thin layer of **component-specific knowledge written as code**, in three places, in three spellings.
 It is not wrong; it is the one part of the generator that would have to be edited to add a second
 component that reaches the same hardware.
@@ -77,7 +77,7 @@ pub struct HostSeam {
 }
 ```
 
-`BleHostSeam` (`:4509`) is already exactly `HostSeam` — it was never Bluetooth-specific in shape, only
+`BleHostSeam` (`:4509`) is already exactly `HostSeam` — it was never Bluetooth-specific in structure, only
 in name. Rename it; the seven fields do not change.
 
 `ble`'s entry becomes data:
@@ -176,13 +176,13 @@ reason this is written down before `Row`, `ComponentSpec` or any YAML moves.
 
 ### B1 — the spec learns to state a requirement, and every reader learns to see it (landed)
 
-Landed on its own, as designed: nothing produces these fields yet, so the step added a shape and
+Landed on its own, as designed: nothing produces these fields yet, so the step added a structure and
 changed no output — the suite went from 731 to 740 with no rendered copy touched, which is what makes
 it reviewable without reading a single YAML diff.
 
 - **An owned seam.** `HostSeam` in the catalogue spells its seven names `&'static str` because it is a
   `const` table. A spec is read back from a file, so it cannot: `ComponentSeam` in `component_spec.rs`
-  borrows the shape and owns the strings. One type cannot be both, and the direction that matters is
+  borrows the structure and owns the strings. One type cannot be both, and the direction that matters is
   catalogue → spec (`HostSeam::to_spec`), because nothing ever writes a spec's names back into the
   table.
 - **Three fields on `ComponentSpec`** — `kconfig`, `host_test_requires`, `seam` — each
@@ -255,7 +255,7 @@ New tests for Phase A (landed):
 - `a_requirement_is_stated_once_per_component_not_once_per_unit` (`idf_projects`) — `ble`, `BLE` and
   `ble_publisher` in one composition yield the two lines exactly once.
 
-One Phase A test the plan wanted is **not** written, because the shape it describes does not exist yet:
+One Phase A test the plan wanted is **not** written, because the structure it describes does not exist yet:
 "a component with `kconfig` but no `seam` emits its lines and no constructor argument". No row states
 `kconfig` alone, and inventing one to test the union would test a component this tree does not ship.
 The union is tested directly, and the empty case is covered by the `sen66` assertion; the test arrives
@@ -263,7 +263,7 @@ with the first kconfig-only component, or with Phase B's fixtures.
 
 New tests for Phase B:
 
-B1 (the shape) — **landed**:
+B1 (the structure) — **landed**:
 
 - `a_spec_that_states_a_requirement_survives_its_graph` (`component_spec`) — a seam, two `kconfig` lines
   and a host-test root survive `decompose`/`reconstruct` *and* `render_yaml`/`parse_yaml`, so the graph

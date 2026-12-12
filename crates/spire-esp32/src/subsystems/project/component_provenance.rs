@@ -288,7 +288,7 @@ pub fn provenance_problems(root: &Path, spec: &ComponentSpec) -> Vec<String> {
 /// that component's requirements are the project's own — which is also why a library's own components
 /// never reach this check.
 ///
-/// Pure, like the rest: one table lookup, no read of the tree, no store. The sentences are the shape
+/// Pure, like the rest: one table lookup, no read of the tree, no store. The sentences are the structure
 /// [`field_disagreements`] uses, so a person comparing them reads one vocabulary.
 pub fn catalogue_disagreements(spec: &ComponentSpec) -> Vec<String> {
     let Some(row) = component_rows::row_for(&spec.name) else {
@@ -387,7 +387,7 @@ pub fn drop_unfollowable_facts(spec: &mut ComponentSpec) -> Vec<String> {
     dropped
 }
 
-/// The documents a spec records, as `corpus/document`, in one line — the shape a sentence compares.
+/// The documents a spec records, as `corpus/document`, in one line — the structure a sentence compares.
 fn documents(facts: &[FactRef]) -> String {
     if facts.is_empty() {
         return "nothing".to_string();
@@ -426,7 +426,7 @@ fn quoted(text: &str) -> String {
     }
 }
 
-/// `[a, b]`, or `nothing` — the shape the role and invariant sentences compare.
+/// `[a, b]`, or `nothing` — the structure the role and invariant sentences compare.
 fn listed(items: &[String]) -> String {
     if items.is_empty() {
         return "nothing".to_string();
@@ -625,7 +625,7 @@ fn read_copy(root: &Path, ident: &str) -> CopyState {
 /// stores a spec, so its absence is not a second opinion. A copy that cannot be read as this
 /// component's spec is the finding, because a record nobody can parse is a record nobody can follow.
 ///
-/// Pure: one file, no store, no write — the shape [`provenance_problems`] has, and for the same reason.
+/// Pure: one file, no store, no write — the structure [`provenance_problems`] has, and for the same reason.
 pub fn record_disagreements(root: &Path, name: &str, stored: &ComponentSpec) -> Vec<String> {
     match read_copy(root, &ident_of(name)) {
         CopyState::Absent => Vec::new(),
@@ -697,7 +697,7 @@ pub enum RepairVerdict {
 
 /// **Which correction a repair made** — one per call, in the order [`repair_component`] tries them.
 ///
-/// Named in the answer rather than left to be inferred from the shape of the write: a person reading
+/// Named in the answer rather than left to be inferred from the structure of the write: a person reading
 /// "repaired" wants to know whether a requirement was taken from the catalogue, a document recomputed,
 /// a record adopted from the tree, a decision recorded, or a copy re-rendered — they are five different
 /// statements about what the graph now holds.
@@ -1262,7 +1262,7 @@ pub fn requested_name(args: &serde_json::Value) -> Option<&str> {
         .filter(|v| !v.is_empty())
 }
 
-/// **What the audit answers** — the shape both callers hand back: the tool router for a model's
+/// **What the audit answers** — the structure both callers hand back: the tool router for a model's
 /// `idf_component_audit` and the coordinator for the sheet's `idf-component/audit`.
 ///
 /// It lives beside the check rather than in either caller, because a model's tool call and a button
@@ -1380,7 +1380,7 @@ mod tests {
         assert!(problems(tree.path(), "sps30", &sps30()).is_empty());
     }
 
-    /// **The `sd_card` shape**: the graph holds the add's early stub — a driver with no device and no
+    /// **The `sd_card` structure**: the graph holds the add's early stub — a driver with no device and no
     /// document — while the copy beside it holds the contract a fill wrote. Nothing compared the two,
     /// so the row read as a stub for as long as the graph said so; now the disagreement is the finding,
     /// and the copy states everything the stub does, which is what lets a repair adopt it.

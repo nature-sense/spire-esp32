@@ -19,7 +19,7 @@ namespace sen66 {
 /// sample to be ready, then take it. Everything above this layer (a rolling mean, an air-quality
 /// index, a decision) is arithmetic on those numbers, done where the clock is.
 ///
-/// What is fixed here is the shape, and the shape is worth keeping:
+/// What is fixed here is the structure, and the structure is worth keeping:
 ///
 ///  * it owns its **bus handle** and takes no board facts — the bus, the address and the pins are the
 ///    *board's*, supplied by the application. It takes the **handle**, not the address: opening the
@@ -142,7 +142,7 @@ public:
 
     /// Run the part's **fan cleaning**: the fan is driven at maximum speed for ten seconds and then stops
     /// on its own. Idle only, and **at least ten seconds** must pass before measuring again — the same
-    /// shape as the heater's twenty, and the caller's to wait for the same reason.
+    /// pattern as the heater's twenty, and the caller's to wait for the same reason.
     bool start_fan_cleaning();
 
     /// Read the VOC algorithm's **learning state**, so a later boot can hand it back with

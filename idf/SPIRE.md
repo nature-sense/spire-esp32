@@ -112,7 +112,7 @@
 - **`sht20`**, **`sps30`** — I²C **sensor** drivers (temperature and humidity; particulate matter). One
   device, one bus, and a host test each that runs the protocol against a fake bus.
 - **`sen66`** — an I²C **environmental** sensor driver (PM1.0–PM10, temperature, humidity, a VOC index, a
-  NOx index and CO₂). It is the SPS30's stateful shape with a richer frame: start, watch for a sample,
+  NOx index and CO₂). It is the SPS30's stateful structure with a richer frame: start, watch for a sample,
   take it — and one `read` returns all nine values, because the device sends them together and half a
   sample is not a sample. Its seam keeps the waits the part's own driver states (50 ms after start,
   1400 ms after the fan stops, 20 ms between a command and its reply), so a fake can check that they
@@ -144,7 +144,7 @@
 - **`st7789`** — an SPI **display controller** driver (a colour LCD panel): the power-on sequence, the
   addressing window, and `flush()`. The panel's facts — size, colour order, init commands — live here;
   the board's — the reset line, the data/command line, the clock — do not.
-- **`ili9342`** — the SPI **display controller** the CoreS3 carries, and the same shape as `st7789`:
+- **`ili9342`** — the SPI **display controller** the CoreS3 carries, and the same structure as `st7789`:
   the panel's facts — size, the frame it is left in, the init tables, `flush()` — live here, the
   board's do not. Two things are its own. It is told which **revision** it drives — the same glass
   ships with an ILI9342C or an ILI9342E, and the two want different power-on tables, so guessing is not
@@ -166,7 +166,7 @@
   radio is *not* on the chip it runs on — this board's is an **ESP32-C6** behind `esp_hosted` over
   SDIO — so the stack sits behind a **seam** (`Host`, like a driver's bus) and the model is
   host-tested against a fake that records every registration and plays a peer's write. nimBLE needs
-  the whole GATT table **up front**, and that is the shape a caller sees: `add_characteristic`
+  the whole GATT table **up front**, and that is the structure a caller sees: `add_characteristic`
   *records* and `start()` is the one call that registers anything. FlatBuffers comes through
   `idf_component.yml` — the first **managed dependency** here — and only `ble_flatbuffers.hpp`
   includes it, so the model stays testable without it. Bringing the radio up — the C6, the SDIO
@@ -193,7 +193,7 @@ component must never assume which framework it is used under.
 The choice is made **per application**, before the decomposition: the decomposition *is* the framework,
 so the two are decided together rather than one being fitted to the other. An application records the
 choice in its `CMakeLists.txt` — `set(SPIRE_APPLICATION_FRAMEWORK actors)`, or `ramen` — so no later
-reader has to deduce it from the shape of `main/`.
+reader has to deduce it from the structure of `main/`.
 
 ## How to use it
 
@@ -223,7 +223,7 @@ carry). The host is the binding, and `main/` constructs the one for its board (a
 `spawn`; bringing the radio up — the companion chip, the hosted HCI transport,
 `CONFIG_BT_NIMBLE_ENABLED` — is `main/`'s, where the board facts are. An actor that owns the link
 takes that `Host&` as a **constructor argument** and holds the peripheral in a
-`std::optional<ble::Peripheral>` set with `emplace(host)` — the driver-wrapping shape, one seam over.
+`std::optional<ble::Peripheral>` set with `emplace(host)` — the driver-wrapping structure, one seam over.
 `init()` builds the **whole GATT table** from the composition and nothing else: a
 `ble::Characteristic{uuid, property}` per characteristic, `Property::Notify` for `direction: notify`
 and `Property::Write` for `direction: write`, its `set_on_write` called **before**
@@ -262,7 +262,7 @@ display.init();                        // lv_init, the tick, the buffer, the flu
 
 Nothing else is LVGL's to hold: `render()` is pumped by whichever loop the application gives a screen
 (an actor of its own, usually), `handle()` is there for what that loop needs from the `lv_display` — the
-active screen, a theme, or the `lv_indev` built over `ft6336` — and a touch panel is that same shape one
+active screen, a theme, or the `lv_indev` built over `ft6336` — and a touch panel is that same structure one
 level down.
 
 **This library's build compiles the bridge; an application's build links it.** Nothing in `main/` here
@@ -312,7 +312,7 @@ never reports.
 
 **One seam, and it is `SPIRE_LOGx` from `toolkit`'s `include/logging.hpp`.** On a chip it is
 `ESP_LOGx`: a tag, a level, and the timestamp the console already prints. On this machine it is a
-`stderr` line of the **same shape** — `I (sensor) sample taken: pm2_5=4` — so a host test asserts on
+`stderr` line of the **same structure** — `I (sensor) sample taken: pm2_5=4` — so a host test asserts on
 the line a person reads in the Monitor, rather than on a string that only exists in the test. A unit
 that logs therefore has one code path, and the path a test exercises is the path that runs.
 

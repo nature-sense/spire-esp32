@@ -153,9 +153,9 @@ Done so far:
 - The binary rename (`spire-core` → `spire-esp32`), the Swift dylib name, and the
   standalone bootstrap (cmake + esp-idf modules only) landed in Phase 1.
 
-## Phase 3b — the Rust-on-ESP32 shape removed
+## Phase 3b — the Rust-on-ESP32 structure removed
 
-The fork keeps only the C++/ESP-IDF half, so the shape that existed for the Rust
+The fork keeps only the C++/ESP-IDF half, so the structure that existed for the Rust
 path was removed rather than left disabled:
 
 | Area | What went |
@@ -653,7 +653,7 @@ Help now lives in the screens instead of the schema:
 - The prose lives in one place, `Models/HelpContent.swift` (`HelpTopic` plus the 12 topics in
   `HelpContent`), so a document is corrected without touching layout. It is plain English about
   what the fields mean — no YAML keys, graph edges or schema paths — and `HelpContentTests`
-  pins the documents' *shape* (non-empty, opens with a level-1 heading, unique titles) rather
+  pins the documents' *structure* (non-empty, opens with a level-1 heading, unique titles) rather
   than their wording.
 - `Views/HelpPortal.swift` renders a topic as a floating, resizable `NSWindow`
   (`HelpPortal.open`), centered on the main window and keyed by title so a second click brings
@@ -729,7 +729,7 @@ does not: **a missing piece of scaffolding is not a compiler error at all.** A h
 fails the *configure* (`cmake` cannot resolve the include), a seam that is not there fails the *link*
 naming a symbol rather than a file, and a test with no `CMakeLists.txt` is not a failure — there is no
 `ctest` target, so there is nothing to run. None of the three is a `path:line:col: error`, and that is
-the only shape the modify spine counts. So the run wrote its files, found a host test it could not build
+the only structure the modify spine counts. So the run wrote its files, found a host test it could not build
 and no compiler error naming any file, and rolled everything back byte-for-byte: the tree exactly as it
 had been, failed for a reason nothing in its output named.
 
@@ -936,7 +936,7 @@ Then the code nothing ran was deleted, rather than kept behind a lock:
 `init_actor_system` is `STATE.get_or_init(build_app_state)` (`ffi.rs:238`) and the four entry points
 read it without taking anything; nothing shuts the system down, so the `Option` and the poison
 recovery modelled a state that never occurred. The UI event stream moved into an `EventStreamActor`
-(`ffi.rs:125`) of the same shape as `BuildEventLogActor`: `AppState` holds a
+(`ffi.rs:125`) of the same structure as `BuildEventLogActor`: `AppState` holds a
 `Sender<EventStreamMessage>` and the `broadcast::Receiver` is a cursor the actor owns, which is how
 it is `Send` without a `Mutex`. `spire_wait_for_event`'s contract is unchanged, and `once_cell` left
 the dependency list.
@@ -971,7 +971,7 @@ Gates at Phase 15:
 
 ## Phase 16 — a requirement is stated on the component, once
 
-The scaffold already had the right shape — *one fact, one renderer, read by many* — except for one
+The scaffold already had the right structure — *one fact, one renderer, read by many* — except for one
 layer: **component-specific knowledge written as code**, in three places, in three spellings, for one
 component. The plan is `docs/component-requirements-rationalisation-plan.md`; this is what it cost.
 
@@ -985,7 +985,7 @@ Worth being exact about the word: `ble` is the *only* component with any of the 
 here was wrong. It was the part of the generator that would have to be edited to add a second
 component reaching the same hardware — and a second one is the kind of thing an author writes.
 
-**Move 1** was the build file's shape. The three inline `sdkconfig` appends in
+**Move 1** was the build file's structure. The three inline `sdkconfig` appends in
 `application_scaffold_with_board` are one `sdkconfig_block(application)` (`idf_projects.rs:540`)
 beside `requires_block` / `framework_block` / `library_block`, so every build file is a template plus
 a block function rather than a template plus appends in the middle of a scaffold. `CONFIG_FILE`'s own
@@ -1008,7 +1008,7 @@ global scope), and it sits beside `unit_namespace`, the half that applies it —
 wrapped library is already generic in `unit_unnameable_components` and irreducible: a directory name
 cannot tell you which class a header declares.
 
-**Move 2, Phase B1** gave the spec the shape to *state* a requirement, with no output change.
+**Move 2, Phase B1** gave the spec the structure to *state* a requirement, with no output change.
 `ComponentSpec` gained three fields — `kconfig`, `seam` (`ComponentSeam`, `component_spec.rs:254`) and
 `host_test_requires` — three anchor properties (`P_KCONFIG`, `P_SEAM`, `P_HOST_TEST_REQUIRES`,
 `:103`), and the round trip through `decompose` / `from_anchor` the other fields already had. All
@@ -1121,11 +1121,11 @@ turn every repair on that component into a permanent refusal — the orange row 
 **`component_rows::state_requirements_on`** (`:468`) is the projection *into* a record, beside the one
 *out* of a row (`spec_from_row`, `:459`). Both find the row by the component's own name (`row_for` →
 `ident_of`), and a test asserts they state one thing for every row — otherwise a repair could correct a
-record into a shape the projection beside it would never produce. A component the table does not describe
+record into a structure the projection beside it would never produce. A component the table does not describe
 is left exactly as it is: no row means no second opinion.
 
 **`component_provenance::catalogue_disagreements`** (`:292`) reports every way the three fields differ,
-as sentences in `field_disagreements`' shape, the row's side first. Pure — one table lookup, no read of
+as sentences in `field_disagreements`' structure, the row's side first. Pure — one table lookup, no read of
 the tree — and composed into `provenance_problems` (`:184`) rather than living beside it, so the audit,
 the repair's `problems`, the row's mark and the shipped-spec test all report it in one list, in one
 vocabulary. It is silent for a component the table does not describe, which is what keeps a library's own
@@ -1238,7 +1238,7 @@ said anywhere but a log. So the read answers with two things now
 (`stated_component_specs_with_unreadable`, `component_persist.rs:322`): the specs, and the components it
 could not answer for. `library_component_specs` turns a non-empty second value into
 `ScaffoldSpec.records_warning` (`build_manager.rs:114`), the sibling of `design_warning` — the same wire
-shape (`#[serde(default, skip_serializing_if = "Option::is_none")]`), the same verbatim rendering in the
+structure (`#[serde(default, skip_serializing_if = "Option::is_none")]`), the same verbatim rendering in the
 wizard beside the design note, and the same hand-back in `SpireBridge.scaffoldSpecJSON`, so a run that
 plans, scaffolds and fills cannot lose the sentence in the middle. It is set on **one** condition, a failed
 read. A library with no records, an application with no library, and a flow with no graph handle stay
@@ -1351,7 +1351,7 @@ door owns is only its answer — a gate that opens the build or refuses, and a v
 Extracting it also removed a staleness bug the two could have drifted into: the loop reads the tree through
 that check and never through a remembered gap list, so the gaps in its answer are the tree's, whichever way
 it ended. Four things bound it, and each stops before spending a call: `refill` refused for this call; a gap
-set that yields no target; `maxRounds` (default 1, clamped to 3, the same shape the compile loop takes); and
+set that yields no target; `maxRounds` (default 1, clamped to 3, the same structure the compile loop takes); and
 **strict improvement** — a round that does not leave strictly fewer gaps is put back byte for byte
 (`restore_originals`, `:9796`), the report's `rewritten` list has those paths removed so the two lists stay
 disjoint, and the check is read **once more after the put-back**, because reporting the gaps of a state that
@@ -1368,13 +1368,13 @@ read as naming a file called `the`. Two gaps in one file are one `RefillTarget` 
 because the write is whole-file: two targets for one path would be one answer overwriting the other.
 Everything the plan cannot target is returned in `unrepaired` in the same call — never dropped, because a
 gap that is neither targeted nor reported is the one failure this list exists to prevent — and its two
-shapes are different mistakes: a gap in a **locked** file (a `structural_file`, or anything under one) is
+structures are different mistakes: a gap in a **locked** file (a `structural_file`, or anything under one) is
 the scaffold's own wiring or a build config, and a refill that could rewrite those could break the build
 it is repairing; a gap naming **no file at all** is `composition_gaps`'s "this tree is not that
 composition" sentence, whose repair is a fill or a change to `composition.spire`.
 
 **What the model is asked** (`composition_refill_prompt`, `generic_helpers.rs:1214`) is deliberately the
-shape `compile_fix_prompt` already has, because the reported lines are already the whole request: the
+structure `compile_fix_prompt` already has, because the reported lines are already the whole request: the
 gaps verbatim and numbered under a `File:` header, the design the file has to match
 (`composition.spire`, read **once per round**, so one round means one design even when a person is editing
 the file while it runs), and — only when the caller has a copy that **differs** from the file as it stands
@@ -1458,7 +1458,7 @@ Tests written for it, each with the failure it exists to catch:
 | `a_refill_report_is_absent_until_a_round_runs` (`coordinator.rs:12539`) | the field is absent at `rounds == 0`, carries the seven keys once a round ran, deduplicates `unrepaired`, and rides on a `phase: "composition"` refusal through `attach` |
 | `a_gap_that_names_a_file_is_repaired_and_the_gate_opens` (integration, `composition_refill_tool_tests.rs:235`) | the whole leg through the real coordinator, `LlmActor`, tree-sitter gate and memory graph: a real `examples::PM25_METER` scaffold with one `spawn`'s peers swapped, composition and scaffold stored, `repair: false`/`settle: false` so the only model turn is the refill's — the gate opens (`phase: "build"`), no gap starts with `main/main.cpp:`, the file is byte-identical to the model's answer after `prepare_filled_source`, `refill` reports `rounds: 1, gapsBefore: 1, gapsAfter: 0, rewritten: ["main/main.cpp"]` with `reverted`/`refused`/`unrepaired` empty, and the recorded HTTP body is **one** request carrying `File: main/main.cpp`, the gap's own sentence and the scaffold's copy |
 | `a_gap_is_not_repaired_when_no_scaffold_is_stored` (integration, `:360`) | the other permission answer: the same broken tree with a composition and **no** `ScaffoldSpec` is refused (`phase: "composition"`, the one `main/main.cpp:` gap), carries **no** `refill` key at all, and the file is left byte for byte |
-| `a_round_that_does_not_clear_the_gap_is_put_back` (integration, `:447`) | **the revert, end to end**: a tree whose gap is a bus handle `board.hpp` never opens — the one shape `prepare_filled_source` has no answer for — is answered with the same seam under a renamed handle. The file changes, the count does not, so the bytes are put back (`reverted: ["main/main.cpp"]`, `rewritten: []`, `gapsBefore`/`gapsAfter` both 1), the refusal stands, and its gap names `i2c_bus` — the handle that is back on disk, not the one the model wrote |
+| `a_round_that_does_not_clear_the_gap_is_put_back` (integration, `:447`) | **the revert, end to end**: a tree whose gap is a bus handle `board.hpp` never opens — the one structure `prepare_filled_source` has no answer for — is answered with the same seam under a renamed handle. The file changes, the count does not, so the bytes are put back (`reverted: ["main/main.cpp"]`, `rewritten: []`, `gapsBefore`/`gapsAfter` both 1), the refusal stands, and its gap names `i2c_bus` — the handle that is back on disk, not the one the model wrote |
 | `a_second_round_repairs_what_the_first_left` (integration, `:550`) | **`maxRounds: 2`, measured**: two independent mistakes in one file (the swapped peers and the unopened seam), a first answer that clears only the first, a second that clears the rest — `rounds: 2`, `gapsBefore: 2`, `gapsAfter: 0`, `rewritten` naming the file **once**, the gate opening (`phase: "build"`), and the two recorded turns proving the second prompt carries the seam and **not** the gap the first round already settled |
 | `the_check_repairs_a_named_file_when_it_is_asked_to` (integration, `:652`) | the verify door's new knob: `refill: true` repairs the gap and answers `ok: true`, `gaps: []`, `freshness` untouched, the file back to the design's wiring, and `refill` reporting the round |
 | `the_check_writes_nothing_when_it_is_not_asked` (integration, `:715`) | the default that keeps the check a check: the same tree and a model scripted to repair it, with no `refill` in the request — the gap comes back, the file is byte-identical, and there is **no** `refill` key |
@@ -1494,7 +1494,7 @@ this phase:
 - **the build door's refill is still not on the wizard's path.** The sheet never calls
   `createProject/BuildComposition` at all — its build leg is `createProject/Build` plus `RepairFromBuild`,
   which is why the compile-and-fix loop is where its toolchain repairs happen — so a *build-door* refill
-  reaches the CLI and API callers, not the wizard. That is the shape of the same choice (each caller keeps
+  reaches the CLI and API callers, not the wizard. That is the structure of the same choice (each caller keeps
   the loop it already owns) rather than a gap left unmeasured: the round verdicts, the revert and
   `maxRounds: 2` are all driven end to end above, and the sheet asks the *check* for that second round
   rather than routing its build through the gate.
@@ -1518,7 +1518,7 @@ written in. Phase 20 gives it that file and nothing else.
 
 **What landed.**
 
-- **The predicate is a shape, not a field** (`generic_helpers::transcribed_source`, `:1181`): a structural
+- **The predicate is a structure, not a field** (`generic_helpers::transcribed_source`, `:1181`): a structural
   C++ source **directly inside** a fill root, so `main/main.cpp` in an IDF application. No new
   `ScaffoldSpec` field and no wire change, which is what keeps a tree scaffolded before this phase
   repairable — its stored spec is read by the same rule. The halves are load-bearing rather than
@@ -1582,7 +1582,7 @@ this phase:
   with no stored spec still has nothing that says what a model may write;
 - **the build door's refill is still not on the wizard's path.** Its build leg is `createProject/Build` plus
   `RepairFromBuild`, and its repair rounds reach the door through `createProject/VerifyApplication` (§6.1),
-  which runs the same helper — the shape of the same choice (each caller keeps the loop it already owns)
+  which runs the same helper — the structure of the same choice (each caller keeps the loop it already owns)
   rather than a gap left unmeasured: the round verdicts, the revert and `maxRounds: 2` are driven end to
   end.
 
@@ -1606,8 +1606,8 @@ a person writes can add a name, an `enum[...]` option or a category, and can nev
 anything the binary validates against. So the module's original reason — *"the file and the loader can
 never be different versions"* (`capability_vocabulary.rs:14`–`15`) — is **narrowed rather than deleted**: a
 file written against an older release can only ask for more than the running binary knows, never for less,
-and a grammar that could be weakened from outside would make every "strict on shape" guarantee local to the
-machine it was checked on. The split is therefore *a new **name** is a person's line; a new **shape** is
+and a grammar that could be weakened from outside would make every "strict on structure" guarantee local to the
+machine it was checked on. The split is therefore *a new **name** is a person's line; a new **structure** is
 still a rebuild*.
 
 **What landed.**
@@ -1690,7 +1690,7 @@ Gates at Phase 21:
 | `cargo test -p spire-esp32` (every target) | 32 test results plus doc-tests: 1001 passed, 0 failed, 21 ignored, `EXIT 0` — Phase 20's 997 plus this phase's four (two unit, two integration) |
 | `cargo test -p spire-esp32 --test platform_reload_tests --test capability_overlay_tests` | 3 and 1 passed, 0 failed — Phase 20's two reload tests plus this phase's third, and the new target |
 | `cargo test -p spire-esp32 --bin spire-esp32` | 4 passed, 0 failed — unchanged |
-| `cargo clippy -p spire-esp32 --all-targets` | `EXIT 0`. Not one of the warnings names a file this phase wrote: the lib's sixteen are all pre-existing (five *doc list item overindented* in `idf_projects.rs` alone), and `platform_reload_tests` gains a third `await_holding_lock` at `:248` — the same deliberate shape as `:65` and `:144` beside it, because the fixture's stores are process-global and the lock is held across the awaits on purpose |
+| `cargo clippy -p spire-esp32 --all-targets` | `EXIT 0`. Not one of the warnings names a file this phase wrote: the lib's sixteen are all pre-existing (five *doc list item overindented* in `idf_projects.rs` alone), and `platform_reload_tests` gains a third `await_holding_lock` at `:248` — the same deliberate structure as `:65` and `:144` beside it, because the fixture's stores are process-global and the lock is held across the awaits on purpose |
 | `rustfmt --edition 2021 --check` | clean on every file this phase wrote or touched. `startup_phases.rs` still reports **nine** hunks, and `git show HEAD:`'s copy reports the same nine — none is this phase's, and `:431` (this phase's line) is not among them |
 | `cargo check --all-targets` in `spire-code` | `EXIT 0`, unchanged: the shim inherits `install`, and the *call* is a named follow-up rather than a silent no-op claimed here |
 | `cargo check --all-targets` in `spire-core` | `EXIT 0` — the shared half's own gates are in that repository's record |
@@ -1699,16 +1699,16 @@ Gates at Phase 21:
 
 **What is still not true.** Four boundaries, and the first is the one the phase's own asymmetry creates:
 
-- **a new *shape* is still a rebuild.** The overlay may add a name, widen an `enum[...]`, add a category; a
+- **a new *structure* is still a rebuild.** The overlay may add a name, widen an `enum[...]`, add a category; a
   board whose camera reports `ports` as a string is asking to change the grammar, and that is refused rather
   than merged. Stated plainly because the temptation is to read "runtime vocabulary" as "the file is the
-  schema" — it is not, and it cannot become one without losing the guarantee that a shape checked here is
+  schema" — it is not, and it cannot become one without losing the guarantee that a structure checked here is
   checked everywhere;
 - **`spire-code`'s call was a phase of its own, and has since landed.** The capability is shared and `install`
   is inherited, but the config dir is per app, so at the close of this phase `spire-code` still shipped the
   floor only — a one-line phase, named here rather than quietly implied by the shim. It now installs its own
   overlay, in a `VocabularyInstallPhase` and in the FFI's own boot (`spire-code` `12af321`). What did not
-  change is the shape of the answer: one grammar, two products, each reading the file in its own config
+  change is the structure of the answer: one grammar, two products, each reading the file in its own config
   directory, so a name added for a board in one is not in force in the other until it is written there too;
 - **nothing writes the overlay but a person.** A `platform/`-scoped write confined to the config dir is the
   board authoring note's own item 5 and a **different authority** from this one: an agent that could append
@@ -1725,5 +1725,5 @@ and a grammar that could be half-installed would make "my capability is refused"
 line a person got wrong first.
 
 The claim, now that it lands: **a capability name is a line in a file a person can open, and the only thing
-a rebuild is still needed for is a shape.**
+a rebuild is still needed for is a structure.**
 

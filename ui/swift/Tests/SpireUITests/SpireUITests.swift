@@ -170,7 +170,7 @@ func deviceProcessListingDescribesWhatIsRunning() throws {
     #expect(DeviceProcessesSection.DeviceProcess.humanUptime(3_600_000) == "1h 0m")
     #expect(DeviceProcessesSection.DeviceProcess.humanUptime(7_500_000) == "2h 5m")
 
-    // An empty board, and a flat reply (no `result` wrapper) — both shapes are answers, not bugs.
+    // An empty board, and a flat reply (no `result` wrapper) — both structures are answers, not bugs.
     #expect(DeviceProcessesSection.DeviceProcess.from(["result": ["running": []]]).isEmpty)
     #expect(DeviceProcessesSection.DeviceProcess.from(nil).isEmpty)
     let flat = DeviceProcessesSection.DeviceProcess.from([
@@ -657,7 +657,7 @@ func designReplyDecodes() throws {
 /// A **ramen chain's clock**, from both sides.
 ///
 /// `every_ms` is the one field of a stage that its ports cannot carry: a chain paced to two minutes and
-/// a chain running at camera rate have the same shapes, and without the period they review identically —
+/// a chain running at camera rate have the same structures, and without the period they review identically —
 /// which is the review approving a product nobody described. Read here through the same door the review
 /// uses, asserting three things: the number decodes from the format's own spelling (`every_ms`), it
 /// reaches the line a person reads, and a stage that states **no** period keeps the line it had, because
@@ -689,15 +689,15 @@ func stagePeriodReviews() throws {
     #expect(design.composition[1].summary == "stage: pulls readings, pushes smoothed")
 }
 
-/// A **message declaration** decodes in every shape the format allows, and is read for its shape.
+/// A **message declaration** decodes in every structure the format allows, and is read for its structure.
 ///
 /// An actor's `message` names one by id — `actor on supervision` — which says nothing until the
 /// declaration arrives beside it, and that is the whole reason the review shows it. Rust's `MessageDecl`
 /// leaves out the half a declaration does not use, so a set carries `kinds`, a type carries `fields`,
-/// and a stub carries neither. Pinned because a required `kinds` decodes a set-shaped design and refuses
-/// a type-shaped one — which is the shape the door could not open — and a set with no kinds is a
+/// and a stub carries neither. Pinned because a required `kinds` decodes a set declaration and refuses
+/// a type declaration — which is the structure the door could not open — and a set with no kinds is a
 /// `std::variant` with no alternatives.
-@Test("A message decodes in all three shapes a reviewer reads")
+@Test("A message decodes in all three structures a reviewer reads")
 func messageDeclarationsDecode() throws {
     let json = """
     {
@@ -725,7 +725,7 @@ func messageDeclarationsDecode() throws {
     let design: ApplicationDesign = try MessageSerializer.decode(Data(json.utf8))
 
     #expect(design.declaredMessages.map(\.id) == ["Reading", "supervision", "telemetry", "Tick"])
-    // A **type** is read as its members — the shape an actor receives whole.
+    // A **type** is read as its members — the structure an actor receives whole.
     #expect(design.declaredMessages[0].kinds == nil)
     #expect(design.declaredMessages[0].fields?.map(\.name) == ["counter"])
     #expect(design.declaredMessages[0].fields?.first?.type == "unsigned")
@@ -736,7 +736,7 @@ func messageDeclarationsDecode() throws {
     #expect(design.declaredMessages[2].description == nil)
     #expect(design.declaredMessages[1].summary
             == "Reading, Command, Heartbeat — one actor receives any one of them")
-    // A **stub** states no shape yet: the fill writes it, so the review shows only the id.
+    // A **stub** states no structure yet: the fill writes it, so the review shows only the id.
     #expect(design.declaredMessages[3].kinds == nil)
     #expect(design.declaredMessages[3].fields == nil)
     #expect(design.declaredMessages[3].summary.isEmpty)
@@ -763,7 +763,7 @@ func messageDeclarationsDecode() throws {
 /// than one a model has just chosen.
 ///
 /// It is the same `ApplicationDesign` the review decodes, shown beneath the file it came from, so this
-/// pins the shape the panel adds: `spec` (the design), `yaml` (the composition as the file holds it), and
+/// pins the structure the panel adds: `spec` (the design), `yaml` (the composition as the file holds it), and
 /// `file` (which file to open to change it). The design a tree states is the one a unit's Write is written
 /// from, and its line names the drivers a unit `uses` — the wording a person reads here is the wording the
 /// code is written under.
@@ -1183,7 +1183,7 @@ func thePlatformDecisionIsLogged() {
                 + "-> esp32s3 platforms=[\"esp32s3\"]",
             "the line names the input that decided and the platforms the scaffold will record")
 
-    // The shape a stale binary produces, and the reason the line exists: no input, no platform — which
+    // The structure a stale binary produces, and the reason the line exists: no input, no platform — which
     // is correct for this input and wrong for a tree that names a chip.
     #expect(ApplicationAuthoring.buildPlatformLogLine(designChip: nil)
             == "ApplicationAuthoring.run() platform: design.chip=nil -> nil platforms=[]")
@@ -1251,7 +1251,7 @@ func fillPlanBuildStepsAreDeferred() {
     #expect(nothing == 0)
 }
 
-/// **The core's reports**, as the wizard receives them — and the shape they have when there is nothing
+/// **The core's reports**, as the wizard receives them — and the structure they have when there is nothing
 /// to say.
 ///
 /// Two, and they are the same kind of thing. `designWarning`: the rule is the core's
@@ -1379,7 +1379,7 @@ func editRecordsDecode() throws {
 /// Each entry is the three facts a row shows, and the two `null`s are what a hand-written model gets
 /// wrong: `gate: null` is "never written", which is **not** a refused run, and a stored spec with
 /// `"state": "absent"` freshness is a spec no record decided. The `freshness` object is the same
-/// `{state, recorded, current}` shape `project/componentSpec` answers — one function in `decision.rs`
+/// `{state, recorded, current}` structure `project/componentSpec` answers — one function in `decision.rs`
 /// writes both, so a decoder for one is a decoder for the other.
 ///
 /// `framework` is pinned beside them because it is what the two views split their lists by: the core
@@ -1828,7 +1828,7 @@ func componentRefreshScopeIsNarrow() throws {
 
 /// The two knowledge-graph payloads, as the graph pane consumes them.
 ///
-/// `queryGraph` and `getRelationships` answer the same node shape with one difference that matters to
+/// `queryGraph` and `getRelationships` answer the same node structure with one difference that matters to
 /// the pane: a query returns a node's edges **inside** the node (`relationships`), while a traversal
 /// returns them as one flat list beside the nodes. Both are pinned here — including the camelCase
 /// `fromId`/`toId`, which is what the Rust side actually sends (`e.from_id` / `e.to_id` in
@@ -2048,7 +2048,7 @@ func capabilityBlocksTolerateMissingDevices() throws {
     let withDevice = try JSONDecoder().decode(CapabilityBlocks.self, from: Data(current.utf8))
     #expect(withDevice.devices.count == 2)
     // A `platforms/config` block sends `capability` + `properties` and no `via`/`provides` — the
-    // other `realizes` shape the shared `CapabilityEdge` must accept (the profile sends both keys,
+    // other `realizes` structure the shared `CapabilityEdge` must accept (the profile sends both keys,
     // null). Either way the block decodes whole.
     #expect(withDevice.realizes.map(\.capability) == ["io.usb", "media.display"])
     #expect(withDevice.pins.map(\.function) == ["i2c_internal"], "the wiring is read even when nothing realizes it")
@@ -2338,7 +2338,7 @@ func briefSuggestionsSeedActors() throws {
         "re-entering the step adds nothing")
 }
 
-/// A `platforms/list`-shaped fixture — the fields a `Platform` needs, with `kind` present only when
+/// A `platforms/list`-style fixture — the fields a `Platform` needs, with `kind` present only when
 /// the caller passes one (the absent case is a payload from an older core).
 private func platformFixture(id: String, kind: String?, embedded: Bool) -> String {
     let kindLine = kind.map { "\"kind\": \"\($0)\"," } ?? ""
@@ -2360,11 +2360,11 @@ private func platformFixture(id: String, kind: String?, embedded: Bool) -> Strin
 
 /// A `capabilities/profile` reply **copied from the core** — the live reply for `m5stack-core-s3`,
 /// which is the board this suite exercises. Every key, every value and every ordering below is the
-/// released core's, so the fixture cannot drift into a shape the core does not send.
+/// released core's, so the fixture cannot drift into a structure the core does not send.
 ///
 /// The `devices` block is verbatim and complete (all thirteen parts, in the core's own name order) and
 /// `realizes` is verbatim (all seven, including the `via`/`provides` nulls); `pins` is abridged to
-/// the three functions the assertions name — the core's reply carries all nine, and the shape is the
+/// the three functions the assertions name — the core's reply carries all nine, and the structure is the
 /// reply's. `nvram` is the one device whose `properties` carry only a `part`: NVS is reached through
 /// the ESP-IDF runtime, not a bus, so it has neither a `bus` nor an `address` to send.
 private let profileFixture = """
@@ -2407,7 +2407,7 @@ private let profileFixture = """
 // --- the actor-assignment step: who owns each resource, and who talks to whom --------------------
 
 /// The board the assignment tests build for: a **board** (not a chip) that names its silicon and
-/// its BSP, so the assembled spec's `board` is whole rather than a shape the core would refuse to
+/// its BSP, so the assembled spec's `board` is whole rather than a structure the core would refuse to
 /// build.
 private func assignmentBoard() throws -> Platform {
     let json = """
@@ -2449,7 +2449,7 @@ func actorAssignmentMovesOwnershipAndGatesContinue() throws {
     #expect(state.problems.contains { $0.contains("no owner") })
     #expect(state.problems.contains { $0.contains("no actors") })
 
-    // An id is lower_snake — the shape the unit's directory and class will have.
+    // An id is lower_snake — the structure the unit's directory and class will have.
     #expect(ActorAssignmentState.isIdentifier("air_quality"))
     #expect(ActorAssignmentState.isIdentifier("sps30"))
     #expect(!ActorAssignmentState.isIdentifier("AirQuality"))
@@ -2804,7 +2804,7 @@ func unitPrefillJoinsTheDesignsWords() throws {
 
 /// The **assembled spec** for a multi-role device: the resource carries every role and the driver the
 /// step writes says it provides all of them. This is the seam the Rust `validate` reads — one device,
-/// several capabilities, one driver found by name — so the shape the UI emits is the one the core accepts.
+/// several capabilities, one driver found by name — so the structure the UI emits is the one the core accepts.
 @Test("A multi-role resource assembles a spec that names every role")
 func actorAssignmentAssemblesMultiRoleSpec() throws {
     let board = try assignmentBoard()
@@ -2881,7 +2881,7 @@ func legacySizesAreRaisedAndClamped() {
 
 // MARK: - The control layer
 
-/// The control layer's one promise: the panes agree on a shape.
+/// The control layer's one promise: the panes agree on a structure.
 ///
 /// These numbers are the contract — `cardStyle`, `rowStyle`, `SearchField` and the button styles all
 /// read them — so a card that drifted back to its own padding, or a row that regained a second

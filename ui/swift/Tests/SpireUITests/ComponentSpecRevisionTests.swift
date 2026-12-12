@@ -4,7 +4,7 @@ import Foundation
 
 /// A `UIBackend` that records the one command a revision sends and answers from a script.
 ///
-/// The subject here is the **shape of the request**: the core reads `part`/`bus`/`address` as one
+/// The subject here is the **structure of the request**: the core reads `part`/`bus`/`address` as one
 /// statement about a device, so which of the three keys are *present* decides whether a device is
 /// written, cleared, or left alone. That is a fact about the dictionary the bridge builds, and it is
 /// invisible to a test that only checks the reply — which is why the backend keeps the params.

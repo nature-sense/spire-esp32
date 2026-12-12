@@ -8,7 +8,7 @@ import SwiftUI
 /// three rows that can drift apart.
 ///
 /// A flat list, deliberately — and drawn flat too: the rows stand on their own, with no group
-/// sub-heading over them. The shape of a project is one of a handful of things, and a tree of
+/// sub-heading over them. The structure of a project is one of a handful of things, and a tree of
 /// questions to arrive at one of them is a tree of questions to get past.
 struct ProjectTypePicker: View {
     @Environment(SpireBridge.self) private var bridge
@@ -81,7 +81,7 @@ enum ProjectListMetrics {
     static let groupSpacing: CGFloat = 8
 }
 
-/// One project type. The whole card is the target, and its shape is the one both columns' first
+/// One project type. The whole card is the target, and its structure is the one both columns' first
 /// cards are measured against — the Open button in particular, which matches these metrics so the
 /// two columns' first cards are the same height.
 struct ProjectTypeRow: View {

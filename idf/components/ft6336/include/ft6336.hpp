@@ -24,10 +24,10 @@ struct Touch {
 /// CoreS3's panel — read register by register over I²C.
 ///
 /// It reports **one point**: whether a finger is down and, when it is, its coordinate. It recognises
-/// no gestures on its own — a tap, a swipe or a long press is a shape in a *stream* of these reports,
+/// no gestures on its own — a tap, a swipe or a long press is a pattern in a *stream* of these reports,
 /// and the timing that tells one from another lives above this layer, where a clock does.
 ///
-/// What is fixed here is the shape, and the shape is worth keeping:
+/// What is fixed here is the structure, and the structure is worth keeping:
 ///
 ///  * it owns its **bus handle** and takes no board facts — the bus, the address, the interrupt line
 ///    and the reset line are the *board's*, supplied by the application. It takes the **handle**, not

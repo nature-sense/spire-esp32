@@ -38,10 +38,10 @@ Four small pieces, in the order the dependency runs:
 - **`component_rows::state_requirements_on(&mut spec)`** — the one projection *into* a record, beside
   the one projection *out* of a row (`spec_from_row`). Both find the row by the component's own name,
   and a test asserts they state one thing for every row, so a repair cannot correct a record into a
-  shape the projection beside it would never produce. A component the table does not describe is left
+  structure the projection beside it would never produce. A component the table does not describe is left
   exactly as it is.
 - **`component_provenance::catalogue_disagreements(spec)`** — every way the three fields differ from
-  the row, as sentences in `field_disagreements`' shape, naming both sides. Pure: one table lookup,
+  the row, as sentences in `field_disagreements`' structure, naming both sides. Pure: one table lookup,
   no read of the tree. Empty for a component the table does not describe, which is also why a
   library's own components never reach it.
 - **composed into `provenance_problems`**, so the row's mark, `idf_component_audit`, the repair's
@@ -87,7 +87,7 @@ record is authority where it is the only speaker. That is also what keeps Move 2
 for every component the table holds, the resolved requirement is the row, so all twenty-one shipped
 components resolve to what they resolve to today and no rendered tree moves.
 
-The shape is a resolver threaded through, not a store handle inside the scaffold:
+The structure is a resolver threaded through, not a store handle inside the scaffold:
 
 | Site | Before | After |
 |---|---|---|
@@ -181,7 +181,7 @@ Move 2, landed — each with the failure it exists to catch:
 | `the_catalogue_answers_where_it_describes_the_component_and_the_record_where_it_does_not` | the rule itself, both halves on one call: a record of `probe` is what the build is written from, and a *stale* record of `ble` loses to the row on all three fields, under any spelling of the id |
 | `a_component_the_catalogue_does_not_describe_states_its_requirements_in_the_build` | the three sites at once, through the real scaffold: the record's `CONFIG_*` line in `sdkconfig.defaults`, its seam in the unit's header and in `main/`, its include root on the unit test's path — and the same design handed over with no records emits none of the three |
 | `the_scaffolds_records_are_this_librarys_stated_specs_and_nothing_else` (integration) | the read behind them, through a real graph: the tree's order, a directory with no record contributing nothing, the catalogue still answering for the component it describes, and another library with the same directory reading nothing |
-| `every_requirement_the_catalogue_states_is_a_path_this_tree_has` | the requirement's *truth* where a read reaches it: `ble`'s seam resolves in `include/` and `test/`, the three headers declare `Host`, `NimbleHost` and `FakeHost`, `flatbuffers/include` is a directory under `components/`, and each `CONFIG_*` line has the shape `sdkconfig` reads |
+| `every_requirement_the_catalogue_states_is_a_path_this_tree_has` | the requirement's *truth* where a read reaches it: `ble`'s seam resolves in `include/` and `test/`, the three headers declare `Host`, `NimbleHost` and `FakeHost`, `flatbuffers/include` is a directory under `components/`, and each `CONFIG_*` line has the structure `sdkconfig` reads |
 | `a_scaffold_without_the_three_facts_reads_records_from_nowhere` | the gate's three refusals and their **silence**: no library root, a structure that is not an application, and no graph handle each answer with no records *and no warning*, because an ordinary absence is not a report |
 | `the_scaffolds_gate_hands_over_this_librarys_records_and_says_nothing_when_it_read_them` (integration) | the gate with all three facts real, through a real graph: the records the read returns, the probe's `CONFIG_*` and include root through `stated_requirements`, the catalogue still answering for `veml7700`, `None` because nothing failed — and a root with no components answering empty and quiet |
 

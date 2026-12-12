@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use spire_core::subsystems::llm::llm::{LlmActor, LlmModelRole};
 
-/// **One endpoint, both shapes.** Planning must come back as an object with a non-empty `steps`
+/// **One endpoint, both structures.** Planning must come back as an object with a non-empty `steps`
 /// array, and coding as the function that was asked for. A server whose alias is missing fails
 /// before either assert is reached; one that answers structured prompts in `reasoning_content`
 /// (leaving `content` empty) fails the first.
@@ -53,7 +53,7 @@ async fn the_configured_endpoint_answers_planning_and_coding() {
 
     let actor = LlmActor::new(configs);
 
-    // Planning: the plan has to land in `content` as JSON — the shape the plan parser reads.
+    // Planning: the plan has to land in `content` as JSON — the structure the plan parser reads.
     let started = Instant::now();
     let plan = actor
         .complete_prompt(
@@ -75,7 +75,7 @@ async fn the_configured_endpoint_answers_planning_and_coding() {
         "planning reply has no non-empty `steps` array: {plan}"
     );
 
-    // Coding: source text, not JSON — the shape the rewrite loop reads.
+    // Coding: source text, not JSON — the structure the rewrite loop reads.
     let started = Instant::now();
     let code = actor
         .complete_prompt(

@@ -5,7 +5,7 @@
 //! model**, using the provider's own `usage` rather than a characters-divided-by-four
 //! estimate.
 //!
-//! The unit tests prove the two prompts have the shapes they should and that the splice
+//! The unit tests prove the two prompts have the structures they should and that the splice
 //! primitive rewrites one node. What they cannot show is what the endpoint *bills* for
 //! each — and that is the number the targeted-edit bet is made on. So this builds the two
 //! prompts the coordinator builds, sends both through `LlmActor::complete_prompt_with_usage`
@@ -405,7 +405,7 @@ async fn the_real_model_fixes_a_warning_through_the_whole_loop() {
         "the provider reported no usage: {calls:?}"
     );
     // A dead store is removed, not rewritten, and `is_code_free` is what makes the model's
-    // comment-shaped answer count as the removal it means.
+    // comment-structured answer count as the removal it means.
     assert!(
         calls[0].deleted,
         "the model answered with code instead of a deletion — the prompt, not the splice, is \
@@ -528,7 +528,7 @@ struct LoopDriver {
     calls: Mutex<Vec<Call>>,
 }
 
-/// What one completion cost, and what shape the answer had.
+/// What one completion cost, and what structure the answer had.
 #[derive(Debug, Clone)]
 struct Call {
     prompt_tokens: u64,
@@ -583,7 +583,7 @@ impl AutofixDriver for LoopDriver {
         node: &str,
         warning: &str,
     ) -> Option<(String, LlmUsage)> {
-        // The coordinator's own shape, minus the actor plumbing: build the prompt, strip the
+        // The coordinator's own structure, minus the actor plumbing: build the prompt, strip the
         // fence, collapse a code-free answer to `""` (a deletion), hand back the server's usage.
         let prompt = warning_edit_prompt(&path.to_string_lossy(), line, column, node, warning);
         let completion = self

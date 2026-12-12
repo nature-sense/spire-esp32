@@ -12,10 +12,10 @@ import Foundation
 /// uncovered warning, and the framework is a suggestion the person confirms when they choose a board.
 /// Nothing here disables Continue.
 ///
-/// It does **not** mirror the brief's `contracts` — the message shapes the brief decided. They are the one
+/// It does **not** mirror the brief's `contracts` — the message structures the brief decided. They are the one
 /// structure a brief holds, they travel through this decode untouched (unknown keys are ignored), and the
 /// core is their only reader: `promote_contracts` carries them into the composition's `messages:` block
-/// before the design is validated, so the shape is reviewed *where it lands*, in the design panel. A field
+/// before the design is validated, so the structure is reviewed *where it lands*, in the design panel. A field
 /// here with no view drawing it would be a second copy of a decision, in a language that cannot check it.
 ///
 /// **The model drafts; the person edits.** Where a point is left open the brief does not ask — it
@@ -130,7 +130,7 @@ enum BriefPoint: String, CaseIterable, Identifiable {
 /// One point of the brief's reading: **what the description said** about it, and **what was decided**
 /// where it said nothing.
 ///
-/// Two cells rather than one, and that is the shape of the whole change. `said` is the model's reading of
+/// Two cells rather than one, and that is the structure of the whole change. `said` is the model's reading of
 /// the person's own words, checkable against the text above; `decided` is its draft — the answer it
 /// supplied so the design could carry on instead of handing the person a question. A row with both cells
 /// filled is a description that was partly there, a row with `decided` alone is a point the model carried

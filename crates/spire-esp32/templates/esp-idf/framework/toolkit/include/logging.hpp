@@ -11,7 +11,7 @@
 // and a second path is a second thing that can disagree with what actually runs on the board.
 //
 // So the macros below are the one seam: `ESP_LOGx` on target, a `stderr` line of the **same
-// shape** on the host — `I (sensor) sample taken: pm2_5=4`. A host test can then assert on the
+// structure** on the host — `I (sensor) sample taken: pm2_5=4`. A host test can then assert on the
 // line a person will read in the monitor, instead of on a string that only exists in the test.
 //
 // The rules these macros exist to make easy (see `SPIRE.md` §Logging):
@@ -57,7 +57,7 @@
 
 #else
 
-// The host line keeps the chip's shape — level letter, tag in parentheses, message — and drops
+// The host line keeps the chip's structure — level letter, tag in parentheses, message — and drops
 // the timestamp, which is the one part a test could not assert anyway.
 #define SPIRE_LOG_AT(letter, tag, fmt, ...) \
     std::fprintf(stderr, "%c (%s) " fmt "\n", letter, tag __VA_OPT__(, ) __VA_ARGS__)

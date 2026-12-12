@@ -7,7 +7,7 @@ import AppKit
 /// It is **not** a `.sheet`: this pane already carries a sheet of its own, and SwiftUI honours only one
 /// sheet per view — a second one attached to the same view is silently dropped, which is why an opening
 /// that presented it as a sheet did nothing. A design is a document beside the work, and a window is the
-/// honest shape for one that is edited: it can be moved out of the way of the code it is written from.
+/// honest structure for one that is edited: it can be moved out of the way of the code it is written from.
 enum CompositionViewerPortal {
     private static var windows: [NSWindow] = []
 

@@ -68,7 +68,7 @@ One write of the **bare two-byte command**, MSB first, with **no CRC on the comm
 (`sensirion_i2c_read_data_inplace`), not one combined write-then-read, and the driver sleeps
 **20 ms** before that read.
 
-## Reply shape
+## Reply structure
 
 Each word is big-endian and followed by its own CRC, verified and then compacted in place, so the
 caller holds plain words.

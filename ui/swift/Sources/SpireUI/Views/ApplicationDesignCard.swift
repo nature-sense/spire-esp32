@@ -527,7 +527,7 @@ struct ApplicationDesignCard: View {
 
     /// The account of the run: every phase, its stamp, and how long it took.
     ///
-    /// Same data and same shape as the creation sheet's — the log is the pipeline's, and a person who
+    /// Same data and same structure as the creation sheet's — the log is the pipeline's, and a person who
     /// watched a creation should recognize the account of a scaffold-in-detail.
     @ViewBuilder
     private var creationLogView: some View {

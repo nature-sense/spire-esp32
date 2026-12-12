@@ -17,7 +17,7 @@ namespace sht20 {
 /// its own — no averaging, no derived value — and everything above this layer (a rolling mean, a dew
 /// point, a decision) is arithmetic on those two numbers, done where the clock is.
 ///
-/// What is fixed here is the shape, and the shape is worth keeping:
+/// What is fixed here is the structure, and the structure is worth keeping:
 ///
 ///  * it owns its **bus handle** and takes no board facts — the bus, the address and the pins are the
 ///    *board's*, supplied by the application. It takes the **handle**, not the address: opening the

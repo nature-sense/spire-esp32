@@ -16,7 +16,7 @@
 //!
 //! The **control** is the first thing asserted: the copy as shipped builds and its test passes. A
 //! machine whose compiler is broken would otherwise make every mutation look caught, which is the
-//! same shape of mistake — a check that cannot fail reporting success.
+//! same structure of mistake — a check that cannot fail reporting success.
 //!
 //! Planted bugs are kept to ones that leave the test binary *linkable*: a build failure is not the
 //! test catching anything, and this harness treats it as a survivor with the compiler's output
@@ -90,7 +90,7 @@ const MUTATIONS: &[Mutation] = &[
 
 /// **Every planted bug is caught by the component's own host test.**
 ///
-/// One run, every mutation, one report at the end — the same shape as the corpus measurement: a harness
+/// One run, every mutation, one report at the end — the same structure as the corpus measurement: a harness
 /// that stopped at the first survivor would hide the rest, and re-running it after each fix would cost
 /// a full build per attempt.
 #[tokio::test]

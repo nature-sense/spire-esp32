@@ -129,7 +129,7 @@ component must never assume which framework it is used under.
 The choice is made **per application**, before the decomposition: the decomposition *is* the framework,
 so the two are decided together rather than one being fitted to the other. An application records the
 choice in its `CMakeLists.txt` — `set(SPIRE_APPLICATION_FRAMEWORK actors)`, or `ramen` — so no later
-reader has to deduce it from the shape of `main/`.
+reader has to deduce it from the structure of `main/`.
 
 ## How to use it
 
@@ -185,7 +185,7 @@ never reports.
 
 **One seam, and it is `SPIRE_LOGx` from `toolkit`'s `include/logging.hpp`.** On a chip it is
 `ESP_LOGx`: a tag, a level, and the timestamp the console already prints. On this machine it is a
-`stderr` line of the **same shape** — `I (sensor) sample taken: pm2_5=4` — so a host test asserts on
+`stderr` line of the **same structure** — `I (sensor) sample taken: pm2_5=4` — so a host test asserts on
 the line a person reads in the Monitor, rather than on a string that only exists in the test. A unit
 that logs therefore has one code path, and the path a test exercises is the path that runs.
 

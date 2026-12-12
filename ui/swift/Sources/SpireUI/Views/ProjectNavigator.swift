@@ -23,7 +23,7 @@ import SwiftUI
 /// The held group is what keeps that promise honest in a different way: its rows **do** open, but the
 /// pane behind them describes rather than offers a door. A shipped component arrives complete —
 /// nothing writes or removes it — and one that states no kind has no `SPIRE_COMPONENT_KIND` line for a
-/// spec to be implied from or an edit to be shaped by. Listed together with the library's own they
+/// spec to be implied from or an edit to be constrained by. Listed together with the library's own they
 /// read as one list of things to work on, half of which turns out to have nothing to work on; grouped
 /// apart, each list says what it is.
 struct ProjectNavigator: View {
@@ -92,7 +92,7 @@ struct ProjectNavigator: View {
 
                 // The compact target list belongs to a *buildable* selection. An ESP-IDF
                 // component has no targets of its own — its host test is the gate, and that
-                // runs inside Write — so this is the non-IDF shape only.
+                // runs inside Write — so this is the non-IDF structure only.
                 if !isIDFProject,
                    let sub = selectedSubproject,
                    !sub.buildTargets.isEmpty {
@@ -163,7 +163,7 @@ struct ProjectNavigator: View {
         .help("The project as a whole — its actions, not any one component's")
     }
 
-    /// What the project is, in one line: the IDF shape and how many components it holds, or
+    /// What the project is, in one line: the IDF structure and how many components it holds, or
     /// the build systems that make it up.
     private var projectSubtitle: String {
         if isIDFApplication || isIDFLibrary {
@@ -265,7 +265,7 @@ struct ProjectNavigator: View {
     ///
     /// Two kinds of row land here: a framework component that arrives complete — nothing writes it and
     /// nothing removes it — and a component whose manifest states no kind, so there is no line for a
-    /// spec to be implied from or an edit to be shaped by (`components/lvgl`, whose real sources are
+    /// spec to be implied from or an edit to be constrained by (`components/lvgl`, whose real sources are
     /// the `upstream/` tree beside it, reads exactly like this).
     ///
     /// They **open** like any other row, and that is the point: what the pane shows is not a box that
@@ -417,7 +417,7 @@ struct ProjectNavigator: View {
 /// row is selected — never in how the row itself reads. The framework badge is the same in
 /// both: a shipped component is not the caller's to change.
 ///
-/// **Every row opens**, so the shape has no "closed" variant: a shipped component and one that states
+/// **Every row opens**, so the structure has no "closed" variant: a shipped component and one that states
 /// no kind render through this same row as the library's own, with the same dots and the same chevron.
 /// What differs is the pane behind them, not the promise the row makes — the held group's pane
 /// describes instead of offering a Write.

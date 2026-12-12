@@ -136,7 +136,7 @@ pub fn take(root: &Path, label: &str) -> Result<Option<Snapshot>, String> {
 fn copy_sources(root: &Path, destination: &Path) -> Result<usize, String> {
     let mut files = 0usize;
     // An explicit stack rather than a recursive call: the tree is walked to an arbitrary depth, and this
-    // is the shape that is read without holding the whole path in your head.
+    // is the structure that is read without holding the whole path in your head.
     let mut pending: Vec<(PathBuf, PathBuf)> =
         vec![(root.to_path_buf(), destination.to_path_buf())];
     while let Some((source, target)) = pending.pop() {

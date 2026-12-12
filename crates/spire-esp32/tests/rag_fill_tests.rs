@@ -22,7 +22,7 @@
 //!
 //! The wiring below is the app's, in miniature: a KnowledgeStore graph at `knowledge_dir`, a second
 //! graph for provenance edges, an embedder registered as a service, and a `RagActor` built from the
-//! registry. Deliberately the same shape as `ffi.rs` — a fill that worked here and not in the app
+//! registry. Deliberately the same structure as `ffi.rs` — a fill that worked here and not in the app
 //! would be worse than no test.
 
 use spire_actor::registry::ServiceRegistry;
@@ -255,7 +255,7 @@ async fn the_bundled_corpora_ingest_into_the_knowledge_store() {
 /// `ft6336.md` and `gt911.md` are the second pair, and close in *purpose* rather than in text: two
 /// touch controllers on the same kind of panel, whose register maps share nothing.
 /// `st7789.md` and `ili9342.md` are the third: two SPI panels with the same command/data conversation
-/// and different command words, so a document that described only the *shape* would answer for both.
+/// and different command words, so a document that described only the *structure* would answer for both.
 /// So this is the property the corpus exists for, and the one a similarity search can fail: asking
 /// for one part must return *that* part's document and not its neighbour's.
 ///
@@ -446,7 +446,7 @@ const MEASURED: &[(&str, &str, &str)] = &[
     // A board is keyed by its own name and has to answer with its wiring, not with the protocol of
     // the part that sits on it — `GPIO35` is the DC/MISO overlap, which only the board knows.
     ("cores3", "ft6336.md", "GPIO35"),
-    // The third near miss: two SPI panels with the same DCS-shaped conversation, so a document that
+    // The third near miss: two SPI panels with the same DCS-structured conversation, so a document that
     // only said "a colour LCD driven by commands" would answer for either. `0xB7` is the ST7789's
     // gate control, a command the ILI9342 document does not carry.
     ("st7789", "ili9342.md", "0xB7"),
@@ -469,7 +469,7 @@ const MEASURED: &[(&str, &str, &str)] = &[
     // adopt: the card's document is the one that names `esp_vfs_fat_sdmmc_mount`, the mount this
     // driver performs and the board's document never does.
     ("sd_card", "cores3.md", "esp_vfs_fat_sdmmc_mount"),
-    // The ambient-light part. Its nearest shape in the corpus is the SHT20 — a plain I²C register
+    // The ambient-light part. Its nearest structure in the corpus is the SHT20 — a plain I²C register
     // read that returns a 16-bit count — but the SHT20's reply is big-endian and the VEML7700's is
     // little-endian, and `0x04` is the ALS command only the VEML7700 document carries.
     ("veml7700", "sht20.md", "0x04"),

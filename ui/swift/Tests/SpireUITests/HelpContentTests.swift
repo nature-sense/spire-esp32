@@ -4,7 +4,7 @@ import Testing
 /// **The help documents are documents.**
 ///
 /// The prose itself is not pinned here — wording should be free to change. What is pinned is the
-/// shape the portal relies on: a name to title the window with, a body that opens with a heading
+/// structure the portal relies on: a name to title the window with, a body that opens with a heading
 /// (so a window never opens on an untitled wall of text), and a title no other topic uses, because
 /// the portal keys its open windows by title and a duplicate would make one card's "?" bring up
 /// another card's document.

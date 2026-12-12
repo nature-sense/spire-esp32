@@ -48,7 +48,7 @@
 //! `SPIRE_FILL_PROVIDER` (`apple_foundation_models` runs both arms against the on-device helper,
 //! named by `SPIRE_FILL_URL`, with no key at all — the Stage 3 comparison),
 //! `SPIRE_FILL_FIXTURE=deep` (run the **A/B** arm on the deep fixture instead of the shallow one: the
-//! design declares `pm_2_5`, so both requests carry it and size and shape are the only variables left —
+//! design declares `pm_2_5`, so both requests carry it and size and structure are the only variables left —
 //! the control the shallow fixture cannot be; the **stage** arm reads the same knob and switches to
 //! [`deep_stage_fixture`], where `Readings.temperature` is declared and the driver returns one), and
 //! `SPIRE_FILL_ANSWER_DIR` (keep every reply, the gate's transcript and each refusal's sentence on
@@ -266,7 +266,7 @@ fn write_file(root: &Path, relative: &str, content: &str) {
 /// leaves out — a library component that really computes (a window mean over `push`/`average`) and a
 /// design that **declares its message fields** (`Reading.pm_2_5`, `Report.average`).
 ///
-/// The shallow fixture proves a unit's *shape*; this one is what asks whether a fill can carry a value
+/// The shallow fixture proves a unit's *structure*; this one is what asks whether a fill can carry a value
 /// through it. Kept alongside rather than replacing it: a rate from one is only comparable with the
 /// other if both fixtures still exist.
 fn deep_fixture() -> (tempfile::TempDir, PathBuf) {
@@ -431,7 +431,7 @@ int main() {
 /// driver that really returns a value (`float temperature() const`) and a design that **declares the
 /// message field** it carries (`Readings.temperature`).
 ///
-/// The shallow fixture proves a stage's *shape* and measured `pushes-a-built-value: 0/3` because it has
+/// The shallow fixture proves a stage's *structure* and measured `pushes-a-built-value: 0/3` because it has
 /// nothing to build a value from. This one gives the fill both facts and asks whether it builds one.
 /// Kept alongside the shallow chain rather than replacing it, for the same reason [`deep_fixture`] is.
 fn deep_stage_fixture() -> (tempfile::TempDir, PathBuf) {
@@ -495,7 +495,7 @@ struct AnswerGate {
     /// The compiler's or `ctest`'s own words — the diagnosis a bare `false` throws away.
     output: String,
     /// Why the source is not the unit's source (`#pragma once`, a re-declared class, no include) — the
-    /// shape its answer cannot be. `None` when it has the scaffold's shape.
+    /// structure its answer cannot be. `None` when it has the scaffold's structure.
     redeclared: Option<String>,
     /// Whether the bytes the gate built were **not** the bytes the model sent: the class the answer
     /// declared inline was folded into out-of-line definitions first
@@ -533,7 +533,7 @@ impl AnswerGate {
 
     /// The same line, with the **seam's** repair beside it when it touched the bytes: an answer that
     /// compiled only after `normalize_filled_cxx` gave it its own include is not an answer that arrived
-    /// in the shape the unit wanted, and a report that left it out would count a repair as a capability.
+    /// in the structure the unit wanted, and a report that left it out would count a repair as a capability.
     fn repair_line(&self) -> String {
         if self.normalised {
             format!("{} normalised=yes", self.fold_line())
@@ -581,7 +581,7 @@ async fn gate_answer(app: &Path, unit: &str, answer: &str) -> AnswerGate {
         ),
     };
     std::fs::write(&source, &written).expect("write the answer as the unit's source");
-    // The shape is read here, not after the build: it is a property of the bytes, and a third leg that
+    // The structure is read here, not after the build: it is a property of the bytes, and a third leg that
     // only ran on a green build would not be able to say *why* a green build was still not the answer.
     let redeclared = redeclared_contract(unit, &written);
 
@@ -698,7 +698,7 @@ struct AbortOnStart {
 ///
 /// The two Stage 3 full-request answers that `compiled && passed` both wrote `class AirQuality` at
 /// global scope beside the real include: the compiler built a second, unrelated type, the unit's test
-/// built the header's, and the verdict read green. So this const is that answer's shape, and it must be
+/// built the header's, and the verdict read green. So this const is that answer's structure, and it must be
 /// refused *after* it builds — which is what says the third leg is the reason.
 ///
 /// It also **defines** `on_message`, because since the scaffold moved an actor's body into its source an
@@ -720,7 +720,7 @@ public:
 };
 "#;
 
-/// The same re-declaring shape, **filled in** — and the reason the fold exists.
+/// The same re-declaring structure, **filled in** — and the reason the fold exists.
 ///
 /// Stage 5's six bounded answers all kept the class the prompt asked them to drop, and their bodies were
 /// often right. So this is that answer, with a body that does work: the fold must turn it into the unit
@@ -756,7 +756,7 @@ private:
 }  // namespace air_quality
 "#;
 
-/// **The Stage 5 shape exactly**: the class declares the state *and* uses it.
+/// **The Stage 5 structure exactly**: the class declares the state *and* uses it.
 ///
 /// Four of six bounded answers wrote this, with one difference — `rollingaverage_` for the header's
 /// `rolling_average_`. With the member in the header, the fold has something to keep: the definition goes
@@ -860,7 +860,7 @@ fn the_bounded_request_is_smaller_and_keeps_every_fixed_fact() {
         // `ActorRef` is a value with a `send`, and a method is an instance's.
         "ref.send(message)",
         "never on the namespace",
-        // The source's shape: bodies only, no second class.
+        // The source's structure: bodies only, no second class.
         "bodies only",
         "do not re-declare the class",
         // …and a member list is the header's, not this file's.
@@ -923,7 +923,7 @@ async fn the_compile_gate_judges_the_filled_source() {
     );
     assert!(
         control.redeclared.is_none(),
-        "the scaffold's own source is reported as re-declaring its contract — the shape check is wrong \
+        "the scaffold's own source is reported as re-declaring its contract — the structure check is wrong \
          about the one file that is by construction the unit: {:?}",
         control.redeclared
     );
@@ -965,7 +965,7 @@ async fn the_compile_gate_judges_the_filled_source() {
     let redeclaring = gate_answer(&app, UNIT, REDECLARED_FILL).await;
     assert!(
         redeclaring.compiled,
-        "the re-declaring source was expected to compile, so the shape check would be doing the work \
+        "the re-declaring source was expected to compile, so the structure check would be doing the work \
          of a compiler:\n{}",
         redeclaring.output
     );
@@ -996,8 +996,8 @@ async fn the_compile_gate_judges_the_filled_source() {
         "the fold gave no reason for leaving the empty answer where it was"
     );
 
-    // **The repair, end to end**: the same shape with a body that does work. The fold moves it and the
-    // unit's own host test — not the shape check — is what says the move was correct.
+    // **The repair, end to end**: the same structure with a body that does work. The fold moves it and the
+    // unit's own host test — not the structure check — is what says the move was correct.
     let folded = gate_answer(&app, UNIT, FOLDABLE_FILL).await;
     assert!(
         folded.folded,
@@ -1024,7 +1024,7 @@ async fn the_compile_gate_judges_the_filled_source() {
         "the gate refused a folded answer that compiles and passes — the repair is not a repair"
     );
 
-    // **The Stage 5 shape, answered with the member the header declares.** Four of six bounded answers
+    // **The Stage 5 structure, answered with the member the header declares.** Four of six bounded answers
     // wrote this — the class, the state, the call — and the only thing that refused them was a name the
     // header did not have. With the member in the header, the fold keeps the body, drops the duplicate
     // member, and the unit lands: this is the control for the scaffold's half of the fix, and if it went
@@ -1285,7 +1285,7 @@ fn the_deep_stage_fixture_shows_what_the_bounded_request_keeps() {
         .expect("the product's request builds for a stage");
 
     // The real driver reached both requests: the accessor the stage assigns from is the header's, and the
-    // stub's `probe()`-only shape is gone. The qualified type is named by the stage's own header member.
+    // stub's `probe()`-only structure is gone. The qualified type is named by the stage's own header member.
     for (label, request) in [("full", &full), ("bounded", &bounded)] {
         assert!(
             request.contains("float temperature() const;"),
@@ -1317,7 +1317,7 @@ fn the_deep_stage_fixture_shows_what_the_bounded_request_keeps() {
     );
 
     // …and the rule that turns a declared field into a value is stated, because the field alone is a name
-    // with nothing that says to assign it. The shallow arm measured what a shape-only prompt yields:
+    // with nothing that says to assign it. The shallow arm measured what a structure-only prompt yields:
     // `messages::Readings readings{}` pushed unchanged, three times out of three.
     assert!(
         bounded.contains("a value it pushes is one it builds"),
@@ -1419,7 +1419,7 @@ struct Tally {
     first_gate_failure: Option<String>,
     /// Of the answers a stage arm read for *meaning* — whether the value it pushes is one it built — how
     /// many were. Kept apart from `implemented` because the two disagree: the gate claims the stage's
-    /// **shape** (the ports, the `>>` links, `pump`'s signature), and an answer that builds nothing and
+    /// **structure** (the ports, the `>>` links, `pump`'s signature), and an answer that builds nothing and
     /// pushes a value-initialised message passes it. Only an arm that sets `built_judged` reports the column.
     built: usize,
     built_judged: usize,
@@ -1572,7 +1572,7 @@ impl Tally {
         }
         if self.built_judged > 0 {
             line.push_str(&format!(
-                "\n            pushes-a-built-value: {}/{} (the gate claims the shape; this is the meaning)",
+                "\n            pushes-a-built-value: {}/{} (the gate claims the structure; this is the meaning)",
                 self.built, self.built_judged
             ));
         }
@@ -1659,7 +1659,7 @@ fn tail(message: &str) -> String {
 /// Whether a stage's answer pushes a value it **built**, rather than a value-initialised message.
 ///
 /// The gold standard cannot answer this and never claimed to. A stage's scaffolded host test asserts the
-/// **shape** — every port the design named is declared, the `>>` links compile in the direction the value
+/// **structure** — every port the design named is declared, the `>>` links compile in the direction the value
 /// travels, `pump` has the signature `main/` calls — and leaves the value cases as a `TODO`, because only
 /// the fill knows what the stage makes of a value. So `messages::Readings readings{}; out_readings(readings);`
 /// compiles, passes ctest and pushes an **empty** message. That is what all three deepseek answers on the
@@ -1710,7 +1710,7 @@ fn pushes_a_built_value(answer: &str) -> bool {
 }
 
 /// The control for [`pushes_a_built_value`]: the exact answer the stage arm measured says **no**, and the
-/// shapes that do build a value say **yes**. Without this pair the column could be a check that cannot
+/// structures that do build a value say **yes**. Without this pair the column could be a check that cannot
 /// fail — the failure mode `host_test_gaps` exists to catch, one level up in the harness itself.
 #[test]
 fn an_empty_message_pushed_onward_is_not_a_fill() {
@@ -1794,7 +1794,7 @@ bool Read::pump() {
 /// the one line that says what was wrong with the fill. The compiler's `error:` line is that line; a
 /// test failure has no such marker, so the first non-empty line of `ctest`'s output stands in.
 fn summarise_gate(gate: &AnswerGate) -> String {
-    // A source that builds and passes but is not the unit: the shape has its own sentence, and the build
+    // A source that builds and passes but is not the unit: the structure has its own sentence, and the build
     // transcript has nothing to say about it. When the fold also refused, *its* sentence is the one that
     // names the member or the empty body, so it leads.
     if let (true, Some(redeclared)) = (gate.compiled && gate.passed, &gate.redeclared) {
@@ -1832,7 +1832,7 @@ fn summarise_gate(gate: &AnswerGate) -> String {
 /// not told. So the refusal is *appended* to the request rather than replacing it: what the retry has to
 /// change is one clause, and everything else must stay fixed. The errors are capped, because a C++
 /// template's error trace is longer than the prompt it would be added to, and a source that is not the
-/// unit has no compiler error at all — its shape's sentence is the refusal.
+/// unit has no compiler error at all — its structure's sentence is the refusal.
 fn retry_prompt(prompt: &str, unit: &str, gate: &AnswerGate) -> String {
     let mut refusal = String::new();
     if let Some(redeclared) = &gate.redeclared {
@@ -1932,7 +1932,7 @@ fn live_configs() -> Option<spire_core::subsystems::llm::llm::LlmRoleConfigs> {
 /// The shallow tree declares no message fields, so the A/B run cannot exercise the
 /// `{declared_message_types}` block at all — arm A carries the fields inside the composition it renders,
 /// arm B carries them in Stage 7l's block, and a design that declares none gives both nothing to carry.
-/// `deep` holds the facts **equal on both sides** and leaves size and shape as the only variables, which
+/// `deep` holds the facts **equal on both sides** and leaves size and structure as the only variables, which
 /// is the control for "does shrinking help" that the shallow run could not be. The premise needs no
 /// separate test: `the_deep_fixture_shows_what_the_bounded_request_keeps` already asserts that both
 /// requests carry `pm_2_5`.
@@ -1962,7 +1962,7 @@ fn ab_fixture() -> (&'static str, tempfile::TempDir, PathBuf) {
 /// The shallow chain states the ports and nothing about what crosses them, so `pushes_a_built_value`
 /// measured `0/3` on it — a fill had no field to assign and no accessor to assign from. The deep chain
 /// declares `Readings.temperature` and a filled `sen66` with `float temperature() const`, so the same
-/// column asks whether a fill builds the value it pushes rather than only that it keeps the shape. A
+/// column asks whether a fill builds the value it pushes rather than only that it keeps the structure. A
 /// rate from one is compared only with the other, which is why both fixtures still exist.
 fn stage_arm_fixture() -> (&'static str, tempfile::TempDir, PathBuf) {
     match std::env::var("SPIRE_FILL_FIXTURE").ok().as_deref() {
@@ -2080,7 +2080,7 @@ async fn the_bounded_request_loses_nothing_on_the_real_model() {
             // `describe_collapse` is a **loop** detector, and it is right not to fire here: an arm-A answer
             // that narrates and then sends DeepSeek's tool-call dialect is not a repeat, it is the wrong
             // kind of turn — so the honest tally for that arm reads `syntax_ok=0/3 collapsed=0`, and the
-            // kept `a-full-N.cpp` is what documents the shape.
+            // kept `a-full-N.cpp` is what documents the structure.
             let collapsed = describe_collapse(&answer).is_some();
             let syntax_ok = cpp_syntax_check(&answer).ok;
             // The gold standard, on the answer as it arrived: write it where both requests say the code
@@ -2096,7 +2096,7 @@ async fn the_bounded_request_loses_nothing_on_the_real_model() {
                     dir,
                     &answer_name(tally.name, sample, "gate.txt"),
                     &format!(
-                        "compiled={} test-passed={} implemented={} {} seconds={:.1}\n{}\nshape={:?}",
+                        "compiled={} test-passed={} implemented={} {} seconds={:.1}\n{}\nstructure={:?}",
                         gate.compiled,
                         gate.passed,
                         gate.ok(),
@@ -2171,7 +2171,7 @@ async fn the_bounded_request_loses_nothing_on_the_real_model() {
                     dir,
                     &answer_name(tally.name, sample, "retry.gate.txt"),
                     &format!(
-                        "compiled={} test-passed={} implemented={} {} seconds={:.1}\n{}\nshape={:?}",
+                        "compiled={} test-passed={} implemented={} {} seconds={:.1}\n{}\nstructure={:?}",
                         retry_gate.compiled,
                         retry_gate.passed,
                         retry_gate.ok(),
@@ -2277,7 +2277,7 @@ async fn the_bounded_request_loses_nothing_on_the_real_model() {
 /// a small model failing this is a result, and the point of the run is the number.
 ///
 /// One column is this arm's own: **`pushes-a-built-value`** ([`pushes_a_built_value`]). The gate cannot
-/// supply it — a stage's scaffolded host test asserts the *shape* (every port the design named, the `>>`
+/// supply it — a stage's scaffolded host test asserts the *structure* (every port the design named, the `>>`
 /// links, `pump`'s signature) and leaves the value cases to the fill — and the shallow fixture's measured
 /// answers showed why it matters: all three deepseek replies were `compiled=3/3 test-passed=3/3
 /// implemented=3/3` while their bodies built nothing, declaring `messages::Readings readings{}` and
@@ -2287,7 +2287,7 @@ async fn the_bounded_request_loses_nothing_on_the_real_model() {
 /// `SPIRE_FILL_FIXTURE=deep` runs the same arm on [`deep_stage_fixture`], where the design declares
 /// `Readings.temperature` and the `sen66` driver really returns one — the run that asks whether the
 /// prompt's facts (and its "a value it pushes is one it builds" rule) let a fill build the value rather
-/// than only keep the shape. Keep `implemented` alongside the column so a disagreement stays visible.
+/// than only keep the structure. Keep `implemented` alongside the column so a disagreement stays visible.
 ///
 /// ```text
 /// SPIRE_FILL_PROVIDER=apple_foundation_models SPIRE_FILL_URL=$PWD/tools/afm-bridge/spire-afm-bridge \
@@ -2351,7 +2351,7 @@ async fn the_stage_fill_lands_on_the_real_model() {
         }
         let collapsed = describe_collapse(&answer).is_some();
         let syntax_ok = cpp_syntax_check(&answer).ok;
-        // The one claim the scaffold's host test cannot make: it asserts the shape, and its value cases are
+        // The one claim the scaffold's host test cannot make: it asserts the structure, and its value cases are
         // left to the fill. A stage that builds nothing and pushes `messages::Readings readings{}` passes it
         // while reading nothing, which is what all three measured answers did.
         let built = pushes_a_built_value(&answer);
@@ -2367,7 +2367,7 @@ async fn the_stage_fill_lands_on_the_real_model() {
                 dir,
                 &answer_name(tally.name, sample, "gate.txt"),
                 &format!(
-                    "compiled={} test-passed={} implemented={} {} seconds={:.1}\n{}\nshape={:?}",
+                    "compiled={} test-passed={} implemented={} {} seconds={:.1}\n{}\nstructure={:?}",
                     gate.compiled,
                     gate.passed,
                     gate.ok(),
@@ -2400,7 +2400,7 @@ async fn the_stage_fill_lands_on_the_real_model() {
             if built {
                 "the value it pushes is one it built"
             } else {
-                "a value-initialised message; the gate's shape holds and nothing was read"
+                "a value-initialised message; the gate's structure holds and nothing was read"
             }
         );
 
@@ -2445,7 +2445,7 @@ async fn the_stage_fill_lands_on_the_real_model() {
                 dir,
                 &answer_name(tally.name, sample, "retry.gate.txt"),
                 &format!(
-                    "compiled={} test-passed={} implemented={} {} seconds={:.1}\n{}\nshape={:?}",
+                    "compiled={} test-passed={} implemented={} {} seconds={:.1}\n{}\nstructure={:?}",
                     retry_gate.compiled,
                     retry_gate.passed,
                     retry_gate.ok(),
@@ -2487,7 +2487,7 @@ async fn the_stage_fill_lands_on_the_real_model() {
 /// **The deep arm.** `air_quality` filled on a tree where the library really computes and the design
 /// really declares its fields — the fixture Stage 7l built and did not run.
 ///
-/// The other arms measure a fill's *shape*. The shallow fixture's library is a `bool run()` stub and its
+/// The other arms measure a fill's *structure*. The shallow fixture's library is a `bool run()` stub and its
 /// messages are empty, so an answer that compiles, passes and is the unit has proved only that it kept
 /// the contract. Here the contract has something to carry: the member is a `RollingAverage` with
 /// `push(float)` and `average() const`, and `messages::Report` really has `average`.
@@ -2578,7 +2578,7 @@ async fn the_deep_fill_lands_on_the_real_model() {
                 dir,
                 &answer_name(tally.name, sample, "gate.txt"),
                 &format!(
-                    "compiled={} test-passed={} implemented={} {} seconds={:.1}\n{}\nshape={:?}",
+                    "compiled={} test-passed={} implemented={} {} seconds={:.1}\n{}\nstructure={:?}",
                     gate.compiled,
                     gate.passed,
                     gate.ok(),
@@ -2645,7 +2645,7 @@ async fn the_deep_fill_lands_on_the_real_model() {
                 dir,
                 &answer_name(tally.name, sample, "retry.gate.txt"),
                 &format!(
-                    "compiled={} test-passed={} implemented={} {} seconds={:.1}\n{}\nshape={:?}",
+                    "compiled={} test-passed={} implemented={} {} seconds={:.1}\n{}\nstructure={:?}",
                     retry_gate.compiled,
                     retry_gate.passed,
                     retry_gate.ok(),

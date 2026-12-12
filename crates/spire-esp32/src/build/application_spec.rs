@@ -3,7 +3,7 @@
 
 //! The **application spec** — what an application *is*, decided before any of it is written.
 //!
-//! An application is not assembled out of parts whose shape somebody already knows. It is a
+//! An application is not assembled out of parts whose structure somebody already knows. It is a
 //! **composition**: a few units of work — drivers and pure algorithms, which are framework-agnostic —
 //! arranged into loops, messages and wiring, which is the application's own. Deciding that
 //! arrangement is the **composition**, and this module is its artifact: a typed spec a person writes
@@ -33,9 +33,9 @@
 //!
 //! # The framework comes first, and it is derived rather than guessed
 //!
-//! The framework shapes everything downstream — the `main/` template, the decomposition idiom, the
+//! The framework structures everything downstream — the `main/` template, the decomposition idiom, the
 //! prompts — so it is decided before the decomposition. It is best **derived from the description and
-//! confirmed**, not picked blind, because the shape of the decomposition *is* the framework:
+//! confirmed**, not picked blind, because the structure of the decomposition *is* the framework:
 //!
 //! * **human timescale, interactive, command/event-driven → [`ApplicationFramework::Actors`]** — a
 //!   touch screen, a menu, a reading that updates once a second, a device that reacts to commands and
@@ -243,13 +243,13 @@ fn library_for_prompt(library: Option<&LibraryFacts>) -> String {
 /// or a bus the board does not have — a fact the resolution would refuse a round later, and only
 /// after the person had read the design.
 ///
-/// The answer is the **same shape** a `composition.spire` parses ([`ApplicationSpec`]), so what the
+/// The answer is the **same structure** a `composition.spire` parses ([`ApplicationSpec`]), so what the
 /// model returns is a composition rather than a sketch of one, and the checks that follow are the
 /// checks the file itself is held to.
 ///
-/// The brief's **`contracts`** are carried in it as its decided message shapes, field by field, with the
+/// The brief's **`contracts`** are carried in it as its decided message structures, field by field, with the
 /// rule that a later stage refines a name rather than re-deciding it — so the model declares what the
-/// brief decided instead of inventing a second shape for the same message.
+/// brief decided instead of inventing a second structure for the same message.
 pub fn compose_request(
     brief: &DesignBrief,
     board: &BoardFacts,
@@ -267,7 +267,7 @@ pub fn compose_request(
     format!(
         r#"You are designing the **composition** of an ESP-IDF application called `{name}`. Its
 description has already been read into a **brief**, and its board has been chosen. Read both into a
-single validated composition, in JSON, of exactly the shape below.
+single validated composition, in JSON, of exactly the structure below.
 
 ## The brief — what the application has to do
 
@@ -393,7 +393,7 @@ Respond with **only the JSON object**, and nothing else."#,
 /// The **compose phase's LLM stage**: brief + board → parse → check → repair, bounded by
 /// [`MAX_DESIGN_ATTEMPTS`].
 ///
-/// Shaped like [`brief_application`], for the same reasons: the LLM is an injected async `call`, the
+/// Structured like [`brief_application`], for the same reasons: the LLM is an injected async `call`, the
 /// repair turn is a whole self-contained message, and the attempts are bounded — so the composition
 /// is tested on canned answers with no live actor and no network, and a model that cannot produce
 /// one is reported rather than asked forever.
@@ -445,7 +445,7 @@ where
             // told so and asked again rather than failing the whole compose phase on a habit.
             Err(parse_problem) => vec![parse_problem],
             Ok(mut spec) => {
-                // **The brief's decisions, carried** — stage 0's message shapes become stage 1's
+                // **The brief's decisions, carried** — stage 0's message structures become stage 1's
                 // `fields` before the check, so the design that is validated is the design the brief
                 // decided. A contract the answer contradicts is a problem like any other, which is what
                 // makes the repair turn the place a disagreement is settled rather than an overwrite.
@@ -496,7 +496,7 @@ where
 ///
 /// The stages narrow: the brief decides in prose *and* in `contracts` ([`BriefContract`]), the
 /// decomposition names what exists, and the fill writes the members. The invariant between them is that a
-/// later stage **refines a name the earlier one introduced and never re-decides it** — so a shape the
+/// later stage **refines a name the earlier one introduced and never re-decides it** — so a structure the
 /// brief decided is carried here, before [`validate`] sees the design, rather than left for a person to
 /// retype in the fill from a `decided` cell they read three steps ago.
 ///
@@ -614,7 +614,7 @@ fn promote_contracts(brief: &DesignBrief, spec: &mut ApplicationSpec) -> Vec<Str
                         (Some(stated), Some(decided)) if stated != decided => {
                             problems.push(format!(
                                 "the field '{field_name}' of the message '{}' — the brief decided `{decided}` \
-                                 and the composition states `{stated}`. The brief's shape is carried, not \
+                                 and the composition states `{stated}`. The brief's structure is carried, not \
                                  re-decided: state it as `{{ \"name\": \"{field_name}\", \"type\": \
                                  \"{decided}\" }}`",
                                 contract.message
@@ -720,7 +720,7 @@ pub mod examples {
     /// messages its own path carries **declared** — `Reading` has the particulate value the sampler
     /// sends, and `Report` has the average the meter computes.
     ///
-    /// It is the fill measurement's **deep** fixture: the shallow one proves a unit's shape, and this
+    /// It is the fill measurement's **deep** fixture: the shallow one proves a unit's structure, and this
     /// one is what asks whether a fill can carry a value through it. Kept beside the shallow example
     /// rather than replacing it, because a rate from one is only comparable with the other if both
     /// still exist.
@@ -878,7 +878,7 @@ pub mod examples {
     /// given. It never names a board, a resource or a wiring edge, which is exactly the line the brief is
     /// drawn along.
     ///
-    /// [`LOGGER_BRIEF`] is its counterpart: the same shape with one genuine decision left open, which is
+    /// [`LOGGER_BRIEF`] is its counterpart: the same structure with one genuine decision left open, which is
     /// what a `forks` entry is for.
     pub const PM25_BRIEF: &str = r#"
     {
@@ -898,7 +898,7 @@ pub mod examples {
     "#;
 
     /// **The data logger's brief**: a description that leaves one real decision open — **where the
-    /// readings go** — so it is the shape a `forks` entry exists for. The two answers need different
+    /// readings go** — so it is the structure a `forks` entry exists for. The two answers need different
     /// capabilities (`storage.sd` against `radio.wifi`) and different units, which is exactly the test a
     /// fork has to pass: if the answer would not change what the application is given, the brief decides
     /// it and says so in `decided` instead of offering it.
@@ -1035,7 +1035,7 @@ mod tests {
     }
 
     #[test]
-    fn a_message_set_is_held_to_its_own_shape() {
+    fn a_message_set_is_held_to_its_own_structure() {
         // One kind is not a set: `message: <kind>` says the same thing without a `std::variant`.
         refused(
             &refusal(
@@ -1088,12 +1088,12 @@ mod tests {
         );
     }
 
-    /// A design that **states a message's shape**: the reading an actor receives, declared with the fields
+    /// A design that **states a message's structure**: the reading an actor receives, declared with the fields
     /// that cross the edge. Everything else is the smallest thing that validates, so each fault below is
     /// the one line it breaks.
     const DECLARED_READING: &str = r#"{
       "framework": "actors",
-      "justification": "a reading whose shape the design states rather than leaving to the fill",
+      "justification": "a reading whose structure the design states rather than leaving to the fill",
       "board": { "chip": "esp32s3", "bsp": "m5stack_core_s3" },
       "resources": [
         { "name": "sensor", "role": "sensing.particulate", "via": "library", "bus": "i2c" }
@@ -1157,7 +1157,7 @@ mod tests {
     }
 
     #[test]
-    fn a_declared_message_is_held_to_its_own_shape() {
+    fn a_declared_message_is_held_to_its_own_structure() {
         // A field's name becomes a member of the generated `struct`, so it has to be one name C++ takes —
         // and a bare identifier is the one thing about a field the schema can check.
         refused(
@@ -1540,7 +1540,7 @@ mod tests {
                 "{bsp} is a board"
             );
         }
-        // And a well-formed name for a board that does not exist still passes: shape is not existence,
+        // And a well-formed name for a board that does not exist still passes: structure is not existence,
         // which is what a picker over the board catalogue would be for.
         assert!(board_from_json(&json!({ "chip": "esp32s3", "bsp": "m5stack/cores3" })).is_ok());
     }
@@ -2033,7 +2033,7 @@ mod tests {
         );
     }
 
-    /// The other half of the shape: a description that leaves one real decision open comes back with a
+    /// The other half of the structure: a description that leaves one real decision open comes back with a
     /// **fork** whose alternatives carry the capabilities they would add — and it is a valid brief as it
     /// stands, because a fork is an answer rather than a failure to answer.
     #[test]
@@ -2129,7 +2129,7 @@ mod tests {
 
     #[test]
     fn the_brief_request_never_asks_for_an_appearance() {
-        // The next failure after the hardware one, and the same shape: given a description that names a
+        // The next failure after the hardware one, and the same structure: given a description that names a
         // screen, the model asked the person how the UI should look and which icons to use. A look is
         // the model's to propose, not a requirement to extract, so the brief is told to decide it.
         let request = brief_request("a PM2.5 meter with a touch screen");
@@ -2203,7 +2203,7 @@ mod tests {
             );
         }
 
-        // Nothing in the request offers the old shape: no `gaps` key, and so no count for a person to
+        // Nothing in the request offers the old structure: no `gaps` key, and so no count for a person to
         // read as a score.
         assert!(
             !request.contains("\"gaps\""),
@@ -2731,7 +2731,7 @@ mod tests {
         );
     }
 
-    /// A design's shape: one component and the two actors it sits between, named by `component`.
+    /// A design's structure: one component and the two actors it sits between, named by `component`.
     fn ble_design(component: &str) -> String {
         format!(
             r#"{{
@@ -2819,9 +2819,9 @@ mod tests {
         }
     }
 
-    /// The PM2.5 meter's brief **with the contract it should have decided**: the shape of the `Reading`
+    /// The PM2.5 meter's brief **with the contract it should have decided**: the structure of the `Reading`
     /// its `air_quality` actor receives. The fixture itself stays contract-free, so the ordinary case —
-    /// a brief that decided no shape — keeps its own tests.
+    /// a brief that decided no structure — keeps its own tests.
     fn brief_with_a_reading_contract() -> DesignBrief {
         let mut brief = parse_brief(PM25_BRIEF).expect("the brief fixture parses");
         brief.contracts.push(BriefContract {
@@ -2856,7 +2856,7 @@ mod tests {
         // A name with no fields is a declared stub, which the decomposition states by naming the message
         // at all — so it is not a contract, and arriving in `messages:` it would look like a decision.
         let problems =
-            problems_of(contract("Reading", vec![])).expect_err("a shape with no fields");
+            problems_of(contract("Reading", vec![])).expect_err("a structure with no fields");
         assert!(problems[0].contains("states no `fields`"), "{problems:?}");
 
         let problems = problems_of(contract("Reading", vec![field("pm 2.5", "uint16")]))
@@ -2873,7 +2873,7 @@ mod tests {
             "{problems:?}"
         );
 
-        // Two contracts for one message are two shapes with nothing to say which the design used — and
+        // Two contracts for one message are two structures with nothing to say which the design used — and
         // the ids are normalised, so `Reading` and `reading` are the same message.
         let problems = validate_brief(&DesignBrief {
             contracts: vec![
@@ -2900,21 +2900,21 @@ mod tests {
     }
 
     #[test]
-    fn the_brief_request_asks_for_the_shape_a_message_carries() {
+    fn the_brief_request_asks_for_the_structure_a_message_carries() {
         // The brief prompt already told the model its proposals belong in `decided`, naming a message's
-        // shape among them — so a shape decided there was thrown away at decomposition time and retyped
-        // in the fill. The prompt now says where a shape goes, and what a contract is not.
+        // structure among them — so a structure decided there was thrown away at decomposition time and retyped
+        // in the fill. The prompt now says where a structure goes, and what a contract is not.
         let request = brief_request("a PM2.5 meter with a touch screen");
         for phrase in [
             "\"contracts\": [",
-            "the **shape of a message** you decided",
+            "the **structure of a message** you decided",
             "A contract is a **type, never a mailbox**",
             "Empty is the ordinary",
             "state it in `contracts` as well",
         ] {
             assert!(
                 request.contains(phrase),
-                "the brief request asks for a message's shape, missing {phrase:?}:\n{request}"
+                "the brief request asks for a message's structure, missing {phrase:?}:\n{request}"
             );
         }
     }
@@ -2927,7 +2927,7 @@ mod tests {
             None,
             "air_quality_meter",
         );
-        // The shape itself, field by field, so the model declares it rather than inventing a second one.
+        // The structure itself, field by field, so the model declares it rather than inventing a second one.
         assert!(
             request.contains("Message contracts it decided"),
             "the contract is in the request:\n{request}"
@@ -2979,7 +2979,7 @@ mod tests {
 
     #[test]
     fn a_brief_contract_becomes_the_fields_of_the_message_it_decided() {
-        // The gap `docs/composition-stages.md` opened with: the shape of a message is decided at brief
+        // The gap `docs/composition-stages.md` opened with: the structure of a message is decided at brief
         // time, named at decomposition time, and re-decided by hand in the fill. The meter below names
         // `Reading` and declares nothing about it, so every field asserted here is the **brief's**
         // decision carried — the model never wrote one, and still the design states them.
@@ -3023,7 +3023,7 @@ mod tests {
 
     #[test]
     fn a_contract_for_a_message_the_design_never_names_is_not_declared() {
-        // The decomposition is where the design decides what exists, so a brief may propose a shape for a
+        // The decomposition is where the design decides what exists, so a brief may propose a structure for a
         // message it did not end up using. Declaring it anyway would be refused — a type nothing receives
         // is invented — so the promotion leaves the decision in the brief instead of failing the design
         // for a proposal the decomposition declined.
@@ -3086,7 +3086,7 @@ mod tests {
 
     #[test]
     fn a_contract_refines_a_declared_message_rather_than_replacing_it() {
-        // Two stages meet on one type here: `DECLARED_READING` states the shape, and the brief decided
+        // Two stages meet on one type here: `DECLARED_READING` states the structure, and the brief decided
         // three of its fields. What the design added stays (that is the refinement the decomposition is
         // for), what only the brief named is added, and an empty cell on either side is filled rather
         // than left as a gap — while the type's own sentence stays the design's, because it has one.
@@ -3673,7 +3673,7 @@ mod tests {
         );
     }
 
-    /// The UUID shape check: the spellings a phone accepts, and the ones it does not.
+    /// The UUID structure check: the spellings a phone accepts, and the ones it does not.
     #[test]
     fn a_bluetooth_uuid_is_a_short_or_a_128_bit_value() {
         for good in [
@@ -3934,7 +3934,7 @@ mod tests {
         }
 
         /// The declared set with one fault written into it, at the point the fault belongs to — the same
-        /// shape [`refusal`] uses, against the spec that has the block.
+        /// structure [`refusal`] uses, against the spec that has the block.
         fn rewritten(from: &str, to: &str) -> Vec<String> {
             refusal(&declared(), from, to)
         }
@@ -4135,7 +4135,7 @@ mod tests {
 
     /// The **assigned composition** the Swift actor-assignment step writes — an `actors` spec with the
     /// driver components the declared resources imply. It is a fixture because it is the *contract*:
-    /// the step is only allowed to emit this shape, so a spec it would produce has to validate here.
+    /// the step is only allowed to emit this structure, so a spec it would produce has to validate here.
     fn assigned_composition() -> &'static str {
         r#"
         {
@@ -4155,7 +4155,7 @@ mod tests {
         "#
     }
 
-    /// The shape the Swift actor step writes — board, the resources and the drivers they imply, the
+    /// The structure the Swift actor step writes — board, the resources and the drivers they imply, the
     /// actors that own them, and the edges "sends to" states — validates with no complaints. This is
     /// the seam the UI's live rules mirror: if the two ever disagree, this fixture is the one the core
     /// actually reads.

@@ -8,7 +8,7 @@
 //! back either accepted, or refused with the path that no name knows. This test walks a BMP280 board
 //! — a real part, whose `sensing.pressure` the embedded grammar deliberately does not name — through
 //! that door **three times**: refused before the overlay exists, accepted once it is installed, and
-//! refused again when the very shape the overlay added is given an option it does not list.
+//! refused again when the very structure the overlay added is given an option it does not list.
 //!
 //! Refused **first**, which is the ordering that makes the test mean anything: a grammar that already
 //! carried `sensing.pressure` would satisfy the middle step alone and prove nothing.
@@ -20,7 +20,7 @@
 use spire_esp32::actors::platform_tools::{static_handler, vocabulary_reply};
 use spire_esp32::capability_overlay;
 
-/// Scopes `$SPIRE_VOCABULARY_FILE` to a fixture and restores it on drop — the shape
+/// Scopes `$SPIRE_VOCABULARY_FILE` to a fixture and restores it on drop — the structure
 /// `platform_reload_tests.rs` uses for the three store directories.
 struct VocabularyFileGuard {
     previous: Option<String>,
@@ -133,7 +133,7 @@ async fn a_board_that_needs_a_new_capability_is_refused_and_then_accepted() {
         "the catalogue does not carry the name the validator now accepts"
     );
 
-    // ── 3. The added shape is enforced as strictly as a shipped one ──
+    // ── 3. The added structure is enforced as strictly as a shipped one ──
     // `unit` was given an `enum[kpa, hpa]`; `psi` is not an option, and a name a person added is
     // checked by the same validator, against the same shorthand, as `media.display.interface`.
     let wrong_unit = "id: env-sense\n\
@@ -143,7 +143,7 @@ async fn a_board_that_needs_a_new_capability_is_refused_and_then_accepted() {
     let refused = validate(wrong_unit).await;
     assert_eq!(
         refused["ok"], false,
-        "the added shape took an option it does not list: {refused}"
+        "the added structure took an option it does not list: {refused}"
     );
     assert!(
         refused["refusals"]
@@ -154,7 +154,7 @@ async fn a_board_that_needs_a_new_capability_is_refused_and_then_accepted() {
                 .as_str()
                 .unwrap_or_default()
                 .contains("not one of kpa, hpa")),
-        "the refusal does not state the options the added shape takes: {refused}"
+        "the refusal does not state the options the added structure takes: {refused}"
     );
 
     // Leave the process as it was found: the embedded grammar, and no variable.

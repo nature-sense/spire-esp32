@@ -10,7 +10,7 @@
 //
 // BUILD-VALIDATED, NOT YET RUN: the file compiles and links into an application built with
 // `CONFIG_BT_NIMBLE_ENABLED` on the ESP32-P4 (`idf.py build`, ESP-IDF v5.5.5), which is what proves
-// the nimBLE API calls and the GATT table's shape. What no build can prove is the behaviour — that
+// the nimBLE API calls and the GATT table's structure. What no build can prove is the behaviour — that
 // advertising is seen, that a phone connects, and that a read, a write and a notification each
 // round-trip — because nimBLE needs the controller behind it: on this board the radio reached over
 // SDIO through `esp_hosted`. That takes hardware, and the first phone to connect is the test.

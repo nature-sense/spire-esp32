@@ -134,7 +134,7 @@ struct ToolsOverviewView: View {
 
     /// One column: a title with how many tools it holds, then its sections and its tool cards.
     ///
-    /// The three columns are the same shape — a titled scroll of cards — because they answer the same
+    /// The three columns are the same structure — a titled scroll of cards — because they answer the same
     /// kind of question ("what can I call, and what does it say"). They used to be three header
     /// treatments in three palette colours, none of them the app's.
     private func column(_ title: String, icon: String, count: Int,

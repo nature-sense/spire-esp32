@@ -410,7 +410,7 @@ async fn run_all(
         bail!("{} has no editable components", idf.display());
     }
     // The audit's question is what each component's **own** spec carries. One instruction applied to
-    // ten components is a different question, and a batch is the wrong shape for it: name the
+    // ten components is a different question, and a batch is the wrong structure for it: name the
     // component and run it alone.
     if !instruction.trim().is_empty() {
         bail!(

@@ -36,7 +36,7 @@ struct DateTime {
 /// them: what it holds is a calendar, and what a caller does with a calendar — a schedule, an
 /// interval, a difference — is done above this layer, where the clock is.
 ///
-/// What is fixed here is the shape, and the shape is worth keeping:
+/// What is fixed here is the structure, and the structure is worth keeping:
 ///
 ///  * it owns its **bus handle** and takes no board facts — the bus, the address and the pins are the
 ///    *board's*, supplied by the application. It takes the **handle**, not the address: opening the

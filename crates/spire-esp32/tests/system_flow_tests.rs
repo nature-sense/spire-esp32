@@ -1020,10 +1020,10 @@ async fn a_real_model_designs_builds_and_fills_an_application() {
         );
     }
     // **A stub is a boundary, not an API.** A component the design marked `stub` has a header that is a
-    // shape and a `TODO` — nothing callable — so the composition has to leave its calls open rather than
+    // structure and a `TODO` — nothing callable — so the composition has to leave its calls open rather than
     // invent them. The first live build failed on exactly that: `RollingAverage::push`, an initializer
     // the stub does not take, and a `uint8_t` address passed where a `BusHandle` is wanted. A `TODO`
-    // where the call belongs is the shape that compiles, and the shape a person finishes after writing
+    // where the call belongs is the structure that compiles, and the structure a person finishes after writing
     // the protocol. The scaffold writes one for the unopened bus into `main/board.hpp`, so `main/`
     // carries the open work of a stubbed design whether or not the fill restated it.
     if spec.units.iter().any(|unit| {
@@ -2059,7 +2059,7 @@ fn scratch_library() -> tempfile::TempDir {
     library
 }
 
-/// A model's `idf_add_component` call, shaped as the wire sends it — the round that starts the fill.
+/// A model's `idf_add_component` call, structured as the wire sends it — the round that starts the fill.
 fn add_component_call(root: &str, name: &str, kind: &str) -> serde_json::Value {
     serde_json::json!({
         "role": "assistant",
@@ -2226,7 +2226,7 @@ async fn a_component_fill_closes_when_the_person_moves_on() {
 /// A component the library already has is refused **through the tool**, not only in the writer.
 ///
 /// The model's call is where the mistake is made — "add an sht20 driver" on a library that ships
-/// one — so the refusal has to arrive in the shape every other tool error does, and the component
+/// one — so the refusal has to arrive in the structure every other tool error does, and the component
 /// that is already there has to come out of it untouched.
 #[tokio::test]
 async fn adding_a_component_the_library_already_has_is_refused_through_the_tool() {

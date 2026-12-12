@@ -3,7 +3,7 @@ import SwiftUI
 /// The right pane when a **component** is selected: what it is, and the one box that changes it.
 ///
 /// This was a sheet before — `ComponentSheet` for a library's component, `UnitEditSheet` for an
-/// application's unit. A sheet is the wrong shape for the one thing a person does while reading
+/// application's unit. A sheet is the wrong structure for the one thing a person does while reading
 /// the tree: the box is the component's workspace, so it stays open beside the navigator, starts
 /// from the design's own words when the design has them, and the result of a Write is read under
 /// the box rather than in a dialog that has to be reopened to try again.
@@ -29,7 +29,7 @@ import SwiftUI
 /// inviting a refusal.
 ///
 /// A component whose manifest **states no kind** has no box either, for a different reason: its spec
-/// is implied from that line and its edit is shaped by it, so there is nothing to read and nothing to
+/// is implied from that line and its edit is constrained by it, so there is nothing to read and nothing to
 /// write from. The pane says that instead of offering a Write whose only outcome is a refusal; the
 /// directory can still be removed, which is the one action here that does not need a kind.
 ///
@@ -299,7 +299,7 @@ struct ComponentDetailView: View {
     ///
     /// `components/<name>/CMakeLists.txt` carries no `set(SPIRE_COMPONENT_KIND …)` line, so both
     /// doors in this pane are shut: the spec is implied *from* that line, and `idf_component_edit`
-    /// refuses a component without one — there is nothing to shape a request from. A **vendored
+    /// refuses a component without one — there is nothing to form a request from. A **vendored
     /// wrapper** (`components/lvgl`, whose real sources are the `upstream/` tree beside it) reads
     /// exactly like this, and so does a component written by hand. So the pane says that, rather
     /// than offering a box whose Write could only come back refused.
@@ -308,7 +308,7 @@ struct ComponentDetailView: View {
             Label("States no kind", systemImage: "questionmark.circle")
                 .font(.appBody.weight(.semibold))
             Text("Its own CMakeLists.txt carries no `set(SPIRE_COMPONENT_KIND …)` line, and that "
-                 + "line is what a spec is implied from and what an edit is shaped by. A vendored "
+                 + "line is what a spec is implied from and what an edit is constrained by. A vendored "
                  + "wrapper reads exactly like this — components/lvgl holds an upstream/ tree rather "
                  + "than a contract of its own — and so does a component written by hand. Its files "
                  + "are still in the tree and still built; there is just nothing here to describe "
@@ -496,7 +496,7 @@ struct ComponentDetailView: View {
             case "actor", "stage":
                 return "What this unit does with what it receives or pulls — the part the design "
                      + "cannot supply. Left empty, nothing is invented: the component keeps its "
-                     + "TODOs and the design's shape is unchanged."
+                     + "TODOs and the design's structure is unchanged."
             default:
                 return "What it computes, with what inputs and outputs, and the cases where it "
                      + "must refuse — the part no code can supply. Left empty, nothing is "

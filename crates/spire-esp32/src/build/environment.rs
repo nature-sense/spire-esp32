@@ -305,7 +305,7 @@ mod tests {
         }
     }
 
-    /// The case the module exists for: a tool in a Homebrew-shaped prefix that the process's `PATH`
+    /// The case the module exists for: a tool in a Homebrew-structured prefix that the process's `PATH`
     /// never mentions. `cargo` is the real one on a macOS machine whose `PATH` is VS Code's.
     #[test]
     fn a_tool_off_path_is_found_and_says_where() {

@@ -303,7 +303,7 @@ ResourceWiring {
 }
 ```
 
-The two fields `pins` and `signals` are the same fact in two shapes on purpose: `pins` is one line a
+The two fields `pins` and `signals` are the same fact in two structures on purpose: `pins` is one line a
 review screen can show, `signals` is per-wire because **`sda` and `scl` cannot be swapped**, and a
 consumer that has to split a string will eventually split it wrong.
 
@@ -326,7 +326,7 @@ two facts only: whether it has an address, and whether it is a driver the librar
 
 ### 3.1 The application this skeleton assembles
 
-Before the skeleton's files can make sense, here is the shape of the thing they build. `sen66-reader`
+Before the skeleton's files can make sense, here is the structure of the thing they build. `sen66-reader`
 is an ordinary ESP-IDF project whose sources fall into two trees, and every file the skeleton writes is
 one of those two kinds:
 
@@ -666,7 +666,7 @@ converge on. Written here, a header's constructor and its one call site are deci
 > `main/board.hpp` still carries the `TODO`, and its `main.cpp` still says
 > `sen66::BusHandle sen66_handle{};`. That is the "before" this emitter was written for — see §7.
 
-### 3.6 `components/<unit>/` — the shape, and an empty body
+### 3.6 `components/<unit>/` — the structure, and an empty body
 
 Each unit gets a directory of its own, because its message, its state and its task are a module
 boundary rather than a corner of `main/`. The build file is structural and already complete:
@@ -788,7 +788,7 @@ One detail in that table is a rule: when nothing was handed in, the design is re
 decides, and the record never goes on describing a design that was replaced". A composition that is
 there and does not parse is **refused**, not planned around.
 
-### 4.2 The shape: R-C-T-F-R-E
+### 4.2 The structure: R-C-T-F-R-E
 
 Six headings, in this order, one job each:
 
@@ -821,7 +821,7 @@ not true".
 > The CONTEXT below is the reviewed design and the library's real API, and it is what the files are
 > written from. FORMAT says what an answer looks like; RULES says what you may touch.
 
-**FORMAT** (`:999`) — the JSON shape, once, with the example's path taken from the first writable root:
+**FORMAT** (`:999`) — the JSON structure, once, with the example's path taken from the first writable root:
 
 > Respond with a JSON object of the form `{"steps": [...]}`, where each step is one of
 > (write_source_file / create_directory / declare_dependencies / build / test / parse_and_validate /
@@ -829,7 +829,7 @@ not true".
 > "path" and "content", a `create_directory` carries "path".
 >
 > The step's fields sit BESIDE "type", not wrapped in another object. The `<>` above marks where a
-> file's source goes — it is the SHAPE of a step, never content: every file you write is real code for
+> file's source goes — it is the STRUCTURE of a step, never content: every file you write is real code for
 > THIS design, and a body that is only a comment (`// the composition goes here`) is a failed answer.
 
 **CONTEXT** — six blocks, concatenated, each one gated where it is built so an absent one is absent
@@ -950,7 +950,7 @@ left whole. And the length is logged where the prompt is complete, because "a tr
 
 ### 5.1 Reading the plan back
 
-The parser is as forgiving as it can be about *shape* and strict about *content*
+The parser is as forgiving as it can be about *structure* and strict about *content*
 (`project_creation.rs:294`). Five key aliases are accepted for the step type — `step`, `action`,
 `step_type`, `stepType`, `type` — because a live run wrote `{"type": "write_source_file", …}` for all
 eight of its steps and **every one of them was discarded**: an entire plan rejected for its key's name.
@@ -1132,7 +1132,7 @@ Then, per round:
 
 1. `group_diagnostics(&diagnostics)` — the output grouped by file. **No `error:` line means no repair**
    (`a warning is not a broken build`), and that answer is built by the same `repair_reply` as a real one
-   so the two shapes cannot drift. They *had* drifted: the nothing-to-repair answer omitted two lists, and
+   so the two structures cannot drift. They *had* drifted: the nothing-to-repair answer omitted two lists, and
    a warning-only build came back as `the repair could not run: Key 'refused' not found`, taking the whole
    build → repair → rebuild verify down with it.
 2. `repairable_sources(root, &spec.fill_roots, &found)` — a file outside the writable roots is not
@@ -1239,7 +1239,7 @@ A run is finished when all three are true, and each one is a separate answer fro
 - the manifest lists exactly the dependencies the sources reach for.
 
 Nothing in the pipeline **claims** a working application on the strength of a build alone. That is the
-whole shape of the story: every leg states the fact it established, and the ones that cannot know say so.
+whole structure of the story: every leg states the fact it established, and the ones that cannot know say so.
 
 ## 7. Before and after, on the same design
 
@@ -1303,14 +1303,14 @@ Two consequences worth stating plainly:
 | Stage | In | Out | The fact it establishes | Refused by |
 |---|---|---|---|---|
 | composition | `composition.spire` | `ApplicationSpec` | which units exist, how they are wired, which board | the parser; `board_compat::check_spec` |
-| skeleton | spec + board YAML | tree of files | every structural fact: build files, `board.hpp`, `main.cpp`'s shape | — it is the thing that writes |
+| skeleton | spec + board YAML | tree of files | every structural fact: build files, `board.hpp`, `main.cpp`'s structure | — it is the thing that writes |
 | writing pass | prompt + writable roots | unit sources, `main.cpp`'s wiring | what each unit *is*, and the board facts it must reach for | the structural guard; `normalize_filled_cxx` |
 | verify | the written tree | `{ok, gaps, freshness}` | the structure holds — no flat loop, no open placeholder, no invented type | `ok: false` with a gap written out as a sentence |
 | finalise | the written tree | a corrected manifest | the dependencies are the ones the sources reach for | — |
 | build | the tree | compiler output, verbatim | it compiles | the compiler |
 | repair | compiler output + `fill_roots` | rewrite steps, or "nothing to repair" | the diagnostics are answered, one file at a time | the tree-sitter gate; the same structural guard |
 
-Read down the last two columns and the shape of the whole thing is visible: **each stage can only refuse
+Read down the last two columns and the structure of the whole thing is visible: **each stage can only refuse
 the fact it owns**. The skeleton cannot be told a component has the wrong pins; the writing pass cannot
 edit a `CMakeLists.txt`; verify cannot fix anything, only say what is wrong; the repairer cannot write a
 file the writing pass could not have written. That is what makes the pipeline safe to run unattended, and

@@ -9,7 +9,7 @@
 # moment it depended on one framework, the other would have to depend on it too.
 #
 # `include/logging.hpp` is header-only on purpose: it is `ESP_LOGx` on a chip and a `stderr` line of
-# the same shape on a host, so a unit that logs compiles in both builds with no second code path.
+# the same structure on a host, so a unit that logs compiles in both builds with no second code path.
 # There is no source file for it to add — the header *is* the whole of it.
 #
 # The implementation is in `src/task.cpp` (every call in it is a FreeRTOS one, so it is not a

@@ -26,7 +26,7 @@ of these six, never into "the prompt in general".
 |---|---|---|
 | **ROLE** | Who the model is, and the single bound on it. | "You are filling an already-scaffolded ESP-IDF project. The structure is LOCKED." |
 | **TASK** | The goal, and a pointer to where "how" and "with what" live. | "Implement the goal INSIDE the existing skeleton… FORMAT says what an answer looks like; RULES says what you may touch." |
-| **FORMAT** | The output shape, stated once, with a concrete example. | "the `<>` above marks where a file's source goes — it is the SHAPE of a step, never content." |
+| **FORMAT** | The output structure, stated once, with a concrete example. | "the `<>` above marks where a file's source goes — it is the STRUCTURE of a step, never content." |
 | **CONTEXT** | **All the facts**: locked structure, framework, reviewed design, headers, library hints. | The wire contract block and "THE COMPOSITION IS THE ARCHITECTURE". |
 | **RULES** | What may be touched, and the hard constraints (concision, never-loop). | "You may write files ONLY under the fill roots… Declare each dependency exactly ONCE." |
 | **EXAMPLES** | A worked file. Empty today; the retrieval corpus is the deferred half. | Dropped when empty, because "a heading with nothing under it states a fact of its own that is not true". |
@@ -73,7 +73,7 @@ Reuse this for every external-facing contract (BLE, MQTT topics, register maps, 
 IDs): say what the library provides and what the product owns, and forbid re-deriving
 the latter.
 
-### State the shape **and the reason for the shape**
+### State the structure **and the reason for the structure**
 
 Prose in `SPIRE.md` does not just say "call `set_on_write` before `add_characteristic`"
 — it says why, because the model obeys a reason better than a bare command:
@@ -89,7 +89,7 @@ the reason to every rule whose order matters.
 
 ## How to phrase a **rule** — name the failure it stops
 
-Every rule in this project follows one shape:
+Every rule in this project follows one structure:
 
 > **do the right thing — the wrong thing is *named*, and so is what it cost.**
 
@@ -224,7 +224,7 @@ result.* The model is the worst place to do the computation.
 Before a sentence goes into the prompt:
 
 1. Which of the six sections does it belong in? (If none — cut it.)
-2. Is it a **fact** I can make literal (bytes, code, a constructor shape) rather than
+2. Is it a **fact** I can make literal (bytes, code, a constructor structure) rather than
    describe?
 3. Does it **name the failure** it prevents, and the consequence?
 4. Does it give the **reason** when the order of operations matters?

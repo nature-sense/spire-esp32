@@ -105,7 +105,7 @@ struct AppState {
 /// through, so the handle the Swift UI calls into must be reachable from them
 /// for the process lifetime. It is deliberately a `OnceLock` (not
 /// `Lazy<Mutex<Option<..>>>`): there is no `spire_shutdown`, so the state is
-/// absent until init and present forever after — exactly `OnceLock`'s shape —
+/// absent until init and present forever after — exactly `OnceLock`'s structure —
 /// and after init every access is a lock-free read of an immutable value.
 static STATE: OnceLock<AppState> = OnceLock::new();
 
@@ -122,7 +122,7 @@ enum EventStreamMessage {
 /// Owns the file-watcher event broadcast receiver the UI pulls from via
 /// `spire_wait_for_event`.
 ///
-/// Same shape as `BuildEventLogActor`: the FFI holds only this actor's sender,
+/// Same structure as `BuildEventLogActor`: the FFI holds only this actor's sender,
 /// so `AppState` carries no interior mutability. A `broadcast::Receiver` is a
 /// cursor (`recv` wants `&mut self`), which is why it lives in an actor rather
 /// than in the immutable `OnceLock<AppState>`.
@@ -377,7 +377,7 @@ fn build_app_state() -> AppState {
         // never sends `SystemMessage::Initialize` (the phase chain waits for `project/open`), so
         // without this step the app would never write the platform or capability nodes and edges —
         // and the capability seeder would be invisible here. `platform_seed_payload` flattens each
-        // entry's capability blocks into the shape `spire-core`'s seeder consumes.
+        // entry's capability blocks into the structure `spire-core`'s seeder consumes.
         {
             use spire_core::actors::MemoryGraphMessage as MgMsg;
 
@@ -978,7 +978,7 @@ fn build_app_state() -> AppState {
     }
 }
 
-/// Serialize a `ProjectAnalysis` into the Swift-expected JSON shape
+/// Serialize a `ProjectAnalysis` into the Swift-expected JSON structure
 /// (project name, root, languages, buildSystems, architecture, subprojects, fileTree).
 /// Find a directory node in the file tree by its relative path ("" = root).
 /// Populate first-class BuildTarget / Dependency / Platform nodes into the
@@ -987,7 +987,7 @@ fn build_app_state() -> AppState {
 /// `project/open` bootstraps BuildSystem nodes with generic metadata, but the
 /// rich metadata (targets/deps/platforms from BuildManager) is needed so
 /// `project/getBuildTarget` can traverse the graph. This helper creates the
-/// same node/edge shapes as `rebuild_build_systems` in project_sync:
+/// same node/edge structures as `rebuild_build_systems` in project_sync:
 ///   BuildTarget  — subtype "BuildTarget", BelongsTo → BuildSystem
 ///   Dependency   — subtype "Dependency", BelongsTo → BuildSystem, DEPENDS_ON ← target
 ///   Platform     — subtype "Platform", BelongsTo → BuildSystem
@@ -1726,7 +1726,7 @@ pub(crate) fn serialize_analysis(
                 json
             );
         }
-        // INFO, not debug: `structure` is the key the UI gates per-shape action
+        // INFO, not debug: `structure` is the key the UI gates per-structure action
         // surfaces on (the container's board/driver actions, say), and the app's
         // tracing filter defaults to `info` (see `init_tracing`) — so a
         // debug-only line could never be seen where the gate actually matters.
@@ -2667,7 +2667,7 @@ mod serialize_analysis_tests {
             "{json}"
         );
         // The key is always present — `null` for an entry that is not a component and for one that
-        // states nothing — so the Swift side has one shape to decode rather than two absences.
+        // states nothing — so the Swift side has one structure to decode rather than two absences.
         assert_eq!(kind_of(""), Some(serde_json::Value::Null), "{json}");
 
         // **And whose component it is.** `actors` is a framework component; the others are the
@@ -3046,7 +3046,7 @@ mod resolve_project_root_tests {
 /// The Monitor window runs the command this answers, so the answer is the contract: whatever
 /// `install_for_build` decides, the arguments must end in `monitor` and the working directory must
 /// be the project the caller named. These hold on a machine with no ESP-IDF at all (the `idf.py`
-/// by-name case), which is the point — the shape must not depend on the machine.
+/// by-name case), which is the point — the structure must not depend on the machine.
 #[cfg(test)]
 mod idf_monitor_command_tests {
     use super::{is_executable, monitor_command, spire_idf_monitor_command};

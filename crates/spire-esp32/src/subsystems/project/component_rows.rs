@@ -677,11 +677,11 @@ mod tests {
         }
     }
 
-    /// The prose is the whole point of the table, so the shape it is written in is checked rather
+    /// The prose is the whole point of the table, so the structure it is written in is checked rather
     /// than trusted: a description that runs on for a paragraph, or a driver that names no bus, is a
     /// spec that reads as if it were the tree's own when it is one person's recollection.
     #[test]
-    fn every_row_states_the_shape_its_kind_allows() {
+    fn every_row_states_the_structure_its_kind_allows() {
         for row in rows() {
             assert!(
                 row.description.starts_with(char::is_uppercase),
@@ -814,7 +814,7 @@ mod tests {
     ///   names, so a rename is a finding here rather than a name nobody's `#include` resolves;
     /// - each `host_test_requires` root is a directory **under `components/`**, which is how the
     ///   scaffold puts it on a host test's include path;
-    /// - a `CONFIG_*` line has the shape `sdkconfig` reads: the prefix, one `=`, no space.
+    /// - a `CONFIG_*` line has the structure `sdkconfig` reads: the prefix, one `=`, no space.
     ///
     /// A row for another project names another tree's files, so the rows this tree answers for are the
     /// ones [`row_is_here`] names — the same gate the provenance check above uses, rather than a second
@@ -986,7 +986,7 @@ mod tests {
     /// **The two doors that put the catalogue's requirements on a spec state one thing.** `spec_from_row`
     /// mints a spec from the row it was handed; `state_requirements_on` writes them onto a spec somebody
     /// else wrote, finding the row by the spec's own name. They have to agree for every row, or a repair
-    /// would correct a record into a shape the projection beside it would never produce.
+    /// would correct a record into a structure the projection beside it would never produce.
     ///
     /// This is also the check that every row's `name` round-trips through the lookup: a row the table
     /// holds but `row_for` cannot find by name would state nothing here.

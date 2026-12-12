@@ -833,7 +833,7 @@ async fn the_shipped_library_audits_clean() {
     );
 }
 
-/// **A repair adopts the contract the tree already states.** The `sd_card` shape, end to end: the graph
+/// **A repair adopts the contract the tree already states.** The `sd_card` structure, end to end: the graph
 /// holds the add's early stub — a driver with no device and no documents — while the copy beside it
 /// holds the contract a fill wrote. Nothing in the app could reconcile the two, so the row read as a
 /// stub for as long as the graph did. Now the audit reports the disagreement, and the repair adopts the

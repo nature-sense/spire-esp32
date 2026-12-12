@@ -77,7 +77,7 @@ and ask anything!
   - [Multiple display](https://lvgl.io/docs/open/main-modules/display/overview#how-many-displays-can-lvgl-use) support.
 
 **Rendering**
-  - Built-in 2D rendering engine supporting basic shapes, gradients, anti-aliasing, opacity, smooth scrolling, box and drop shadows, image transformation, etc.
+  - Built-in 2D rendering engine supporting basic structures, gradients, anti-aliasing, opacity, smooth scrolling, box and drop shadows, image transformation, etc.
   - [Powerful 3D rendering engine](https://lvgl.io/docs/open/libs/gltf) to show [glTF models](https://sketchfab.com/) with OpenGL.
   - Vector graphics, SVG, and Lottie support.
   - Text is rendered with UTF-8 encoding, supporting CJK, Thai, Hindi, Arabic, and Persian writing systems.

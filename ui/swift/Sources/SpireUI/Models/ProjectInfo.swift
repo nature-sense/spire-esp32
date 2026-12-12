@@ -84,8 +84,8 @@ struct ProjectInfo: Codable, Identifiable {
     func isComponentBoundaryEvent(_ event: SpireBridge.FileChangeEvent) -> Bool {
         // The watcher's kinds are `created` / `modified` / `deleted`; only the first and last
         // can change membership. An `isDirectory` marker cannot help here — a deleted path no
-        // longer exists on disk, so it would resolve to `false` — which is why the rule is
-        // path-shaped.
+        // longer exists on disk, so it would resolve to `false` — which is why the rule
+        // looks at the path.
         guard event.kind == "created" || event.kind == "deleted",
               let relative = relativePath(of: event.path)
         else { return false }
@@ -202,14 +202,14 @@ struct SubprojectInfo: Codable, Identifiable {
     /// `executable('myapp-rpi', …)`). Empty when the subsystem has no
     /// per-target build selection.
     let buildTargets: [BuildTarget]
-    /// Structural shape: "native" | "single_source" | "hal" | "embedded" | "embedded_app".
+    /// The structure: "native" | "single_source" | "hal" | "embedded" | "embedded_app".
     ///
     /// A workspace's members **inherit the workspace's structure**, so a container's crates report
     /// `"embedded"` and an application's crate `"embedded_app"` — which is what lets a per-structure
     /// action surface (the container's board/driver actions) show for the crate and not only for the
     /// workspace. Decodes as `"native"` when the analyzer classified nothing.
     let structure: String
-    /// Named domains (common / rpi5 / rock3c). Empty when the shape is native.
+    /// Named domains (common / rpi5 / rock3c). Empty when the structure is native.
     let domains: [ProjectDomain]
     /// What an ESP-IDF **component** says it is — `"driver"` (one device on one bus) or `"library"`
     /// (pure code: an algorithm, a filter, a codec).
@@ -335,7 +335,7 @@ extension ProjectInfo {
     /// **The components this library grows**: a stated kind, and nothing shipped.
     ///
     /// These are the ones with a door: a spec can be implied from their kind, `idf_component_edit` can
-    /// shape a request from it, and the right pane has something to describe and something to write.
+    /// form a request from it, and the right pane has something to describe and something to write.
     var ownComponents: [SubprojectInfo] {
         components.filter { !$0.isHeldByTheTree }
     }
@@ -359,7 +359,7 @@ extension SubprojectInfo {
     /// Whether the component's own `CMakeLists.txt` says **what it is**.
     ///
     /// Every door to a component begins with that line: its spec is implied *from* the kind, and
-    /// `idf_component_edit` refuses one whose manifest states none — there is no request to shape
+    /// `idf_component_edit` refuses one whose manifest states none — there is no request to form
     /// out of it. A directory the analyzer still lists with no kind is either a **vendored wrapper**
     /// (`components/lvgl`, whose real sources are the `upstream/` tree beside it) or a component
     /// someone wrote by hand; the tree does not say which, and neither is writable from here.

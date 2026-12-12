@@ -494,7 +494,7 @@ struct LibraryViewer: View {
         return kindLabel(status.kind)
     }
 
-    /// The icon a component reads as — the same shapes the navigator uses.
+    /// The icon a component reads as — the same structures the navigator uses.
     private func icon(for kind: String?) -> String {
         switch kind {
         case "library": return "function"

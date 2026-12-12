@@ -4,7 +4,7 @@ import AppKit
 /// The welcome screen — **one pane**, beside the icon bar.
 ///
 /// One list: **Open project** and its children, then **New project** and its children, read top to
-/// bottom. The project types are a flat list rather than a wizard: the shape of a project is one of a
+/// bottom. The project types are a flat list rather than a wizard: the structure of a project is one of a
 /// handful of things, and a tree of questions to arrive at one of them is a tree of questions to get
 /// past.
 ///

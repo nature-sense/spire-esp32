@@ -14,7 +14,7 @@ namespace st7789 {
 /// peripheral — one 8-bit command, then its parameters or pixels, through this component's
 /// `bus_command` / `bus_data` seam, never a register read.
 ///
-/// What is fixed here is the shape, and the shape is worth keeping:
+/// What is fixed here is the structure, and the structure is worth keeping:
 ///
 ///  * it owns its **bus handle** and takes no board facts — the reset line, the data/command line, the
 ///    backlight and the clock speed are the *board's*, and it is the application that opens the bus and

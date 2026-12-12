@@ -16,7 +16,7 @@ namespace bmi270 {
 /// This driver carries the part's **measurements**, and what they mean — a tilt, a tap, a step — is the
 /// product's.
 ///
-/// What is fixed here is the shape, and the shape is worth keeping:
+/// What is fixed here is the structure, and the structure is worth keeping:
 ///
 ///  * it owns its **bus handle** and takes no board facts — the bus, the address and the pins are the
 ///    *board's*, supplied by the application. It takes the **handle**, not the address: opening the

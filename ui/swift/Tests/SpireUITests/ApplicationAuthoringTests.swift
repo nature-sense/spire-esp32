@@ -4,7 +4,7 @@ import Foundation
 
 /// A `UIBackend` that answers by method name and remembers what it was asked.
 ///
-/// The pipeline's shape is a *sequence of calls*, so the interesting assertions are which calls arrived,
+/// The pipeline's structure is a *sequence of calls*, so the interesting assertions are which calls arrived,
 /// in what order, and with what in their params — not what a tree on disk looks like. Scripting replies
 /// per method is what lets a run be walked to its first stop without a core, an LLM or a toolchain.
 private final class ScriptedBackend: UIBackend, @unchecked Sendable {
@@ -369,7 +369,7 @@ func anUndesignedApplicationIsAnAnswer() async {
 /// **A save answers the design it landed** — `createProject/SaveComposition` is `ParseComposition`'s
 /// answer plus `file`, so the panel that saves an edit gets the review and the path to it from one call.
 ///
-/// What the test pins is that shape: the text and the tree travel (a save with no `rootDir` would be a
+/// What the test pins is that structure: the text and the tree travel (a save with no `rootDir` would be a
 /// reading that pretended to be a write), the design decodes from the spec the core sent, and the file
 /// says where it landed. A door that answered a design with no file would leave the panel unable to say
 /// what it had changed.
@@ -543,7 +543,7 @@ private let unopenedSeamGap = "main/main.cpp:47 still declares `i2c_bus` as a va
     + "handle — the scaffold's placeholder, not a handle any bus returned."
 
 /// A `createProject/VerifyApplication` answer where the **refill** cleared one of the two gaps and left the
-/// other: the shape of a check that tried, half-succeeded, and still has something to say.
+/// other: the structure of a check that tried, half-succeeded, and still has something to say.
 ///
 /// Built as a dictionary rather than typed as JSON, because the gap sentence is long and a line continuation
 /// inside a multi-line literal would put a newline inside a JSON string.

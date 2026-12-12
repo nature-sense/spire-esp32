@@ -328,7 +328,7 @@ pub fn component_flow_after(
                     .and_then(|v| v.as_array())
                     .map(|problems| problems.len())
                     // An entry without `problems` is not something this transition understands;
-                    // treating it as a finding keeps the flow open rather than closing on a shape
+                    // treating it as a finding keeps the flow open rather than closing on a structure
                     // that was not read.
                     .unwrap_or(1);
                 if problems == 0 {
@@ -1324,8 +1324,8 @@ impl CoordinatorActor {
     }
 }
 
-/// **What a gate refusal is**, in the two shapes the composition leg can answer in — which go over the
-/// wire as one shape and must not be confused here.
+/// **What a gate refusal is**, in the two structures the composition leg can answer in — which go over the
+/// wire as one structure and must not be confused here.
 ///
 /// `NotAnApplication` is a tree that is not this design's application: no root to build, no
 /// `composition.spire`, or a design that does not hold together. Nothing inside the tree can be
@@ -1347,7 +1347,7 @@ enum CompositionRefusal {
 }
 
 impl CompositionRefusal {
-    /// The answer on the wire: **one shape**, whatever the gate decided, because a caller reading `phase`
+    /// The answer on the wire: **one structure**, whatever the gate decided, because a caller reading `phase`
     /// must not have to know which of the two it got (see [`CoordinatorActor::composition_build_gate`]).
     ///
     /// Used by the tests that read a refusal, and by nothing else: the door itself always has a repair to
@@ -1397,7 +1397,7 @@ struct CompositionRefill {
 }
 
 impl CompositionRefill {
-    /// The wire shape, or `None` when no round ran — an absent field rather than a report of a repair
+    /// The wire structure, or `None` when no round ran — an absent field rather than a report of a repair
     /// that never happened.
     fn answer(&self, gaps_now: usize) -> Option<serde_json::Value> {
         if self.rounds == 0 {
@@ -2140,7 +2140,7 @@ impl CoordinatorActor {
         }
         // The **kind** has to agree with the component's own `CMakeLists.txt`: the manifest decided
         // the skeleton, and a spec that says otherwise describes a different component. Refused
-        // before the prompt is built, because the kind is what decides the request's shape.
+        // before the prompt is built, because the kind is what decides the request's structure.
         if let Err(e) = crate::subsystems::project::component_persist::check_kind(&root, &spec) {
             self.activity("llm", "plan", "error", format!("✗ {name}: {e}"), None);
             return serde_json::json!({ "success": false, "error": e });
@@ -2171,7 +2171,7 @@ impl CoordinatorActor {
         //
         // `domain` is an **override**: naming one replaces the pair with that corpus alone, which is
         // what makes a single corpus selectable from the UI. Empty asks the pair (the facts for the
-        // bytes, `esp-idf-lib` for the shape) — see `retrieve_component_reference`.
+        // bytes, `esp-idf-lib` for the structure) — see `retrieve_component_reference`.
         let domain = args
             .get("domain")
             .and_then(|v| v.as_str())
@@ -2463,7 +2463,7 @@ impl CoordinatorActor {
             // `ctest`'s own text, when the round was caught by the *test* rather than the build: the
             // case that failed and what it expected. A bare "host tests failed" is not a diagnosis.
             "test_output": backend.failed_test_output(),
-            // The gate's third leg, when the round was caught by the *shape* rather than the build or
+            // The gate's third leg, when the round was caught by the *structure* rather than the build or
             // the test: why the source was not the unit. A green build and a green test say the
             // second class works; only this says the first was never implemented.
             "shape_output": backend.failed_shape_output(),
@@ -2542,7 +2542,7 @@ impl CoordinatorActor {
     /// checks read, so a revision written to one store and an audit read from another is a revision
     /// nobody sees.
     ///
-    /// The answer's *shape* stays in the subsystems
+    /// The answer's *structure* stays in the subsystems
     /// ([`crate::subsystems::project::component_provenance::audit_answer`] and its siblings, and
     /// [`crate::subsystems::project::component_persist::revise_component_spec`]) where a model's
     /// `tools/call` reads it too, so a button and a tool call cannot describe one tree two ways.
@@ -2572,7 +2572,7 @@ impl CoordinatorActor {
     ///
     /// **Two corpora, asked together** (see `component_device_lookups`): the part number against
     /// `device-facts`, the only source of *this* device's bytes, and the device in prose against
-    /// `esp-idf-lib`, where its shape comes from. Each section is labelled with what it is evidence
+    /// `esp-idf-lib`, where its structure comes from. Each section is labelled with what it is evidence
     /// *of*, because a model told to write a protocol from retrieved material has to know which block
     /// states the command words and which is a comparable device's driver — taking the second one's
     /// command word is the failure this pairing exists to prevent.
@@ -2904,7 +2904,7 @@ struct CoordinatorComponentModify<'a> {
     /// The gate's third leg when it **refused** the last attempt: why the source on disk was not the
     /// unit — a re-declared class, a header written into the source, or no include of its own header.
     /// Same rule as the two above: only a refusal writes here, so the clean re-measure taken after the
-    /// rollback cannot overwrite the answer whose shape explains the rejection.
+    /// rollback cannot overwrite the answer whose structure explains the rejection.
     failed_shape_output: std::sync::Mutex<Option<String>>,
 }
 
@@ -2949,7 +2949,7 @@ impl crate::build::modify_code::CodeModifyBackend for CoordinatorComponentModify
                     return crate::build::autofix::ErrorsByFile::new();
                 }
                 // The commands' own output, kept before the per-file map is built: a link error (the
-                // common shape of a cross-file mismatch) has no `file:line:col`, so it exists only here.
+                // common structure of a cross-file mismatch) has no `file:line:col`, so it exists only here.
                 *self.failed_build_output.lock().unwrap() = Some(built.output.clone());
                 // A failed build is reported per file where the compiler named one, and under the
                 // component itself where it did not (a missing `REQUIRES`, a link error): an empty map
@@ -3158,7 +3158,7 @@ impl crate::build::modify_code::CodeModifyBackend for CoordinatorComponentModify
     /// component's from its protocol, and neither is a class that could be re-declared beside its
     /// header's.
     fn redeclared_contract(&self) -> Option<String> {
-        self.shape_refusal()
+        self.structure_refusal()
     }
 
     fn begin_attempt(&self) {
@@ -3199,8 +3199,8 @@ impl CoordinatorComponentModify<'_> {
     ///
     /// **Only a refusal writes** [`Self::failed_shape_output`], exactly as the build and test fields
     /// do: the clean re-measure taken after a rollback restores the unit's own source and must not
-    /// overwrite the answer whose shape explains why the round was not kept.
-    fn shape_refusal(&self) -> Option<String> {
+    /// overwrite the answer whose structure explains why the round was not kept.
+    fn structure_refusal(&self) -> Option<String> {
         if !self.unit {
             return None;
         }
@@ -3231,7 +3231,7 @@ impl CoordinatorComponentModify<'_> {
     /// was kept whenever it happened to build. This is that missing step, over the **planned** files
     /// rather than the disk, so what the gate measures is what was repaired.
     ///
-    /// The fold runs before the gate's third leg reads the source ([`Self::shape_refusal`]): a shape
+    /// The fold runs before the gate's third leg reads the source ([`Self::structure_refusal`]): a structure
     /// that can be repaired mechanically is repaired here, and only an answer that is *still* not
     /// the unit after that reaches the verdict. Both halves are
     /// [`repair_filled_file`](crate::build::idf_projects::repair_filled_file), the one function the
@@ -3261,7 +3261,7 @@ impl CoordinatorComponentModify<'_> {
                 .or_else(|| std::fs::read_to_string(path).ok())
         });
         let ident = idf::ident_of(&self.name);
-        // A driver or a library component has no class of this shape, so its source is normalised
+        // A driver or a library component has no class of this structure, so its source is normalised
         // but never folded; a unit's is folded against the header above.
         let header = if self.unit { header.as_deref() } else { None };
 
@@ -4369,7 +4369,7 @@ impl CoordinatorActor {
                     &prompt.chars().take(100).collect::<String>()
                 );
                 // The intent the router matched while asking for chat, when there was one. The
-                // fall-through below is the only place a chat-shaped intent can carry discipline,
+                // fall-through below is the only place a chat-structured intent can carry discipline,
                 // so it has to survive the routing match.
                 let mut chat_intent: Option<String> = None;
                 let (intent_tx, intent_rx) = tokio::sync::oneshot::channel();
@@ -4713,7 +4713,7 @@ impl CoordinatorActor {
                 };
 
                 let mut system_msg = "You are a helpful AI assistant. When you need to use a tool, respond using the native function-calling mechanism (tool_calls) provided by the API — do not describe tool calls in plain text.".to_string();
-                // A chat-shaped intent asks for chat *and* a discipline: `board/capture`,
+                // A chat-structured intent asks for chat *and* a discipline: `board/capture`,
                 // `chip/capture` and `component/create` are the reason the router reports which
                 // intent matched. The guidance is the workflow — research, decide, write, report —
                 // and the honesty rules that stop invented facts. Captures author the platform
@@ -4901,7 +4901,7 @@ impl CoordinatorActor {
                     );
 
                     // Native `tool_calls`, DSML/XML synthesised into JSON, or a
-                    // plain-text answer — one classifier for all three shapes.
+                    // plain-text answer — one classifier for all three structures.
                     let (tool_calls, text) = Self::tool_calls_or_text(&llm_response);
                     if tool_calls.is_empty() {
                         // A kept fill this turn owes the record's own answer. An answer that arrives
@@ -5028,7 +5028,7 @@ impl CoordinatorActor {
                                 .and_then(|v| v.as_str())
                                 == Some("board")
                     });
-                    // A written chip is what ends a chip capture; the read-back is the same shape,
+                    // A written chip is what ends a chip capture; the read-back is the same structure,
                     // only the validation's `kind` differs.
                     wrote_chip_this_turn |= tool_results.iter().any(|r| {
                         r.get("tool_name").and_then(|v| v.as_str()) == Some("platform/write")
@@ -6424,7 +6424,7 @@ impl CoordinatorActor {
     /// Classify an LLM reply as either a set of tool calls to execute or the final
     /// text to show the user.
     ///
-    /// `CompleteWithTools` can hand back three shapes: a native message object with
+    /// `CompleteWithTools` can hand back three structures: a native message object with
     /// a non-empty `tool_calls` array; the same JSON with `tool_calls` synthesised
     /// from DSML/XML markup (spire-core already tried this); or a plain-text answer.
     /// As a last resort we re-run the XML parser here for any DSML the client left
@@ -6826,7 +6826,7 @@ impl CoordinatorActor {
 
     /// Open + analyze a project directory. Sets the shared project root and
     /// analysis, bootstraps per-project graph/MCP/project actors, and returns
-    /// the Swift-shaped ProjectInfo.
+    /// the Swift-structured ProjectInfo.
     async fn handle_project_open(&self, params: &serde_json::Value) -> serde_json::Value {
         let (deps, ffi_state) = match self.ffi_deps() {
             Ok(d) => d,
@@ -7496,7 +7496,7 @@ impl CoordinatorActor {
     /// "what is running", and the stale one would be the one shown.
     ///
     /// A tool-level failure comes back as `error` (from the board's `isError`) so the UI reads one
-    /// shape, and the board's own words survive — they name the pid, the signal and the log path.
+    /// structure, and the board's own words survive — they name the pid, the signal and the log path.
     async fn handle_device_tool(
         &self,
         tool: &str,
@@ -8822,7 +8822,7 @@ impl CoordinatorActor {
     /// Nothing is written, and the only thing required is `description` — the person's own words. The
     /// answer is `{ "brief": … }`; every capability in the brief's `requires` has been checked against
     /// the vocabulary, so a path the caller receives is one the rest of the system knows — and the
-    /// message shapes it decided are in `contracts`, held to the field rules a `messages:` declaration
+    /// message structures it decided are in `contracts`, held to the field rules a `messages:` declaration
     /// is held to, because those are the one part of a brief the compose leg carries straight into the
     /// design (`promote_contracts`) rather than asking a model for again.
     async fn handle_create_project_brief_application(
@@ -8861,7 +8861,7 @@ impl CoordinatorActor {
     /// It is the second leg of the description-first flow, and the only difference from
     /// `createProject/ParseComposition` is where the spec comes from: there, a person wrote the file;
     /// here, [`compose_application`](crate::build::application_spec::compose_application) reads the
-    /// brief and the board into one. What comes back is the shape the review step already handles —
+    /// brief and the board into one. What comes back is the structure the review step already handles —
     /// `spec`, `marker`, `board`, `board_resolved`, `note`, `wiring` — plus `composition`, the YAML
     /// the scaffold can take as the file a person opens, so nothing downstream needs a second reading
     /// of a composed design.
@@ -8869,7 +8869,7 @@ impl CoordinatorActor {
     /// `brief` (or a `description` to read one from) and `board` are required. The brief is held to
     /// `application_spec::validate_brief` **before** the model is asked anything — its `contracts` become
     /// structure in the design, so a brief that does not hold together is the caller's to fix, not a
-    /// composition's to repair — and the message shapes it decided are carried into the answer by
+    /// composition's to repair — and the message structures it decided are carried into the answer by
     /// `application_spec::promote_contracts`, whether or not the model declared them itself. The board
     /// must be in this machine's catalogue: a composition is resolved against it, so a board nobody holds
     /// would let the model invent the wiring the resolution exists to check. An optional `libraryRoot`
@@ -9584,7 +9584,7 @@ impl CoordinatorActor {
     ///
     /// Two questions in one answer, and deliberately not the same kind of thing: `ok` is about the tree
     /// and it asks the caller to do something, while a stale or absent decision is a fact about the
-    /// project's history that nothing in the tree is wrong about. One shape for the two, so the second is
+    /// project's history that nothing in the tree is wrong about. One structure for the two, so the second is
     /// never written as though it moved the first.
     fn verify_application_answer(
         gaps: &[String],
@@ -9729,9 +9729,9 @@ impl CoordinatorActor {
     /// keeps the handler to the order of the legs.
     ///
     /// The refusal is returned as [`CompositionRefusal`] rather than as the answer on the wire, because
-    /// the two shapes it can take are **not the same refusal**: a tree that is not this design's
+    /// the two structures it can take are **not the same refusal**: a tree that is not this design's
     /// application is a wrong request or a wrong design, while a tree that carries gaps is that
-    /// application with a file's worth of disagreement in it. A caller decodes one shape either way
+    /// application with a file's worth of disagreement in it. A caller decodes one structure either way
     /// ([`CompositionRefusal::into_answer`]); only this side has to tell them apart, and the leg that
     /// repairs the gaps needs the second one's files.
     fn composition_build_gate(
@@ -9748,7 +9748,7 @@ impl CoordinatorActor {
             Ok(checked) => checked,
             // A refusal that arrives as an error is still **the composition leg answering** — a tree with
             // no `composition.spire`, or one whose design does not hold together — and a caller reading
-            // `phase` must not have to know which of the two shapes a refusal came back in. Both carry the
+            // `phase` must not have to know which of the two structures a refusal came back in. Both carry the
             // phase; the reason is in `gaps` and in `error` so neither reader has to look twice.
             Err(reason) => {
                 let message = reason.get("error").cloned().unwrap_or(reason);
@@ -9773,7 +9773,7 @@ impl CoordinatorActor {
     }
 
     /// The answer a tree that carries gaps gets, built in one place so the gate and the leg that gives up
-    /// on repairing it cannot answer in two different shapes.
+    /// on repairing it cannot answer in two different structures.
     fn gaps_refusal(gaps: Vec<String>) -> serde_json::Value {
         let count = gaps.len();
         serde_json::json!({
@@ -9964,7 +9964,7 @@ impl CoordinatorActor {
     /// was never written (`Ok(None)` — a tree scaffolded before a spec could be kept, or one created by
     /// hand) and a store that cannot be read (`Err` — a record that exists and is broken). Neither is
     /// repaired: a refill with no permission model would be a model writing into a tree nobody told it
-    /// the shape of.
+    /// the structure of.
     ///
     /// `spec` in the request is **not** consulted here. Unlike `createProject/RepairFromBuild` — where
     /// the caller holds the spec because it has just scaffolded — this door is asked about a tree that
@@ -10430,7 +10430,7 @@ impl CoordinatorActor {
         let found = group_diagnostics(&diagnostics);
         if found.is_empty() {
             // A build whose output names no `error:` line has nothing to repair — a warning is not a
-            // broken build — but the **shape** is the same as a repair's, because the caller decodes it
+            // broken build — but the **structure** is the same as a repair's, because the caller decodes it
             // as one. See [`Self::repair_reply`].
             return Self::repair_reply(
                 Vec::new(),
@@ -10445,13 +10445,13 @@ impl CoordinatorActor {
             .await
     }
 
-    /// **The one shape a repair answers in**, whichever answer the build earned.
+    /// **The one structure a repair answers in**, whichever answer the build earned.
     ///
     /// `steps`/`diagnostics`/`refused`/`unrepaired`/`next` are what the caller decodes, so both answers —
     /// a rewrite pass and "there was nothing to repair" — are built here and neither can drift from the
     /// other. They *had* drifted: the nothing-to-repair answer omitted the two lists it had no use for,
     /// and a warning-only build came back to the caller as "the repair could not run: Key 'refused' not
-    /// found", taking the whole build→repair→rebuild verify down with it. A shape that is only ever
+    /// found", taking the whole build→repair→rebuild verify down with it. A structure that is only ever
     /// built in one place cannot do that again.
     fn repair_reply(
         steps: Vec<crate::subsystems::project::project_creation::CreationStep>,
@@ -11156,7 +11156,7 @@ struct PlatformListing<'a> {
     kind: crate::platform::PlatformKind,
 }
 
-/// One entry of the `platforms/config` payload: the typed platform — the **same shape**
+/// One entry of the `platforms/config` payload: the typed platform — the **same structure**
 /// `platforms/list` sends, so the client decodes it with the model it already has — plus everything
 /// the graph holds about it, read from its edges (`realizes` / `provides` / `carries` / `pins`,
 /// each value included).
@@ -11585,7 +11585,7 @@ mod composition_params_tests {
     #[test]
     fn a_design_answer_names_the_door_it_came_through() {
         // A composition a person wrote is read through `createProject/ParseComposition`, and the answer
-        // says so — in the same shape the wizard's review step already handles.
+        // says so — in the same structure the wizard's review step already handles.
         let answer =
             CoordinatorActor::handle_create_project_parse_composition(&serde_json::json!({
                 "text": crate::build::application_spec::examples::PM25_METER,
@@ -11665,7 +11665,7 @@ mod composition_params_tests {
 mod verify_application_tests {
     use super::*;
 
-    /// The composition gate, in the shape it answers in: a tree written without the framework is refused
+    /// The composition gate, in the structure it answers in: a tree written without the framework is refused
     /// **by name**, and what the gate cannot look at it does not bless — a gate that passes when it could
     /// not look is worse than no gate.
     #[test]
@@ -12187,7 +12187,7 @@ mod application_design_tests {
     use super::*;
 
     /// **The design the panel shows is the design the tree states**, read back whole and in both of the
-    /// shapes the viewer needs — and read *without writing*.
+    /// structures the viewer needs — and read *without writing*.
     ///
     /// The record beside the composition is left deliberately wrong, so that "writes nothing" is a fact
     /// this test states rather than an intention: the settling read would have repaired it, and this read
@@ -12455,7 +12455,7 @@ mod fact_reference_tests {
         let main = root.path().join("main");
         std::fs::create_dir_all(&main).unwrap();
         // A `published` component is a managed dependency, so `radio::BusHandle` is a type no bus could
-        // ever open — the exact shape of gap this refuses on.
+        // ever open — the exact structure of gap this refuses on.
         std::fs::write(
             main.join("main.cpp"),
             "#include <actor.hpp>\n\
@@ -12689,7 +12689,7 @@ mod llm_tool_loop_tests {
 
     #[test]
     fn a_content_reply_is_the_answer_even_in_the_message_envelope() {
-        // What the model sends when it is done: the OpenAI message shape, content present.
+        // What the model sends when it is done: the OpenAI message structure, content present.
         let response = serde_json::json!({
             "role": "assistant",
             "content": "Captured the board."
@@ -12703,7 +12703,7 @@ mod llm_tool_loop_tests {
 
     #[test]
     fn dsml_left_in_plain_text_is_still_a_tool_round() {
-        // The shape that used to reach the user verbatim: doubled full-width pipes, a
+        // The structure that used to reach the user verbatim: doubled full-width pipes, a
         // space before `invoke`, and the `calls` wrapper.
         let response = "<｜｜DSML｜｜ calls>\n  \
              <｜｜DSML｜｜ invoke name=\"platform/write\">\n    \
@@ -13246,7 +13246,7 @@ mod llm_tool_loop_tests {
         auditing_at(name, "library", "/tmp/lib")
     }
 
-    /// An `idf_component_audit` result as `audit_answer` shapes it: one entry per component, each
+    /// An `idf_component_audit` result as `audit_answer` structures it: one entry per component, each
     /// with the findings the check reported. The top-level `problems` is a **count**, which is why
     /// the transition reads the entry that names the component rather than the total.
     fn audit_result(entries: &[(&str, &[&str])]) -> serde_json::Value {

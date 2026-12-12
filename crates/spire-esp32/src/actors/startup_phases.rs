@@ -1824,7 +1824,7 @@ impl StartupPhase for IntentsBootstrapPhase {
 
 /// Build the envelope `AttrNode` for one intent definition.
 ///
-/// This is the single place an intent node's *shape* lives: [`bootstrap_intents_from_config`] and
+/// This is the single place an intent node's *structure* lives: [`bootstrap_intents_from_config`] and
 /// [`seed_intents`] both go through it, so the properties the router scores (`patterns`,
 /// `priority`, and an empty `handler` that means "answer with chat") cannot drift between a
 /// project's config file and the intents compiled into the binary.
@@ -1888,7 +1888,7 @@ fn intent_node(intent: &serde_json::Value) -> AttrNode {
     )
 }
 
-/// Store intent definitions as `intent` nodes — the shape
+/// Store intent definitions as `intent` nodes — the structure
 /// [`IntentRouterActor`](crate::subsystems::planning::intent_router::IntentRouterActor) reads.
 ///
 /// [`bootstrap_intents_from_config`] uses this for the file it finds; intents compiled into the
@@ -2031,7 +2031,7 @@ pub async fn bootstrap_intents_from_config(
     let mut tool_ids: HashMap<String, String> = HashMap::new();
     let mut state_ids: HashMap<String, String> = HashMap::new();
 
-    // Store intent nodes — the same `intent_node` shape the binary's built-in intents use.
+    // Store intent nodes — the same `intent_node` structure the binary's built-in intents use.
     for intent in &intents {
         let node = intent_node(intent);
         let name = node.name.clone();

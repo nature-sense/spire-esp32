@@ -7,7 +7,7 @@
 //! compiler diagnostics and the HAL cascade by a drift report, this one's prompt is
 //! the user's: "make the sampler emit 200 Hz", "rename this flag", "add a timeout".
 //!
-//! The shape is:
+//! The structure is:
 //!
 //! 1. one **plan** call — the model reads the prompt and the files in `scope` and
 //!    returns a complete rewrite per file;
@@ -95,9 +95,9 @@ pub trait CodeModifyBackend: Send + Sync {
     ///
     /// A build and a test cannot tell a unit from a second, unrelated class the same source declares
     /// beside it: the compiler builds the second, the unit's test builds the header's, and the verdict
-    /// reads green while nothing was implemented (Stage 4b). Only reading the source's shape can say
+    /// reads green while nothing was implemented (Stage 4b). Only reading the source's structure can say
     /// so, which is what `idf_projects::redeclared_contract` does. `None` when the source has the
-    /// scaffold's shape, and for a backend with no single unit to ask about — a free-text change
+    /// scaffold's structure, and for a backend with no single unit to ask about — a free-text change
     /// rewrites whatever files the model chose.
     fn redeclared_contract(&self) -> Option<String> {
         None
@@ -531,7 +531,7 @@ impl ModifyCodeReport {
 ///
 /// Public through `Default` rather than by opening `new()` up, because the *empty* report is a
 /// meaningful value outside this module — a reader that has been handed a rejection and wants to
-/// describe it, or a test that states one, needs the shape without having run the spine.
+/// describe it, or a test that states one, needs the structure without having run the spine.
 impl Default for ModifyCodeReport {
     fn default() -> Self {
         Self::new()
@@ -612,15 +612,15 @@ impl ModifyDriver for CodeDriver<'_> {
         // The **third leg**: a source that turns the unit into a second, unrelated class compiles and
         // passes while implementing nothing (Stage 4b). A green build is therefore not the question —
         // `is it still the unit?` is, and an answer that stopped being one is worse however well it
-        // compiles. The fold runs before this is measured (see the component backend), so a shape that
+        // compiles. The fold runs before this is measured (see the component backend), so a structure that
         // could be repaired mechanically is repaired; only an answer that is *still* not the unit
         // reaches here.
-        let shape_worse = before.redeclared.is_none() && after.redeclared.is_some();
+        let structure_worse = before.redeclared.is_none() && after.redeclared.is_some();
         // Remember what this round ended on, before a rollback restores the files. The report is
         // written from here, so "build 0 → 2 error(s)" — and the messages behind it — survive the
         // revert that removes the broken code from the disk.
         *self.judged.lock().unwrap() = Some(after.clone());
-        if !(build_worse || host_worse || target_worse || shape_worse) {
+        if !(build_worse || host_worse || target_worse || structure_worse) {
             return false;
         }
         let mut report = self.report.lock().unwrap();
@@ -633,7 +633,7 @@ impl ModifyDriver for CodeDriver<'_> {
             show(before.target_tests_passed),
             show(after.target_tests_passed),
         ));
-        if shape_worse {
+        if structure_worse {
             report.log.push(format!(
                 "rolled back: the answer was not the unit — {}",
                 after
@@ -664,7 +664,7 @@ impl ModifyDriver for CodeDriver<'_> {
         // Restore, then **prove** it. A rollback that silently leaves the model's bytes behind is
         // worse than one that fails loudly: the next run would measure the rejected code as its
         // baseline, and a change that is no worse could then be *kept* on top of it. A batch
-        // regeneration showed exactly that shape — a run reported `files_reverted`, and the next
+        // regeneration showed exactly that structure — a run reported `files_reverted`, and the next
         // run's baseline host test failed on the rejected test's own assertion — so the write is
         // checked and a missing original is an error rather than a shrug.
         let Some(original) = self.backups.lock().unwrap().get(&target.id).cloned() else {
@@ -866,7 +866,7 @@ mod tests {
         builds: Mutex<Vec<ErrorsByFile>>,
         host: Mutex<Vec<Option<bool>>>,
         target: Mutex<Vec<Option<bool>>>,
-        /// What the gate's third leg says on each measurement: `None` is the unit's own shape, `Some`
+        /// What the gate's third leg says on each measurement: `None` is the unit's own structure, `Some`
         /// is the refusal. Empty means "always the unit", which is what most tests want.
         redeclared: Mutex<Vec<Option<String>>>,
         build_calls: Mutex<usize>,
@@ -1040,7 +1040,7 @@ mod tests {
     }
 
     /// The gate's **third leg**, proven on the spine: an answer that compiles and passes while it is
-    /// not the unit is rolled back. This is Stage 4b's shape — a source that re-declares its own
+    /// not the unit is rolled back. This is Stage 4b's structure — a source that re-declares its own
     /// class beside the header's — and before this leg it was *kept*: the build was clean and the
     /// test passed because both were the second class's, and nothing was implemented.
     #[tokio::test]
@@ -1049,7 +1049,7 @@ mod tests {
         let refusal =
             "it re-declares `class AirQuality`, which `include/air_quality.hpp` already declares";
 
-        // before: the unit's own shape · after: the answer re-declared it · after the rollback: the
+        // before: the unit's own structure · after: the answer re-declared it · after the rollback: the
         // restored bytes are the unit's again.
         let backend = Fake::new(vec![errs(&[]), errs(&[]), errs(&[])])
             .planning(vec![(

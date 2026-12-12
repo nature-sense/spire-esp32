@@ -3,7 +3,7 @@ import AppKit
 import UniformTypeIdentifiers
 
 /// A table cell's value: one string, or a stacked list of strings (a toolchain arg list, the
-/// sysroot's include dirs). The two shapes a config fact takes, so a row does not have to know
+/// sysroot's include dirs). The two structures a config fact takes, so a row does not have to know
 /// which one it holds.
 private enum FactValue {
     case text(String)
