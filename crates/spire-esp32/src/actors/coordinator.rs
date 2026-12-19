@@ -2382,6 +2382,12 @@ impl CoordinatorActor {
                 crate::subsystems::project::component_provenance::drop_unfollowable_facts(
                     &mut spec,
                 );
+            // The catalogue owns the build requirements (`kconfig`, `seam`, `host_test_requires`):
+            // they are what the scaffold applies, not a matter of authorship. Re-state them on the
+            // spec this fill loaded so a stale graph record — one that predates them, or had them
+            // stripped by an older write — cannot be stored and rendered back over the copy beside
+            // the component. On a component the catalogue does not describe this is a no-op.
+            crate::subsystems::project::component_rows::state_requirements_on(&mut spec);
             match crate::subsystems::project::component_persist::store_component_spec(
                 &record_graph,
                 &library,
@@ -3718,6 +3724,21 @@ impl CoordinatorActor {
             // ── lives in this one router ──
             "project/open" => {
                 return self.handle_project_open(&params).await;
+            }
+            // **Let go of the open project's store.** `project/open` claims the project's own
+            // SeleneDB store (`<root>/.spire/data`) for the project graph, which takes the store's one
+            // exclusive writer lock. Closing the project in the UI only reset Swift state, so that
+            // handle lived until the next open — and the store could not be removed or reopened in
+            // between. This is the release `closeProject` needed; a duplicate close is a no-op.
+            "project/close" => {
+                return self.handle_project_close().await;
+            }
+            // **Forget or remove a project.** Its graph is its own store, beside its logs and
+            // snapshots in `<root>/.spire`, so the prune is that directory: metadata only by default
+            // (`files: false`), or the project directory too (`files: true`). The shared knowledge
+            // store and the component library's store are refused.
+            "project/delete" => {
+                return self.handle_project_delete(&params).await;
             }
             "AnalyzeProject" => {
                 return self.handle_analyze_project(&params).await;
@@ -7093,6 +7114,142 @@ impl CoordinatorActor {
         }
     }
 
+    /// Release the project graph's store handle.
+    ///
+    /// A SeleneDB store has one exclusive writer lock on its WAL file, so the handle `project/open`
+    /// took on `<root>/.spire/data` has to be let go before that directory can be removed (or claimed
+    /// by a different root). Releasing an unopened graph is a no-op.
+    async fn release_project_graph(deps: &CoordinatorFfiDeps) -> Result<(), String> {
+        let (t, r) = tokio::sync::oneshot::channel();
+        if deps
+            .memory_graph_tx
+            .send(MemoryGraphMessage::Release { reply_to: t })
+            .await
+            .is_err()
+        {
+            return Err("MemoryGraph release send failed".to_string());
+        }
+        match r.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(format!("MemoryGraph release: {}", e)),
+            Err(e) => Err(format!("MemoryGraph release lost: {}", e)),
+        }
+    }
+
+    /// `project/close` — let go of the open project's graph handle and shared state.
+    ///
+    /// `closeProject` in the UI only reset its own state; the Rust graph kept holding the store's
+    /// exclusive writer lock until the next `project/open` re-`Initialize`d it. Clearing the shared
+    /// root and analysis keeps later reads from answering against a project the UI has left.
+    async fn handle_project_close(&self) -> serde_json::Value {
+        let (deps, ffi_state) = match self.ffi_deps() {
+            Ok(d) => d,
+            Err(e) => return serde_json::json!({"error": e}),
+        };
+        let was_open = ffi_state
+            .project_root
+            .lock()
+            .map(|root| root.is_some())
+            .unwrap_or(false);
+        if was_open {
+            let _ = deps
+                .tools_watcher_tx
+                .send(FileWatcherMessage::StopWatching)
+                .await;
+            if let Err(e) = Self::release_project_graph(deps).await {
+                return serde_json::json!({"error": e});
+            }
+        }
+        *ffi_state.project_root.lock().unwrap() = None;
+        *ffi_state.analysis.lock().unwrap() = None;
+        serde_json::json!({"closed": true, "wasOpen": was_open})
+    }
+
+    /// `project/delete` — remove a project's graph footprint, and optionally its directory.
+    ///
+    /// Every project-owned record lives in the project's own store (`<root>/.spire/data`, beside its
+    /// logs and snapshots under `<root>/.spire`), so the prune is that directory — not a walk of the
+    /// name/scope-keyed decomposition nodes, which is what a node-level delete would have had to
+    /// cover. The shared stores are left untouched: the user-level knowledge store
+    /// (`~/.spire/knowledge`) and the component library's store (`<libraryRoot>/.spire/data`).
+    ///
+    /// `files` defaults to `false` (metadata only); `files: true` also removes the project directory.
+    /// If the target is the open project, its graph is released first, since the store cannot be
+    /// unlinked while the graph holds its writer lock.
+    async fn handle_project_delete(&self, params: &serde_json::Value) -> serde_json::Value {
+        let (deps, ffi_state) = match self.ffi_deps() {
+            Ok(d) => d,
+            Err(e) => return serde_json::json!({"error": e}),
+        };
+        let root = match params
+            .get("root")
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from)
+        {
+            Some(r) if !r.as_os_str().is_empty() => r,
+            _ => return serde_json::json!({"error": "Missing root"}),
+        };
+        let files = params
+            .get("files")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        // The same resolution `project/open` performs, so the store removed is the one that was
+        // opened: the recent list records the resolved root, and `project/open` reports it back.
+        // Guards are checked against what the caller named *and* what it resolves to: a wrapper
+        // aimed at a protected root must not be able to descend past the refusal.
+        if let Err(e) = crate::subsystems::project::project_delete::delete_targets(&root, files) {
+            return serde_json::json!({"error": e});
+        }
+        let root = resolve_project_root(&root);
+        let targets = match crate::subsystems::project::project_delete::delete_targets(&root, files)
+        {
+            Ok(t) => t,
+            Err(e) => return serde_json::json!({"error": e}),
+        };
+
+        // The open project's graph holds the exclusive WAL lock on its store, so it is let go before
+        // the directory is unlinked — and the shared state cleared so no read answers against a store
+        // that no longer exists. Releasing an unopened graph is a no-op.
+        let open = ffi_state
+            .project_root
+            .lock()
+            .ok()
+            .and_then(|root| root.clone());
+        if let Some(open) = open {
+            if Self::same_root(&open, &root) {
+                let _ = deps
+                    .tools_watcher_tx
+                    .send(FileWatcherMessage::StopWatching)
+                    .await;
+                if let Err(e) = Self::release_project_graph(deps).await {
+                    return serde_json::json!({"error": e});
+                }
+                *ffi_state.project_root.lock().unwrap() = None;
+                *ffi_state.analysis.lock().unwrap() = None;
+            }
+        }
+
+        let mut removed: Vec<String> = Vec::new();
+        for target in &targets {
+            match std::fs::remove_dir_all(target) {
+                Ok(()) => removed.push(target.to_string_lossy().to_string()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return serde_json::json!({
+                        "error": format!("Failed to remove {}: {}", target.display(), e),
+                        "removed": removed,
+                    })
+                }
+            }
+        }
+        serde_json::json!({
+            "deleted": true,
+            "root": root.to_string_lossy().to_string(),
+            "removed": removed,
+            "files": files,
+        })
+    }
+
     /// `device/status` — every platform that declares a board, whether Spire is
     /// connected to it right now, and where artifacts deploy to.
     ///
@@ -9380,12 +9537,23 @@ impl CoordinatorActor {
             }),
         };
         let yaml = spec.as_ref().map(component_spec::render_yaml);
-        // The same check the audit reports, so a pane opened on a component says whether its record can
-        // be followed without a second call. A shipped component's record is the template's, and a
-        // component nobody has described has no record to follow.
+        // The same check the row (`project/componentStatus`) and the audit report, so a pane opened on
+        // a component says whether its record can be followed without a second call — and offers the
+        // one door that clears it. For a **stored** spec that is `problems`, which also compares the
+        // graph's spec with the `SPIRE.component.yaml` beside it: a component whose only finding is
+        // that the copy disagrees would otherwise show a triangle with no repair here. An implied spec
+        // has no stored record for a copy to disagree with, so the provenance rules are the whole
+        // check. A shipped component's record is the template's, and a component nobody has described
+        // has no record to follow.
         let problems = match &spec {
             Some(spec) if !crate::build::idf_projects::is_framework_component(&name) => {
-                crate::subsystems::project::component_provenance::provenance_problems(&root, spec)
+                if stored {
+                    crate::subsystems::project::component_provenance::problems(&root, &name, spec)
+                } else {
+                    crate::subsystems::project::component_provenance::provenance_problems(
+                        &root, spec,
+                    )
+                }
             }
             _ => Vec::new(),
         };

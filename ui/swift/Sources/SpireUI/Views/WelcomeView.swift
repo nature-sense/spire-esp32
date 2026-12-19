@@ -10,10 +10,18 @@ import AppKit
 ///
 /// The icon bar stays. It is the application's own navigation, and nothing here is about a project —
 /// there is not one open yet.
+/// A delete waiting for confirmation: which recent project, and whether its folder goes too.
+private struct PendingDelete: Identifiable {
+    let id = UUID()
+    let project: RecentProject
+    let files: Bool
+}
+
 struct WelcomeView: View {
     @Environment(SpireBridge.self) private var bridge
     @Environment(AppTheme.self) private var theme
     @State private var isOpening = false
+    @State private var pendingDelete: PendingDelete?
 
     var body: some View {
         // No masthead: the app's name and hammer now live at the right end of the workspace bar,
@@ -55,6 +63,29 @@ struct WelcomeView: View {
             .background(theme.background)
         )
         .onAppear { bridge.loadRecentProjects() }
+        .alert(item: $pendingDelete) { pending in
+            Alert(
+                title: Text(
+                    pending.files
+                        ? "Delete “\(pending.project.name)” and its folder?"
+                        : "Delete “\(pending.project.name)”’s Spire data?"
+                ),
+                message: Text(
+                    pending.files
+                        ? "This removes the project folder and all of its Spire records. This cannot be undone."
+                        : "This removes the project’s Spire records (.spire: graph store, logs and snapshots). The project folder is left untouched."
+                ),
+                primaryButton: .destructive(Text(pending.files ? "Delete Folder" : "Delete Data")) {
+                    Task {
+                        await bridge.deleteProject(
+                            root: pending.project.path,
+                            deleteFiles: pending.files
+                        )
+                    }
+                },
+                secondaryButton: .cancel()
+            )
+        }
     }
 
     // MARK: - Open
@@ -134,6 +165,24 @@ struct WelcomeView: View {
             }
             .buttonStyle(.plain)
             .help("Remove from recent projects")
+
+            // Deleting is a different act from forgetting the list entry: metadata only by default,
+            // the folder as an explicit second choice, each behind a confirmation.
+            Menu {
+                Button("Delete Spire Data…", role: .destructive) {
+                    pendingDelete = PendingDelete(project: project, files: false)
+                }
+                Button("Delete Project Folder…", role: .destructive) {
+                    pendingDelete = PendingDelete(project: project, files: true)
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.appSize(13))
+                    .foregroundStyle(theme.textTertiary)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("Delete project…")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)

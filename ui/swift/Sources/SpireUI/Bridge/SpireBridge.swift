@@ -409,6 +409,45 @@ final class SpireBridge {
         recentProjects = RecentProject.load()
     }
 
+    /// Delete a project's Spire records, and optionally its directory.
+    ///
+    /// A project's graph is its own store (`<root>/.spire/data`) beside its logs and snapshots, so
+    /// the core prunes it as a directory: `deleteFiles: false` (the default) removes `<root>/.spire`
+    /// and leaves the source tree; `deleteFiles: true` also removes the project directory. The core
+    /// refuses the shared stores (the user-level knowledge store and the component library's), as
+    /// well as the filesystem root and the home directory. A refusal arrives as `error` and leaves
+    /// the recent list alone, so the entry stays for a retry.
+    func deleteProject(root: String, deleteFiles: Bool = false) async {
+        do {
+            let body: [String: Any] = [
+                "method": "project/delete",
+                "params": ["root": root, "files": deleteFiles]
+            ]
+            let data = try JSONSerialization.data(withJSONObject: body)
+            let reply = try await backend.send(data)
+            let obj = (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any]
+            if let error = obj?["error"] as? String {
+                Logger(subsystem: "spire", category: "menu")
+                    .error("deleteProject failed for \(root): \(error)")
+                return
+            }
+            // The core answers with the root it resolved (`resolve_project_root`), which is the
+            // spelling `project/open` recorded in the recent list and left in `projectRoot`.
+            let resolved = obj?["root"] as? String ?? root
+            await MainActor.run {
+                // Deleting the open project is also a close: the core has already released its
+                // store and cleared the shared root, and the UI moves back to the welcome screen.
+                if self.projectRoot == resolved || self.projectRoot == root { self.closeProject() }
+                RecentProject.remove(path: resolved)
+                if root != resolved { RecentProject.remove(path: root) }
+                self.recentProjects = RecentProject.load()
+            }
+        } catch {
+            Logger(subsystem: "spire", category: "menu")
+                .error("deleteProject failed for \(root): \(String(describing: error))")
+        }
+    }
+
     private func rootParams(_ root: String?) -> [String: Any] {
         if let root, !root.isEmpty {
             return ["root": root]
@@ -892,6 +931,23 @@ final class SpireBridge {
         planVisible = false
         buildEvents = []
         buildRunning = false
+
+        // Let go of the project graph's store handle in the core (`project/close`). `project/open`
+        // claims the project's own SeleneDB store, which holds one exclusive writer lock, so a close
+        // that only reset Swift state left the lock held until the next open. Fire-and-forget
+        // because closing is synchronous UI state; the core's close is a no-op when nothing is open.
+        // `backend` is the Sendable piece, so the task captures it rather than the whole bridge.
+        let backend = self.backend
+        Task {
+            let body: [String: Any] = ["method": "project/close", "params": [String: Any]()]
+            guard let data = try? JSONSerialization.data(withJSONObject: body) else { return }
+            do {
+                _ = try await backend.send(data)
+            } catch {
+                Logger(subsystem: "spire", category: "menu")
+                    .error("project/close failed: \(String(describing: error))")
+            }
+        }
     }
 
     // MARK: - Push Event Stream

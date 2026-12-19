@@ -1761,3 +1761,53 @@ Gates at Phase 22 (the full suite was measured on the tree that also carries Pha
 | `swift build` in `ui/swift` | `Build complete!` (prose-only Swift edits) |
 
 **What is still not true.** Reconciliation walks the catalogue's rows, so a component the catalogue does not describe is left exactly as its record states — there is no second authority to reconcile it against. And a stale stored spec is reconciled when `idf_component_backfill` runs; until that door is opened the audit still reports it, because nothing rewrites a store behind a read.
+
+## Phase 23 — a project can be deleted, and its store let go
+
+The welcome list could only *forget* a project: the X edited `~/.spire/<app>/recent-projects.json` and left every record where it was. There was no door to remove a project from Spire, and no door to let go of the store an open project holds.
+
+Two RPCs beside `project/open`:
+
+- `project/delete { root, files }` — removes the project's footprint. `files` defaults to `false`: metadata only, `<root>/.spire` (the project's SeleneDB store, its logs and snapshots), source tree untouched. `files: true` also removes the project directory. Reply: `{ deleted, root, removed[], files }`.
+- `project/close` — releases the project graph's store handle and clears the shared project root and analysis. Reply: `{ closed, wasOpen }`.
+
+**Why deleting a directory is the complete prune.** Every project-owned record is in the one per-project store `project/open` initialises (`<root>/.spire/data`): the Project node, file and build nodes, BuildSystem/BuildTarget/Dependency/Platform nodes, the AppSpec and composition decompositions, the project's own component specs, design records and edit history. Removing `.spire` therefore leaves nothing dangling and needs no node walk. `spire-core`'s `memory_graph` has no drop-store message, so a prune by store is the only store-level door there is.
+
+**What is deliberately not removed.** Two stores are shared: the user-level knowledge store (`~/.spire/knowledge`, corpus-keyed) and the component library's store (`<libraryRoot>/.spire/data`). Both are refused, beside the filesystem root and `$HOME`, by `project_delete::delete_targets` (`crates/spire-esp32/src/subsystems/project/project_delete.rs`, a pure function with its own unit tests). Two details of the guard matrix:
+
+- guards are checked against the root the caller named **and** the root `resolve_project_root` resolves it to, so a wrapper directory aimed at a protected path cannot descend past the refusal;
+- a root that does not exist yields no targets, so a repeated delete is a no-op (`deleted: true`, `removed: []`) rather than an error.
+
+**The order that matters.** A SeleneDB store takes an exclusive OS lock on its WAL file. `project/open` claims the project's store for the project graph, so deleting the open project (or closing it) has to `Release` the handle first. `project/delete` does that when the target matches the open project, then clears `project_root`/`analysis` so no read answers against a store that no longer exists. Before this phase, `closeProject()` reset Swift state and left the writer lock held until the next `project/open` re-`Initialize`d the store; `project/close` is that release, and a close with nothing open is a no-op.
+
+**Swift.** `SpireBridge.deleteProject(root:deleteFiles:)` sends the RPC, refuses to close or forget on the core's `error`, and on success closes the UI if the deleted project was the open one and removes the recent entry (using the resolved root the core answers with). `WelcomeView`'s recent row gains a `⋯` menu with "Delete Spire Data…" (metadata only, the default) and "Delete Project Folder…" (explicit), each behind a destructive `.alert`. `closeProject()` now also sends `project/close` fire-and-forget, capturing the Sendable `backend` rather than the bridge.
+
+Tests:
+
+| Test | What it pins |
+| --- | --- |
+| `deleting_the_open_project_releases_its_store_and_removes_its_metadata` (`tests/project_delete_tests.rs`) | deleting the open project: `.spire` gone, source intact, shared root cleared (a following `project/close` answers `wasOpen: false`) |
+| `closing_a_project_releases_its_store_so_another_actor_can_open_it` | `project/close` lets a second real `MemoryGraphActor` take the WAL lock while the store stays on disk; a second close answers `wasOpen: false` |
+| `deleting_with_files_removes_the_project_directory` | `files: true` removes the directory after its metadata |
+| `the_shared_stores_and_the_filesystem_are_refused` | `/`, `$HOME` and `SPIRE_LIBRARY_ROOT` refused; the library stays; a missing root is `deleted: true` with `removed: []` |
+| `delete_targets` unit tests (`project_delete.rs` tests) | the pure guard matrix: `/`, missing root, metadata vs files targets, library root, home |
+| `DeleteProjectTests.swift` | the Swift envelope: `project/delete { root, files }`, closing the open project on success, and a refusal leaving the recent list and open project alone |
+
+Gates at Phase 23:
+
+| Gate | Result |
+| --- | --- |
+| `cargo test -p spire-esp32 --all-targets` | 40 test-result lines: 1013 passed, 0 failed, 21 ignored, `EXIT 0` — includes the new `project_delete_tests` target (4 tests) and 5 new `project_delete` unit tests |
+| `cargo test -p spire-esp32 --test project_delete_tests` | 4 passed, 0 failed |
+| `cargo test -p spire-esp32 --lib project_delete` | 5 passed, 0 failed |
+| `cargo clippy -p spire-esp32 --all-targets` | `EXIT 0`; no warning names a file this phase wrote — the `project_delete_tests` summary line is the shared `tests/common/mod.rs:174` `while_let_loop`, a duplicate |
+| `rustfmt --edition 2021 --check` on the touched files | clean on `coordinator.rs`, `project_delete.rs` and `project_delete_tests.rs`; `mod.rs` is a one-line addition (recursing from it still reports the pre-existing `composition_graph.rs` import order, untouched here) |
+| `swift build` in `ui/swift` | `Build complete!` |
+| `swift test --filter DeleteProjectTests` / `CloseProjectTests` | 2 passed / 1 passed, 0 failed |
+
+**What is still not true.** Three boundaries:
+
+- **the knowledge store is left alone on purpose.** `~/.spire/knowledge` is corpus-keyed and shared across projects, so nothing here can tell which custom corpora a deleted project ingested; a project's self-ingested corpora therefore survive as a named follow-up rather than being guessed at;
+- **`files: true` removes the resolved project root**, which is what the recent list and `projectRoot` record; a wrapper directory above a double-nested project stays;
+- **the delete is a directory removal, not a graph drop.** That is complete only because every project-owned record lives in the per-project store; a future record type written to a shared store would need its own removal here, and none exists in the graph API to call.
+

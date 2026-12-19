@@ -27,6 +27,7 @@ pub use project_analyzer::{
 pub mod project_build;
 pub use project_build::{ProjectBuildActor, ProjectBuildMessage};
 pub mod project_creation;
+pub mod project_delete;
 pub use project_creation::{
     CreationStep, CreationStepType, PlanGenerationResult, ProjectCreationActor,
     ProjectCreationMessage, StepExecutionResult, StepStatus,
