@@ -274,8 +274,11 @@ struct ComponentStatusLegend: View {
                  + "true, or refused and reverted. Orange means the code was kept but the record of it "
                  + "was not written.")
             item("exclamationmark.triangle.fill", "sources",
-                 "④ audit — the device-facts page the spec's facts cite: does every fact point at this "
-                 + "part's own document?")
+                 "④ audit — why the record cannot be trusted: the `device-facts` page the spec's "
+                 + "facts cite (every fact must point at this part's own document), the build "
+                 + "requirements the catalogue states (sdkconfig lines, the host seam, the host "
+                 + "test's include roots), or the SPIRE.component.yaml beside it disagreeing with "
+                 + "the graph. Repair record clears it; Write does not.")
         }
         .font(.appMicro)
         .foregroundStyle(theme.textTertiary)

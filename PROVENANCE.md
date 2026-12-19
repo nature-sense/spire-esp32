@@ -1727,3 +1727,37 @@ line a person got wrong first.
 The claim, now that it lands: **a capability name is a line in a file a person can open, and the only thing
 a rebuild is still needed for is a structure.**
 
+## Phase 22 — a stale requirement is reconciled, not left standing
+
+Phase 17 made the three build requirements (`kconfig`, `seam`, `host_test_requires`) the **catalogue's** to state, with `component_rows::state_requirements_on` as the projection into a record. The projection was applied where a spec was *minted* — `spec_from_row`, and `implied_component_spec`'s no-copy fallback — and nowhere a spec was *read*: `implied_component_spec` returned a copy exactly as it sat on disk, `idf_add_component` stored the fields the caller stated, and `backfill_from_rows` answered `Kept` to any stored spec. So a record seeded before the three fields existed — or one whose copy an older write had re-rendered from a stale record — kept a graph spec the build disagreed with, and the audit's `catalogue_disagreements` reported it as a finding the doors that write records never touched.
+
+Three doors now state the catalogue's three fields, and one reconciles what is already stored:
+
+- **`idf_add_component`** (`build_manager.rs:2514`) applies `state_requirements_on` to the spec it builds, before `validate`, so a component added under a name the catalogue describes arrives stating what its build needs — exactly as a backfill and a fill do. A name the table does not describe is left exactly as stated.
+- **`implied_component_spec`** (`component_persist.rs:549`) applies it to a copy that is read, as it already did to a minted spec. The copy is the author's record of everything *but* the requirement, so a copy that lost the three fields can no longer seed a record the build disagrees with. **The read is still a projection**: the person's bytes on disk are untouched, which is the line Phase 16 drew around prose the author wrote.
+- **`backfill_from_rows`** (`:736`) is the door that heals a store already seeded. A stored spec is compared with `state_requirements_on` applied to a clone; where the two differ, the correction is handed to `component_provenance::repair_component`, whose `RepairKind::Requirements` branch is the factual correction the repair already owns — it re-states the requirements, re-decides through the preserved door and re-renders the copy, behind its own guards. A spec the catalogue agrees with, or one it does not describe, is untouched and still `Kept`.
+
+`BackfillVerdict::Reconciled` (`:646`) is the new outcome, and the report (`backfill_answer`) gains a `"reconciled"` count beside `written`. A `RepairVerdict::Refused`, or a store that would not take the correction, is reported `Refused` with the repair's own words, so a reconcile that did not land never reads as a cleared finding.
+
+The Swift side is prose only: `ComponentStatus.swift`'s audit doc and the legend in `Controls.swift` now name the three requirements, and `ComponentDetailView.swift`'s repair help says that a finding there is cleared by Repair record, not by Write.
+
+Tests:
+
+| Test | What it pins |
+| --- | --- |
+| `every_shipped_component_spec_states_the_catalogues_requirements` (`component_spec_tests.rs:384`) | `state_requirements_on` is a fixed point of every shipped `SPIRE.component.yaml` — a write that re-rendered a stale record over a copy is caught by comparison rather than by eye |
+| `an_implied_spec_restates_the_requirements_a_copy_dropped` (`:433`) | a copy stripped of the three fields arrives at a first edit carrying the catalogue's own requirements, and the copy on disk is unchanged |
+| `a_stale_requirement_is_reconciled_not_left_standing` (`component_backfill_tool_tests.rs:382`) | a store seeded without them: backfill answers `reconciled: 1`, the graph and the copy both state the three fields, and `idf_component_audit` reports no problems afterwards |
+
+Gates at Phase 22 (the full suite was measured on the tree that also carries Phase 23, whose files are disjoint from these):
+
+| Gate | Result |
+| --- | --- |
+| `cargo test -p spire-esp32 --all-targets` | 40 test-result lines: 1013 passed, 0 failed, 21 ignored, `EXIT 0` |
+| `cargo test -p spire-esp32 --test component_spec_tests` | 6 passed, 0 failed |
+| `cargo test -p spire-esp32 --test component_backfill_tool_tests` | 7 passed, 0 failed |
+| `cargo clippy -p spire-esp32 --all-targets` | `EXIT 0`; `build_manager.rs`'s three warnings are lines 122, 3999 and 4078 — none in the lines added at `:2509`–`2517` |
+| `rustfmt --edition 2021 --check` on the four touched Rust files | clean |
+| `swift build` in `ui/swift` | `Build complete!` (prose-only Swift edits) |
+
+**What is still not true.** Reconciliation walks the catalogue's rows, so a component the catalogue does not describe is left exactly as its record states — there is no second authority to reconcile it against. And a stale stored spec is reconciled when `idf_component_backfill` runs; until that door is opened the audit still reports it, because nothing rewrites a store behind a read.

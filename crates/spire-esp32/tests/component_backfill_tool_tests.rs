@@ -23,6 +23,7 @@ use spire_esp32::build::edit_history::library_name;
 use spire_esp32::build::idf_projects::{component_kind_line, ComponentKind};
 use spire_esp32::subsystems::project::component_persist;
 use spire_esp32::subsystems::project::component_rows::{row_for, rows, spec_from_row};
+use spire_esp32::subsystems::project::component_spec::{ComponentSource, ComponentSpec};
 use tokio::sync::{mpsc, oneshot};
 
 /// A real `MemoryGraphActor` over a fresh in-memory store, initialized like the app's.
@@ -371,4 +372,92 @@ async fn a_shipped_component_is_kept_and_never_written() {
             "nothing is stored for {name}"
         );
     }
+}
+/// **A record seeded before the requirements existed heals on the next backfill** — the `ble` dead
+/// end, closed at the store. A graph whose spec disagrees with the catalogue's three requirement
+/// fields is corrected through the repair's one factual correction and reported `reconciled`, so the
+/// finding does not stand as a triangle no door can clear. Nothing else about the record moves, and
+/// the copy beside the component is re-rendered so no disagreement is left to report.
+#[tokio::test]
+async fn a_stale_requirement_is_reconciled_not_left_standing() {
+    let library_dir = scratch_library();
+    let root = library_dir.path().to_string_lossy().to_string();
+    add_component_dir(library_dir.path(), "ble", ComponentKind::Library);
+    let graph = fresh_graph(library_dir.path()).await;
+    let library = library_name(&root);
+
+    // The state an older write left: `ble`'s spec stored and rendered without the three requirement
+    // fields the catalogue states.
+    let mut stale = ComponentSpec::new("ble", ComponentKind::Library);
+    stale.description = "A BLE GATT peripheral.".to_string();
+    assert!(stale.kconfig.is_empty() && stale.seam.is_none());
+    component_persist::store_component_spec(&graph, &library, &stale)
+        .await
+        .expect("the stale spec is stored");
+    component_persist::decide_component_spec(&graph, &library, &stale, ComponentSource::Stated)
+        .await
+        .expect("the stale spec is decided");
+    component_persist::write_component_spec_file(library_dir.path(), "ble", &stale)
+        .expect("the stale copy is rendered");
+
+    let (bm, bm_rx) = mpsc::channel(64);
+    let _bm = BuildManagerActor::new(graph.clone()).spawn(bm_rx);
+    let report = call(
+        &bm,
+        "idf_component_backfill",
+        serde_json::json!({ "root": root }),
+    )
+    .await;
+
+    assert!(report.get("error").is_none(), "the backfill runs: {report}");
+    assert_eq!(report["written"], 0, "nothing new is minted: {report}");
+    assert_eq!(
+        report["reconciled"], 1,
+        "the stale record is corrected: {report}"
+    );
+    let (outcome, reason) = outcome_of(&report, "ble").expect("ble is in the report");
+    assert_eq!(outcome, "reconciled", "{report}");
+    assert!(reason.is_some(), "a reconcile says what it did: {report}");
+
+    // The store now states the catalogue's three fields…
+    let row = row_for("ble").expect("the catalogue describes ble");
+    let healed = component_persist::load_component_spec(&graph, &library, "ble")
+        .await
+        .expect("the graph answers")
+        .expect("the spec is stored");
+    assert_eq!(
+        healed.kconfig,
+        row.requirements
+            .kconfig
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+    );
+    assert!(healed.seam.is_some(), "the seam is re-stated: {healed:?}");
+    assert_eq!(
+        healed.host_test_requires,
+        row.requirements
+            .host_test_requires
+            .iter()
+            .map(|root| root.to_string())
+            .collect::<Vec<_>>()
+    );
+
+    // …and so does the copy beside it, so there is no disagreement left to report.
+    let text = std::fs::read_to_string(copy_of(library_dir.path(), "ble")).expect("the copy");
+    assert!(
+        text.contains("kconfig:"),
+        "the copy was re-rendered: {text}"
+    );
+
+    let audited = call(
+        &bm,
+        "idf_component_audit",
+        serde_json::json!({ "root": root, "name": "ble" }),
+    )
+    .await;
+    assert_eq!(
+        audited["problems"], 0,
+        "no finding is left standing: {audited}"
+    );
 }

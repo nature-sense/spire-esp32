@@ -22,7 +22,9 @@ use std::path::{Path, PathBuf};
 
 use serde_yaml::Value;
 use spire_esp32::build::idf_projects::{self, ComponentKind};
-use spire_esp32::subsystems::project::{component_provenance, component_spec};
+use spire_esp32::subsystems::project::{
+    component_persist, component_provenance, component_rows, component_spec,
+};
 
 const SPEC_FILE: &str = "SPIRE.component.yaml";
 
@@ -371,4 +373,107 @@ fn a_rendered_copy_agrees_with_the_record_and_a_moved_field_is_reported() {
     let reported = component_provenance::record_disagreements(root, "sps30", &spec);
     assert_eq!(reported.len(), 1, "{reported:?}");
     assert!(reported[0].contains("as its description"), "{reported:?}");
+}
+/// **A shipped copy states exactly what the catalogue states** — the three build requirements
+/// (`kconfig`, `seam`, `host_test_requires`) are the catalogue's, not an author's, so a copy that has
+/// had them stripped (or that predates them) is a record the build disagrees with, and the first edit
+/// that backfills from it would carry the loss into the graph. `state_requirements_on` is a fixed
+/// point of every shipped spec: applying it must change nothing. This is the check the `ble` dead end
+/// needed — a write re-rendered a stale record over the copy, and nothing compared the two.
+#[test]
+fn every_shipped_component_spec_states_the_catalogues_requirements() {
+    let root = common::idf_root();
+    let specs = shipped_specs(&root);
+    assert!(
+        specs.len() >= 10,
+        "the walk found {} specs under {} — it is not finding the library",
+        specs.len(),
+        root.join("components").display()
+    );
+
+    let mut problems = Vec::new();
+    for path in &specs {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) => {
+                problems.push(format!("{}: cannot be read: {e}", path.display()));
+                continue;
+            }
+        };
+        let spec = match component_spec::parse_yaml(&text) {
+            Ok(spec) => spec,
+            Err(e) => {
+                problems.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+        };
+        let mut normalized = spec.clone();
+        component_rows::state_requirements_on(&mut normalized);
+        if normalized != spec {
+            problems.push(format!(
+                "{}: the copy disagrees with the catalogue's build requirements (kconfig / seam / \
+                 host_test_requires) — a write re-rendered a stale record over it",
+                path.strip_prefix(&root).unwrap_or(path).display()
+            ));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "the shipped specs disagree with the catalogue:\n  {}",
+        problems.join("\n  ")
+    );
+}
+
+/// **A copy that lost its requirements does not seed a record without them** — the regression the
+/// `ble` dead end shipped. The first edit backfills from [`component_persist::implied_component_spec`],
+/// so a copy that predates the three fields (or had them stripped by an older write) has to arrive
+/// carrying the catalogue's own requirements. The read is a projection, not a write: the person's
+/// bytes are left exactly as they are on disk.
+#[test]
+fn an_implied_spec_restates_the_requirements_a_copy_dropped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let dir = root.join("components").join("ble");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("CMakeLists.txt"),
+        format!(
+            "{}\n",
+            idf_projects::component_kind_line(ComponentKind::Library)
+        ),
+    )
+    .unwrap();
+
+    // The copy as an older write left it: the prose and the invariants, and none of the three
+    // requirement fields.
+    let stripped = "\
+name: ble
+kind: library
+description: A BLE GATT peripheral.
+";
+    std::fs::write(dir.join(SPEC_FILE), stripped).unwrap();
+
+    let row = component_rows::row_for("ble").expect("the catalogue describes ble");
+    let expected = component_rows::spec_from_row(row);
+    // The row has to be a meaningful target: `ble` requires a sdkconfig, a seam and a host-test root.
+    assert!(
+        !expected.kconfig.is_empty()
+            && expected.seam.is_some()
+            && !expected.host_test_requires.is_empty(),
+        "the ble row states all three requirements: {expected:?}"
+    );
+
+    let implied =
+        component_persist::implied_component_spec(root, "ble").expect("a spec is implied");
+    // The copy is what was read — its own prose survives, and the requirements are the catalogue's.
+    assert_eq!(implied.description, "A BLE GATT peripheral.");
+    assert_eq!(implied.kconfig, expected.kconfig);
+    assert_eq!(implied.seam, expected.seam);
+    assert_eq!(implied.host_test_requires, expected.host_test_requires);
+    // And the read wrote nothing: the copy is still the person's bytes.
+    assert_eq!(
+        std::fs::read_to_string(dir.join(SPEC_FILE)).unwrap(),
+        stripped,
+        "a read is a projection, never a write"
+    );
 }

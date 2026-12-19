@@ -508,11 +508,13 @@ pub async fn decide_component_spec(
 /// falls back to name and kind rather than repeating a lie. No prose is ever invented — an absent
 /// copy is still an honest spec with nothing said.
 ///
-/// The **requirements** are the one thing the fallback adds, and they are not invented either: the
-/// catalogue row states them ([`component_rows::state_requirements_on`]) because the scaffold reads the
-/// row, so a minted spec that stayed silent about them would be a record disagreeing with the build on
-/// the day it was written. A copy that is there is left exactly as its author wrote it — including a
-/// stale requirement, which the audit reports and the repair corrects rather than this read settling.
+/// The **requirements** are the one thing the fallback re-states, and they are not invented either:
+/// the catalogue row states them ([`component_rows::state_requirements_on`]) because the scaffold
+/// reads the row, so a spec that stayed silent about them — or stated them differently — would be a
+/// record disagreeing with the build on the day it was written. Applied to the minted spec **and** to
+/// a copy that is read: the copy is the author's record of everything but the requirement, and a copy
+/// that predates the three fields (or had them stripped by an older write) must not seed a record the
+/// build disagrees with. Everything the author did write is left exactly as it is.
 ///
 /// A name with no directory is refused with the path it looked in, and a component whose manifest
 /// states no kind is refused by name, because the kind decides the skeleton and is not recoverable.
@@ -539,6 +541,12 @@ pub fn implied_component_spec(root: &Path, name: &str) -> Result<ComponentSpec, 
                 // The directory is the component's identity; a copy that names it differently in
                 // case or punctuation is the same component, so the tree's spelling wins.
                 spec.name = ident;
+                // The copy is the author's record of everything **but** the requirement, and this
+                // fallback is what a first edit backfills from: re-state the catalogue's three fields
+                // so a copy that predates them (or had them stripped by an older write) cannot seed a
+                // record the build disagrees with. A copy that already carries them is unchanged, and
+                // a component the catalogue does not describe is left exactly as it is written.
+                component_rows::state_requirements_on(&mut spec);
                 return Ok(spec);
             }
         }
@@ -630,6 +638,12 @@ pub fn write_component_spec_file(
 pub enum BackfillVerdict {
     /// The component is here and nothing described it yet: the row was stored, decided and rendered.
     Written,
+    /// The graph holds a spec, but its build requirements disagree with the catalogue — the record
+    /// predates them or had them stripped by an older write — so the record was corrected through
+    /// [`RepairKind::Requirements`](super::component_provenance::RepairKind::Requirements) and
+    /// re-rendered. A store seeded before the requirements feature heals here rather than standing as
+    /// a finding nobody can clear.
+    Reconciled,
     /// The graph or the copy beside the component already says what it is, so the row was not read.
     Kept,
     /// The row names a component this project does not have — it belongs to another project.
@@ -661,7 +675,12 @@ pub struct BackfilledComponent {
 /// 1. **A row is only read where neither source says anything yet.** A stored spec (the graph's
 ///    authority) or a `SPIRE.component.yaml` beside the component (the copy the first edit backfills
 ///    from) is [`BackfillVerdict::Kept`]: this walks blanks, it does not overwrite anybody's record —
-///    that is `idf_component_spec`'s business, and it is asked for by name.
+///    that is `idf_component_spec`'s business, and it is asked for by name. The **build
+///    requirements** are the one exception: they are the catalogue's to state, not an author's, so a
+///    stored spec that disagrees with them is reconciled through the repair's
+///    [`Requirements`](super::component_provenance::RepairKind::Requirements) correction and reported
+///    [`BackfillVerdict::Reconciled`]. That is what heals a store seeded before the three fields
+///    existed without asking anybody to find the repair.
 /// 2. **A row for a component the project does not have is skipped, not failed**
 ///    ([`row_is_here`](super::component_rows::row_is_here)): one table serves every project, and
 ///    minting a spec for a component whose directory is absent would put a contract in the graph for
@@ -714,14 +733,53 @@ pub async fn backfill_from_rows(
             );
             continue;
         }
-        if load_component_spec(mg_tx, &library, &ident)
-            .await?
-            .is_some()
-        {
-            answer(
-                BackfillVerdict::Kept,
-                Some("the graph already holds a spec for it".to_string()),
-            );
+        if let Some(stored) = load_component_spec(mg_tx, &library, &ident).await? {
+            // The graph has a spec — but the catalogue's three requirement fields are the build's,
+            // not an author's, and a record seeded before they existed (or stripped by an older
+            // write) would otherwise stand as a disagreement no door in the pane could clear. Detect
+            // it locally, then hand the correction to the one repair — which re-states the
+            // requirements, re-decides through the preserved door and re-renders the copy, all
+            // behind the guards that refuse to render over a copy stating something the graph does
+            // not hold. A spec the catalogue agrees with, or one it does not describe, is untouched.
+            let mut wanted = stored.clone();
+            component_rows::state_requirements_on(&mut wanted);
+            if wanted == stored {
+                answer(
+                    BackfillVerdict::Kept,
+                    Some("the graph already holds a spec for it".to_string()),
+                );
+                continue;
+            }
+            match super::component_provenance::repair_component(mg_tx, root, &library, &ident)
+                .await
+            {
+                Ok(outcome) => {
+                    use super::component_provenance::RepairVerdict;
+                    let verdict = match outcome.outcome {
+                        RepairVerdict::Repaired => BackfillVerdict::Reconciled,
+                        RepairVerdict::Clean => BackfillVerdict::Kept,
+                        RepairVerdict::Refused => BackfillVerdict::Refused,
+                    };
+                    answer(
+                        verdict,
+                        outcome.reason.or_else(|| {
+                            Some(format!(
+                                "the graph's requirements disagreed with the catalogue ({})",
+                                ident
+                            ))
+                        }),
+                    );
+                }
+                // The store would not take the correction: said rather than reported as done, so a
+                // reconcile that did not land never reads as a cleared finding.
+                Err(e) => answer(
+                    BackfillVerdict::Refused,
+                    Some(format!(
+                        "the graph holds a spec whose requirements the catalogue states differently, and \
+                         the correction did not land: {e}"
+                    )),
+                ),
+            }
             continue;
         }
         let copy = root
@@ -778,6 +836,7 @@ pub async fn backfill_answer(
             serde_json::json!({
                 "root": root,
                 "written": count(BackfillVerdict::Written),
+                "reconciled": count(BackfillVerdict::Reconciled),
                 "kept": count(BackfillVerdict::Kept),
                 "absent": count(BackfillVerdict::Absent),
                 "refused": count(BackfillVerdict::Refused),

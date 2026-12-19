@@ -2506,6 +2506,14 @@ impl BuildManagerActor {
                                     address: (!address.is_empty()).then_some(address),
                                 });
                             }
+                            // The catalogue owns the build requirements (`kconfig`, `seam`,
+                            // `host_test_requires`): a component added under a name the table
+                            // describes arrives stating them, exactly as a backfill and a fill do.
+                            // The caller names a component, not the sdkconfig lines its build needs;
+                            // a name the table does not describe is left exactly as stated.
+                            crate::subsystems::project::component_rows::state_requirements_on(
+                                &mut spec,
+                            );
                             if let Err(e) = spec.validate() {
                                 serde_json::json!({
                                     "error": format!("idf_add_component: {e}"),

@@ -95,7 +95,8 @@ struct ComponentStatus: Decodable, Equatable, Identifiable {
     /// gate), so the row reads that answer rather than deriving a second one that could drift.
     var recordUndecided: Bool
     /// **Why the record cannot be trusted**, in the check's own words: the part's own `device-facts`
-    /// document, a kind the manifest agrees with, a device a driver has — and the rendered
+    /// document, a kind the manifest agrees with, a device a driver has, the build requirements the
+    /// catalogue states (`kconfig`, `seam`, `host_test_requires`) — and the rendered
     /// `SPIRE.component.yaml` beside the component saying the same thing as the graph's spec.
     ///
     /// The same sentences `idf_component_audit` reports and the shipped-spec test runs, asked of the

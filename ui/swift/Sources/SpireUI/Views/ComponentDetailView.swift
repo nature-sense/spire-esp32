@@ -227,9 +227,13 @@ struct ComponentDetailView: View {
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Text("A repair records the part's own `device-facts` document and nothing beside it. "
-                 + "The prose, the invariants, the roles and the device are left exactly as they "
-                 + "are, and a component with no record at all is refused rather than created.")
+            Text("A repair makes one correction and re-checks the record: it takes the build "
+                 + "requirements from the catalogue (sdkconfig lines, the host seam, the host "
+                 + "test's include roots), records the part's own `device-facts` document, or "
+                 + "re-renders the copy beside the component. The prose, the invariants, the roles "
+                 + "and the device are left exactly as they are, and a component with no record at "
+                 + "all is refused rather than created.\n\nWrite changes the code — a finding here "
+                 + "is cleared by Repair record, not by Write.")
                 .font(.appMicro)
                 .foregroundStyle(theme.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -242,8 +246,9 @@ struct ComponentDetailView: View {
                 }
                 .buttonStyle(QuietButtonStyle())
                 .disabled(running)
-                .help("Record the part's own device-facts document, and nothing beside it — "
-                      + "refused when the corpus ships no page of its own")
+                .help("Correct the record: the catalogue's requirements, the part's own "
+                      + "device-facts document, or the copy beside it — refused when the tree and "
+                      + "the corpus cannot settle it")
             }
             .font(.appSmall)
         }
