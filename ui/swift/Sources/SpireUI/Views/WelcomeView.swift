@@ -10,18 +10,10 @@ import AppKit
 ///
 /// The icon bar stays. It is the application's own navigation, and nothing here is about a project —
 /// there is not one open yet.
-/// A delete waiting for confirmation: which recent project, and whether its folder goes too.
-private struct PendingDelete: Identifiable {
-    let id = UUID()
-    let project: RecentProject
-    let files: Bool
-}
-
 struct WelcomeView: View {
     @Environment(SpireBridge.self) private var bridge
     @Environment(AppTheme.self) private var theme
     @State private var isOpening = false
-    @State private var pendingDelete: PendingDelete?
 
     var body: some View {
         // No masthead: the app's name and hammer now live at the right end of the workspace bar,
@@ -62,30 +54,52 @@ struct WelcomeView: View {
             )
             .background(theme.background)
         )
-        .onAppear { bridge.loadRecentProjects() }
-        .alert(item: $pendingDelete) { pending in
-            Alert(
-                title: Text(
-                    pending.files
-                        ? "Delete “\(pending.project.name)” and its folder?"
-                        : "Delete “\(pending.project.name)”’s Spire data?"
-                ),
-                message: Text(
-                    pending.files
-                        ? "This removes the project folder and all of its Spire records. This cannot be undone."
-                        : "This removes the project’s Spire records (.spire: graph store, logs and snapshots). The project folder is left untouched."
-                ),
-                primaryButton: .destructive(Text(pending.files ? "Delete Folder" : "Delete Data")) {
-                    Task {
-                        await bridge.deleteProject(
-                            root: pending.project.path,
-                            deleteFiles: pending.files
-                        )
-                    }
-                },
-                secondaryButton: .cancel()
-            )
+        // The startup check's notice rides at the top of the pane, over the glow rather than in the
+        // column: it lands while the list is already on screen, so a row in the layout would push
+        // the list down for a line that leaves again in seconds.
+        .overlay(alignment: .top) {
+            if let notice = bridge.reconcileNotice {
+                startupNotice(notice)
+                    .padding(.top, 20)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
         }
+        .animation(.easeInOut(duration: 0.2), value: bridge.reconcileNotice)
+        // A few seconds is how long a notice that asks nothing gets. Leaving the welcome screen (a
+        // project opened) cancels the sleep, which clears the notice instead of letting it replay
+        // the next time the pane is shown.
+        .task(id: bridge.reconcileNotice) {
+            guard bridge.reconcileNotice != nil else { return }
+            try? await Task.sleep(for: .seconds(4))
+            bridge.reconcileNotice = nil
+        }
+        .onAppear { bridge.loadRecentProjects() }
+    }
+
+    // MARK: - Startup notice
+
+    /// The startup check's one-line notice: a small card, no buttons, gone in a few seconds.
+    ///
+    /// The text is the bridge's (`ProjectReconcile.notice(imported:)`), not the view's: the count
+    /// and the wording are decided where they can be tested without a window.
+    private func startupNotice(_ text: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.triangle.2.circlepath")
+                .font(.appSmall)
+                .foregroundStyle(theme.accent)
+            Text(text)
+                .font(.appSmall)
+                .foregroundStyle(theme.textPrimary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: ControlMetrics.cornerRadius).fill(theme.surface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: ControlMetrics.cornerRadius)
+                .stroke(theme.border, lineWidth: 0.5)
+        )
     }
 
     // MARK: - Open
@@ -165,24 +179,6 @@ struct WelcomeView: View {
             }
             .buttonStyle(.plain)
             .help("Remove from recent projects")
-
-            // Deleting is a different act from forgetting the list entry: metadata only by default,
-            // the folder as an explicit second choice, each behind a confirmation.
-            Menu {
-                Button("Delete Spire Data…", role: .destructive) {
-                    pendingDelete = PendingDelete(project: project, files: false)
-                }
-                Button("Delete Project Folder…", role: .destructive) {
-                    pendingDelete = PendingDelete(project: project, files: true)
-                }
-            } label: {
-                Image(systemName: "ellipsis.circle")
-                    .font(.appSize(13))
-                    .foregroundStyle(theme.textTertiary)
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .help("Delete project…")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)

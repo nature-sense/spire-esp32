@@ -4,9 +4,10 @@
 //! **Deleting a project leaves nothing behind.**
 //!
 //! A project's graph is one per-project SeleneDB store (`<root>/.spire/data`) beside its logs and
-//! snapshots under `<root>/.spire`; every project-owned record lives there, so the prune is that
-//! directory. The other two stores are shared and must be refused: the user-level knowledge store
-//! and the component library's own store (`<libraryRoot>/.spire/data`).
+//! snapshots under `<root>/.spire`; every project-owned record lives there, and the graph sits
+//! inside the project, so the prune is the project directory itself — graph and files go in one
+//! step. The other two stores are shared and must be refused: the user-level knowledge store and
+//! the component library's own store (`<libraryRoot>/.spire/data`).
 //!
 //! The project graph here is a **real `MemoryGraphActor`**, because its writer lock is the subject:
 //! `project/open` claims the store, and both `project/close` and deleting the open project have to
@@ -124,9 +125,9 @@ async fn coordinator(
     coord
 }
 
-/// **Deleting the open project removes its store and lets go of the handle.**
+/// **Deleting the open project removes it — graph and files together — and lets go of the store.**
 #[tokio::test]
-async fn deleting_the_open_project_releases_its_store_and_removes_its_metadata() {
+async fn deleting_the_open_project_releases_its_store_and_removes_it() {
     let project = tempfile::tempdir().expect("a temp project");
     let root = project.path().to_path_buf();
     let source = root.join("main.c");
@@ -150,12 +151,16 @@ async fn deleting_the_open_project_releases_its_store_and_removes_its_metadata()
         "the delete is answered: {answer}"
     );
     assert_eq!(answer["deleted"], true, "{answer}");
-    assert_eq!(answer["files"], false, "metadata is the default: {answer}");
     assert!(
-        !root.join(".spire").exists(),
-        "the project's store, logs and snapshots are gone: {answer}"
+        !root.exists(),
+        "the project directory, its store, logs and snapshots are gone in one step: {answer}"
     );
-    assert!(source.exists(), "the source tree is untouched: {answer}");
+    assert!(!source.exists(), "the files went with the graph: {answer}");
+    assert_eq!(
+        answer.get("files"),
+        None,
+        "there is no separate files half any more: {answer}"
+    );
 
     // The shared root was cleared with the store: a close now has nothing to release.
     let close = route(&coord, "project/close", serde_json::json!({})).await;
@@ -200,9 +205,10 @@ async fn closing_a_project_releases_its_store_so_another_actor_can_open_it() {
     );
 }
 
-/// **`files: true` removes the project directory too**, after its metadata.
+/// **A project that is not the open one is deleted whole too**: the graph store and the files go
+/// together, with no separate metadata-only half to choose between.
 #[tokio::test]
-async fn deleting_with_files_removes_the_project_directory() {
+async fn deleting_a_project_removes_its_files_and_store_in_one_step() {
     let project = tempfile::tempdir().expect("a temp project");
     let root = project.path().to_path_buf();
     std::fs::write(root.join("main.c"), "int main(void) { return 0; }\n").expect("a source file");
@@ -215,7 +221,7 @@ async fn deleting_with_files_removes_the_project_directory() {
     let answer = route(
         &coord,
         "project/delete",
-        serde_json::json!({ "root": root, "files": true }),
+        serde_json::json!({ "root": root }),
     )
     .await;
     assert_eq!(
@@ -224,10 +230,15 @@ async fn deleting_with_files_removes_the_project_directory() {
         "the delete is answered: {answer}"
     );
     assert_eq!(answer["deleted"], true, "{answer}");
-    assert_eq!(answer["files"], true, "{answer}");
     assert!(
         !root.exists(),
         "the project directory and its store are both gone: {answer}"
+    );
+    let removed = answer["removed"].as_array().expect("the removed list");
+    assert_eq!(
+        removed.len(),
+        1,
+        "the one target is the project directory: {answer}"
     );
 }
 

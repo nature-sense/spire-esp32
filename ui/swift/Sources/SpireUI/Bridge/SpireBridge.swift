@@ -127,6 +127,11 @@ final class SpireBridge {
 
     // Recent projects state
     var recentProjects: [RecentProject] = []
+    /// The startup check's one-line notice when it imported projects, e.g. "Imported 2 projects".
+    ///
+    /// Set by `reconcileProjects()` and cleared by the welcome screen a few seconds after it shows
+    /// it — the check needs no reply, only to say that a graph was rebuilt from the files.
+    var reconcileNotice: String?
 
     /// The latest scaffold spec returned by `createProject/Scaffold` — exposed
     /// so the wizard's structure preview + fill step can read it.
@@ -409,19 +414,19 @@ final class SpireBridge {
         recentProjects = RecentProject.load()
     }
 
-    /// Delete a project's Spire records, and optionally its directory.
+    /// Delete a project — its graph and its files in one step.
     ///
-    /// A project's graph is its own store (`<root>/.spire/data`) beside its logs and snapshots, so
-    /// the core prunes it as a directory: `deleteFiles: false` (the default) removes `<root>/.spire`
-    /// and leaves the source tree; `deleteFiles: true` also removes the project directory. The core
-    /// refuses the shared stores (the user-level knowledge store and the component library's), as
-    /// well as the filesystem root and the home directory. A refusal arrives as `error` and leaves
-    /// the recent list alone, so the entry stays for a retry.
-    func deleteProject(root: String, deleteFiles: Bool = false) async {
+    /// A project's graph is its own store (`<root>/.spire/data`) inside the project directory, so
+    /// the core removes the project directory: the graph store, logs and snapshots go with the
+    /// files rather than as a separate metadata-only choice. The core refuses the shared stores (the
+    /// user-level knowledge store and the component library's), as well as the filesystem root and
+    /// the home directory. A refusal arrives as `error` and leaves the recent list alone, so the
+    /// entry stays for a retry.
+    func deleteProject(root: String) async {
         do {
             let body: [String: Any] = [
                 "method": "project/delete",
-                "params": ["root": root, "files": deleteFiles]
+                "params": ["root": root]
             ]
             let data = try JSONSerialization.data(withJSONObject: body)
             let reply = try await backend.send(data)
@@ -446,6 +451,86 @@ final class SpireBridge {
             Logger(subsystem: "spire", category: "menu")
                 .error("deleteProject failed for \(root): \(String(describing: error))")
         }
+    }
+
+    /// Give an existing project directory its graph back.
+    ///
+    /// The counterpart of `deleteProject` for a directory whose files survive but whose
+    /// `<root>/.spire` is gone: the core rebuilds the graph from the file tree instead of removing
+    /// the files. Returns the analysis (the resolved root and name), or nil on a refusal. The recent
+    /// entry is already in the list, so it is left in place.
+    @discardableResult
+    func importProject(root: String) async -> ProjectInfo? {
+        do {
+            let body: [String: Any] = [
+                "method": "project/import",
+                "params": ["root": root]
+            ]
+            let data = try JSONSerialization.data(withJSONObject: body)
+            let reply = try await backend.send(data)
+            let obj = (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any]
+            if let error = obj?["error"] as? String {
+                Logger(subsystem: "spire", category: "startup")
+                    .error("importProject failed for \(root): \(error)")
+                return nil
+            }
+            return try MessageSerializer.decode(reply)
+        } catch {
+            Logger(subsystem: "spire", category: "startup")
+                .error("importProject failed for \(root): \(String(describing: error))")
+            return nil
+        }
+    }
+
+    /// Startup sanity check: reconcile the recent-projects list against what is on disk.
+    ///
+    /// A project's graph is its own store inside the project directory, so the registry and the disk
+    /// can drift apart in two ways. A record can outlive its files — an orphan record, which is the
+    /// only thing this deletes (a record, not user data). Files can outlive their graph — a project
+    /// to import from its files, never to delete. Runs once at startup, before anything is open: the
+    /// core's import refuses while a project is open, and the one graph actor can only hold one
+    /// project's store.
+    ///
+    /// The rule and the order live in `ProjectReconcile.reconcile`; this is the disk-touching half.
+    /// When it imported something it leaves `reconcileNotice` for the welcome screen to show briefly
+    /// — the record of a rebuild the user did not ask for and would otherwise never see.
+    @discardableResult
+    func reconcileProjects() async -> ReconcileOutcome {
+        guard projectRoot == nil else {
+            return ReconcileOutcome(droppedRecords: 0, imported: 0)
+        }
+        let entries = RecentProject.load()
+        guard !entries.isEmpty else {
+            return ReconcileOutcome(droppedRecords: 0, imported: 0)
+        }
+        let fm = FileManager.default
+        let outcome = await ProjectReconcile.reconcile(
+            entries,
+            exists: { path in
+                let directory = fm.fileExists(atPath: path)
+                let graphPath = (path as NSString).appendingPathComponent(".spire")
+                let graph = fm.fileExists(atPath: graphPath)
+                return (directory, graph)
+            },
+            drop: { entry in
+                RecentProject.remove(path: entry.path)
+                Logger(subsystem: "spire", category: "startup")
+                    .info("reconcile: dropped orphan record \(entry.path)")
+            },
+            rebuild: { entry in
+                let info = await self.importProject(root: entry.path)
+                Logger(subsystem: "spire", category: "startup")
+                    .info("reconcile: imported \(entry.path) -> \(info?.root ?? "refused")")
+                return info != nil
+            }
+        )
+        if outcome.droppedRecords > 0 {
+            await MainActor.run { recentProjects = RecentProject.load() }
+        }
+        if let notice = ProjectReconcile.notice(imported: outcome.imported) {
+            await MainActor.run { reconcileNotice = notice }
+        }
+        return outcome
     }
 
     private func rootParams(_ root: String?) -> [String: Any] {

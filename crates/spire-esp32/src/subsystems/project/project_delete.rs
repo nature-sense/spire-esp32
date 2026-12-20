@@ -9,10 +9,12 @@
 //! component specs, design records and edit history (see `CoordinatorActor::handle_project_open`).
 //! So the complete prune is the directory, not a walk of the name/scope-keyed nodes inside it.
 //!
-//! Two other stores are shared and must never be touched here: the user-level knowledge store
-//! (`~/.spire/knowledge`, corpus-keyed — RAG, platform/capability seeds, intents) and the component
-//! library's store (`<libraryRoot>/.spire/data`, every application's component provenance). A delete
-//! aimed at either is a refusal, beside the filesystem root and the user's home directory.
+//! Deleting is one act: the graph lives inside the project (`<root>/.spire`), so removing the
+//! project directory takes the graph and the files together. Two other stores are shared and must
+//! never be touched here: the user-level knowledge store (`~/.spire/knowledge`, corpus-keyed — RAG,
+//! platform/capability seeds, intents) and the component library's store (`<libraryRoot>/.spire/data`,
+//! every application's component provenance). A delete aimed at either is a refusal, beside the
+//! filesystem root and the user's home directory.
 
 use std::path::{Path, PathBuf};
 
@@ -25,13 +27,11 @@ fn same_root(a: &Path, b: &Path) -> bool {
 
 /// The directories `project/delete` removes for `root`, or why it refuses.
 ///
-/// `files == false` (the default) removes only `<root>/.spire` — the graph store, logs and
-/// snapshots — and leaves the source tree. `files == true` adds the project directory itself, listed
-/// last so a refusal returns before anything is unlinked.
-///
-/// A root that does not exist yields no targets: there is nothing to unlink, and a repeated delete
-/// is therefore a no-op rather than an error.
-pub fn delete_targets(root: &Path, files: bool) -> Result<Vec<PathBuf>, String> {
+/// The graph lives inside the project (`<root>/.spire`), so the one target is the project directory
+/// itself: removing it takes the graph and the files together. A root that does not exist yields no
+/// targets: there is nothing to unlink, and a repeated delete is therefore a no-op rather than an
+/// error.
+pub fn delete_targets(root: &Path) -> Result<Vec<PathBuf>, String> {
     if same_root(root, Path::new("/")) {
         return Err("Refusing to delete the filesystem root".to_string());
     }
@@ -49,11 +49,7 @@ pub fn delete_targets(root: &Path, files: bool) -> Result<Vec<PathBuf>, String> 
     if !root.exists() {
         return Ok(Vec::new());
     }
-    let mut targets = vec![root.join(".spire")];
-    if files {
-        targets.push(root.to_path_buf());
-    }
-    Ok(targets)
+    Ok(vec![root.to_path_buf()])
 }
 
 #[cfg(test)]
@@ -62,7 +58,7 @@ mod tests {
 
     #[test]
     fn the_filesystem_root_is_refused() {
-        assert!(delete_targets(Path::new("/"), false).is_err());
+        assert!(delete_targets(Path::new("/")).is_err());
     }
 
     #[test]
@@ -71,33 +67,27 @@ mod tests {
             .expect("a temp root")
             .path()
             .join("gone");
-        assert!(delete_targets(&root, false).expect("no refusal").is_empty());
+        assert!(delete_targets(&root).expect("no refusal").is_empty());
     }
 
     #[test]
-    fn metadata_only_lists_the_spire_dir_and_files_adds_the_root() {
+    fn the_project_directory_is_the_one_target() {
         let root = tempfile::tempdir().expect("a temp root");
-        let meta = delete_targets(root.path(), false).expect("allowed");
-        assert_eq!(meta, vec![root.path().join(".spire")]);
-        let all = delete_targets(root.path(), true).expect("allowed");
-        assert_eq!(
-            all,
-            vec![root.path().join(".spire"), root.path().to_path_buf()]
-        );
+        let targets = delete_targets(root.path()).expect("allowed");
+        assert_eq!(targets, vec![root.path().to_path_buf()]);
     }
 
     #[test]
     fn the_component_library_root_is_refused() {
         let root = crate::library::library_root();
-        assert!(delete_targets(&root, false).is_err());
-        assert!(delete_targets(&root, true).is_err());
+        assert!(delete_targets(&root).is_err());
     }
 
     #[test]
     fn the_home_directory_is_refused() {
         if let Some(home) = std::env::var_os("HOME") {
             if !home.is_empty() {
-                assert!(delete_targets(Path::new(&home), false).is_err());
+                assert!(delete_targets(Path::new(&home)).is_err());
             }
         }
     }

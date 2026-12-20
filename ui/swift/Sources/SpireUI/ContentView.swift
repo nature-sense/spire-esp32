@@ -2,6 +2,13 @@ import SwiftUI
 import AppKit
 import Combine
 
+/// A project delete waiting for confirmation, from the project's own chrome.
+private struct PendingProjectDelete: Identifiable {
+    let id = UUID()
+    let root: String
+    let name: String
+}
+
 /// Root content view: a CONSTANT window shell around two worlds.
 ///
 ///   ┌──────────────────────────────────────────────────────────┐
@@ -41,6 +48,9 @@ struct ContentView: View {
     ///
     /// Only the inactive word uses it: the current world is already the loudest thing in the bar.
     @State private var hoveringWorkspace: Workspace?
+
+    /// The project the delete button would remove, pending the destructive confirmation.
+    @State private var pendingProjectDelete: PendingProjectDelete?
 
     private let dividerWidth: CGFloat = 4
 
@@ -127,6 +137,21 @@ struct ContentView: View {
         .onAppear {
             Task { await bridge.fetchLlmConfig() }
         }
+        // Deleting a project — its graph and its files in one step — is asked from the project's own
+        // chrome, not the choose-project screen. The confirmation stands in front of it because it
+        // removes the project folder.
+        .alert(item: $pendingProjectDelete) { pending in
+            Alert(
+                title: Text("Delete “\(pending.name)”?"),
+                message: Text(
+                    "This removes the project folder and all of its Spire records (graph store, logs and snapshots). This cannot be undone."
+                ),
+                primaryButton: .destructive(Text("Delete Project")) {
+                    Task { await bridge.deleteProject(root: pending.root) }
+                },
+                secondaryButton: .cancel()
+            )
+        }
         // Closing the window quits the app (`applicationShouldTerminateAfterLastWindowClosed` in
         // `AppDelegate`), so this reset is only insurance: if the scene ever goes away *without*
         // the app quitting, the next window opens on the welcome screen, not a stale project.
@@ -138,6 +163,11 @@ struct ContentView: View {
             // is missing or the core can't respond, surface an actionable
             // error instead of a generic failure.
             await bridge.checkConnection()
+
+            // Reconcile the recent-projects list against the disk once at startup: a record whose
+            // files are gone is dropped, and a directory whose graph is gone is imported. Runs
+            // before anything is open — the core's import refuses while a project is open.
+            await bridge.reconcileProjects()
 
             // Push-driven UI refresh: the Rust file-watcher actor pushes
             // file-change events through the FFI; each arrives here and we
@@ -496,6 +526,21 @@ struct ContentView: View {
                     }
                     .buttonStyle(.plain)
                     .help("Close project")
+                    // Delete the project — graph and files in one step — from the project's own
+                    // chrome, not the choose-project screen. A confirmation stands in front of it
+                    // because it removes the project folder.
+                    Button {
+                        pendingProjectDelete = PendingProjectDelete(
+                            root: project.root,
+                            name: project.name
+                        )
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.appSize(11))
+                            .foregroundStyle(theme.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Delete project…")
                     if let sub = bridge.selectedSubproject {
                         Text("• \(sub.name)").foregroundStyle(theme.textSecondary)
                     }

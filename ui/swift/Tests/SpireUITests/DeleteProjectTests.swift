@@ -27,14 +27,15 @@ private final class RecordingBackend: UIBackend, @unchecked Sendable {
 }
 
 /// Deleting a project is a request to the core, not a host-side `rm`: the core owns the project's
-/// store (`<root>/.spire/data`, beside its logs and snapshots) and the guards that refuse the shared
-/// stores. The bridge's job is the envelope — `project/delete { root, files }` — and, once the core
-/// has answered, moving the window off a project that is no longer on disk.
+/// store (`<root>/.spire/data`, inside the project directory) and the guards that refuse the shared
+/// stores. Deleting is one act — the graph lives inside the project, so removing the directory takes
+/// the graph and the files together. The bridge's job is the envelope — `project/delete { root }` —
+/// and, once the core has answered, moving the window off a project that is no longer on disk.
 @Test("Deleting a project sends project/delete and closes the open project")
 func deleteProjectSendsTheDeleteRPCAndClosesTheOpenProject() async throws {
     let root = "/tmp/spire-delete-test-\(UUID().uuidString)"
     let reply = Data(
-        #"{"deleted":true,"root":"\#(root)","removed":["\#(root)/.spire"],"files":true}"#.utf8
+        #"{"deleted":true,"root":"\#(root)","removed":["\#(root)"]}"#.utf8
     )
     let backend = RecordingBackend(reply: reply)
     let bridge = SpireBridge(backend: backend)
@@ -51,7 +52,7 @@ func deleteProjectSendsTheDeleteRPCAndClosesTheOpenProject() async throws {
         }
     }
 
-    await bridge.deleteProject(root: root, deleteFiles: true)
+    await bridge.deleteProject(root: root)
 
     let request = try #require(
         backend.requests.first { ($0["method"] as? String) == "project/delete" },
@@ -59,7 +60,7 @@ func deleteProjectSendsTheDeleteRPCAndClosesTheOpenProject() async throws {
     )
     let params = try #require(request["params"] as? [String: Any])
     #expect(params["root"] as? String == root)
-    #expect(params["files"] as? Bool == true, "the folder option rides as `files`")
+    #expect(params["files"] == nil, "delete is one step — there is no separate files half")
 
     #expect(bridge.projectRoot == nil, "deleting the open project returns to the welcome screen")
     var unconnected = false

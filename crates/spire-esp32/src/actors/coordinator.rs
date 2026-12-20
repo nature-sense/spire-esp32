@@ -3733,12 +3733,18 @@ impl CoordinatorActor {
             "project/close" => {
                 return self.handle_project_close().await;
             }
-            // **Forget or remove a project.** Its graph is its own store, beside its logs and
-            // snapshots in `<root>/.spire`, so the prune is that directory: metadata only by default
-            // (`files: false`), or the project directory too (`files: true`). The shared knowledge
-            // store and the component library's store are refused.
+            // **Delete a project.** Its graph is its own store inside the project directory
+            // (`<root>/.spire/data`, beside its logs and snapshots), so removing the project
+            // directory takes the graph and the files in one step. The shared knowledge store and
+            // the component library's store are refused.
             "project/delete" => {
                 return self.handle_project_delete(&params).await;
+            }
+            // **Give a project directory its graph back.** A startup check finds recent projects
+            // whose files survive but whose `<root>/.spire` is gone: importing rebuilds the graph
+            // from the file tree instead of deleting the files.
+            "project/import" => {
+                return self.handle_project_import(&params).await;
             }
             "AnalyzeProject" => {
                 return self.handle_analyze_project(&params).await;
@@ -6892,83 +6898,134 @@ impl CoordinatorActor {
         // Auto-descend wrapper directories (double-nesting artifact from
         // scaffolding <name> into a folder already named <name>).
         let root = resolve_project_root(&root);
+
+        match self
+            .bootstrap_project(deps, ffi_state, &root, true, true)
+            .await
+        {
+            Ok(analysis) => {
+                *ffi_state.analysis.lock().unwrap() = Some(analysis.clone());
+                *ffi_state.project_root.lock().unwrap() = Some(root.clone());
+                // Keep ProjectBuildActor's root in sync so relative build paths
+                // resolve against the newly-opened project.
+                let _ = deps
+                    .project_build_tx
+                    .clone()
+                    .send(ProjectBuildMessage::SetProjectRoot { root: root.clone() })
+                    .await;
+                // Populate first-class target nodes so the graph can be queried
+                // via project/getBuildTarget (deps/platform/files).
+                let _ =
+                    populate_target_graph(deps.memory_graph_tx.clone(), &analysis.build_systems)
+                        .await;
+                // Boards are deliberately NOT reached here. Only one board tends
+                // to be up (the one being developed), and the MCP client's
+                // mailbox is serial, so dialing the others would queue-delay the
+                // live one for as long as each dead board takes to time out.
+                // Connecting is an explicit act — `device/connect` from the
+                // Device group, or `ensure_device_connected` on the first
+                // `device/test` / `device/deploy`.
+                serialize_analysis(&analysis)
+            }
+            Err(e) => serde_json::json!({"error": e}),
+        }
+    }
+
+    /// Initialize a project's own graph store and its per-project actors, then analyze the root.
+    ///
+    /// This is the half of `project/open` that *gives a directory its graph*: the store at
+    /// `<root>/.spire/data`, the MCP config seeded into it, the query and sync actors pointed at the
+    /// root, and the first analysis. What the two callers do next is what differs:
+    ///
+    /// - `project/open` makes the project the one in use — it connects the MCP servers
+    ///   (`connect_mcp`) and starts the file watcher (`watch`), then records the shared root and
+    ///   analysis.
+    /// - `project/import` only repairs a directory that lost its graph — it seeds the store and
+    ///   analyzes, leaves connecting and watching to the next open, and lets the store go again.
+    async fn bootstrap_project(
+        &self,
+        deps: &CoordinatorFfiDeps,
+        ffi_state: &FfiSharedState,
+        root: &Path,
+        connect_mcp: bool,
+        watch: bool,
+    ) -> Result<ProjectAnalysis, String> {
+        // A SeleneDB store takes one exclusive writer lock, and the library graph may already hold
+        // the library's own store (Foundation reads it before any project is open). Opening the
+        // library itself as a project therefore releases that handle first; the lazy open in
+        // `component_graph_for` brings it back the next time the library is browsed while some
+        // other project is open.
+        if Self::same_root(root, &crate::library::library_root()) {
+            let library_graph = deps.library_graph_tx.clone();
+            let (t, r) = tokio::sync::oneshot::channel();
+            let _ = library_graph
+                .send(MemoryGraphMessage::Release { reply_to: t })
+                .await;
+            if let Err(e) = r.await {
+                tracing::warn!(
+                    "[COORDINATOR] project/open: library graph release lost: {}",
+                    e
+                );
+            }
+        }
         let data_dir = root.join(".spire").join("data");
         if let Err(e) = std::fs::create_dir_all(&data_dir) {
-            return serde_json::json!({"error": format!("Failed to create data dir: {}", e)});
+            return Err(format!("Failed to create data dir: {}", e));
+        }
+        let (t, r) = tokio::sync::oneshot::channel();
+        let _ = deps
+            .memory_graph_tx
+            .clone()
+            .send(MemoryGraphMessage::Initialize {
+                data_dir: data_dir.clone(),
+                reply_to: t,
+            })
+            .await;
+        if let Err(e) = r.await {
+            return Err(format!("MemoryGraph init lost: {}", e));
+        }
+        let (t, r) = tokio::sync::oneshot::channel();
+        let _ = deps
+            .memory_graph_tx
+            .clone()
+            .send(MemoryGraphMessage::InitializeEmbedder {
+                model_path: None,
+                embedder: Some(Arc::new(spire_core::embedder::NoopEmbedder)
+                    as Arc<dyn spire_core::models::embedding::Embedder>),
+                reply_to: t,
+            })
+            .await;
+        if let Err(e) = r.await {
+            return Err(format!("Embedder init lost: {}", e));
         }
 
-        let result: Result<ProjectAnalysis, String> = async {
-            // A SeleneDB store takes one exclusive writer lock, and the library graph may already
-            // hold the library's own store (Foundation reads it before any project is open).
-            // Opening the library itself as a project therefore releases that handle first; the
-            // lazy open in `component_graph_for` brings it back the next time the library is
-            // browsed while some other project is open.
-            if Self::same_root(&root, &crate::library::library_root()) {
-                let library_graph = deps.library_graph_tx.clone();
-                let (t, r) = tokio::sync::oneshot::channel();
-                let _ = library_graph
-                    .send(MemoryGraphMessage::Release { reply_to: t })
-                    .await;
-                if let Err(e) = r.await {
-                    tracing::warn!(
-                        "[COORDINATOR] project/open: library graph release lost: {}",
-                        e
-                    );
-                }
+        // ── Bootstrap MCP config into the project graph ──
+        // Prefer the project's own config/mcp-config.json; fall back to the
+        // bundled global config so fresh/empty projects still get their
+        // language MCP servers seeded into the graph.
+        let mut config_path = root.join("config").join("mcp-config.json");
+        if !config_path.exists() {
+            let bundled = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .map(|p| p.join("config").join("mcp-config.json"))
+                .unwrap_or_default();
+            if bundled.exists() {
+                config_path = bundled;
             }
+        }
+        if config_path.exists() {
             let (t, r) = tokio::sync::oneshot::channel();
             let _ = deps
                 .memory_graph_tx
                 .clone()
-                .send(MemoryGraphMessage::Initialize {
-                    data_dir: data_dir.clone(),
+                .send(MemoryGraphMessage::BootstrapMcpConfig {
+                    config_path: config_path.clone(),
                     reply_to: t,
                 })
                 .await;
-            if let Err(e) = r.await {
-                return Err(format!("MemoryGraph init lost: {}", e));
-            }
-            let (t, r) = tokio::sync::oneshot::channel();
-            let _ = deps
-                .memory_graph_tx
-                .clone()
-                .send(MemoryGraphMessage::InitializeEmbedder {
-                    model_path: None,
-                    embedder: Some(Arc::new(spire_core::embedder::NoopEmbedder)
-                        as Arc<dyn spire_core::models::embedding::Embedder>),
-                    reply_to: t,
-                })
-                .await;
-            if let Err(e) = r.await {
-                return Err(format!("Embedder init lost: {}", e));
-            }
-
-            // ── Bootstrap MCP config into the project graph ──
-            // Prefer the project's own config/mcp-config.json; fall back to the
-            // bundled global config so fresh/empty projects still get their
-            // language MCP servers seeded into the graph.
-            let mut config_path = root.join("config").join("mcp-config.json");
-            if !config_path.exists() {
-                let bundled = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .parent()
-                    .map(|p| p.join("config").join("mcp-config.json"))
-                    .unwrap_or_default();
-                if bundled.exists() {
-                    config_path = bundled;
-                }
-            }
-            if config_path.exists() {
-                let (t, r) = tokio::sync::oneshot::channel();
-                let _ = deps
-                    .memory_graph_tx
-                    .clone()
-                    .send(MemoryGraphMessage::BootstrapMcpConfig {
-                        config_path: config_path.clone(),
-                        reply_to: t,
-                    })
-                    .await;
-                let _ = r.await;
-            }
+            let _ = r.await;
+        }
+        if connect_mcp {
             let (t, r) = tokio::sync::oneshot::channel();
             let _ = deps
                 .memory_graph_tx
@@ -7029,29 +7086,31 @@ impl CoordinatorActor {
                     let _ = r.await;
                 }
             }
+        }
 
-            // ── Bootstrap per-project actors ──
-            let (t, r) = tokio::sync::oneshot::channel();
-            let _ = deps
-                .project_query_tx
-                .clone()
-                .send(ProjectQueryMessage::Initialize {
-                    memory_graph_tx: deps.memory_graph_tx.clone(),
-                    project_root: root.clone(),
-                    reply_to: t,
-                })
-                .await;
-            let _ = r.await;
-            let (t, r) = tokio::sync::oneshot::channel();
-            let _ = deps
-                .project_sync_tx
-                .clone()
-                .send(ProjectSyncMessage::Bootstrap {
-                    project_root: root.clone(),
-                    reply_to: t,
-                })
-                .await;
-            let _ = r.await;
+        // ── Bootstrap per-project actors ──
+        let (t, r) = tokio::sync::oneshot::channel();
+        let _ = deps
+            .project_query_tx
+            .clone()
+            .send(ProjectQueryMessage::Initialize {
+                memory_graph_tx: deps.memory_graph_tx.clone(),
+                project_root: root.to_path_buf(),
+                reply_to: t,
+            })
+            .await;
+        let _ = r.await;
+        let (t, r) = tokio::sync::oneshot::channel();
+        let _ = deps
+            .project_sync_tx
+            .clone()
+            .send(ProjectSyncMessage::Bootstrap {
+                project_root: root.to_path_buf(),
+                reply_to: t,
+            })
+            .await;
+        let _ = r.await;
+        if watch {
             let _ = deps
                 .tools_watcher_tx
                 .clone()
@@ -7062,55 +7121,26 @@ impl CoordinatorActor {
                 .tools_watcher_tx
                 .clone()
                 .send(FileWatcherMessage::StartWatching {
-                    root: root.clone(),
+                    root: root.to_path_buf(),
                     output: ffi_state.watcher_out_tx.clone(),
                     reply_to: t,
                 })
                 .await;
             let _ = r.await;
-            let (t, r) = tokio::sync::oneshot::channel();
-            let _ = deps
-                .project_analyzer_tx
-                .clone()
-                .send(ProjectAnalyzerMessage::Analyze {
-                    project_root: root.clone(),
-                    reply_to: t,
-                })
-                .await;
-            match r.await {
-                Ok(Ok(a)) => Ok(a),
-                Ok(Err(e)) => Err(format!("Analysis: {}", e)),
-                Err(e) => Err(format!("Analysis lost: {}", e)),
-            }
         }
-        .await;
-
-        match result {
-            Ok(analysis) => {
-                *ffi_state.analysis.lock().unwrap() = Some(analysis.clone());
-                *ffi_state.project_root.lock().unwrap() = Some(root.clone());
-                // Keep ProjectBuildActor's root in sync so relative build paths
-                // resolve against the newly-opened project.
-                let _ = deps
-                    .project_build_tx
-                    .clone()
-                    .send(ProjectBuildMessage::SetProjectRoot { root: root.clone() })
-                    .await;
-                // Populate first-class target nodes so the graph can be queried
-                // via project/getBuildTarget (deps/platform/files).
-                let _ =
-                    populate_target_graph(deps.memory_graph_tx.clone(), &analysis.build_systems)
-                        .await;
-                // Boards are deliberately NOT reached here. Only one board tends
-                // to be up (the one being developed), and the MCP client's
-                // mailbox is serial, so dialing the others would queue-delay the
-                // live one for as long as each dead board takes to time out.
-                // Connecting is an explicit act — `device/connect` from the
-                // Device group, or `ensure_device_connected` on the first
-                // `device/test` / `device/deploy`.
-                serialize_analysis(&analysis)
-            }
-            Err(e) => serde_json::json!({"error": e}),
+        let (t, r) = tokio::sync::oneshot::channel();
+        let _ = deps
+            .project_analyzer_tx
+            .clone()
+            .send(ProjectAnalyzerMessage::Analyze {
+                project_root: root.to_path_buf(),
+                reply_to: t,
+            })
+            .await;
+        match r.await {
+            Ok(Ok(a)) => Ok(a),
+            Ok(Err(e)) => Err(format!("Analysis: {}", e)),
+            Err(e) => Err(format!("Analysis lost: {}", e)),
         }
     }
 
@@ -7165,15 +7195,15 @@ impl CoordinatorActor {
         serde_json::json!({"closed": true, "wasOpen": was_open})
     }
 
-    /// `project/delete` — remove a project's graph footprint, and optionally its directory.
+    /// `project/delete` — remove a project, graph and files together.
     ///
     /// Every project-owned record lives in the project's own store (`<root>/.spire/data`, beside its
-    /// logs and snapshots under `<root>/.spire`), so the prune is that directory — not a walk of the
-    /// name/scope-keyed decomposition nodes, which is what a node-level delete would have had to
-    /// cover. The shared stores are left untouched: the user-level knowledge store
-    /// (`~/.spire/knowledge`) and the component library's store (`<libraryRoot>/.spire/data`).
+    /// logs and snapshots under `<root>/.spire`), so the prune is the project directory: removing it
+    /// takes the graph and the files in one step, rather than a walk of the name/scope-keyed
+    /// decomposition nodes a node-level delete would have had to cover. The shared stores are left
+    /// untouched: the user-level knowledge store (`~/.spire/knowledge`) and the component library's
+    /// store (`<libraryRoot>/.spire/data`).
     ///
-    /// `files` defaults to `false` (metadata only); `files: true` also removes the project directory.
     /// If the target is the open project, its graph is released first, since the store cannot be
     /// unlinked while the graph holds its writer lock.
     async fn handle_project_delete(&self, params: &serde_json::Value) -> serde_json::Value {
@@ -7189,20 +7219,15 @@ impl CoordinatorActor {
             Some(r) if !r.as_os_str().is_empty() => r,
             _ => return serde_json::json!({"error": "Missing root"}),
         };
-        let files = params
-            .get("files")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        // The same resolution `project/open` performs, so the store removed is the one that was
+        // The same resolution `project/open` performs, so the directory removed is the one that was
         // opened: the recent list records the resolved root, and `project/open` reports it back.
         // Guards are checked against what the caller named *and* what it resolves to: a wrapper
         // aimed at a protected root must not be able to descend past the refusal.
-        if let Err(e) = crate::subsystems::project::project_delete::delete_targets(&root, files) {
+        if let Err(e) = crate::subsystems::project::project_delete::delete_targets(&root) {
             return serde_json::json!({"error": e});
         }
         let root = resolve_project_root(&root);
-        let targets = match crate::subsystems::project::project_delete::delete_targets(&root, files)
-        {
+        let targets = match crate::subsystems::project::project_delete::delete_targets(&root) {
             Ok(t) => t,
             Err(e) => return serde_json::json!({"error": e}),
         };
@@ -7246,8 +7271,80 @@ impl CoordinatorActor {
             "deleted": true,
             "root": root.to_string_lossy().to_string(),
             "removed": removed,
-            "files": files,
         })
+    }
+
+    /// `project/import` — give an existing project directory its graph back.
+    ///
+    /// The counterpart of the startup check for a directory that has its files but has lost
+    /// `<root>/.spire`: the file tree *is* the project, so its graph can be rebuilt from it. An
+    /// import runs the same store init and analysis `project/open` runs, without making the project
+    /// the one in use — it does not set the shared root or analysis, does not watch the tree, and
+    /// does not connect MCP servers. The store is let go before the reply, so the graph actor is not
+    /// left holding a lock on a project the app has not opened.
+    ///
+    /// A missing directory is refused (there is nothing to import — that is the orphan record
+    /// `project/delete` removes), and so is an import while another project is open, since the one
+    /// graph actor can only hold one project's store.
+    async fn handle_project_import(&self, params: &serde_json::Value) -> serde_json::Value {
+        let (deps, ffi_state) = match self.ffi_deps() {
+            Ok(d) => d,
+            Err(e) => return serde_json::json!({"error": e}),
+        };
+        let root = match params
+            .get("root")
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from)
+        {
+            Some(r) if !r.as_os_str().is_empty() => r,
+            _ => return serde_json::json!({"error": "Missing root"}),
+        };
+        let open = ffi_state
+            .project_root
+            .lock()
+            .ok()
+            .and_then(|root| root.clone());
+        if open.is_some() {
+            return serde_json::json!({
+                "error": "Cannot import a project while another one is open"
+            });
+        }
+        // The same two refusals `project/open` makes: scanning the home directory or the filesystem
+        // root would hang for minutes.
+        let root_canon = root.canonicalize().unwrap_or_else(|_| root.clone());
+        let is_root_dir = root_canon.as_os_str() == std::ffi::OsStr::new("/");
+        let is_home = std::env::var("HOME")
+            .ok()
+            .map(|h| {
+                let hp = PathBuf::from(h);
+                let hc = hp.canonicalize().unwrap_or(hp);
+                root_canon == hc
+            })
+            .unwrap_or(false);
+        if is_root_dir || is_home {
+            return serde_json::json!({
+                "error": "Please choose a project directory, not your home directory"
+            });
+        }
+        // An import gives an existing file tree its graph; it does not create the tree. A path with
+        // no directory behind it is the other check's orphan, not something to import.
+        if !root.is_dir() {
+            return serde_json::json!({"error": "No project directory to import"});
+        }
+        let root = resolve_project_root(&root);
+        let analysis = match self
+            .bootstrap_project(deps, ffi_state, &root, false, false)
+            .await
+        {
+            Ok(a) => a,
+            Err(e) => return serde_json::json!({"error": e}),
+        };
+        // The graph held the imported store only for the bootstrap; let it go so the next open does
+        // not find a lock to displace, and the shared state still says nothing is open.
+        if let Err(e) = Self::release_project_graph(deps).await {
+            tracing::warn!("[COORDINATOR] project/import: graph release failed: {}", e);
+        }
+        serialize_analysis(&analysis)
     }
 
     /// `device/status` — every platform that declares a board, whether Spire is
