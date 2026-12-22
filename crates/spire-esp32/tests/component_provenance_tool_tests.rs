@@ -23,7 +23,7 @@ use spire_esp32::build::edit_history;
 use spire_esp32::build::idf_projects::{component_kind_line, ComponentKind};
 use spire_esp32::subsystems::project::component_persist;
 use spire_esp32::subsystems::project::component_provenance::{
-    drop_unfollowable_facts, provenance_problems,
+    drop_unfollowable_facts, provenance_problems, stale_projections,
 };
 use spire_esp32::subsystems::project::component_spec::{
     self, ComponentDevice, ComponentSource, ComponentSpec, FactRef,
@@ -829,6 +829,136 @@ async fn a_repair_of_a_component_with_no_record_is_refused_and_mints_nothing() {
     .await;
     assert_eq!(audited["components"][0]["origin"], "implied", "{audited}");
     assert_eq!(audited["problems"], 0, "{audited}");
+}
+
+/// **Every copy is checked against the graph, not trusted** — the graph half of Phase 4. What the add
+/// writes is `render(stored)`, a hand edit is not, a copy with no record behind it is a file asserting
+/// a contract the graph does not hold, and a component with neither is simply not exported yet. The
+/// audit says nothing about a stale copy — it is an export to regenerate — and the one repair clears
+/// it by rendering from the record.
+#[tokio::test]
+async fn a_copy_that_is_not_the_render_of_its_record_is_named_and_a_repair_clears_it() {
+    let library_dir = scratch_library();
+    let root = library_dir.path().to_string_lossy().to_string();
+    let graph = fresh_graph(library_dir.path()).await;
+    let (bm, bm_rx) = mpsc::channel(64);
+    let _bm = BuildManagerActor::new(graph.clone()).spawn(bm_rx);
+    let added = call(&bm, "idf_add_component", add_args(&root)).await;
+    assert!(added.get("error").is_none(), "the add succeeds: {added}");
+
+    let clean = stale_projections(&graph, library_dir.path())
+        .await
+        .expect("the check runs");
+    assert!(
+        clean.is_empty(),
+        "the add writes the projection from the record it stored: {clean:?}"
+    );
+
+    // A copy that was edited by hand — or left behind by a renderer that has since moved on — is not
+    // the file the graph renders. The check names it; it is not a finding about the record.
+    let copy = library_dir
+        .path()
+        .join("components/veml7700/SPIRE.component.yaml");
+    let text = std::fs::read_to_string(&copy).expect("the add wrote a copy");
+    std::fs::write(
+        &copy,
+        format!("{text}\n# an edit nobody rendered from the graph\n"),
+    )
+    .unwrap();
+    let stale = stale_projections(&graph, library_dir.path())
+        .await
+        .expect("the check runs");
+    assert_eq!(stale.len(), 1, "{stale:?}");
+    assert!(stale[0].starts_with("veml7700: "), "{stale:?}");
+    assert!(
+        stale[0].contains("not the file the graph renders"),
+        "the sentence says the projection is stale: {stale:?}"
+    );
+
+    // The audit is about the record, and a stale copy is an export rather than a fault: none of its
+    // findings names the file.
+    let audited = call(
+        &bm,
+        "idf_component_audit",
+        serde_json::json!({ "root": root, "name": "veml7700" }),
+    )
+    .await;
+    let findings = problems_of(&audited, "veml7700");
+    assert!(
+        findings.iter().all(|f| !f.contains("SPIRE.component.yaml")),
+        "a stale copy is an export to regenerate, not a finding about the record: {findings:?}"
+    );
+
+    // A repair is one correction per call, the record's before the copy's: the facts the add never
+    // named are settled first, and every correction re-renders, so the copy is written over on the
+    // way. The check is empty again.
+    let facts = call(
+        &bm,
+        "idf_component_repair",
+        serde_json::json!({ "root": root, "name": "veml7700" }),
+    )
+    .await;
+    assert_eq!(facts["repaired"], 1, "{facts}");
+    assert_eq!(facts["components"][0]["repair"], "facts", "{facts}");
+    let clean = stale_projections(&graph, library_dir.path())
+        .await
+        .expect("the check runs");
+    assert!(
+        clean.is_empty(),
+        "a correction re-renders the projection it settles: {clean:?}"
+    );
+
+    // The record is sound now, so a copy edited by hand is the whole of what a repair has to settle:
+    // the rendered projection is written from the graph, and nothing else is touched.
+    let text = std::fs::read_to_string(&copy).expect("the repair wrote a copy");
+    std::fs::write(&copy, format!("{text}\n# edited again\n")).unwrap();
+    let rendered = call(
+        &bm,
+        "idf_component_repair",
+        serde_json::json!({ "root": root, "name": "veml7700" }),
+    )
+    .await;
+    assert_eq!(rendered["repaired"], 1, "{rendered}");
+    assert_eq!(rendered["components"][0]["repair"], "render", "{rendered}");
+    let clean = stale_projections(&graph, library_dir.path())
+        .await
+        .expect("the check runs");
+    assert!(clean.is_empty(), "{clean:?}");
+
+    // A copy with no record behind it states a contract the graph does not hold — the one way a file
+    // can be wrong about the authority rather than behind it, and there is nothing to render from.
+    let ghost = library_dir.path().join("components/ghost");
+    std::fs::create_dir_all(&ghost).unwrap();
+    std::fs::write(
+        ghost.join("CMakeLists.txt"),
+        format!("{}\n", component_kind_line(ComponentKind::Driver)),
+    )
+    .unwrap();
+    std::fs::write(
+        ghost.join("SPIRE.component.yaml"),
+        "name: ghost\nkind: driver\ndescription: Hand-written, and nothing decided it.\n",
+    )
+    .unwrap();
+    let stale = stale_projections(&graph, library_dir.path())
+        .await
+        .expect("the check runs");
+    assert_eq!(stale.len(), 1, "{stale:?}");
+    assert!(stale[0].starts_with("ghost: "), "{stale:?}");
+    assert!(stale[0].contains("does not hold"), "{stale:?}");
+
+    // A component with neither a record nor a copy is not a stale projection: a projection nobody
+    // wrote has not fallen behind.
+    let quiet = library_dir.path().join("components/quiet");
+    std::fs::create_dir_all(&quiet).unwrap();
+    std::fs::write(
+        quiet.join("CMakeLists.txt"),
+        format!("{}\n", component_kind_line(ComponentKind::Driver)),
+    )
+    .unwrap();
+    let stale = stale_projections(&graph, library_dir.path())
+        .await
+        .expect("the check runs");
+    assert_eq!(stale.len(), 1, "only ghost is named: {stale:?}");
 }
 
 #[tokio::test]

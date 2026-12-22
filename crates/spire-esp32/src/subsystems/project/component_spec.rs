@@ -849,10 +849,25 @@ pub fn merge_facts(existing: &mut Vec<FactRef>, new: &[FactRef]) {
     }
 }
 
-/// The rendered `SPIRE.component.yaml` copy of `spec` — a file a person can read and edit the way
-/// they read `composition.spire`. It is a projection: the graph is what a flow reads.
+/// **The first lines of every rendered copy**: the file says, on its own face, that it is not the
+/// record. A person who opens `SPIRE.component.yaml` to change a contract reads that an edit here is
+/// regenerated away from the graph rather than believed — which is the whole of what the file is.
+///
+/// A YAML comment, so [`parse_yaml`] skips it like any other: the marker is a line of the projection
+/// and not a field of the spec. It lives in [`render_yaml`] rather than in the writer, so a copy that
+/// lacks it is a copy that is not the file the graph renders — **stale**, regenerated over, never
+/// text a reader has to interpret.
+pub const RENDERED_MARKER: &str = "\
+# generated — do not edit
+# The memory graph is the record; this file is its projection, written over from it.
+";
+
+/// The rendered `SPIRE.component.yaml` copy of `spec` — a file a person can read, opening with
+/// [`RENDERED_MARKER`]. It is a projection: the graph is what a flow reads, and the copy is written
+/// over from it whenever the two differ.
 pub fn render_yaml(spec: &ComponentSpec) -> String {
-    serde_yaml::to_string(spec).unwrap_or_default()
+    let body = serde_yaml::to_string(spec).unwrap_or_default();
+    format!("{RENDERED_MARKER}{body}")
 }
 
 /// Parse a rendered `SPIRE.component.yaml` back into the spec it projects.
@@ -936,6 +951,40 @@ mod tests {
             parse_yaml(&text),
             Ok(spec),
             "the copy is the spec it projects: {text}"
+        );
+    }
+
+    /// **The rendered copy says on its first line that it is generated**, and the marker is a comment
+    /// the reader of the copy never sees: `parse_yaml` of the rendered text is the spec, and the bytes
+    /// without the marker are what a hand-written document looks like — not the file the graph
+    /// renders.
+    #[test]
+    fn a_rendered_copy_opens_with_the_generated_marker() {
+        let spec = sps30();
+        let text = render_yaml(&spec);
+        assert!(
+            text.starts_with("# generated — do not edit\n"),
+            "the first line of the copy is the marker: {text}"
+        );
+        assert!(
+            text.starts_with(RENDERED_MARKER),
+            "the whole header is the marker: {text}"
+        );
+        assert_eq!(
+            parse_yaml(&text),
+            Ok(spec.clone()),
+            "the marker is a comment, so the copy is still the spec: {text}"
+        );
+        assert_ne!(
+            text.trim_start_matches(RENDERED_MARKER),
+            text,
+            "the marker is part of the render and not something a reader adds"
+        );
+        let bare = serde_yaml::to_string(&spec).unwrap_or_default();
+        assert_eq!(
+            parse_yaml(&bare),
+            Ok(spec),
+            "and a copy with no marker is the same spec, merely not the file the graph renders"
         );
     }
 

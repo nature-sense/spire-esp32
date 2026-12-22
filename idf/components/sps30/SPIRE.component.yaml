@@ -1,3 +1,5 @@
+# generated — do not edit
+# The memory graph is the record; this file is its projection, written over from it.
 name: sps30
 kind: driver
 description: 'A Sensirion SPS30 particulate-matter sensor: PM1.0, PM2.5, PM4.0 and PM10, read by command over I2C.'

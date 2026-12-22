@@ -1,3 +1,5 @@
+# generated — do not edit
+# The memory graph is the record; this file is its projection, written over from it.
 name: veml7700
 kind: driver
 description: 'Read the raw 16-bit ALS count from the VEML7700 ambient-light sensor over I2C. One bus_write_read: the 16-bit command word for the ALS high-resolution output (0x04 in the high byte, 0x00 in the low byte) is written, then two bytes are read back in the same exchange. The reply is little-endian on the wire — first byte LSB, second MSB — and the count is assembled as lsb | (msb << 8). A failed exchange returns false, never a count of 0, because zero is a legitimate ALS count. No lux conversion and no gain, integration-time, power-mode or interrupt configuration are performed; the part is read at its power-on defaults and a read never puts it into shutdown.'

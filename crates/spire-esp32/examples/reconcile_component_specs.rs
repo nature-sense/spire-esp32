@@ -17,6 +17,11 @@
 //! unless `SPIRE_REPAIR=1`, and then only through that one repair — one correction per component per
 //! run, so a component that needs two is clean after two runs.
 //!
+//! `--verify` asks the generated-file question instead of the record's: is every shipped copy in the
+//! tree the render of the record the graph holds (`stale_projections`)? Nothing is written, and a
+//! stale copy fails the run — the graph half of Phase 4 of
+//! `docs/graph-single-source-of-truth-plan.md`.
+//!
 //! # Running it
 //!
 //! Read-only, and safe against a **copy** of the store while the app is running:
@@ -33,6 +38,13 @@
 //! SPIRE_REPAIR=1 cargo run -p spire-esp32 --example reconcile_component_specs
 //! ```
 //!
+//! The generated-file check, over a copy of the store (`make verify-components` runs exactly this):
+//!
+//! ```text
+//! SPIRE_DATA_DIR=/tmp/spire-reconcile/data \
+//!   cargo run -p spire-esp32 --example reconcile_component_specs -- --verify
+//! ```
+//!
 //! `SPIRE_IDF_ROOT` overrides the project root, `SPIRE_DATA_DIR` the graph directory (both default to
 //! the repository's own `idf/`).
 
@@ -42,7 +54,7 @@ use anyhow::{Context, Result};
 use spire_core::actors::{Actor, MemoryGraphActor, MemoryGraphMessage};
 use spire_esp32::build::edit_history::library_name;
 use spire_esp32::subsystems::project::component_provenance::{
-    audit_components, repair_components, RepairKind, RepairVerdict, SpecOrigin,
+    audit_components, repair_components, stale_projections, RepairKind, RepairVerdict, SpecOrigin,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -50,7 +62,8 @@ use tokio::sync::{mpsc, oneshot};
 async fn main() -> Result<()> {
     let idf = idf_root()?;
     let data_dir = data_dir(&idf);
-    let write = std::env::var("SPIRE_REPAIR").is_ok_and(|v| v != "0" && !v.is_empty());
+    let verify = std::env::args().any(|arg| arg == "--verify");
+    let write = !verify && std::env::var("SPIRE_REPAIR").is_ok_and(|v| v != "0" && !v.is_empty());
 
     println!(
         "library  {}  ({})",
@@ -60,7 +73,9 @@ async fn main() -> Result<()> {
     println!("graph    {}", data_dir.display());
     println!(
         "mode     {}",
-        if write {
+        if verify {
+            "VERIFY — every copy must be the render of the record (read-only)"
+        } else if write {
             "REPAIR, then audit (writes; the Spire app must not be running)"
         } else {
             "audit only (read-only)"
@@ -161,10 +176,31 @@ async fn main() -> Result<()> {
         "{} asked, {shipped} shipped ({leftovers} with a leftover spec), {problems} problem(s)",
         audited.len()
     );
-    if problems == 0 {
+
+    // The generated-file check (`--verify`): every copy in the tree has to be the render of the
+    // record the graph holds. A different question from the audit — a stale copy is an export to
+    // regenerate, not a finding about the record — so it is asked only when asked for, and it fails
+    // the run because failing the run is what a generated-file CI step is for.
+    let stale = if verify {
+        let stale = stale_projections(&tx, &idf)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        for sentence in &stale {
+            eprintln!("  {sentence}");
+        }
+        println!("{} stale projection(s)", stale.len());
+        stale
+    } else {
+        Vec::new()
+    };
+
+    if problems == 0 && stale.is_empty() {
         Ok(())
     } else {
-        anyhow::bail!("{problems} problem(s) no repair could settle — see above")
+        anyhow::bail!(
+            "{problems} problem(s) no repair could settle, {} stale projection(s) — see above",
+            stale.len()
+        )
     }
 }
 

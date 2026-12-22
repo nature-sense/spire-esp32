@@ -661,6 +661,52 @@ pub async fn audit_components(
     Ok(audited)
 }
 
+/// **Every copy in the tree that is not the render of the record the graph holds** — the graph half
+/// of Phase 4 of `docs/graph-single-source-of-truth-plan.md`, and what
+/// `examples/reconcile_component_specs.rs --verify` prints.
+///
+/// A projection is *generated*, so it can be checked instead of trusted. Three ways a copy fails
+/// that check, one sentence each: it is not `render(stored)` ([`stale_projection`]); the graph holds
+/// no record for it, so the file states a contract nothing decided; or the record cannot be read at
+/// all. A component with no copy is not listed — a projection nobody wrote has not fallen behind —
+/// and neither is a shipped component, whose record is the template's rather than this library's.
+///
+/// Sorted, like [`audit_components`], so two runs answer in the same order and one can be read as a
+/// diff of the other. Empty is the pass. `Err` is a store failure, not a verdict.
+pub async fn stale_projections(
+    mg_tx: &mpsc::Sender<MemoryGraphMessage>,
+    root: &Path,
+) -> Result<Vec<String>, String> {
+    let library = edit_history::library_name(&root.to_string_lossy());
+    let file = component_persist::COMPONENT_SPEC_FILE;
+    let mut stale = Vec::new();
+    for name in components_of(root) {
+        let ident = ident_of(&name);
+        if is_framework_component(&ident) {
+            continue;
+        }
+        match component_persist::load_component_spec(mg_tx, &library, &ident).await {
+            Ok(Some(spec)) => {
+                if let Some(sentence) = stale_projection(root, &ident, &spec) {
+                    stale.push(format!("{ident}: {sentence}"));
+                }
+            }
+            Ok(None) => {
+                // A copy with no record behind it is the projection asserting a contract the graph
+                // does not hold — the one way a file can be *wrong* about the authority rather than
+                // behind it. Nothing to regenerate from, so it is reported and not repaired.
+                if !matches!(read_copy(root, &ident), CopyState::Absent) {
+                    stale.push(format!(
+                        "{ident}: components/{ident}/{file} states a record the graph does not hold"
+                    ));
+                }
+            }
+            Err(sentence) => stale.push(format!("{ident}: {sentence}")),
+        }
+    }
+    Ok(stale)
+}
+
 /// **Correct `name`'s record, or say why it cannot be corrected** — the one repair.
 ///
 /// The rules, in the order they matter:

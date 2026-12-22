@@ -655,9 +655,15 @@ written, and "which of the two is meant" was a question no read could answer. Th
 in exactly one place, the one-way import the first store performs
 (`component_persist::imported_component_spec`), and nothing promotes it back.
 
+The copy says so on its own face: `render_yaml` opens with `component_spec::RENDERED_MARKER` — `#
+generated — do not edit`, and a line naming the memory graph as the record. It is a YAML comment, so
+`parse_yaml` skips it, and it is part of the render rather than something the writer adds: a copy
+without it is not the file the graph renders, so it is stale in exactly the way a hand edit is.
+
 | Door | What it covers | Writes |
 |---|---|---|
 | `every_shipped_component_spec_resolves_to_its_own_part` (`tests/component_spec_tests.rs`) | the shipped `idf/` contracts, on every test run | nothing |
+| `make verify-components` (`examples/reconcile_component_specs.rs --verify`) | `stale_projections`: every copy of the library against `render(graph)` over a copy of the store — a stale copy, a copy with no record behind it, a record that cannot be read | nothing |
 | `idf_component_audit` | every component of a library, or the one `name` names; each reads as origin `graph`, `implied` or `shipped` | nothing |
 | `idf_component_repair` | one correction per call, in the order that loses least: the requirement from the catalogue row, the documents (`ident_of(part).md`, and nothing beside it), the decision a kept fill never landed, then the rendered copy when it is not `render(graph)` | the graph's own record and its projection; refused for a component the graph holds no spec for, and for a record it cannot make followable |
 

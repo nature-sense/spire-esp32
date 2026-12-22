@@ -272,10 +272,11 @@ The rules, and why each one is not optional:
 
 A kept fill is the **gate's** answer, and the gate is the host test: the files compile and the
 component's own test passes. It says nothing about the **record** — the spec the graph holds, the kind
-the manifest states, the device, the documents its facts stand on, whether the rendered
-`SPIRE.component.yaml` beside the component says the same thing. That second question already has one
+the manifest states, the device, the documents its facts stand on. That second question already has one
 answer, `component_provenance::problems`, and three doors read it: the navigator row, the component
-pane, and `idf_component_audit`.
+pane, and `idf_component_audit`. The rendered `SPIRE.component.yaml` beside the component is not among
+them: it is the projection of the record (`render_yaml` of it, headed `generated — do not edit`), and a
+copy that is not that exact file is stale — regenerated over, not a finding about the record.
 
 So the stage exists and the rule does not move into the chat. The guidance
 (`COMPONENT_AUDIT_GUIDANCE`, appended in place of the fill section by `component_audit_guidance`)

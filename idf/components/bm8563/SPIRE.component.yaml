@@ -1,3 +1,5 @@
+# generated — do not edit
+# The memory graph is the record; this file is its projection, written over from it.
 name: bm8563
 kind: driver
 description: 'A BM8563 real-time clock: a battery-backed wall clock, over I2C.'

@@ -10,6 +10,9 @@
 #                    (`build/run-with-idf.sh --check` proves the environment;
 #                    `build/run-with-idf.sh -- <command>` runs a command in it)
 #   make test      — run Rust + Swift tests (formatting is checked first)
+#   make verify-components — fail if any shipped SPIRE.component.yaml is not the render of the record
+#                    the library's graph holds (Phase 4 of docs/graph-single-source-of-truth-plan.md);
+#                    reads a copy of the store, so the app may be running
 #   make llm-log   — follow the LLM's activity live (one line per exchange; `make llm-log ARGS=--all` for everything)
 #   make fmt       — format this repo's Rust crate
 #   make fmt-check — fail if anything in this repo is unformatted
@@ -18,7 +21,7 @@
 # spire-core sits next to this repo as a path dependency (see Cargo.toml). It is
 # a separate repository and is deliberately NOT formatted or checked from here.
 
-.PHONY: rust swift app run run-idf test fmt fmt-check clean llm-log
+.PHONY: rust swift app run run-idf test fmt fmt-check clean llm-log verify-components
 
 rust:
 	cargo build --release -p spire-esp32
@@ -48,6 +51,14 @@ test: fmt-check
 
 	cargo test -p spire-esp32
 	cd ui/swift && swift test
+
+# Every shipped SPIRE.component.yaml has to be `render(graph)` of the record the library holds. Runs
+# over a **copy** of the store, so the app may be running; a stale copy is regenerated rather than
+# edited (`SPIRE_REPAIR=1 cargo run -p spire-esp32 --example reconcile_component_specs`).
+verify-components:
+	@rm -rf /tmp/spire-verify && mkdir -p /tmp/spire-verify
+	@if [ -d idf/.spire/data ]; then cp -R idf/.spire/data /tmp/spire-verify/data; fi
+	@SPIRE_DATA_DIR=/tmp/spire-verify/data cargo run -q -p spire-esp32 --example reconcile_component_specs -- --verify
 
 clean:
 	cargo clean

@@ -1,3 +1,5 @@
+# generated — do not edit
+# The memory graph is the record; this file is its projection, written over from it.
 name: ft6336
 kind: driver
 description: 'A FocalTech FT6336 capacitive touch controller: one touch point, read register by register over I2C.'

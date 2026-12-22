@@ -1,3 +1,5 @@
+# generated — do not edit
+# The memory graph is the record; this file is its projection, written over from it.
 name: sd_card
 kind: driver
 description: 'An SD card on SDMMC — the medium a recording session is written to: one file per session, fixed binary records, flush-per-write, a probeable presence.'

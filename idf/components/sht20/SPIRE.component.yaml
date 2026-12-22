@@ -1,3 +1,5 @@
+# generated — do not edit
+# The memory graph is the record; this file is its projection, written over from it.
 name: sht20
 kind: driver
 description: A Sensirion SHT20 humidity-and-temperature sensor, read by command over I2C.

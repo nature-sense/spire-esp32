@@ -1,3 +1,5 @@
+# generated — do not edit
+# The memory graph is the record; this file is its projection, written over from it.
 name: st7789
 kind: driver
 description: 'An ST7789 panel controller: a 240x320 portrait IPS, driven over SPI command by command.'

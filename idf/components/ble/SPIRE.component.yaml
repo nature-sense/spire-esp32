@@ -1,3 +1,5 @@
+# generated — do not edit
+# The memory graph is the record; this file is its projection, written over from it.
 name: ble
 kind: library
 description: 'A BLE GATT peripheral: it maps characteristic UUIDs to stack handles, routes a peer''s write to the characteristic that owns it, and publishes values as notifications.'
