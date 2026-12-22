@@ -660,6 +660,15 @@ generated — do not edit`, and a line naming the memory graph as the record. It
 `parse_yaml` skips it, and it is part of the render rather than something the writer adds: a copy
 without it is not the file the graph renders, so it is stale in exactly the way a hand edit is.
 
+**Nothing else reads it.** The last read left was `idf_projects::component_provides` — a library's
+capability paths, for `library_facts` and the compose prompt — which asked the file only because it held
+no store handle; it asks `component_persist::load_component_spec` now, under
+`edit_history::library_name`, and `library_facts` takes the graph handle the coordinator resolved from
+the root (`component_graph_for`, so the library's own store). The tree still says what a library has and
+what each component's kind is; the record says what it provides. A component with no record provides
+nothing, and a copy the graph holds no record for is not read — the import stays the one place a copy is
+read as data.
+
 | Door | What it covers | Writes |
 |---|---|---|
 | `every_shipped_component_spec_resolves_to_its_own_part` (`tests/component_spec_tests.rs`) | the shipped `idf/` contracts, on every test run | nothing |

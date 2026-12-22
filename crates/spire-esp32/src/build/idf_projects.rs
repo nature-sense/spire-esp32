@@ -10026,55 +10026,63 @@ fn declares(root_cmake: &str, marker: &str) -> bool {
 /// What a **design** needs to know about a component library: the components it has, and what its
 /// author wrote down about how it is meant to be used.
 ///
-/// Read from the tree rather than remembered, for the reason everything else here is: the library is a
-/// fact about files, and a design built on a remembered list is a design built on a list that drifts.
-pub fn library_facts(root: &Path) -> crate::build::application_spec::LibraryFacts {
+/// The two halves come from the two authorities. The **tree** answers what the library contains and
+/// what each component is — a fact about files, read rather than remembered, for the reason
+/// everything else here is. The **graph** answers what each component's contract says it provides
+/// ([`component_provides`]): the record is the source, and `SPIRE.component.yaml` beside the component
+/// is its render, never read as one.
+pub async fn library_facts(
+    mg_tx: &tokio::sync::mpsc::Sender<
+        spire_core::subsystems::graph::memory_graph::MemoryGraphMessage,
+    >,
+    root: &Path,
+) -> crate::build::application_spec::LibraryFacts {
+    let mut components = Vec::new();
+    for name in component_names(root) {
+        components.push(crate::build::application_spec::LibraryComponent {
+            kind: component_kind(root, &name),
+            provides: component_provides(mg_tx, root, &name).await,
+            name,
+        });
+    }
     crate::build::application_spec::LibraryFacts {
         root: root.to_string_lossy().to_string(),
-        components: component_names(root)
-            .into_iter()
-            .map(|name| crate::build::application_spec::LibraryComponent {
-                kind: component_kind(root, &name),
-                provides: component_provides(root, &name),
-                name,
-            })
-            .collect(),
+        components,
         hints: library_hints(root),
     }
 }
 
-/// A component's **capability paths**, as its own `SPIRE.component.yaml` states them.
+/// A component's **capability paths**, as its record in the library's graph states them.
 ///
-/// Read from the component's own manifest, the way [`component_kind`] reads its `CMakeLists.txt` — a
-/// fact about itself, not about whoever is looking at it. Empty for a component that states none: one
-/// written before the manifest existed, or pure code that provides no capability path.
+/// Read from the same place every other question about a component's contract is answered from —
+/// [`component_persist::load_component_spec`](crate::subsystems::project::component_persist::load_component_spec),
+/// scoped to the library `root` names — so a capability path cannot be something only the file says:
+/// the copy beside the component is `render(graph)` or it is stale, and a stale copy is not a fact
+/// about anything. [`component_kind`] is read from the tree because the kind is also the manifest's
+/// own statement of what it is; this one is not, because `provides` is prose a person wrote about how
+/// the component is meant to be used.
+///
+/// Empty for a component with no record — one written before the graph held its spec, an implied
+/// component nobody has described, or a store that would not answer: an invented capability is worse
+/// than none, and the audit names the missing record.
 ///
 /// This is what the compose prompt needs to point a capability at the component that carries it: a
-/// brief that asks for `radio.bluetooth` is answered by the `ble` component whose manifest says so,
+/// brief that asks for `radio.bluetooth` is answered by the `ble` component whose record says so,
 /// rather than by a driver invented beside it.
-pub fn component_provides(root: &Path, name: &str) -> Vec<String> {
-    let ident = ident_of(name);
-    let path = root
-        .join("components")
-        .join(&ident)
-        .join(crate::subsystems::project::component_persist::COMPONENT_SPEC_FILE);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    let Ok(doc) = serde_yaml::from_str::<serde_json::Value>(&text) else {
-        return Vec::new();
-    };
-    doc.get("provides")
-        .and_then(serde_json::Value::as_array)
-        .map(|list| {
-            list.iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|path| !path.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+pub async fn component_provides(
+    mg_tx: &tokio::sync::mpsc::Sender<
+        spire_core::subsystems::graph::memory_graph::MemoryGraphMessage,
+    >,
+    root: &Path,
+    name: &str,
+) -> Vec<String> {
+    let library = crate::build::edit_history::library_name(&root.to_string_lossy());
+    match crate::subsystems::project::component_persist::load_component_spec(mg_tx, &library, name)
+        .await
+    {
+        Ok(Some(spec)) => spec.provides,
+        _ => Vec::new(),
+    }
 }
 
 /// The names of the components a library has: its `components/` directories.
@@ -13039,6 +13047,27 @@ fn write_file(root: &Path, relative: &str, content: &str) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A real `MemoryGraphActor` over a fresh in-memory store — the actor the app runs, so the read
+    /// under test is the one a design is answered from and not a stand-in.
+    async fn fresh_graph(
+        dir: &Path,
+    ) -> tokio::sync::mpsc::Sender<spire_core::subsystems::graph::memory_graph::MemoryGraphMessage>
+    {
+        use spire_core::actors::Actor;
+        use spire_core::subsystems::graph::memory_graph::{MemoryGraphActor, MemoryGraphMessage};
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let _join = MemoryGraphActor::new().spawn(rx);
+        let (reply, ready) = tokio::sync::oneshot::channel();
+        tx.send(MemoryGraphMessage::InitializeInMemory {
+            data_dir: dir.to_path_buf(),
+            reply_to: reply,
+        })
+        .await
+        .expect("send InitializeInMemory");
+        ready.await.expect("init reply").expect("init");
+        tx
+    }
 
     /// A library's hints are read whole, and a blank one is not a hint.
     ///
@@ -16631,16 +16660,18 @@ set(CMAKE_CXX_STANDARD 20)\n";
     }
 
     /// The facts a **design** is given about a library: what it has, what each component says it is, and
-    /// what its author wrote down. Read from the tree, so a design is never told about a library that
-    /// has since changed.
-    #[test]
-    fn a_librarys_facts_are_what_a_design_is_told() {
+    /// what its author wrote down. The tree answers what it has, so a design is never told about a
+    /// library that has since changed; the graph answers what each component provides (the test
+    /// below), so the prompt is given the record and not the file rendered from it.
+    #[tokio::test]
+    async fn a_librarys_facts_are_what_a_design_is_told() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         write_scaffold(root, &library_scaffold("sensors", &[]).expect("scaffolds"));
         add_component(root, "sps30", ComponentKind::Driver, "i2c").expect("installs");
+        let graph = fresh_graph(root).await;
 
-        let facts = library_facts(root);
+        let facts = library_facts(&graph, root).await;
         assert_eq!(facts.root, root.to_string_lossy());
         let named: Vec<(&str, Option<ComponentKind>)> = facts
             .components
@@ -16670,7 +16701,7 @@ set(CMAKE_CXX_STANDARD 20)\n";
             &library_scaffold("bare", &[]).expect("scaffolds"),
         );
         std::fs::write(bare.path().join(HINTS_FILE), "\n\n   \n").unwrap();
-        let facts = library_facts(bare.path());
+        let facts = library_facts(&graph, bare.path()).await;
         assert_eq!(facts.hints, None);
         assert!(
             !facts.components.is_empty(),
@@ -16678,25 +16709,25 @@ set(CMAKE_CXX_STANDARD 20)\n";
         );
     }
 
-    /// The **capabilities** a component's own manifest states travel with its facts — the list a design
+    /// The **capabilities** a component's record states travel with its facts — the list a design
     /// reads to find the component that provides what the brief asks for.
-    #[test]
-    fn a_component_provides_what_its_manifest_states() {
+    #[tokio::test]
+    async fn a_component_provides_what_its_record_states() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         write_scaffold(root, &library_scaffold("sensors", &[]).expect("scaffolds"));
         add_component(root, "ble", ComponentKind::Library, "").expect("installs");
-        let spec = root
-            .join("components")
-            .join("ble")
-            .join("SPIRE.component.yaml");
-        std::fs::write(
-            &spec,
-            "name: ble\nkind: library\nprovides:\n- radio.bluetooth\n",
+        let graph = fresh_graph(root).await;
+        let library = crate::build::edit_history::library_name(&root.to_string_lossy());
+        let mut spec = ComponentSpec::new("ble", ComponentKind::Library);
+        spec.provides = vec!["radio.bluetooth".to_string()];
+        crate::subsystems::project::component_persist::store_component_spec(
+            &graph, &library, &spec,
         )
-        .unwrap();
+        .await
+        .expect("stores the record");
 
-        let facts = library_facts(root);
+        let facts = library_facts(&graph, root).await;
         let ble = facts
             .components
             .iter()
@@ -16705,9 +16736,18 @@ set(CMAKE_CXX_STANDARD 20)\n";
         assert_eq!(ble.kind, Some(ComponentKind::Library));
         assert_eq!(ble.provides, vec!["radio.bluetooth".to_string()]);
 
-        // A component with no manifest states nothing, rather than an invented capability.
+        // A manifest on disk is a **projection** and not a source: a copy the graph holds no record
+        // for says nothing here, however plainly it states a capability — and a component with no
+        // record at all provides nothing rather than an invented capability.
         add_component(root, "plain", ComponentKind::Library, "").expect("installs");
-        let facts = library_facts(root);
+        std::fs::write(
+            root.join("components")
+                .join("plain")
+                .join(crate::subsystems::project::component_persist::COMPONENT_SPEC_FILE),
+            "name: plain\nkind: library\nprovides:\n- radio.wifi\n",
+        )
+        .unwrap();
+        let facts = library_facts(&graph, root).await;
         let plain = facts
             .components
             .iter()

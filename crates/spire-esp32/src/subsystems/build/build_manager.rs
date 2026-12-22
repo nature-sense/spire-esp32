@@ -3157,7 +3157,7 @@ impl BuildManagerActor {
                       "required": ["board", "chip"]
                   },
                   "name": { "type": "string", "description": "The application's name, for the request" },
-                  "libraryRoot": { "type": "string", "description": "The component library to design against, when one is in play: its components and its `SPIRE.md` reach the request, so `source: existing` is checked rather than guessed" }
+                  "libraryRoot": { "type": "string", "description": "The component library to design against, when one is in play: its components, what each one's record says it provides, and its `SPIRE.md` reach the request, so `source: existing` is checked rather than guessed" }
               }),
               &["board"]),
             t("createProject/Scaffold",

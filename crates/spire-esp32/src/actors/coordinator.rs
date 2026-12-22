@@ -9196,14 +9196,25 @@ impl CoordinatorActor {
 
         // **The library**, when a caller names one: what it has, and what its author wrote about
         // using it. Absent, every component the design writes is a stub — said in the request rather
-        // than guessed as `existing`.
-        let library = params
+        // than guessed as `existing`. What the library *has* is read from the tree; what each
+        // component *provides* is read from its record, through the library's own store — the same
+        // handle every other leg of a component's contract uses, so the compose prompt is given the
+        // record and not the render of it.
+        let library = match params
             .get("libraryRoot")
             .or_else(|| params.get("library"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|root| !root.is_empty())
-            .map(|root| crate::build::idf_projects::library_facts(std::path::Path::new(root)));
+            .map(str::to_string)
+        {
+            Some(root) => {
+                let root = std::path::PathBuf::from(root);
+                let graph = self.component_graph_for(&root).await;
+                Some(crate::build::idf_projects::library_facts(&graph, &root).await)
+            }
+            None => None,
+        };
         let name = params
             .get("name")
             .and_then(|v| v.as_str())

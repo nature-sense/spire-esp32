@@ -1,7 +1,7 @@
 # The graph is the single source of truth for a component spec
 
 Status: **Phases 1–4 landed** — graph-native spec version history, diff and rollback; the file is a
-projection and is no longer read as a source; the one-way import is the only read of it left; the copy
+projection and is no longer read as a source (the one-way import is the only read of it left); the copy
 says `generated — do not edit`, a suite with no store checks it is its own canonical render, and
 `make verify-components` checks it against `render(graph)` where a store is at hand. Phase 5 is
 planned. This continues `docs/graph-authoritative-scaffold-plan.md`, whose authority table already puts
@@ -111,12 +111,15 @@ a projection the graph does not hold:
   store-less case the phase was written for is the fallback, not the flow: a library that could not
   be initialised falls back to the project graph, the store write fails, and nothing is projected.
 
-What is left, named rather than hidden: **`idf_projects::component_provides`** (`:10059`) reads
-`SPIRE.component.yaml` for a library's capability paths, for `library_facts` and the compose prompt.
-It holds no store handle and the read is of a projection (a file that is `render(graph)` by
-construction, and now marked generated and checked to be by `make verify-components`), so it is
-reading an export rather than a competing record — but it is a read of the file, and a copy that
-drifted between two runs of the check would be read until the next regenerate.
+**Nothing reads the copy any more.** The last read that remained was `idf_projects::component_provides`,
+which answered a library's capability paths out of the file for `library_facts` and the compose prompt,
+because it held no store handle. It asks the library's store now —
+`component_persist::load_component_spec`, scoped by `edit_history::library_name` — and `library_facts`
+takes the graph handle the caller resolved from the root. The tree still answers what a library has and
+what each component's kind is (the kind is the manifest's own statement of itself); the record answers
+what it `provides`, because that is prose a person wrote. A component the graph holds no record for
+provides nothing: a `SPIRE.component.yaml` beside it is a projection of a record that does not exist,
+and reading it would be reading the file as the source again.
 
 ### Phase 4 — CI generated-file check *(landed)*
 
