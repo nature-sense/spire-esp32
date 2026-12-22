@@ -96,8 +96,11 @@ struct ComponentStatus: Decodable, Equatable, Identifiable {
     var recordUndecided: Bool
     /// **Why the record cannot be trusted**, in the check's own words: the part's own `device-facts`
     /// document, a kind the manifest agrees with, a device a driver has, the build requirements the
-    /// catalogue states (`kconfig`, `seam`, `host_test_requires`) — and the rendered
-    /// `SPIRE.component.yaml` beside the component saying the same thing as the graph's spec.
+    /// catalogue states (`kconfig`, `seam`, `host_test_requires`).
+    ///
+    /// Nothing about the rendered `SPIRE.component.yaml` is said here: that file is the graph's
+    /// projection, so a copy that has drifted is stale and regenerated rather than a finding about
+    /// the record.
     ///
     /// The same sentences `idf_component_audit` reports and the shipped-spec test runs, asked of the
     /// spec the core already read: one answer, so a row's dot, a pane's section and a repair's reason
@@ -226,13 +229,13 @@ extension ComponentStatus {
         case .filled:
             switch freshness {
             case .current:
-                return "\(name) is filled: SPIRE.component.yaml records a decided spec, and the "
-                     + "record still ratifies it."
+                return "\(name) is filled: the graph records a decided spec, and the record still "
+                     + "ratifies it."
             case .stale:
-                return "\(name) is filled, but the decision is stale: the spec in "
-                     + "SPIRE.component.yaml has changed since it was decided."
+                return "\(name) is filled, but the decision is stale: the spec in the graph has "
+                     + "changed since it was decided."
             case .absent:
-                return "\(name) has a stored SPIRE.component.yaml, but no record decided it."
+                return "\(name) has a stored spec, but no record decided it."
             }
         }
     }

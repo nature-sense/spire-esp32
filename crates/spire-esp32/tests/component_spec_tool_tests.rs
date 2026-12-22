@@ -317,8 +317,8 @@ async fn a_revision_that_names_an_unknown_role_is_refused_and_changes_nothing() 
 /// `idf_add_component` stores the spec it was given through the graph it holds — the project graph —
 /// while a library's records are read from the library's own store. When those are two different
 /// graphs the seed lands where nothing looks, and what saves the contract is that the same call also
-/// renders the spec beside the component (`SPIRE.component.yaml`), which is what
-/// `implied_component_spec` reads. So the cost of a misrouted seed is one backfill, and the prose,
+/// renders the spec beside the component (`SPIRE.component.yaml`), which the backfill imports once
+/// (`imported_component_spec`). So the cost of a misrouted seed is one backfill, and the prose,
 /// the roles and the device arrive in full. That is the claim the architecture doc makes for leaving
 /// that write where it is, and this is it checked rather than asserted in prose.
 #[tokio::test]
@@ -354,7 +354,8 @@ async fn an_add_seeded_into_another_graph_costs_a_backfill_and_not_the_prose() {
         "a seed in another graph is a note no library read sees"
     );
 
-    // The first read in the library's store is a backfill, and it reads the copy the add rendered.
+    // The first read in the library's store is a backfill, and it imports the copy the add rendered —
+    // the one time that file is read as data.
     let (backfilled, was_backfilled) = component_persist::backfill_component_spec(
         &library_graph,
         Path::new(&root),

@@ -327,11 +327,13 @@ fn a_rendered_spec_parses_back_to_the_spec_it_projects() {
     }
 }
 
-/// **A copy rendered from the graph's spec agrees with it** — the state every door that stores a spec
-/// leaves, and the one the standing check has to accept. Then one field is moved in the copy, and the
-/// disagreement is reported in the sentence naming that field: the finding `sd_card` never got.
+/// **A copy rendered from the graph's spec is its projection, and one it did not render is stale** —
+/// the state every door that stores a spec leaves, and the one a regenerate has to accept so it means
+/// something. Then one field is moved in the copy, and the file is *stale*: not a disagreement to
+/// report, but an export to write over from the graph — the drift `sd_card` shipped with, answered by
+/// regenerating rather than by choosing between two records.
 #[test]
-fn a_rendered_copy_agrees_with_the_record_and_a_moved_field_is_reported() {
+fn a_rendered_copy_is_the_projection_and_a_moved_field_makes_it_stale() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let dir = root.join("components").join("sps30");
@@ -359,9 +361,9 @@ fn a_rendered_copy_agrees_with_the_record_and_a_moved_field_is_reported() {
     std::fs::write(dir.join(SPEC_FILE), component_spec::render_yaml(&spec)).unwrap();
 
     assert_eq!(
-        component_provenance::record_disagreements(root, "sps30", &spec),
-        Vec::<String>::new(),
-        "a copy rendered from the record disagrees with nothing"
+        component_provenance::stale_projection(root, "sps30", &spec),
+        None,
+        "a copy the graph rendered has nothing to regenerate"
     );
     assert!(component_provenance::problems(root, "sps30", &spec).is_empty());
 
@@ -370,9 +372,16 @@ fn a_rendered_copy_agrees_with_the_record_and_a_moved_field_is_reported() {
     drifted.description = "Read PM10 from the SPS30.".to_string();
     std::fs::write(dir.join(SPEC_FILE), component_spec::render_yaml(&drifted)).unwrap();
 
-    let reported = component_provenance::record_disagreements(root, "sps30", &spec);
-    assert_eq!(reported.len(), 1, "{reported:?}");
-    assert!(reported[0].contains("as its description"), "{reported:?}");
+    let stale = component_provenance::stale_projection(root, "sps30", &spec)
+        .expect("a copy the graph did not render is stale");
+    assert!(
+        stale.contains("is not the file the graph renders"),
+        "{stale}"
+    );
+    assert!(
+        component_provenance::problems(root, "sps30", &spec).is_empty(),
+        "a stale projection is not a finding about the record"
+    );
 }
 /// **A shipped copy states exactly what the catalogue states** — the three build requirements
 /// (`kconfig`, `seam`, `host_test_requires`) are the catalogue's, not an author's, so a copy that has
@@ -424,13 +433,66 @@ fn every_shipped_component_spec_states_the_catalogues_requirements() {
     );
 }
 
-/// **A copy that lost its requirements does not seed a record without them** — the regression the
-/// `ble` dead end shipped. The first edit backfills from [`component_persist::implied_component_spec`],
-/// so a copy that predates the three fields (or had them stripped by an older write) has to arrive
-/// carrying the catalogue's own requirements. The read is a projection, not a write: the person's
-/// bytes are left exactly as they are on disk.
+/// **Every shipped copy is the file the graph would render** — a projection is a rendering, not a
+/// hand-written document, so the bytes on disk have to be exactly `render_yaml` of the record they
+/// state. A copy that parses but is not canonical (a hand-wrapped line, a reordered key, a key
+/// spelled `requirements:` beside the three the renderer writes) is not the file the graph renders,
+/// so every repair would regenerate it and every reader would be reading prose no door wrote.
+///
+/// This is the half of Phase 4 of `docs/graph-single-source-of-truth-plan.md` a test can run
+/// without a graph: it cannot tell whether the record behind the file has moved on (that is what
+/// [`component_provenance::stale_projection`] answers, against the store), but it can tell whether
+/// the file is the rendering it claims to be.
 #[test]
-fn an_implied_spec_restates_the_requirements_a_copy_dropped() {
+fn every_shipped_copy_is_the_render_of_the_record_it_states() {
+    let root = common::idf_root();
+    let specs = shipped_specs(&root);
+    assert!(
+        specs.len() >= 10,
+        "the walk found {} specs under {} — it is not finding the library",
+        specs.len(),
+        root.join("components").display()
+    );
+
+    let mut problems = Vec::new();
+    for path in &specs {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) => {
+                problems.push(format!("{}: cannot be read: {e}", path.display()));
+                continue;
+            }
+        };
+        let spec = match component_spec::parse_yaml(&text) {
+            Ok(spec) => spec,
+            Err(e) => {
+                problems.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+        };
+        if component_spec::render_yaml(&spec) != text {
+            problems.push(format!(
+                "{}: is not the file the graph renders — it was edited by hand, or written by a \
+                 renderer that no longer matches",
+                path.strip_prefix(&root).unwrap_or(path).display()
+            ));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "the shipped copies are not their own renderings:\n  {}",
+        problems.join("\n  ")
+    );
+}
+
+/// **A copy that lost its requirements still imports the catalogue's** — the regression the `ble` dead
+/// end shipped. The first store backfills from [`component_persist::imported_component_spec`], so a
+/// copy that predates the three fields (or had them stripped by an older write) has to arrive carrying
+/// the catalogue's own requirements. The read is not a write: the person's bytes are left exactly as
+/// they are on disk. And the tree's *implied* spec — the manifest and the catalogue, nothing else —
+/// reads none of the copy's prose.
+#[test]
+fn the_import_restates_the_requirements_a_copy_dropped() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let dir = root.join("components").join("ble");
@@ -465,15 +527,26 @@ description: A BLE GATT peripheral.
 
     let implied =
         component_persist::implied_component_spec(root, "ble").expect("a spec is implied");
-    // The copy is what was read — its own prose survives, and the requirements are the catalogue's.
-    assert_eq!(implied.description, "A BLE GATT peripheral.");
-    assert_eq!(implied.kconfig, expected.kconfig);
-    assert_eq!(implied.seam, expected.seam);
-    assert_eq!(implied.host_test_requires, expected.host_test_requires);
+    // The tree alone: the name, the kind and the catalogue's requirements — none of the copy's prose.
+    let mut tree_only = component_spec::ComponentSpec::new("ble", ComponentKind::Library);
+    component_rows::state_requirements_on(&mut tree_only);
+    assert_eq!(
+        implied, tree_only,
+        "the tree implies the name, the kind and the catalogue's requirements and nothing else"
+    );
+
+    let imported =
+        component_persist::imported_component_spec(root, "ble").expect("a spec is imported");
+    // The import is what was read once — its own prose survives, and the requirements are the
+    // catalogue's.
+    assert_eq!(imported.description, "A BLE GATT peripheral.");
+    assert_eq!(imported.kconfig, expected.kconfig);
+    assert_eq!(imported.seam, expected.seam);
+    assert_eq!(imported.host_test_requires, expected.host_test_requires);
     // And the read wrote nothing: the copy is still the person's bytes.
     assert_eq!(
         std::fs::read_to_string(dir.join(SPEC_FILE)).unwrap(),
         stripped,
-        "a read is a projection, never a write"
+        "a read is an import, never a write"
     );
 }

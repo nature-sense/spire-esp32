@@ -265,20 +265,20 @@ struct ComponentStatusLegend: View {
     var body: some View {
         HStack(spacing: 12) {
             item("circle", "spec",
-                 "① add → ② fill — SPIRE.component.yaml. Hollow: nothing written yet. Lower half: a "
-                 + "spec was added and no fill has been kept (the fill has not run, or its gate refused "
-                 + "it). Filled: a fill was kept. A fill only fills it when it passes the component's "
-                 + "own test.")
+                 "① add → ② fill — the component's spec, which the graph holds and SPIRE.component.yaml "
+                 + "renders. Hollow: nothing written yet. Lower half: a spec was added and no fill has "
+                 + "been kept (the fill has not run, or its gate refused it). Filled: a fill was kept. "
+                 + "A fill only fills it when it passes the component's own test.")
             item("checkmark.circle", "last edit",
                  "③ verify — the newest change to the component's code (src/, include/): kept, already "
                  + "true, or refused and reverted. Orange means the code was kept but the record of it "
                  + "was not written.")
             item("exclamationmark.triangle.fill", "sources",
                  "④ audit — why the record cannot be trusted: the `device-facts` page the spec's "
-                 + "facts cite (every fact must point at this part's own document), the build "
-                 + "requirements the catalogue states (sdkconfig lines, the host seam, the host "
-                 + "test's include roots), or the SPIRE.component.yaml beside it disagreeing with "
-                 + "the graph. Repair record clears it; Write does not.")
+                 + "facts cite (every fact must point at this part's own document), the kind the "
+                 + "manifest states, the device a driver names, and the build requirements the "
+                 + "catalogue states (sdkconfig lines, the host seam, the host test's include roots). "
+                 + "Repair record clears it; Write does not.")
         }
         .font(.appMicro)
         .foregroundStyle(theme.textTertiary)

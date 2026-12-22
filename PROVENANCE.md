@@ -1111,6 +1111,10 @@ missing: **who owns which field**.
 | `description`, `provides`, `invariants`, `roles`, `device`, `facts`, `source` | the graph | a row seeds some at mint time and constrains none of them afterwards |
 | the rendered copy | neither — a projection | the graph is written by `write_component_spec_file`; drift is what `record_disagreements` reports |
 
+**Amended by Phase 25.** The projection row is now enforced rather than reported: `record_disagreements`
+is deleted, a copy that is not `render(graph)` is **stale** and regenerated (`stale_projection`), and
+nothing about the copy is a finding about the record. The three rows above it are unchanged.
+
 That table is also why the repair rules had to say one more thing. Rule 4 refuses to settle two records
 that each state a contract, because picking one would be the largest write in the app behind the
 smallest verb — but a **row is not an author's opinion**. It is the build's own behaviour, already
@@ -1877,4 +1881,116 @@ Gates at Phase 24:
 - **import runs before anything is open.** If the user opens a project while the startup loop is still importing, the remaining imports are refused by the core and retried at the next startup;
 - **the notice covers imports only.** A forgotten orphan record is silent — the list simply stops showing it, and the detail is only in the log (`reconcile: dropped orphan record …`). And the notice is the welcome pane's: it clears after four seconds, or when a project opens, and does not follow the user into that project.
 
+## Phase 25 — the graph is the record, and the file is its projection
+
+The plan is `docs/graph-single-source-of-truth-plan.md`; this is its first three phases, and the
+half of the fourth a suite with no store can run.
+
+The file wore three hats at once: **rendered projection** (written by `write_component_spec_file`),
+**fallback source** (read by `implied_component_spec` when the graph held nothing) and **hand-editable
+peer** (edited by a person, then reconciled by `component_provenance`). A rendered projection cannot
+also be a source without making "the file and the graph disagree" a question with no answer: the
+audit refused a copy that stated something else and the repair refused to write over it, so a hand
+edit was a second record nothing could settle.
+
+The inversion is one sentence: **the file is stale → regenerate it**, where it used to be **the file
+disagrees → refuse the repair**. A hand edit is now a one-way import, once, and a projection every
+time after.
+
+**History is the graph's (Phase 1).** The anchor's `rendered` property only holds the current
+projection and the store's `merge_node` that keeps it is a delete-and-reinsert, so the anchor could
+not answer "what did this look like before". `component_history.rs` appends a version record
+(`node_type = "idf_component_version"`, `subtype = "spec_version"`) from every
+`store_component_spec` — the version number, the rendered YAML at that version, its fingerprint, a
+one-line summary and the timestamp, **appended, never rewritten**. Recording an **identical** spec is
+a no-op, which is what makes "regenerate idempotently" safe to run on every repair.
+
+- `record_component_version(graph, library, spec) -> Result<u32, String>` — called by
+  `store_component_spec`; returns the version standing for that content, new or existing.
+- `list_component_versions(graph, library, name) -> Result<Vec<ComponentVersion>, String>` — newest
+  first, scoped by **both** the component and its library.
+- `diff_component_versions(graph, library, name, from, to) -> Result<VersionDiff, String>` — the
+  changed lines between two rendered projections (LCS line diff, hunks carrying removals first).
+- `rollback_component_spec(graph, library, name, target_version, source) -> Result<ComponentSpec, String>`
+  — restores an old version **as a new version**: re-stored and re-decided, so a rollback can itself
+  be rolled back.
+
+**The copy is only ever an import (Phase 2).**
+
+- **`implied_component_spec` mints from the tree and the catalogue and nothing else** — the manifest's
+  `SPIRE_COMPONENT_KIND` and `component_rows`. It no longer reads `SPIRE.component.yaml`, so a file
+  can never seed a record the person did not write through a door.
+- **`component_persist::imported_component_spec`** (`:568`) is the one read of the copy, and
+  `backfill_component_spec` (`:600`) is its one caller, reached only when `load_component_spec`
+  answers `None`. It is the store-less import made explicit: the copy reaches the graph **once**, the
+  record it stores is decided `ComponentSource::Stub` whatever the copy claimed to be, and the facts
+  the store refuses (another part's document) are dropped rather than the record. A copy that
+  disagrees with its own manifest is refused by `check_kind`, naming both.
+- **`component_provenance::stale_projection(root, name, stored) -> Option<String>`** replaces the
+  whole field-by-field comparison: a copy that is not `render(stored)`, or that does not parse, or
+  that parses to another component's name, is **stale**. It is not a finding about the record —
+  `problems` is `provenance_problems` alone now, and `record_disagreements`, `field_disagreements`,
+  `facts_disagreement`, `states_everything`, `documents` and `device_summary` are deleted.
+- **`repair_component` treats a stale copy as a correction** (`RepairKind::Render`): a sound record is
+  rendered over its copy, idempotently; a record it cannot make followable is refused instead of
+  projected, and the refusal is the provenance problem's own words. It refuses outright when the
+  graph holds no spec: the door does not mint a record from a copy, only `backfill` imports one.
+- **`RepairKind::Adopt` and `SpecOrigin::File` are gone** — the graph is authority, never the copy's
+  words, and no repair has a branch that reads a record out of a file.
+- **Phase 3 landed with this**: every write of the copy (`idf_add_component`, `idf_component_edit`,
+  each repair branch) sits inside the `Ok` arm of `store_component_spec`, so nothing is ever
+  projected that the graph does not hold; a library is not store-less either
+  (`CoordinatorActor::component_graph_for` opens `<library>/.spire/data`).
+
+The Swift side is prose only: `ComponentStatus.swift`'s `problems` doc no longer lists the copy among
+the findings, `specSummary` names the graph rather than the file for a filled or stale record, and
+`Controls.swift`'s legend drops "the SPIRE.component.yaml beside it disagreeing with the graph" from
+the audit's meaning and adds the kind and the device beside the three requirements.
+
+Tests:
+
+| Test | What it pins |
+| --- | --- |
+| `distinct_stores_append_versions_and_an_identical_re_store_does_not` (`component_history.rs:448`) | versions in order, one per distinct content; an identical re-store writes nothing and returns the existing number |
+| `one_librarys_versions_are_not_anothers` (`:493`) | two libraries' `sps30` histories do not mix |
+| `diffing_two_versions_reports_only_the_changed_lines` (`:515`) | the diff is the changed lines, not the whole render |
+| `a_diff_of_identical_renders_is_empty_and_a_hunk_orders_removals_first` (`:555`) | an empty diff, and a hunk's removal before its addition |
+| `a_rollback_restores_the_old_spec_as_a_new_version_and_keeps_the_history` (`:589`) | a rollback is a revert: the old spec stands as the next version and the chain is kept |
+| `rolling_back_to_an_absent_version_is_refused` (`:643`) | a version that is not there is refused, nothing stored |
+| `a_copy_that_has_drifted_from_the_record_is_stale_and_not_a_finding` (`component_provenance.rs`) | a copy the graph did not render is stale, and `problems` stays empty |
+| `a_copy_whose_prose_moved_is_stale` / `a_copy_that_is_not_a_spec_is_stale_as_it_stands` / `a_copy_that_names_another_component_is_stale` | the three ways a copy is not this component's projection |
+| `the_first_store_imports_a_copy_once_and_the_repair_records_the_parts_own_document` (`tests/component_provenance_tool_tests.rs:354`) | a legacy copy citing another part's document imports its prose once with the fact dropped, the audit reports the missing own document, and `idf_component_repair` records the part's page |
+| `a_repair_regenerates_a_copy_the_graph_did_not_render` (`:1011`) | a hand-edited copy is rendered over from a sound record, with no finding raised first |
+| `a_repair_refuses_to_project_a_record_it_cannot_follow` (`:899`) | a record the audit reports is refused rather than projected, and the copy is left untouched |
+| `a_repair_of_a_component_with_no_record_is_refused_and_mints_nothing` (`:771`) | the repair door does not mint from a copy |
+| `the_import_reads_the_copy_the_first_store_backfills_from` / `an_import_refuses_a_copy_that_disagrees_with_the_manifest` / `an_import_drops_a_fact_the_store_refuses_and_keeps_the_rest` (`component_persist.rs:1437`) | the one read of the copy: what it takes, what it refuses, what it drops |
+| `every_shipped_copy_is_the_render_of_the_record_it_states` (`tests/component_spec_tests.rs:447`) | every `idf/components/*/SPIRE.component.yaml` is byte-for-byte `render_yaml` of the record it states — the no-graph half of Phase 4 |
+
+Gates at Phase 25:
+
+| Gate | Result |
+| --- | --- |
+| `cargo test -p spire-esp32` (full) | 31 test-result lines: 989 passed, 4 failed, 19 ignored — the 4 failures are `system_flow_tests` at `cmake` configure, because Ninja is not installed on this machine |
+| `cargo test -p spire-esp32 --lib component_provenance` | 10 passed, 0 failed |
+| `cargo test -p spire-esp32 --test component_provenance_tool_tests` | 16 passed, 0 failed |
+| `cargo test -p spire-esp32 --test component_spec_tests` | 7 passed, 0 failed (6 before `every_shipped_copy_is_the_render_of_the_record_it_states`) |
+| `cargo test -p spire-esp32 --test component_backfill_tool_tests --test component_spec_tool_tests --test integration_tests` | 7, 9 and 17 passed, 0 failed |
+| `cargo clippy -p spire-esp32 --all-targets` | `EXIT 0`; no warning names a line this phase wrote — the one warning in `component_history.rs` (`sort_by` → `sort_by_key`, `:187`) was fixed here, and the `idf_projects.rs` / `coordinator.rs` / `build_manager.rs` warnings are pre-existing lines |
+| `cargo fmt -p spire-esp32 -- --check` | clean |
+| `swift test` in `ui/swift` | 173 tests in 10 suites passed, `EXIT 0` (prose-only edits in `ComponentStatus.swift` and `Controls.swift`); the only warning is the pre-existing SwiftTerm bundle creator |
+
+**What is still not true.** Boundaries, named rather than hidden:
+
+- **`idf_projects::component_provides`** (`:10059`) still reads `SPIRE.component.yaml` for a library's
+  capability paths (the compose prompt's `library_facts`). It holds no store handle, so it is reading
+  an export rather than a competing record — but a copy that drifted would be read until the next
+  regenerate;
+- **the copy carries no `generated — do not edit` marker**, and Phase 4 is half landed: the check
+  that a shipped copy is its own rendering runs in the suite, the marker and a `render(graph)`
+  comparison against a store do not exist yet;
+- **a hand edit that keeps canonical bytes is invisible to the suite.** Only the store knows whether
+  the record moved on, and `stale_projection` is what asks it;
+- **`docs/graph-authoritative-scaffold-plan.md` and `docs/component-requirements-rationalisation-plan.md`**
+  still name symbols this phase deleted (`record_disagreements`, `states_everything`); they are
+  historical plans and were left as written.
 

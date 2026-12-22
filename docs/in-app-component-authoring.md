@@ -326,9 +326,9 @@ revises `sps30` by tool name with no `root` and reads the change back through `p
 `idf_component_audit`.
 
 The add's own seed is the one record write outside that door, and it stays there on purpose:
-`idf_add_component` renders the spec it was given beside the skeleton in the same call, and
-`implied_component_spec` reads that copy, so a seed stored in the wrong graph costs one backfill and not the
-prose. Its record is not decoration either — the `Stated` decision is what makes a just-added component read
+`idf_add_component` renders the spec it was given beside the skeleton in the same call, and the backfill
+imports that copy once (`imported_component_spec`), so a seed stored in the wrong graph costs one backfill
+and not the prose. Its record is not decoration either — the `Stated` decision is what makes a just-added component read
 `stub` rather than implied from nothing.
 
 That route has one trap of its own, which the flow found: the model sends **no `root`** (it is never

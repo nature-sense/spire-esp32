@@ -150,13 +150,17 @@ async fn a_fresh_add_audits_as_a_driver_with_no_document_of_its_own() {
     );
 }
 
+/// **An audit reads the graph, not the file.** A `SPIRE.component.yaml` beside a component the graph
+/// holds no spec for is the projection of a record this graph does not have — left by a flow that wrote
+/// where no store was open — so the audit answers `implied` with nothing wrong, and leaves the bytes
+/// exactly as they are. The copy is imported once by the first store, not audited here.
 #[tokio::test]
-async fn an_audit_reads_a_copy_the_graph_does_not_hold_and_reports_the_neighbours_document() {
+async fn an_audit_reads_the_graph_and_not_a_copy_the_graph_does_not_hold() {
     let library_dir = scratch_library();
     let root = library_dir.path().to_string_lossy().to_string();
 
-    // The historical bug, planted where only the file can answer: the spec beside the component stands
-    // on `sht20.md`, another part's document, and the graph holds nothing for this library.
+    // The historical bug, planted where only a record could carry it: the spec beside the component
+    // stands on `sht20.md`, another part's document, and the graph holds nothing for this library.
     std::fs::create_dir_all(library_dir.path().join("components/veml7700")).unwrap();
     std::fs::write(
         library_dir
@@ -165,11 +169,10 @@ async fn an_audit_reads_a_copy_the_graph_does_not_hold_and_reports_the_neighbour
         format!("{}\n", component_kind_line(ComponentKind::Driver)),
     )
     .unwrap();
-    std::fs::write(
-        library_dir
-            .path()
-            .join("components/veml7700/SPIRE.component.yaml"),
-        "\
+    let copy = library_dir
+        .path()
+        .join("components/veml7700/SPIRE.component.yaml");
+    let planted = "\
 name: veml7700
 kind: driver
 device:
@@ -178,9 +181,8 @@ device:
 facts:
 - corpus: device-facts
   source: sht20.md
-",
-    )
-    .unwrap();
+";
+    std::fs::write(&copy, planted).unwrap();
 
     let graph = fresh_graph(library_dir.path()).await;
     let (bm, bm_rx) = mpsc::channel(64);
@@ -194,22 +196,13 @@ facts:
     .await;
     let components = audited["components"].as_array().unwrap();
     assert_eq!(
-        components[0]["origin"], "file",
-        "the copy is believed only when the graph has nothing: {audited}"
+        components[0]["origin"], "implied",
+        "the graph holds no spec for it, and the file is not an origin: {audited}"
     );
-    let problems = problems_of(&audited, "veml7700");
-    assert!(
-        problems
-            .iter()
-            .any(|p| p.contains("'sht20.md'") && p.contains("another part's document")),
-        "{problems:?}"
-    );
-    // The driver's own document is what it should record, and it records none.
-    assert!(
-        problems
-            .iter()
-            .any(|p| p.contains("records no device-facts document of its own")),
-        "{problems:?}"
+    assert_eq!(
+        problems_of(&audited, "veml7700"),
+        Vec::<String>::new(),
+        "nobody has described it, which is not a record that cannot be followed"
     );
 
     // The whole-library walk names it too, and answers in directory order so a report reads as a diff.
@@ -226,10 +219,13 @@ facts:
         .map(|c| c["component"].as_str().unwrap())
         .collect();
     assert_eq!(names, vec!["veml7700"], "{all}");
+    assert_eq!(all["problems"], 0, "{all}");
+
+    // Reading is all it did, to the tree as well as the store: the copy is still the person's bytes.
     assert_eq!(
-        all["problems"],
-        problems.len(),
-        "every finding is counted once: {all}"
+        std::fs::read_to_string(&copy).unwrap(),
+        planted,
+        "an audit must not rewrite the projection of a record it does not hold"
     );
 }
 
@@ -348,14 +344,17 @@ async fn a_repair_records_the_parts_own_document_and_keeps_the_door() {
     assert_eq!(audited["problems"], 0, "{audited}");
 }
 
+/// **The first store imports the copy once, and the repair then records the part's own document.** The
+/// motivating bug, exactly as it shipped: a driver whose `SPIRE.component.yaml` stands on the
+/// neighbour's document, with no store to read — an installation carried forward from a version that
+/// wrote where no graph was open. The copy is imported by the first store that needs a record, once;
+/// the fact the store refuses (another part's page) is dropped rather than taking the prose, device and
+/// roles with it; and from then on the file is a projection, which the repair rewrites from the graph.
 #[tokio::test]
-async fn a_repair_of_a_copy_citing_a_neighbours_document_rewrites_it_to_the_parts_own() {
+async fn the_first_store_imports_a_copy_once_and_the_repair_records_the_parts_own_document() {
     let library_dir = scratch_library();
     let root = library_dir.path().to_string_lossy().to_string();
 
-    // The motivating bug, exactly as it shipped: a driver whose record stands on the neighbour's
-    // document, in the copy beside it, with no store to read (an installation carried forward from an
-    // older version). The copy is the only record there is, and it is wrong.
     let component = library_dir.path().join("components/veml7700");
     std::fs::create_dir_all(&component).unwrap();
     std::fs::write(
@@ -383,6 +382,70 @@ facts:
     let (bm, bm_rx) = mpsc::channel(64);
     let _bm = BuildManagerActor::new(graph.clone()).spawn(bm_rx);
 
+    // A repair has nothing to correct yet: the record is the graph's, and the graph holds none.
+    let refused = call(
+        &bm,
+        "idf_component_repair",
+        serde_json::json!({ "root": root, "name": "veml7700" }),
+    )
+    .await;
+    assert_eq!(refused["refused"], 1, "{refused}");
+    assert!(
+        refused["components"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("has no stored spec"),
+        "{refused}"
+    );
+
+    // The first store — a revision, here — imports the copy once: the author's prose and device are
+    // taken as they stand, and the neighbour's page is dropped because the store refuses it.
+    let revised = call(
+        &bm,
+        "idf_component_spec",
+        serde_json::json!({
+            "root": root,
+            "name": "veml7700",
+            "description": "Read ambient light from the VEML7700."
+        }),
+    )
+    .await;
+    assert!(revised.get("error").is_none(), "{revised}");
+    let library = edit_history::library_name(&root);
+    let spec = component_persist::load_component_spec(&graph, &library, "veml7700")
+        .await
+        .unwrap()
+        .expect("stored");
+    assert_eq!(
+        spec.device.as_ref().map(|d| d.part.as_str()),
+        Some("veml7700"),
+        "the copy's device came across in the import: {spec:?}"
+    );
+    assert!(
+        spec.facts.is_empty(),
+        "the neighbour's document is dropped, not imported: {:?}",
+        spec.facts
+    );
+
+    // Now the record exists and says something it cannot follow: a driver records no document of its
+    // own. That is the audit's finding — about the record, in the graph.
+    let audited = call(
+        &bm,
+        "idf_component_audit",
+        serde_json::json!({ "root": root, "name": "veml7700" }),
+    )
+    .await;
+    assert_eq!(audited["components"][0]["origin"], "graph", "{audited}");
+    let problems = problems_of(&audited, "veml7700");
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("records no device-facts document of its own"),
+        "{problems:?}"
+    );
+
+    // The repair records the part's own page and re-renders the copy from the graph: the neighbour is
+    // gone from the file because the file is what the graph says, and the prose is kept because the
+    // import brought it into the record.
     let repaired = call(
         &bm,
         "idf_component_repair",
@@ -392,11 +455,9 @@ facts:
     assert!(repaired.get("error").is_none(), "{repaired}");
     assert_eq!(repaired["repaired"], 1, "{repaired}");
     assert_eq!(
-        repaired["components"][0]["source"], "stated",
-        "there was no record, so the copy's door is the one recorded: {repaired}"
+        repaired["components"][0]["repair"], "facts",
+        "the document the driver lacks is the correction: {repaired}"
     );
-
-    // The neighbour is gone from the copy and the part's own document is what it now says.
     let yaml = std::fs::read_to_string(component.join("SPIRE.component.yaml")).unwrap();
     assert!(yaml.contains("source: veml7700.md"), "{yaml}");
     assert!(!yaml.contains("sht20.md"), "{yaml}");
@@ -405,7 +466,7 @@ facts:
         "the prose is not the repair's to change: {yaml}"
     );
 
-    // The corrected copy is now the library's record, so the walk finds nothing left to do.
+    // The record is one record again — in the graph, and in the file the graph renders.
     let again = call(
         &bm,
         "idf_component_repair",
@@ -420,10 +481,6 @@ facts:
     )
     .await;
     assert_eq!(audited["problems"], 0, "{audited}");
-    assert_eq!(
-        audited["components"][0]["origin"], "graph",
-        "the repair stored what it wrote: {audited}"
-    );
 }
 
 #[tokio::test]
@@ -833,13 +890,13 @@ async fn the_shipped_library_audits_clean() {
     );
 }
 
-/// **A repair adopts the contract the tree already states.** The `sd_card` structure, end to end: the graph
-/// holds the add's early stub — a driver with no device and no documents — while the copy beside it
-/// holds the contract a fill wrote. Nothing in the app could reconcile the two, so the row read as a
-/// stub for as long as the graph did. Now the audit reports the disagreement, and the repair adopts the
-/// copy through the door the record already carries.
+/// **The graph is the record and the copy is its projection.** The `sd_card` structure, inverted: the
+/// graph holds the add's early stub — a driver with no device and no documents — while the copy beside
+/// it holds the contract some earlier write rendered from a record this graph does not have. The audit
+/// reports what the *record* lacks and says nothing about the file; and the repair refuses to project a
+/// record it cannot follow, because a fresh file would bless a contract nobody can trace.
 #[tokio::test]
-async fn a_repair_adopts_the_contract_the_tree_already_states() {
+async fn a_repair_refuses_to_project_a_record_it_cannot_follow() {
     let library_dir = scratch_library();
     let root = library_dir.path().to_string_lossy().to_string();
     let copy = library_dir
@@ -852,8 +909,8 @@ async fn a_repair_adopts_the_contract_the_tree_already_states() {
     assert!(added.get("error").is_none(), "the add succeeds: {added}");
     let library = edit_history::library_name(&root);
 
-    // The graph's record is the early stub the tree has since outgrown; the copy the add rendered is
-    // left exactly as it is, so the two records disagree about the device, the prose and the roles.
+    // The graph's record is the early stub; the copy the add rendered is left exactly as it is, so the
+    // file states the prose, the device and the role that the record does not.
     let stub = ComponentSpec::new("veml7700", ComponentKind::Driver);
     component_persist::store_component_spec(&graph, &library, &stub)
         .await
@@ -863,10 +920,12 @@ async fn a_repair_adopts_the_contract_the_tree_already_states() {
         .expect("decided");
     let rendered = std::fs::read_to_string(&copy).expect("the copy the add rendered");
     assert!(
-        !rendered.contains("source:"),
-        "the add states no facts, which is the gap adopting closes: {rendered}"
+        rendered.contains("Read ambient light from the VEML7700."),
+        "the copy states a contract the graph does not: {rendered}"
     );
 
+    // The audit answers from the graph: the record names no device and no document, and nothing in it
+    // is about the file — a copy that is not `render(graph)` is an export to regenerate, not a finding.
     let audited = call(
         &bm,
         "idf_component_audit",
@@ -875,73 +934,66 @@ async fn a_repair_adopts_the_contract_the_tree_already_states() {
     .await;
     let problems = problems_of(&audited, "veml7700");
     assert!(
-        problems.iter().any(|p| p.contains("no device")),
-        "the disagreement with the copy has to be reported: {problems:?}"
+        problems.iter().any(|p| p.contains("names no device")),
+        "the record's own gap has to be reported: {problems:?}"
+    );
+    assert!(
+        !problems.iter().any(|p| p.contains("copy")),
+        "the copy beside it is not a finding: {problems:?}"
     );
 
+    // Nothing here can correct the record — a driver with no device has no page to look up — and a
+    // regenerate is not offered for a record that cannot be followed: both the record's gap and the
+    // stale projection are named, and no file is written.
+    let refused = call(
+        &bm,
+        "idf_component_repair",
+        serde_json::json!({ "root": root, "name": "veml7700" }),
+    )
+    .await;
+    assert!(refused.get("error").is_none(), "{refused}");
+    assert_eq!(refused["refused"], 1, "{refused}");
+    assert_eq!(refused["repaired"], 0, "{refused}");
+    let outcome = &refused["components"][0];
+    assert_eq!(outcome["outcome"], "refused", "{outcome}");
+    let reason = outcome["reason"].as_str().expect("a reason");
+    assert!(
+        reason.contains("is not the file the graph renders"),
+        "the stale projection is named: {reason}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&copy).expect("the copy"),
+        rendered,
+        "a refusal must not render over the copy"
+    );
+
+    // The door that decides the contract is the author's, and after it the record can be followed.
+    let stated = call(
+        &bm,
+        "idf_component_spec",
+        serde_json::json!({
+            "root": root,
+            "name": "veml7700",
+            "part": "veml7700",
+            "bus": "i2c",
+            "address": "0x10",
+            "description": "Read ambient light from the VEML7700.",
+            "roles": ["sensing.light"]
+        }),
+    )
+    .await;
+    assert!(stated.get("error").is_none(), "{stated}");
     let repaired = call(
         &bm,
         "idf_component_repair",
         serde_json::json!({ "root": root, "name": "veml7700" }),
     )
     .await;
-    assert!(repaired.get("error").is_none(), "{repaired}");
     assert_eq!(repaired["repaired"], 1, "{repaired}");
-    let outcome = &repaired["components"][0];
-    assert_eq!(outcome["outcome"], "repaired");
     assert_eq!(
-        outcome["repair"], "adopt",
-        "the copy states everything the graph does and more: {outcome}"
+        repaired["components"][0]["repair"], "facts",
+        "the document only the corpus can state is the correction: {repaired}"
     );
-    assert_eq!(
-        outcome["source"], "stated",
-        "a repair does not re-decide the door: {outcome}"
-    );
-
-    // The graph now says what the tree said, with the part's own document, and the copy is what the
-    // graph says rather than the other way round.
-    let stored = component_persist::load_component_spec(&graph, &library, "veml7700")
-        .await
-        .unwrap()
-        .expect("stored");
-    assert_eq!(
-        stored.description, "Read ambient light from the VEML7700.",
-        "{stored:?}"
-    );
-    assert_eq!(
-        stored.device.as_ref().map(|d| d.part.as_str()),
-        Some("veml7700"),
-        "{stored:?}"
-    );
-    assert_eq!(
-        stored
-            .facts
-            .iter()
-            .map(|f| f.source.as_str())
-            .collect::<Vec<_>>(),
-        vec!["veml7700.md"],
-        "{stored:?}"
-    );
-    // The tree's prose is kept and the part's own document is added where it was missing: the adopted
-    // record is the tree's, plus the one thing only the corpus can say.
-    let adopted_copy = std::fs::read_to_string(&copy).expect("the copy");
-    assert!(
-        adopted_copy.contains("Read ambient light from the VEML7700."),
-        "the tree's prose is kept: {adopted_copy}"
-    );
-    assert!(
-        adopted_copy.contains("source: veml7700.md"),
-        "the part's own document is recorded: {adopted_copy}"
-    );
-
-    // …and a second run finds nothing left: the record is one record again.
-    let again = call(
-        &bm,
-        "idf_component_repair",
-        serde_json::json!({ "root": root, "name": "veml7700" }),
-    )
-    .await;
-    assert_eq!(again["clean"], 1, "{again}");
     let audited = call(
         &bm,
         "idf_component_audit",
@@ -951,11 +1003,12 @@ async fn a_repair_adopts_the_contract_the_tree_already_states() {
     assert_eq!(audited["problems"], 0, "{audited}");
 }
 
-/// **Two records that each state a contract, and disagree, are refused rather than settled.** The
-/// graph's prose moved and the copy kept the words the add stated: neither is authority over the
-/// other's, so the repair writes nothing and names the door that can decide — `idf_component_spec`.
+/// **A copy the graph did not render is regenerated, not refused.** The graph's prose moved and the
+/// render never landed, so the copy still holds the words the add stated. The record is sound and the
+/// file is its export: the audit has nothing to say about the drift, and the repair writes
+/// `render(graph)` over it without touching the record — which is what makes the regenerate idempotent.
 #[tokio::test]
-async fn a_repair_refuses_two_contracts_that_disagree() {
+async fn a_repair_regenerates_a_copy_the_graph_did_not_render() {
     let library_dir = scratch_library();
     let root = library_dir.path().to_string_lossy().to_string();
     let copy = library_dir
@@ -967,6 +1020,16 @@ async fn a_repair_refuses_two_contracts_that_disagree() {
     let added = call(&bm, "idf_add_component", add_args(&root)).await;
     assert!(added.get("error").is_none(), "the add succeeds: {added}");
     let library = edit_history::library_name(&root);
+
+    // The record first has to be followable, which a driver with no document of its own is not: the
+    // repair records the part's page and renders the copy from the graph, as a fill leaves it.
+    let factual = call(
+        &bm,
+        "idf_component_repair",
+        serde_json::json!({ "root": root, "name": "veml7700" }),
+    )
+    .await;
+    assert_eq!(factual["repaired"], 1, "{factual}");
 
     // A revision whose render never landed: the graph states new prose, the copy the old.
     let mut edited = component_persist::load_component_spec(&graph, &library, "veml7700")
@@ -978,46 +1041,62 @@ async fn a_repair_refuses_two_contracts_that_disagree() {
         .await
         .expect("re-stored");
     let rendered = std::fs::read_to_string(&copy).expect("the copy the add rendered");
+    assert!(!rendered.contains("white level"), "{rendered}");
 
-    let refused = call(
+    // The record can be followed and the file is not a record: the audit has no finding for the drift.
+    let audited = call(
+        &bm,
+        "idf_component_audit",
+        serde_json::json!({ "root": root, "name": "veml7700" }),
+    )
+    .await;
+    assert_eq!(audited["problems"], 0, "{audited}");
+
+    let repaired = call(
         &bm,
         "idf_component_repair",
         serde_json::json!({ "root": root, "name": "veml7700" }),
     )
     .await;
-    assert!(refused.get("error").is_none(), "{refused}");
-    assert_eq!(refused["refused"], 1, "{refused}");
+    assert!(repaired.get("error").is_none(), "{repaired}");
+    assert_eq!(repaired["repaired"], 1, "{repaired}");
+    assert_eq!(repaired["refused"], 0, "{repaired}");
+    let outcome = &repaired["components"][0];
+    assert_eq!(outcome["outcome"], "repaired", "{outcome}");
     assert_eq!(
-        refused["repaired"], 0,
-        "a refusal writes nothing: {refused}"
-    );
-    let outcome = &refused["components"][0];
-    assert_eq!(outcome["outcome"], "refused");
-    assert!(
-        outcome["repair"].is_null(),
-        "a refusal names no repair: {outcome}"
-    );
-    let reason = outcome["reason"].as_str().expect("a reason");
-    assert!(
-        reason.contains("state different contracts"),
-        "the refusal names the disagreement: {reason}"
+        outcome["repair"], "render",
+        "the file was not the one the graph renders: {outcome}"
     );
     assert!(
-        reason.contains("`idf_component_spec`"),
-        "and the door that settles it: {reason}"
+        outcome["reason"]
+            .as_str()
+            .expect("what was stale")
+            .contains("is not the file the graph renders"),
+        "{outcome}"
+    );
+    assert_eq!(
+        outcome["source"], "stated",
+        "a regenerate is not a new decision: {outcome}"
     );
 
-    // Nothing moved: neither record was preferred.
-    assert_eq!(
-        std::fs::read_to_string(&copy).expect("the copy"),
-        rendered,
-        "a refusal must not render over the copy"
-    );
+    // The copy is the graph's projection now, and the graph itself did not move.
+    let yaml = std::fs::read_to_string(&copy).expect("the copy");
+    assert_eq!(yaml, component_spec::render_yaml(&edited), "{yaml}");
     let stored = component_persist::load_component_spec(&graph, &library, "veml7700")
         .await
         .unwrap()
         .expect("stored");
-    assert_eq!(stored.description, edited.description);
+    assert_eq!(stored, edited);
+
+    // Idempotent: a second run has nothing left to write.
+    let again = call(
+        &bm,
+        "idf_component_repair",
+        serde_json::json!({ "root": root, "name": "veml7700" }),
+    )
+    .await;
+    assert_eq!(again["clean"], 1, "{again}");
+    assert_eq!(again["repaired"], 0, "{again}");
 }
 
 /// **A repair records the decision a kept fill never landed.** The spec still reads `stub` beside a
@@ -1214,12 +1293,13 @@ async fn a_repair_takes_the_requirement_from_the_catalogue_the_build_applies() {
     assert_eq!(again["problems"], 0, "{again}");
 }
 
-/// **A correction made for another reason still states the catalogue's requirement.** The adopted copy
-/// is the author's record of everything *but* the requirement, so an adoption that kept the copy's stale
-/// `kconfig` would write back the very claim the audit reported — and every write in a repair has to
-/// leave a record `corrected_problems` accepts, or it would refuse itself.
+/// **A correction made for another reason leaves no stale projection behind.** The graph's record
+/// predates its catalogue row, and the copy beside it states something else again — an invariant the
+/// graph never had. The requirement is corrected to the row and the copy is re-rendered from the
+/// graph in the same write, so what the file says afterwards is the record and nothing else: the
+/// hand-edited invariant is a projection that has been overwritten, not a record that was adopted.
 #[tokio::test]
-async fn a_repair_that_adopts_the_trees_copy_still_states_the_catalogues_requirement() {
+async fn a_requirements_correction_rerenders_a_copy_the_graph_did_not_write() {
     let library_dir = scratch_library();
     let root = library_dir.path().to_string_lossy().to_string();
     let component = library_dir.path().join("components/ble");
@@ -1235,8 +1315,8 @@ async fn a_repair_that_adopts_the_trees_copy_still_states_the_catalogues_require
     let _bm = BuildManagerActor::new(graph.clone()).spawn(bm_rx);
     let library = edit_history::library_name(&root);
 
-    // The graph holds less than the tree does — the copy states an invariant nothing in the graph does —
-    // and both are silent about all three requirement fields.
+    // The record is silent about all three requirement fields, and the copy beside it states an
+    // invariant nothing in the graph does.
     let stored = ComponentSpec::new("ble", ComponentKind::Library);
     component_persist::store_component_spec(&graph, &library, &stored)
         .await
@@ -1254,22 +1334,17 @@ async fn a_repair_that_adopts_the_trees_copy_still_states_the_catalogues_require
     .await;
     assert_eq!(repaired["repaired"], 1, "{repaired}");
     let outcome = &repaired["components"][0];
-    assert_eq!(outcome["outcome"], "repaired");
+    assert_eq!(outcome["outcome"], "repaired", "{outcome}");
     assert_eq!(
-        outcome["repair"], "adopt",
-        "the copy states more, so adopting it is the correction: {repaired}"
+        outcome["repair"], "requirements",
+        "the catalogue's three fields are the correction: {repaired}"
     );
 
-    // The author's word survives, and the requirement is the row's: no correction writes one without the
-    // other, which is what `corrected_problems` refuses a record for.
+    // The record holds the row's requirements and none of the copy's words.
     let spec = component_persist::load_component_spec(&graph, &library, "ble")
         .await
         .unwrap()
         .expect("stored");
-    assert_eq!(
-        spec.invariants,
-        vec!["it owns no radio, no pins and no board facts".to_string()]
-    );
     assert_eq!(
         spec.kconfig,
         vec![
@@ -1277,12 +1352,16 @@ async fn a_repair_that_adopts_the_trees_copy_still_states_the_catalogues_require
             "CONFIG_BT_NIMBLE_ENABLED=y".to_string()
         ]
     );
+    assert!(
+        spec.invariants.is_empty(),
+        "a repair corrects a record; it does not take the copy's contract: {spec:?}"
+    );
+
+    // And the copy is the graph's projection again, not the words the author left in it.
     let yaml = std::fs::read_to_string(component.join("SPIRE.component.yaml")).unwrap();
     assert!(yaml.contains("CONFIG_BT_NIMBLE_ENABLED=y"), "{yaml}");
-    assert!(
-        yaml.contains("it owns no radio, no pins and no board facts"),
-        "{yaml}"
-    );
+    assert!(!yaml.contains("it owns no radio"), "{yaml}");
+    assert_eq!(yaml, component_spec::render_yaml(&spec), "{yaml}");
 
     let again = call(
         &bm,
@@ -1291,4 +1370,11 @@ async fn a_repair_that_adopts_the_trees_copy_still_states_the_catalogues_require
     )
     .await;
     assert_eq!(again["problems"], 0, "{again}");
+    let clean = call(
+        &bm,
+        "idf_component_repair",
+        serde_json::json!({ "root": root, "name": "ble" }),
+    )
+    .await;
+    assert_eq!(clean["clean"], 1, "{clean}");
 }

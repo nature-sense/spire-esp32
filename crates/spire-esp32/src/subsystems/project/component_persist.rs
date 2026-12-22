@@ -175,6 +175,14 @@ pub async fn store_component_spec(
     }
 
     prune_children(mg_tx, &scope, &id_by_logical).await;
+
+    // Append this spec's version to the graph's own history. The anchor keeps only the current
+    // projection — and the store's `merge_node` that keeps it is a delete-and-reinsert — so the
+    // version chain (`component_history`) is what answers "what did this look like before". Best
+    // effort: a lost version note is not a lost spec, and the store has already succeeded.
+    if let Err(e) = super::component_history::record_component_version(mg_tx, library, spec).await {
+        warn!("[ComponentPersist] version not recorded for '{scope}': {e}");
+    }
     Ok(anchor_id)
 }
 
@@ -497,24 +505,17 @@ pub async fn decide_component_spec(
 /// The spec a component's **tree** implies, for a component that predates this graph — or one
 /// created where no store was open.
 ///
-/// The manifest (`CMakeLists.txt`) says the name and the kind. A rendered `SPIRE.component.yaml`
-/// beside it says more, when one is there: the fill prose, the device and the roles the create
-/// stated. That copy is the reason a component created from **Foundation** is still usable — that
-/// flow has no project store to write a graph record into, so the file is what carries the contract
-/// until the first edit backfills it into the library's own store.
+/// The manifest (`CMakeLists.txt`) says the kind and the directory says the name; nothing else in
+/// the tree is consulted. A rendered `SPIRE.component.yaml` beside it is the **projection** of the
+/// graph's record ([`write_component_spec_file`]), so it is not read here: a projection is derivative
+/// and lossy, and believing it would make the file a second source for a contract the graph owns.
+/// The one place a copy is read as data is the import a first store performs
+/// ([`imported_component_spec`]), which is explicit about being a one-way door.
 ///
-/// The copy is believed only when it agrees with the manifest: a `SPIRE.component.yaml` whose kind
-/// or name describes a different component is not this component's spec, and the implied answer
-/// falls back to name and kind rather than repeating a lie. No prose is ever invented — an absent
-/// copy is still an honest spec with nothing said.
-///
-/// The **requirements** are the one thing the fallback re-states, and they are not invented either:
-/// the catalogue row states them ([`component_rows::state_requirements_on`]) because the scaffold
-/// reads the row, so a spec that stayed silent about them — or stated them differently — would be a
-/// record disagreeing with the build on the day it was written. Applied to the minted spec **and** to
-/// a copy that is read: the copy is the author's record of everything but the requirement, and a copy
-/// that predates the three fields (or had them stripped by an older write) must not seed a record the
-/// build disagrees with. Everything the author did write is left exactly as it is.
+/// The **requirements** are not invented either: the catalogue row states them
+/// ([`component_rows::state_requirements_on`]) because the scaffold reads the row, so a spec that
+/// stayed silent about them — or stated them differently — would be a record disagreeing with the
+/// build on the day it was written.
 ///
 /// A name with no directory is refused with the path it looked in, and a component whose manifest
 /// states no kind is refused by name, because the kind decides the skeleton and is not recoverable.
@@ -535,24 +536,52 @@ pub fn implied_component_spec(root: &Path, name: &str) -> Result<ComponentSpec, 
         )
     })?;
 
-    if let Ok(text) = std::fs::read_to_string(dir.join(COMPONENT_SPEC_FILE)) {
-        if let Ok(mut spec) = component_spec::parse_yaml(&text) {
-            if spec.kind == kind && ident_of(&spec.name) == ident {
-                // The directory is the component's identity; a copy that names it differently in
-                // case or punctuation is the same component, so the tree's spelling wins.
-                spec.name = ident;
-                // The copy is the author's record of everything **but** the requirement, and this
-                // fallback is what a first edit backfills from: re-state the catalogue's three fields
-                // so a copy that predates them (or had them stripped by an older write) cannot seed a
-                // record the build disagrees with. A copy that already carries them is unchanged, and
-                // a component the catalogue does not describe is left exactly as it is written.
-                component_rows::state_requirements_on(&mut spec);
-                return Ok(spec);
-            }
-        }
-    }
-
     let mut spec = ComponentSpec::new(&ident, kind);
+    component_rows::state_requirements_on(&mut spec);
+    Ok(spec)
+}
+
+/// **The one-way import**: the contract a `SPIRE.component.yaml` beside the component states, read
+/// once, by the first store that would otherwise mint the record from the tree alone.
+///
+/// There are flows that write a spec file where no store is open — Foundation's *Add component…* has
+/// no project graph to write into, and an installation carried forward from a version that kept the
+/// copy as its record — so the copy is the only place their prose, device and roles exist. The first
+/// door that stores a record for such a component ([`backfill_component_spec`]) reads it there, and
+/// that is the only read: once the graph holds a spec, [`load_component_spec`] answers and the copy is
+/// a projection again ([`super::component_provenance::stale_projection`] is the whole of what is
+/// asked of it afterwards). Nothing promotes the file back.
+///
+/// The copy is believed only where it agrees with the manifest: a `SPIRE.component.yaml` whose kind
+/// or name describes a different component is not this component's spec, and the import falls back to
+/// what the tree implies rather than carrying a lie into the graph. The **requirements** are the
+/// catalogue's ([`component_rows::state_requirements_on`]): the copy is the author's record of
+/// everything *but* the requirement, so a copy that predates the three fields — or had them stripped
+/// by an older write — cannot seed a build the catalogue disagrees with.
+///
+/// What the store refuses **by fact** is dropped
+/// ([`super::component_provenance::drop_unfollowable_facts`]) rather than refusing the whole record: a
+/// copy citing another part's document is the `sen66` case, and letting one bad fact stop the import
+/// would keep the author's prose, device and roles out of the graph for good. The absence is not
+/// hidden — the audit reports a driver with no document of its own, and the repair records the part's
+/// page. Everything else the author wrote is taken as it stands.
+pub fn imported_component_spec(root: &Path, name: &str) -> Result<ComponentSpec, String> {
+    let implied = implied_component_spec(root, name)?;
+    let ident = ident_of(name);
+    let dir = root.join("components").join(&ident);
+    let Ok(text) = std::fs::read_to_string(dir.join(COMPONENT_SPEC_FILE)) else {
+        return Ok(implied);
+    };
+    let Ok(mut spec) = component_spec::parse_yaml(&text) else {
+        return Ok(implied);
+    };
+    if spec.kind != implied.kind || ident_of(&spec.name) != ident {
+        return Ok(implied);
+    }
+    // The directory is the component's identity; a copy that names it differently in case or
+    // punctuation is the same component, so the tree's spelling wins.
+    spec.name = ident;
+    super::component_provenance::drop_unfollowable_facts(&mut spec);
     component_rows::state_requirements_on(&mut spec);
     Ok(spec)
 }
@@ -561,9 +590,11 @@ pub fn implied_component_spec(root: &Path, name: &str) -> Result<ComponentSpec, 
 ///
 /// This is the first-edit door the older components come through: a library of fourteen components
 /// that predate the graph must still be editable, and refusing them until someone hand-writes a spec
-/// would make the feature unusable on exactly the projects it is for. The backfill stores the implied
-/// spec and records it as [`ComponentSource::Stub`] — nobody has filled it, and the record says so
-/// rather than pretending a decision was taken.
+/// would make the feature unusable on exactly the projects it is for. The backfill stores what the
+/// tree implies, importing a `SPIRE.component.yaml` beside the component once
+/// ([`imported_component_spec`]) — after this store the file is only ever a projection — and records
+/// it as [`ComponentSource::Stub`]: nobody has filled it, and the record says so rather than
+/// pretending a decision was taken.
 ///
 /// Returns `(spec, backfilled)`; `backfilled = false` means the graph already had one.
 pub async fn backfill_component_spec(
@@ -575,7 +606,7 @@ pub async fn backfill_component_spec(
     if let Some(spec) = load_component_spec(mg_tx, library, name).await? {
         return Ok((spec, false));
     }
-    let spec = implied_component_spec(root, name)?;
+    let spec = imported_component_spec(root, name)?;
     store_component_spec(mg_tx, library, &spec).await?;
     let record = ComponentRecord::now(&spec, ComponentSource::Stub, 1);
     if let Err(e) = store_component_record(mg_tx, library, name, &record).await {
@@ -673,8 +704,9 @@ pub struct BackfilledComponent {
 /// The rules, in the order they matter:
 ///
 /// 1. **A row is only read where neither source says anything yet.** A stored spec (the graph's
-///    authority) or a `SPIRE.component.yaml` beside the component (the copy the first edit backfills
-///    from) is [`BackfillVerdict::Kept`]: this walks blanks, it does not overwrite anybody's record —
+///    authority) or a `SPIRE.component.yaml` beside the component (a file the first store imports
+///    once, [`imported_component_spec`]) is [`BackfillVerdict::Kept`]: this walks blanks, it does not
+///    overwrite anybody's record —
 ///    that is `idf_component_spec`'s business, and it is asked for by name. The **build
 ///    requirements** are the one exception: they are the catalogue's to state, not an author's, so a
 ///    stored spec that disagrees with them is reconciled through the repair's
@@ -738,9 +770,8 @@ pub async fn backfill_from_rows(
             // not an author's, and a record seeded before they existed (or stripped by an older
             // write) would otherwise stand as a disagreement no door in the pane could clear. Detect
             // it locally, then hand the correction to the one repair — which re-states the
-            // requirements, re-decides through the preserved door and re-renders the copy, all
-            // behind the guards that refuse to render over a copy stating something the graph does
-            // not hold. A spec the catalogue agrees with, or one it does not describe, is untouched.
+            // requirements, re-decides through the preserved door and re-renders the copy. A spec the
+            // catalogue agrees with, or one it does not describe, is untouched.
             let mut wanted = stored.clone();
             component_rows::state_requirements_on(&mut wanted);
             if wanted == stored {
@@ -791,7 +822,7 @@ pub async fn backfill_from_rows(
                 BackfillVerdict::Kept,
                 Some(format!(
                     "components/{ident}/{COMPONENT_SPEC_FILE} is already beside it, and the first \
-                     edit backfills the graph from that copy"
+                     store imports it once rather than a row stating the same thing"
                 )),
             );
             continue;
@@ -1365,8 +1396,8 @@ mod tests {
         assert!(err.contains("states no kind"), "{err}");
     }
 
-    #[test]
-    fn the_rendered_copy_is_the_implied_spec_when_the_graph_has_none() {
+    /// A manifest for a driver named `sps30`, and nothing else in the tree.
+    fn driver_tree() -> tempfile::TempDir {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().join("components").join("sps30");
         std::fs::create_dir_all(&dir).expect("component dir");
@@ -1378,42 +1409,95 @@ mod tests {
             ),
         )
         .expect("manifest");
+        tmp
+    }
+
+    /// **The copy beside a component is not a source**: `implied_component_spec` is the tree's own
+    /// answer — the manifest's kind and the catalogue's requirements — and a rendered copy saying
+    /// more is a projection of a record this graph does not hold, not a second opinion about it.
+    #[test]
+    fn the_implied_spec_ignores_the_rendered_copy_beside_the_component() {
+        let tmp = driver_tree();
         write_component_spec_file(tmp.path(), "sps30", &sps30()).expect("rendered copy");
 
         let implied = implied_component_spec(tmp.path(), "sps30").expect("implied");
         assert_eq!(
             implied,
+            ComponentSpec::new("sps30", ComponentKind::Driver),
+            "the tree states the name and the kind, and the file states nothing this reads"
+        );
+        assert!(implied.description.is_empty(), "{implied:?}");
+        assert!(implied.device.is_none(), "{implied:?}");
+    }
+
+    /// **The first store imports the copy once**: the contract Foundation's add — which has no store
+    /// to write into — left in the file is taken as it stands, everything but the requirement, which
+    /// is the catalogue's.
+    #[test]
+    fn the_import_reads_the_copy_the_first_store_backfills_from() {
+        let tmp = driver_tree();
+        write_component_spec_file(tmp.path(), "sps30", &sps30()).expect("rendered copy");
+
+        let imported = imported_component_spec(tmp.path(), "sps30").expect("imported");
+        assert_eq!(
+            imported,
             sps30(),
             "the file carries the prose, device and roles the create stated"
         );
     }
 
     #[test]
-    fn a_copy_that_disagrees_with_the_manifest_is_not_believed() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let dir = tmp.path().join("components").join("sps30");
-        std::fs::create_dir_all(&dir).expect("component dir");
-        std::fs::write(
-            dir.join("CMakeLists.txt"),
-            format!(
-                "idf_component_register()\n{}\n",
-                component_kind_line(ComponentKind::Driver)
-            ),
-        )
-        .expect("manifest");
+    fn an_import_refuses_a_copy_that_disagrees_with_the_manifest() {
+        let tmp = driver_tree();
         let mut library = sps30();
         library.kind = ComponentKind::Library;
         write_component_spec_file(tmp.path(), "sps30", &library).expect("rendered copy");
 
-        let implied = implied_component_spec(tmp.path(), "sps30").expect("implied");
+        let imported = imported_component_spec(tmp.path(), "sps30").expect("imported");
         assert_eq!(
-            implied.kind,
+            imported.kind,
             ComponentKind::Driver,
             "the manifest decides the kind"
         );
         assert!(
-            implied.description.is_empty(),
-            "a copy describing another component is not believed: {implied:?}"
+            imported.description.is_empty(),
+            "a copy describing another component is not imported: {imported:?}"
+        );
+    }
+
+    /// **The import drops the fact the store refuses rather than the whole record** — the `sen66` case:
+    /// a copy citing another part's page imports its prose, device and roles, and the missing document
+    /// of its own is the audit's finding to report and the repair's to record.
+    #[test]
+    fn an_import_drops_a_fact_the_store_refuses_and_keeps_the_rest() {
+        let tmp = driver_tree();
+        let mut copy = sps30();
+        copy.facts = vec![
+            component_spec::FactRef {
+                corpus: "device-facts".to_string(),
+                source: "sht20.md".to_string(),
+            },
+            component_spec::FactRef {
+                corpus: "esp-idf-lib".to_string(),
+                source: "sht3x".to_string(),
+            },
+        ];
+        write_component_spec_file(tmp.path(), "sps30", &copy).expect("rendered copy");
+
+        let imported = imported_component_spec(tmp.path(), "sps30").expect("imported");
+        assert_eq!(imported.description, sps30().description);
+        assert_eq!(imported.device, sps30().device);
+        assert_eq!(
+            imported.facts.len(),
+            1,
+            "the neighbour's page is dropped, the context is kept: {:?}",
+            imported.facts
+        );
+        assert_eq!(imported.facts[0].source, "sht3x");
+        assert!(
+            imported.validate().is_ok(),
+            "what was imported is a record the store takes: {:?}",
+            imported.validate()
         );
     }
 

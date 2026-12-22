@@ -3,6 +3,7 @@
 
 //! Project subsystem — project lifecycle: sync, analyze, query, create.
 
+pub mod component_history;
 pub mod component_persist;
 pub mod component_provenance;
 pub mod component_readiness;

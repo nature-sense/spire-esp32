@@ -15,12 +15,12 @@
 //! - **what the last write's gate decided**, from the `EditRecord` `idf_component_edit` keeps. A
 //!   component that compiled yesterday and was refused today reads as refused, which is the fact a
 //!   reader wants; the code may be exactly as it was and the request still did not land.
-//! - **whether the record can be followed and says one thing**, from
-//!   [`component_provenance::problems`] — the same check `idf_component_audit` reports and the
-//!   shipped-spec test runs: the provenance rules, and whether the rendered `SPIRE.component.yaml`
-//!   beside the component agrees with the graph's spec. A row that shows a contract should say whether
-//!   the documents it stands on exist and are its own, *and* whether the file a person opens says the
-//!   same thing — in the sentence naming what is not.
+//! - **whether the record can be followed**, from [`component_provenance::problems`] — the same
+//!   check `idf_component_audit` reports and the shipped-spec test runs: the provenance rules, which
+//!   say whether the documents it stands on exist and are its own. The rendered `SPIRE.component.yaml`
+//!   beside the component is not part of it: that file is the graph's projection, so a copy that is
+//!   stale is an export to regenerate ([`component_provenance::stale_projection`]) rather than a fault
+//!   in the record.
 //!
 //! # A read, and only a read
 //!
@@ -114,14 +114,14 @@ pub struct ComponentStatus {
     pub gate: serde_json::Value,
     /// Whether the record can be **trusted**, in
     /// [`component_provenance::problems`](super::component_provenance::problems) own words: the part's
-    /// own `device-facts` document, a kind the manifest agrees with, a device a driver has — and the
-    /// rendered `SPIRE.component.yaml` beside the component saying the same thing as the graph's spec.
+    /// own `device-facts` document, a kind the manifest agrees with, a device a driver has.
     ///
     /// Empty for a component nobody has described — there is no record to follow, which is not the
     /// same as a record that cannot be followed — and for a shipped one, whose record is the
     /// template's. A row that shows a contract should say whether the contract holds, and this is the
     /// same check `idf_component_audit` reports and the shipped-spec test runs: one answer, asked of
-    /// the spec this read already holds.
+    /// the spec this read already holds. The rendered copy beside it is not part of the answer — it is
+    /// the projection of this record, regenerated rather than reported when it is stale.
     pub problems: Vec<String>,
 }
 
@@ -230,10 +230,8 @@ pub async fn component_status(
 
     // A row that shows a contract should say whether that contract can be trusted, and this is the
     // same `problems` the audit reports and the shipped-spec test runs — asked of the spec this read
-    // already holds, so there is no second read of the graph and still no write. It includes the
-    // rendered copy beside the component: a spec the tree's `SPIRE.component.yaml` disagrees with is a
-    // record written twice, and `sd_card` read as a stub for days because nothing compared them. A
-    // component nobody has described has no record to follow, which is not a record that cannot be.
+    // already holds, so there is no second read of the graph and still no write. A component nobody
+    // has described has no record to follow, which is not a record that cannot be.
     let problems = match &stored {
         Some(spec) if !is_framework_component(name) => {
             component_provenance::problems(root, name, spec)

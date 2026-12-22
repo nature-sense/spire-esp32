@@ -742,8 +742,8 @@ fn test_component_provenance_routes_audit_refuse_and_backfill() {
         repair["result"]["components"][0]["reason"]
             .as_str()
             .unwrap_or("")
-            .contains("no provenance to repair"),
-        "the refusal says there was nothing to correct: {repair}"
+            .contains("has no stored spec"),
+        "the refusal says the record is the graph's and there is none: {repair}"
     );
     assert!(
         !copy.exists(),

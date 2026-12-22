@@ -2097,8 +2097,9 @@ impl CoordinatorActor {
         // What this component **is** is read before anything is asked of a model: the fill prose the
         // edit box starts from, the part its facts are looked up by, and the record that says who
         // decided it. A component that predates this graph is backfilled here — its own
-        // `CMakeLists.txt` states its kind, and that is the least anyone can honestly say without
-        // asking — so every component, old or new, reaches the fill through one door.
+        // `CMakeLists.txt` states its kind, and a `SPIRE.component.yaml` an older flow left beside it
+        // is imported once, because the graph holds nothing yet — so every component, old or new,
+        // reaches the fill through one door.
         let library = crate::build::edit_history::library_name(&root.to_string_lossy());
         // **One door for the record**, the same one the audit verbs use: the library's own store for
         // the library root, the project graph for an application's component. This edit *writes* the
@@ -9549,7 +9550,7 @@ impl CoordinatorActor {
     /// record does beside its composition: a spec edited since its decision must say so rather than
     /// read as decided.
     async fn handle_project_component_spec(&self, params: &serde_json::Value) -> serde_json::Value {
-        use crate::subsystems::project::{component_persist, component_spec};
+        use crate::subsystems::project::{component_persist, component_provenance, component_spec};
 
         let root = params
             .get("root")
@@ -9594,7 +9595,9 @@ impl CoordinatorActor {
                     // `implied_component_spec` also refuses a manifest that states no kind. That is
                     // an **answer** here rather than an error: the pane already shows "states no
                     // kind" from the tree, and a component nobody described has no contract to
-                    // display. `spec: null` says so without pretending otherwise.
+                    // display. `spec: null` says so without pretending otherwise. It reads the tree
+                    // and the catalogue only — a `SPIRE.component.yaml` beside it is a projection of a
+                    // record this graph does not hold, not a contract to show.
                     (
                         component_persist::implied_component_spec(&root, &name).ok(),
                         false,
@@ -9636,21 +9639,13 @@ impl CoordinatorActor {
         let yaml = spec.as_ref().map(component_spec::render_yaml);
         // The same check the row (`project/componentStatus`) and the audit report, so a pane opened on
         // a component says whether its record can be followed without a second call — and offers the
-        // one door that clears it. For a **stored** spec that is `problems`, which also compares the
-        // graph's spec with the `SPIRE.component.yaml` beside it: a component whose only finding is
-        // that the copy disagrees would otherwise show a triangle with no repair here. An implied spec
-        // has no stored record for a copy to disagree with, so the provenance rules are the whole
-        // check. A shipped component's record is the template's, and a component nobody has described
-        // has no record to follow.
+        // one door that clears it. A shipped component's record is the template's, and a component
+        // nobody has described has no record to follow. The `SPIRE.component.yaml` beside it is not
+        // part of the answer: it is the projection of this record, so a copy that has fallen behind is
+        // an export to regenerate, not a fault to report.
         let problems = match &spec {
             Some(spec) if !crate::build::idf_projects::is_framework_component(&name) => {
-                if stored {
-                    crate::subsystems::project::component_provenance::problems(&root, &name, spec)
-                } else {
-                    crate::subsystems::project::component_provenance::provenance_problems(
-                        &root, spec,
-                    )
-                }
+                component_provenance::problems(&root, &name, spec)
             }
             _ => Vec::new(),
         };

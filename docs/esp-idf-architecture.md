@@ -642,23 +642,24 @@ passed its own host test — nothing in the build could notice, because the code
 the *record* was wrong.
 
 `provenance_problems` (`src/subsystems/project/component_provenance.rs`) is that one rule, and `problems`
-is the answer every door reads: the rule, plus `record_disagreements` — the stored spec compared with the
-rendered `SPIRE.component.yaml` beside it. The kind is the kind the component's own `CMakeLists.txt`
-states, a device is named by a driver and by nothing else, every `device-facts` fact is **that part's
-own** document and one this build ships, and the file a person opens says the same thing as the graph
-every flow reads.
+is the answer every door reads: the rule, and the rendered `SPIRE.component.yaml` is not part of it. The
+kind is the kind the component's own `CMakeLists.txt` states, a device is named by a driver and by nothing
+else, every `device-facts` fact is **that part's own** document and one this build ships, and the three
+requirement fields are the catalogue row's.
 
-The second half is what `sd_card` cost: its graph record was the add's early stub — a driver with no
-device, citing another part's document — while the copy beside it held the contract a fill had written,
-and no read ever put the two side by side, so the row described a component the tree did not. A
-disagreement is a finding rather than something a read resolves; two records that each state a contract
-are settled by the author's door, `idf_component_spec`.
+The copy beside a component is the graph's **projection** and never a second record: what the graph asks
+of it is `stale_projection` — is this file `render(spec)` — and a file that is not is regenerated rather
+than reported. That is the inversion `sd_card` forced: its graph record was the add's early stub (a driver
+with no device, citing another part's document) while the copy beside it held the contract a fill had
+written, and "which of the two is meant" was a question no read could answer. The file can be read as data
+in exactly one place, the one-way import the first store performs
+(`component_persist::imported_component_spec`), and nothing promotes it back.
 
 | Door | What it covers | Writes |
 |---|---|---|
 | `every_shipped_component_spec_resolves_to_its_own_part` (`tests/component_spec_tests.rs`) | the shipped `idf/` contracts, on every test run | nothing |
-| `idf_component_audit` | every component of a library, or the one `name` names; each reads as origin `graph`, `file` or `implied` | nothing |
-| `idf_component_repair` | one correction per call, in the order that loses least: the documents (`ident_of(part).md`, and nothing beside it), the tree's record when the copy states everything the graph does and more, the decision a kept fill never landed, then the rendered copy | a record that was already stored or already beside the component; refused when two records state a contract and disagree |
+| `idf_component_audit` | every component of a library, or the one `name` names; each reads as origin `graph`, `implied` or `shipped` | nothing |
+| `idf_component_repair` | one correction per call, in the order that loses least: the requirement from the catalogue row, the documents (`ident_of(part).md`, and nothing beside it), the decision a kept fill never landed, then the rendered copy when it is not `render(graph)` | the graph's own record and its projection; refused for a component the graph holds no spec for, and for a record it cannot make followable |
 
 The finding rides **beside** the two reads the Components sheet already makes, rather than only in the
 audit's answer: `project/componentStatus` puts the check's sentences on the row
@@ -687,11 +688,12 @@ One record write is not on that list, and it is the one that **mints** a compone
 existing one: `idf_add_component` seeds the spec from its own arguments while it writes the skeleton, through
 the project graph. That seed is harmless wherever it lands. An add whose root is the open project writes to the
 store the reads use anyway; an add made while a *different* project is open loses the note, not the contract,
-because the same call renders that spec beside the component (`SPIRE.component.yaml`) — which is exactly what
-`implied_component_spec` reads — so the next read or edit in the library's own store backfills the stated
-prose, roles and device in full. Leaving it there is deliberate: the `Stated` decision it records is what makes
-a fresh component read `stub` rather than `implied`, and routing the write would mean the coordinator owning the
-whole add — the skeleton, the manifest line, and the validation that has to refuse before either.
+because the same call renders that spec beside the component (`SPIRE.component.yaml`) — which is what
+`backfill_component_spec` imports once (`imported_component_spec`) — so the next read or edit in the
+library's own store backfills the stated prose, roles and device in full. Leaving it there is deliberate:
+the `Stated` decision it records is what makes a fresh component read `stub` rather than `implied`, and
+routing the write would mean the coordinator owning the whole add — the skeleton, the manifest line, and
+the validation that has to refuse before either.
 `an_add_seeded_into_another_graph_costs_a_backfill_and_not_the_prose` is that claim checked: an add into a
 library whose record reads use a different graph, then the first read in that store, and the stated prose,
 roles and device come back in full from the copy.

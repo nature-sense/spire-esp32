@@ -3,15 +3,14 @@
 
 //! **Reconcile every component's record with the tree it lives in** — audit, repair, audit again.
 //!
-//! A component's contract is written twice: the graph, which every flow reads, and the rendered
-//! `SPIRE.component.yaml` beside its code, which is the record a person opens. Nothing compared them
-//! until the standing check did
-//! ([`record_disagreements`](spire_esp32::subsystems::project::component_provenance::record_disagreements)) —
-//! `sd_card` read as an early stub while its copy held the contract a fill had written, and no read in
-//! the app ever put the two side by side. And nothing corrected the disagreement except the one repair
-//! ([`repair_component`](spire_esp32::subsystems::project::component_provenance::repair_component)),
-//! which tries the documents, then the tree's own record, then the decision a kept fill never landed,
-//! and refuses rather than choosing between two records that each state a contract.
+//! A component's contract lives in the graph; the rendered `SPIRE.component.yaml` beside its code is
+//! its **projection**
+//! ([`stale_projection`](spire_esp32::subsystems::project::component_provenance::stale_projection)),
+//! and a copy that is not the file the graph renders is stale rather than a second record to compare
+//! against. The one repair
+//! ([`repair_component`](spire_esp32::subsystems::project::component_provenance::repair_component))
+//! tries the requirement from the catalogue, then the documents, then the decision a kept fill never
+//! landed, and finally regenerates a stale projection from the graph.
 //!
 //! This example is the tree-wide door to both: the same `audit_components` / `repair_components` the
 //! sheet's audit and repair buttons call, over the library at `SPIRE_IDF_ROOT`. It writes nothing
@@ -174,7 +173,6 @@ fn repair_name(repair: Option<RepairKind>) -> &'static str {
     match repair {
         Some(RepairKind::Requirements) => "requirements",
         Some(RepairKind::Facts) => "facts",
-        Some(RepairKind::Adopt) => "adopt",
         Some(RepairKind::Decide) => "decide",
         Some(RepairKind::Render) => "render",
         None => "-",
