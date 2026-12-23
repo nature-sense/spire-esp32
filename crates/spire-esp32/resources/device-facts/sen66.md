@@ -2,31 +2,55 @@
 
 Part number `sen66`. A Sensirion **SEN66** environmental sensor on **I²C**, address `0x6B`
 (`SEN66_I2C_ADDR_6B`, `sen66_i2c.h`): PM masses, humidity, temperature, VOC and NOx indexes, and CO₂ —
-every channel in one frame. Its near miss is the **SPS30** (`sps30.md`): the same Sensirion CRC-8 and
-the same `0xD033` serial, but another address, other command words, and nine scaled integers where the
-SPS30 sends ten floats.
+every channel in one frame. Its near miss is the **SPS30** (`sps30.md`): same CRC-8 and `0xD033`
+serial, another address, other command words, nine scaled integers where the SPS30 sends ten floats.
 
 Derived from Sensirion's driver `raspberry-pi-i2c-sen66` (`sen66_i2c.c`/`.h`, `sensirion_i2c.c`/`.h`;
 BSD-3, upstream `main`), symbols cited. An **implementation, not the datasheet**.
 
 ## Commands (16-bit, MSB first)
 
-- `0x0021` start continuous measurement — **no argument**; wait **50 ms**;
-- `0x0104` stop — wait **1400 ms**, the fan's spin-down;
-- `0x0202` data-ready → 1 word: first byte padding, second `0x01` ready / `0x00` not;
-- `0x0300` read measured values, as integers → **9 words**;
-- `0xD033` serial number → 16 words (32 bytes); `0xD014` product name, `0xD002` product type,
-  `0xD100` version, `0xD206` device status (clear with `0xD210`), `0xD304` reset (1200 ms);
-- `0x5607` fan cleaning → the fan at maximum for **10 s**, then it stops itself; **20 ms** reply gap,
-  and wait **at least 10 s** before measuring again (`SEN66_START_FAN_CLEANING_CMD_ID`);
-- `0x6765` activate SHT heater → **200 mW for 1 s**; **20 ms** reply gap, and wait **at least 20 s**
-  before measuring again (`SEN66_ACTIVATE_SHT_HEATER_CMD_ID`);
-- `0x6790` SHT heater measurements → **2 words** (`SEN66_GET_SHT_HEATER_MEASUREMENTS_CMD_ID`);
-- `0x6181` VOC algorithm state — **read** → 4 words (8 bytes); **write** → 8 bytes as its argument.
-  One command word for both directions (`SEN66_GET/SET_VOC_ALGORITHM_STATE_CMD_ID`);
-- `0x60B2` set temperature offset parameters → 4 argument words (offset, slope, time constant, slot);
-  `0x60D0`/`0x60E1` VOC/NOx tuning parameters; `0x0316` number concentrations; `0x0405` raw values;
-- CO₂ only: `0x6711` automatic self-calibration, `0x6720` ambient pressure, `0x6736` altitude.
+Every command word is two bytes, MSB first, written **bare** (no CRC). A command with an **argument**
+appends checksummed argument words; a command with a **reply** is followed by a separate read after
+the **20 ms** reply gap. "words" count *data* words after checksums are stripped (see "Argument
+words").
+
+| command | what | argument | reply | wait / note |
+|---|---|---|---|---|
+| `0x0021` | start continuous measurement | — | — | **50 ms** |
+| `0x0104` | stop measurement | — | — | **1400 ms** (fan spin-down) |
+| `0x0202` | data ready | — | 1 word: padding, `0x01` ready / `0x00` not | 20 ms |
+| `0x0300` | read measured values | — | 9 words (table below) | 20 ms |
+| `0x0405` | read raw values | — | 5 words: humidity ÷100, temperature ÷200, VOC & NOx ticks, CO₂ ppm | 20 ms |
+| `0x0316` | number concentrations | — | 5 words: PM0.5/1.0/2.5/4.0/10.0, each ÷10 [particles/cm³] | 20 ms |
+| `0xD014` | product name | — | 16 words: 32-byte ASCII, null-padded | 20 ms |
+| `0xD002` | product type | — | 16 words: 32-byte ASCII, null-padded | 20 ms |
+| `0xD033` | serial number | — | 16 words: 32-byte ASCII | 20 ms |
+| `0xD100` | firmware version | — | 1 word: high byte major, low byte minor | 20 ms |
+| `0xD206` | device status | — | 2 words: 32-bit flag word, big-endian | 20 ms |
+| `0xD210` | read and clear device status | — | 2 words: flags before clearing | 20 ms |
+| `0xD304` | device reset | — | — | **1200 ms** |
+| `0x5607` | fan cleaning | — | — | 20 ms, then **10 s** before measuring |
+| `0x6765` | activate SHT heater | — | — | 20 ms, then **20 s** before measuring |
+| `0x6790` | SHT heater measurements | — | 2 words: humidity ÷100, temperature ÷200 | 20 ms |
+| `0x6181` | VOC algorithm state | read: — / write: 8 bytes (4 words) | read: 4 words (8 bytes) | write waits nothing |
+| `0x60D0` | VOC tuning parameters | read: — / write: 6 int16 words | read: 6 int16 words | 20 ms |
+| `0x60E1` | NOx tuning parameters | read: — / write: 6 int16 words | read: 6 int16 words | 20 ms |
+| `0x6711` | CO₂ automatic self-calibration | read: — / write: 1 word (`0x0001`/`0x0000`) | read: 1 word: padding, `0x01`/`0x00` | 20 ms; idle only, persistent |
+| `0x6720` | ambient pressure | read: — / write: 1 word [hPa] | read: 1 word [hPa] | 20 ms; 700–1200 hPa, default 1013 |
+| `0x6736` | sensor altitude | read: — / write: 1 word [m] | read: 1 word [m] | 20 ms; 0–3000 m, idle only |
+| `0x6707` | forced CO₂ recalibration | 1 word: target [ppm] | 1 word: correction (`0xFFFF` = failed) | **500 ms** before reply; idle only |
+| `0x6754` | CO₂ sensor factory reset | — | — | **1400 ms**; idle only |
+| `0x60B2` | temperature offset | 4 words: offset ÷200, slope ÷10000, time constant [s], slot 0..4 | — | 20 ms; any state |
+| `0x6100` | temperature acceleration | 4 words: k, p, t1, t2 (each ÷10) | — | 20 ms; idle only |
+
+The six VOC/NOx tuning int16 words, in order: `index_offset`, `learning_time_offset_hours`,
+`learning_time_gain_hours`, `gating_max_duration_minutes`, `std_initial`, `gain_factor` (the VOC
+defaults are 100, 12, 12, 180, 50, 230). The 32-bit device-status flags: bit 4 `fan_error`, bit 6
+`rht_error`, bit 7 `gas_error`, bit 9 `co2_2_error`, bit 10 `hcho_error`, bit 11 `pm_error`, bit 12
+`co2_1_error`, bit 21 `fan_speed_warning`; other bits are reserved. The forced-recalibration
+correction is the raw feedback word — FRC [ppm] = value − 0x8000, and `0xFFFF` here is the
+failed-recalibration flag.
 
 ## Decontamination, and keeping the indexes warm
 
@@ -34,9 +58,9 @@ Three commands exist for the part's long-term accuracy, and all three are **idle
 takes them while it is not measuring, so a cycle is *stop → act → start*:
 
 - **the SHT heater** (`0x6765`) is the decontamination proper: 200 mW for one second, which drives off
-  what a long spell at high humidity condenses on the humidity sensor and reverses the creep that
-  leaves in it. Its consequence has to fade — **20 s** before the ambient temperature is the room's
-  again — and the pair it took on the way down is readable at `0x6790` while it is idle;
+  what a long spell at high humidity condenses on the humidity sensor and reverses the creep it
+  leaves. It must fade — **20 s** before the ambient temperature is the room's again — and the pair
+  it took on the way down is readable at `0x6790` while idle;
 - **fan cleaning** (`0x5607`) is the other half: ten seconds at full speed, then the part stops the fan
   and **10 s** must pass before measuring again. It is not the heater and does not replace it;
 - **the VOC algorithm state** (`0x6181`) is not a reading but the algorithm's own eight bytes. Read it

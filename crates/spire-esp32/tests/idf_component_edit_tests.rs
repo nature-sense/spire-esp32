@@ -35,8 +35,8 @@ use spire_core::models::embedding::Embedder;
 use spire_core::models::memory_graph::{AttrNode, GraphEdge, RelationshipType};
 use spire_core::subsystems::graph::memory_graph::MemoryGraphActor;
 use spire_esp32::actors::{
-    rag_bundle, ChatActor, CoordinatorActor, CoordinatorFfiDeps, CoordinatorMessage, FfiSharedState,
-    LlmActor, LlmConfig, LlmRoleConfigs, McpClientActor, SystemActor, ToolsActor,
+    rag_bundle, ChatActor, CoordinatorActor, CoordinatorFfiDeps, CoordinatorMessage,
+    FfiSharedState, LlmActor, LlmConfig, LlmRoleConfigs, McpClientActor, SystemActor, ToolsActor,
 };
 use spire_esp32::build::edit_history;
 use spire_esp32::build::idf_projects::{add_component, ComponentKind, LIBRARY_MARKER};

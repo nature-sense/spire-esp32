@@ -14,9 +14,9 @@ pub use spire_core::composition_graph::*;
 // The retained tests spell a couple of app-model types in signatures and build design-record nodes
 // with the shared `decision::prop` keys, so those names are drawn back in for the test build only.
 #[cfg(test)]
-use crate::build::application_spec::{ApplicationFramework, ApplicationSpec};
-#[cfg(test)]
 use super::decision;
+#[cfg(test)]
+use crate::build::application_spec::{ApplicationFramework, ApplicationSpec};
 #[cfg(test)]
 use serde_json::json;
 

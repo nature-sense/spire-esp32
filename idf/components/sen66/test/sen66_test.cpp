@@ -245,6 +245,285 @@ int main() {
            "it sent the command and the four checksummed words");
     expect(sen66::fake_delays().empty(), "and waited for nothing, because nothing answers");
 
+    // ---- device identity and status --------------------------------------------
+    // The product name and product type are the part's own 32-byte ASCII strings, each sixteen
+    // checksummed words. The serial names *which* part answered; these name *what* it is.
+    sen66::fake_reset();
+    answer({0x53, 0x45, 0x83, 0x4E, 0x36, 0x06, 0x36, 0x00, 0x69, 0x00, 0x00, 0x81,
+            0x00, 0x00, 0x81, 0x00, 0x00, 0x81, 0x00, 0x00, 0x81, 0x00, 0x00, 0x81,
+            0x00, 0x00, 0x81, 0x00, 0x00, 0x81, 0x00, 0x00, 0x81, 0x00, 0x00, 0x81,
+            0x00, 0x00, 0x81, 0x00, 0x00, 0x81, 0x00, 0x00, 0x81, 0x00, 0x00, 0x81});
+    std::array<char, 32> product_name{};
+    expect(device.read_product_name(product_name), "the product name reads true");
+    expect(sen66::fake_written() == std::vector<uint8_t>{0xD0, 0x14},
+           "it asked for the product name");
+    expect(product_name[0] == 'S' && product_name[1] == 'E' && product_name[2] == 'N' &&
+               product_name[3] == '6' && product_name[4] == '6' && product_name[5] == '\0',
+           "the product name is the 32-byte string with its checksums stripped");
+
+    sen66::fake_reset();
+    answer({0x53, 0x45, 0x83, 0x4E, 0x36, 0x06, 0x58, 0x00, 0x51, 0x00, 0x00, 0x81,
+            0x00, 0x00, 0x81, 0x00, 0x00, 0x81, 0x00, 0x00, 0x81, 0x00, 0x00, 0x81,
+            0x00, 0x00, 0x81, 0x00, 0x00, 0x81, 0x00, 0x00, 0x81, 0x00, 0x00, 0x81,
+            0x00, 0x00, 0x81, 0x00, 0x00, 0x81, 0x00, 0x00, 0x81, 0x00, 0x00, 0x81});
+    std::array<char, 32> product_type{};
+    expect(device.read_product_type(product_type), "the product type reads true");
+    expect(sen66::fake_written() == std::vector<uint8_t>{0xD0, 0x02},
+           "it asked for the product type");
+    expect(product_type[2] == 'N' && product_type[3] == '6' && product_type[4] == 'X',
+           "the product type is the 32-byte string with its checksums stripped");
+
+    // The firmware version: one checksummed word, major in the high byte and minor in the low.
+    sen66::fake_reset();
+    answer({0x02, 0x05, 0xAD});
+    sen66::Sen66::Version version;
+    expect(device.read_version(version), "the firmware version reads true");
+    expect(sen66::fake_written() == std::vector<uint8_t>{0xD1, 0x00},
+           "it asked for the firmware version");
+    expect(version.major == 2 && version.minor == 5, "the version is 2.5 from one word");
+
+    // The device status: two checksummed words, packed big-endian into the 32-bit flag word. Here the
+    // fan error (bit 4) and the fan-speed warning (bit 21) are set — one bit in each word, so the
+    // high-word/low-word assembly is exercised.
+    sen66::fake_reset();
+    answer({0x00, 0x20, 0x07, 0x00, 0x10, 0xC2});
+    sen66::Sen66::DeviceStatus status;
+    expect(device.read_device_status(status), "the device status reads true");
+    expect(sen66::fake_written() == std::vector<uint8_t>{0xD2, 0x06},
+           "it asked for the device status");
+    expect(status.fan_error && status.fan_speed_warning && !status.pm_error && !status.co2_1_error,
+           "the flags are decoded from both status words");
+
+    // Read-and-clear is the same frame from the same decoding, under its own command word.
+    sen66::fake_reset();
+    answer({0x00, 0x20, 0x07, 0x00, 0x10, 0xC2});
+    sen66::Sen66::DeviceStatus cleared;
+    expect(device.read_and_clear_device_status(cleared), "the read-and-clear status reads true");
+    expect(sen66::fake_written() == std::vector<uint8_t>{0xD2, 0x10},
+           "it asked to read and clear the device status");
+    expect(cleared.fan_error && cleared.fan_speed_warning,
+           "read-and-clear decodes the flags before clearing them");
+
+    // The reset: the bare command, then the part's own 1200 ms restart.
+    sen66::fake_reset();
+    expect(device.reset(), "the device reset reads true");
+    expect(sen66::fake_written() == std::vector<uint8_t>{0xD3, 0x04},
+           "it sent the device-reset command");
+    expect(sen66::fake_delays() == std::vector<std::uint32_t>{1200},
+           "it waited the part's 1200 ms restart after resetting");
+
+    // ---- raw and number-concentration reads ------------------------------------
+    // The raw values: the un-interpolated climate pair (÷100 and ÷200) and the raw VOC/NOx/CO₂ ticks
+    // with no scale. Raw humidity 4567 → 45.67 %RH, temperature 4000 → 20.0 °C, VOC 0x1234, NOx 0x00AB,
+    // CO₂ 0x032C = 812 ppm.
+    sen66::fake_reset();
+    answer({0x11, 0xD7, 0x88, 0x0F, 0xA0, 0xE4, 0x12, 0x34, 0x37, 0x00, 0xAB, 0x97,
+            0x03, 0x2C, 0x57});
+    sen66::Sen66::RawValues raw;
+    expect(device.read_raw_values(raw), "the raw values read true");
+    expect(sen66::fake_written() == std::vector<uint8_t>{0x04, 0x05},
+           "it asked for the raw values");
+    expect(close_to(raw.humidity, 45.67f), "the raw humidity is 45.67 %RH");
+    expect(close_to(raw.temperature, 20.0f), "the raw temperature is 20.0 °C");
+    expect(raw.voc_ticks == 0x1234, "the raw VOC ticks are unscaled");
+    expect(raw.nox_ticks == 0x00AB, "the raw NOx ticks are unscaled");
+    expect(raw.co2_ppm == 0x032C, "the raw CO₂ is 812 ppm, unscaled");
+
+    // A raw channel that is not available yet (0xFFFF here, for CO₂) is no reading.
+    sen66::fake_reset();
+    answer({0x11, 0xD7, 0x88, 0x0F, 0xA0, 0xE4, 0x12, 0x34, 0x37, 0x00, 0xAB, 0x97,
+            0xFF, 0xFF, 0xAC});
+    raw.co2_ppm = 99;
+    expect(!device.read_raw_values(raw), "a raw value that is not available yet reads false");
+    expect(raw.co2_ppm == 99, "and leaves the caller's raw values untouched");
+
+    // The number concentrations: five unsigned words, each scaled ÷10; raw 1234 → 123.4 particles/cm³,
+    // and so on up through 5678 → 567.8.
+    sen66::fake_reset();
+    answer({0x04, 0xD2, 0x64, 0x09, 0x29, 0x4C, 0x0D, 0x80, 0xBB, 0x11, 0xD7, 0x88,
+            0x16, 0x2E, 0x2C});
+    sen66::Sen66::NumberConcentrations counts;
+    expect(device.read_number_concentrations(counts), "the number concentrations read true");
+    expect(sen66::fake_written() == std::vector<uint8_t>{0x03, 0x16},
+           "it asked for the number concentrations");
+    expect(close_to(counts.pm0_5, 123.4f), "PM0.5 number concentration is 123.4 particles/cm³");
+    expect(close_to(counts.pm1_0, 234.5f), "PM1.0 number concentration is 234.5 particles/cm³");
+    expect(close_to(counts.pm2_5, 345.6f), "PM2.5 number concentration is 345.6 particles/cm³");
+    expect(close_to(counts.pm4_0, 456.7f), "PM4.0 number concentration is 456.7 particles/cm³");
+    expect(close_to(counts.pm10_0, 567.8f), "PM10 number concentration is 567.8 particles/cm³");
+
+    // A channel that is unknown (0xFFFF) is no reading — 6553.5 particles/cm³ is the sentinel, not a
+    // concentration.
+    sen66::fake_reset();
+    answer({0x04, 0xD2, 0x64, 0x09, 0x29, 0x4C, 0x0D, 0x80, 0xBB, 0x11, 0xD7, 0x88,
+            0xFF, 0xFF, 0xAC});
+    expect(!device.read_number_concentrations(counts),
+           "a number concentration that is unknown reads false");
+
+    // ---- algorithm tuning: the six-word VOC and NOx engines --------------------
+    // Read: six signed words in the order both commands share — index offset, offset and gain learning
+    // hours, gating max minutes, initial std, gain factor. These are the VOC defaults (100, 12, 12,
+    // 180, 50, 230).
+    sen66::fake_reset();
+    answer({0x00, 0x64, 0xFE, 0x00, 0x0C, 0xFC, 0x00, 0x0C, 0xFC, 0x00, 0xB4, 0xFA,
+            0x00, 0x32, 0x26, 0x00, 0xE6, 0xE6});
+    sen66::Sen66::TuningParameters tuning;
+    expect(device.read_voc_tuning(tuning), "the VOC tuning parameters read true");
+    expect(sen66::fake_written() == std::vector<uint8_t>{0x60, 0xD0},
+           "it asked for the VOC tuning parameters");
+    expect(tuning.index_offset == 100 && tuning.learning_time_offset_hours == 12 &&
+               tuning.learning_time_gain_hours == 12 && tuning.gating_max_duration_minutes == 180 &&
+               tuning.std_initial == 50 && tuning.gain_factor == 230,
+           "the six VOC tuning fields are decoded in order");
+
+    // Write: the same command word with six checksummed argument words — twenty bytes on the wire —
+    // then the part's 20 ms reply gap.
+    sen66::fake_reset();
+    expect(device.write_voc_tuning(tuning), "writing the VOC tuning parameters reads true");
+    expect(sen66::fake_written() ==
+               std::vector<uint8_t>{0x60, 0xD0, 0x00, 0x64, 0xFE, 0x00, 0x0C, 0xFC,
+                                    0x00, 0x0C, 0xFC, 0x00, 0xB4, 0xFA, 0x00, 0x32,
+                                    0x26, 0x00, 0xE6, 0xE6},
+           "it sent the command and the six checksummed tuning words");
+    expect(sen66::fake_delays() == std::vector<std::uint32_t>{20},
+           "it waited the part's 20 ms reply gap after the tuning write");
+
+    // The NOx engine is the same six fields under its own command word.
+    sen66::fake_reset();
+    answer({0x00, 0xC8, 0x7F, 0x00, 0x18, 0x7B, 0x00, 0x18, 0x7B, 0x01, 0x68, 0x77,
+            0x00, 0x4B, 0x56, 0x00, 0xE6, 0xE6});
+    expect(device.read_nox_tuning(tuning), "the NOx tuning parameters read true");
+    expect(sen66::fake_written() == std::vector<uint8_t>{0x60, 0xE1},
+           "it asked for the NOx tuning parameters");
+    expect(tuning.index_offset == 200 && tuning.gating_max_duration_minutes == 360 &&
+               tuning.std_initial == 75,
+           "the six NOx tuning fields are decoded in order");
+
+    sen66::fake_reset();
+    expect(device.write_nox_tuning(tuning), "writing the NOx tuning parameters reads true");
+    expect(sen66::fake_written() ==
+               std::vector<uint8_t>{0x60, 0xE1, 0x00, 0xC8, 0x7F, 0x00, 0x18, 0x7B,
+                                    0x00, 0x18, 0x7B, 0x01, 0x68, 0x77, 0x00, 0x4B,
+                                    0x56, 0x00, 0xE6, 0xE6},
+           "it sent the NOx command and the six checksummed tuning words");
+
+    // ---- CO₂ configuration -----------------------------------------------------
+    // ASC: one checksummed word, a padding high byte then the status (0x01 enabled / 0x00 disabled).
+    sen66::fake_reset();
+    answer({0x00, 0x01, 0xB0});
+    bool asc_enabled = false;
+    expect(device.read_automatic_self_calibration(asc_enabled), "the ASC state reads true");
+    expect(sen66::fake_written() == std::vector<uint8_t>{0x67, 0x11},
+           "it asked for the CO₂ automatic self-calibration state");
+    expect(asc_enabled, "ASC reads enabled from the 0x01 status byte");
+
+    sen66::fake_reset();
+    answer({0x00, 0x00, 0x81});
+    expect(device.read_automatic_self_calibration(asc_enabled) && !asc_enabled,
+           "ASC reads disabled from the 0x00 status byte");
+
+    sen66::fake_reset();
+    expect(device.write_automatic_self_calibration(true), "enabling ASC writes true");
+    expect(sen66::fake_written() == std::vector<uint8_t>{0x67, 0x11, 0x00, 0x01, 0xB0},
+           "it sent the ASC command with the enable word (0x0001) checksummed");
+    expect(sen66::fake_delays() == std::vector<std::uint32_t>{20},
+           "it waited the 20 ms reply gap after the ASC write");
+
+    sen66::fake_reset();
+    expect(device.write_automatic_self_calibration(false), "disabling ASC writes true");
+    expect(sen66::fake_written() == std::vector<uint8_t>{0x67, 0x11, 0x00, 0x00, 0x81},
+           "it sent the ASC command with the disable word (0x0000) checksummed");
+
+    // Ambient pressure: one word in hPa, get and set.
+    sen66::fake_reset();
+    answer({0x03, 0xF5, 0xDB});
+    std::uint16_t pressure = 0;
+    expect(device.read_ambient_pressure(pressure), "the ambient pressure reads true");
+    expect(sen66::fake_written() == std::vector<uint8_t>{0x67, 0x20},
+           "it asked for the ambient pressure");
+    expect(pressure == 1013, "the ambient pressure is 1013 hPa");
+
+    sen66::fake_reset();
+    expect(device.write_ambient_pressure(1013), "writing the ambient pressure reads true");
+    expect(sen66::fake_written() == std::vector<uint8_t>{0x67, 0x20, 0x03, 0xF5, 0xDB},
+           "it sent the pressure command with the hPa word checksummed");
+    expect(sen66::fake_delays() == std::vector<std::uint32_t>{20},
+           "it waited the 20 ms reply gap after the pressure write");
+
+    // Sensor altitude: one word in metres, get and set.
+    sen66::fake_reset();
+    answer({0x01, 0xF4, 0x33});
+    std::uint16_t altitude = 0;
+    expect(device.read_sensor_altitude(altitude), "the sensor altitude reads true");
+    expect(sen66::fake_written() == std::vector<uint8_t>{0x67, 0x36},
+           "it asked for the sensor altitude");
+    expect(altitude == 500, "the sensor altitude is 500 m");
+
+    sen66::fake_reset();
+    expect(device.write_sensor_altitude(500), "writing the sensor altitude reads true");
+    expect(sen66::fake_written() == std::vector<uint8_t>{0x67, 0x36, 0x01, 0xF4, 0x33},
+           "it sent the altitude command with the metre word checksummed");
+    expect(sen66::fake_delays() == std::vector<std::uint32_t>{20},
+           "it waited the 20 ms reply gap after the altitude write");
+
+    // Forced CO₂ recalibration: the command and the target word, then the part's ~500 ms run, then one
+    // checksummed correction word. Feedback 0x8032 carries FRC = 0x8032 - 0x8000 = 50 ppm.
+    sen66::fake_reset();
+    answer({0x80, 0x32, 0x05});
+    std::uint16_t correction = 0;
+    expect(device.force_co2_recalibration(420, correction), "the forced recalibration reads true");
+    expect(sen66::fake_written() == std::vector<uint8_t>{0x67, 0x07, 0x01, 0xA4, 0x4D},
+           "it sent the FRC command with the 420 ppm target word checksummed");
+    expect(sen66::fake_delays() == std::vector<std::uint32_t>{500},
+           "it waited the part's 500 ms recalibration before reading the correction");
+    expect(correction == 0x8032, "the correction is the raw feedback word");
+
+    // A failed recalibration comes back as 0xFFFF — no correction, false.
+    sen66::fake_reset();
+    answer({0xFF, 0xFF, 0xAC});
+    correction = 0x1234;
+    expect(!device.force_co2_recalibration(420, correction),
+           "a failed forced recalibration reads false");
+    expect(correction == 0x1234, "and leaves the caller's correction untouched");
+
+    // The CO₂ sensor factory reset: the bare command, then the part's own 1400 ms.
+    sen66::fake_reset();
+    expect(device.co2_factory_reset(), "the CO₂ factory reset reads true");
+    expect(sen66::fake_written() == std::vector<uint8_t>{0x67, 0x54},
+           "it sent the CO₂ factory-reset command");
+    expect(sen66::fake_delays() == std::vector<std::uint32_t>{1400},
+           "it waited the part's 1400 ms after the CO₂ factory reset");
+
+    // ---- temperature compensation ---------------------------------------------
+    // Temperature offset: four argument words — a negative offset (sign preserved as two's complement),
+    // the slope ÷10000, the time constant in seconds and the slot.
+    sen66::fake_reset();
+    expect(device.write_temperature_offset(-40, 1000, 300, 2),
+           "writing the temperature offset reads true");
+    expect(sen66::fake_written() ==
+               std::vector<uint8_t>{0x60, 0xB2, 0xFF, 0xD8, 0xBD, 0x03, 0xE8, 0xD4,
+                                    0x01, 0x2C, 0x8E, 0x00, 0x02, 0xE3},
+           "it sent the offset command and four checksummed words, the offset as two's complement");
+    expect(sen66::fake_delays() == std::vector<std::uint32_t>{20},
+           "it waited the 20 ms reply gap after the offset write");
+
+    // Temperature acceleration: four unsigned words (k, p, t1, t2), each ÷10.
+    sen66::fake_reset();
+    expect(device.write_temperature_acceleration(1, 1, 1, 1),
+           "writing the temperature acceleration reads true");
+    expect(sen66::fake_written() ==
+               std::vector<uint8_t>{0x61, 0x00, 0x00, 0x01, 0xB0, 0x00, 0x01, 0xB0,
+                                    0x00, 0x01, 0xB0, 0x00, 0x01, 0xB0},
+           "it sent the acceleration command and four checksummed words");
+    expect(sen66::fake_delays() == std::vector<std::uint32_t>{20},
+           "it waited the 20 ms reply gap after the acceleration write");
+
+    // A refused write is a failure on a setter too.
+    sen66::fake_reset();
+    sen66::fake_refuse();
+    expect(!device.write_temperature_acceleration(1, 1, 1, 1),
+           "a refused acceleration write reads false");
+
     if (failures != 0) {
         std::printf("%d case(s) failed\n", failures);
         return 1;

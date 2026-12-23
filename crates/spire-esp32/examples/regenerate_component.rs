@@ -58,8 +58,8 @@ use spire_core::actors::MemoryGraphMessage as MgMsg;
 use spire_core::models::embedding::Embedder;
 use spire_core::subsystems::graph::memory_graph::MemoryGraphActor;
 use spire_esp32::actors::{
-    rag_bundle, ChatActor, CoordinatorActor, CoordinatorFfiDeps, CoordinatorMessage, FfiSharedState,
-    LlmActor, McpClientActor, SystemActor, ToolsActor,
+    rag_bundle, ChatActor, CoordinatorActor, CoordinatorFfiDeps, CoordinatorMessage,
+    FfiSharedState, LlmActor, McpClientActor, SystemActor, ToolsActor,
 };
 use tokio::sync::{mpsc, oneshot};
 

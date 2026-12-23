@@ -887,110 +887,122 @@ impl StartupPhase for ProjectSyncPhase {
         let project_root = ctx.project_root.clone();
         let system_tx = ctx.system_tx.clone();
 
-        let child_tx = spawn_child_system_eager(&ctx.system, ctx.system.registry().clone(), move |_c| {
-            let (tx, rx) = oneshot::channel();
-            StartupTask::new(
-                "project_sync",
-                async move {
-                    // Check if a Project node already exists (warm start)
-                    let has_existing_project = {
-                        let (qtx, qrx) = oneshot::channel();
+        let child_tx = spawn_child_system_eager(
+            &ctx.system,
+            ctx.system.registry().clone(),
+            move |_c| {
+                let (tx, rx) = oneshot::channel();
+                StartupTask::new(
+                    "project_sync",
+                    async move {
+                        // Check if a Project node already exists (warm start)
+                        let has_existing_project = {
+                            let (qtx, qrx) = oneshot::channel();
+                            if memory_graph_tx
+                                .send(MemoryGraphMessage::QueryAttrNodes {
+                                    node_type: Some("Project".to_string()),
+                                    subtype: None,
+                                    name: None,
+                                    limit: Some(1),
+                                    reply_to: qtx,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                warn!("ProjectSyncPhase: failed to send QueryAttrNodes");
+                                let _ = tx.send(());
+                                return;
+                            }
+                            match qrx.await {
+                                Ok(nodes) => nodes.map(|n| !n.is_empty()).unwrap_or(false),
+                                Err(_) => false,
+                            }
+                        };
+
+                        if has_existing_project {
+                            info!("ProjectSyncPhase: project node exists, performing startup sync");
+                            let (stx, srx) = oneshot::channel();
+                            if project_sync_tx
+                                .send(ProjectSyncMessage::StartupSync {
+                                    project_root: project_root.clone(),
+                                    reply_to: stx,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                warn!("ProjectSyncPhase: failed to send StartupSync");
+                            } else {
+                                match srx.await {
+                                    Ok(Ok(result)) => {
+                                        info!(
+                                            "ProjectSyncPhase: startup sync complete: {:?}",
+                                            result
+                                        )
+                                    }
+                                    Ok(Err(e)) => {
+                                        warn!("ProjectSyncPhase: startup sync had issues: {}", e)
+                                    }
+                                    Err(e) => {
+                                        warn!(
+                                            "ProjectSyncPhase: startup sync response error: {}",
+                                            e
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            info!("ProjectSyncPhase: no project node found, performing full bootstrap");
+                            let (stx, srx) = oneshot::channel();
+                            if project_sync_tx
+                                .send(ProjectSyncMessage::Bootstrap {
+                                    project_root: project_root.clone(),
+                                    reply_to: stx,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                warn!("ProjectSyncPhase: failed to send Bootstrap");
+                            } else {
+                                match srx.await {
+                                    Ok(Ok(result)) => {
+                                        info!("ProjectSyncPhase: bootstrap complete: {:?}", result)
+                                    }
+                                    Ok(Err(e)) => {
+                                        warn!("ProjectSyncPhase: bootstrap had issues: {}", e)
+                                    }
+                                    Err(e) => {
+                                        warn!("ProjectSyncPhase: bootstrap response error: {}", e)
+                                    }
+                                }
+                            }
+                        }
+
+                        // Write a snapshot after sync
+                        let (stx, srx) = oneshot::channel();
                         if memory_graph_tx
-                            .send(MemoryGraphMessage::QueryAttrNodes {
-                                node_type: Some("Project".to_string()),
-                                subtype: None,
-                                name: None,
-                                limit: Some(1),
-                                reply_to: qtx,
-                            })
+                            .send(MemoryGraphMessage::Sync { reply_to: stx })
                             .await
-                            .is_err()
+                            .is_ok()
                         {
-                            warn!("ProjectSyncPhase: failed to send QueryAttrNodes");
-                            let _ = tx.send(());
-                            return;
-                        }
-                        match qrx.await {
-                            Ok(nodes) => nodes.map(|n| !n.is_empty()).unwrap_or(false),
-                            Err(_) => false,
-                        }
-                    };
-
-                    if has_existing_project {
-                        info!("ProjectSyncPhase: project node exists, performing startup sync");
-                        let (stx, srx) = oneshot::channel();
-                        if project_sync_tx
-                            .send(ProjectSyncMessage::StartupSync {
-                                project_root: project_root.clone(),
-                                reply_to: stx,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            warn!("ProjectSyncPhase: failed to send StartupSync");
-                        } else {
                             match srx.await {
-                                Ok(Ok(result)) => {
-                                    info!("ProjectSyncPhase: startup sync complete: {:?}", result)
+                                Ok(Ok(())) => {
+                                    info!("ProjectSyncPhase: snapshot written after project sync")
                                 }
                                 Ok(Err(e)) => {
-                                    warn!("ProjectSyncPhase: startup sync had issues: {}", e)
+                                    warn!("ProjectSyncPhase: snapshot write failed: {}", e)
                                 }
-                                Err(e) => {
-                                    warn!("ProjectSyncPhase: startup sync response error: {}", e)
-                                }
+                                Err(e) => warn!("ProjectSyncPhase: snapshot response error: {}", e),
                             }
                         }
-                    } else {
-                        info!("ProjectSyncPhase: no project node found, performing full bootstrap");
-                        let (stx, srx) = oneshot::channel();
-                        if project_sync_tx
-                            .send(ProjectSyncMessage::Bootstrap {
-                                project_root: project_root.clone(),
-                                reply_to: stx,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            warn!("ProjectSyncPhase: failed to send Bootstrap");
-                        } else {
-                            match srx.await {
-                                Ok(Ok(result)) => {
-                                    info!("ProjectSyncPhase: bootstrap complete: {:?}", result)
-                                }
-                                Ok(Err(e)) => {
-                                    warn!("ProjectSyncPhase: bootstrap had issues: {}", e)
-                                }
-                                Err(e) => {
-                                    warn!("ProjectSyncPhase: bootstrap response error: {}", e)
-                                }
-                            }
-                        }
-                    }
 
-                    // Write a snapshot after sync
-                    let (stx, srx) = oneshot::channel();
-                    if memory_graph_tx
-                        .send(MemoryGraphMessage::Sync { reply_to: stx })
-                        .await
-                        .is_ok()
-                    {
-                        match srx.await {
-                            Ok(Ok(())) => {
-                                info!("ProjectSyncPhase: snapshot written after project sync")
-                            }
-                            Ok(Err(e)) => warn!("ProjectSyncPhase: snapshot write failed: {}", e),
-                            Err(e) => warn!("ProjectSyncPhase: snapshot response error: {}", e),
-                        }
-                    }
-
-                    info!("ProjectSyncPhase: project sync complete");
-                    let _ = tx.send(());
-                },
-                rx,
-                system_tx,
-            )
-        });
+                        info!("ProjectSyncPhase: project sync complete");
+                        let _ = tx.send(());
+                    },
+                    rx,
+                    system_tx,
+                )
+            },
+        );
         // `send` on a tokio mpsc sender is async: it MUST be awaited, or the
         // `Run` message is never enqueued and the child body never executes
         // (leaving the containing PhaseGroup waiting forever).
@@ -1044,58 +1056,62 @@ impl StartupPhase for ProjectAnalysisPhase {
         let system_tx = ctx.system_tx.clone();
         let memory_graph_tx = ctx.memory_graph_tx.clone();
 
-        let child_tx = spawn_child_system_eager(&ctx.system, ctx.system.registry().clone(), move |_c| {
-            let (tx, rx) = oneshot::channel();
-            StartupTask::new(
-                "project_analysis",
-                async move {
-                    let (atx, arx) = oneshot::channel();
-                    if project_analyzer_tx
-                        .send(ProjectAnalyzerMessage::Analyze {
-                            project_root: project_root.clone(),
-                            reply_to: atx,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        warn!("ProjectAnalysisPhase: failed to send Analyze");
-                    } else {
-                        match arx.await {
-                            Ok(Ok(analysis)) => {
-                                info!(
+        let child_tx = spawn_child_system_eager(
+            &ctx.system,
+            ctx.system.registry().clone(),
+            move |_c| {
+                let (tx, rx) = oneshot::channel();
+                StartupTask::new(
+                    "project_analysis",
+                    async move {
+                        let (atx, arx) = oneshot::channel();
+                        if project_analyzer_tx
+                            .send(ProjectAnalyzerMessage::Analyze {
+                                project_root: project_root.clone(),
+                                reply_to: atx,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            warn!("ProjectAnalysisPhase: failed to send Analyze");
+                        } else {
+                            match arx.await {
+                                Ok(Ok(analysis)) => {
+                                    info!(
                             "ProjectAnalysisPhase: analysis complete: {} files, {} dirs, {} build systems",
                             analysis.total_files,
                             analysis.total_dirs,
                             analysis.build_systems.len(),
                         );
 
-                                // Store the analysis result in the graph
-                                if let Err(e) =
-                                    store_project_analysis(&memory_graph_tx, &analysis).await
-                                {
-                                    warn!(
+                                    // Store the analysis result in the graph
+                                    if let Err(e) =
+                                        store_project_analysis(&memory_graph_tx, &analysis).await
+                                    {
+                                        warn!(
                                 "ProjectAnalysisPhase: failed to store analysis in graph: {}",
                                 e
                             );
-                                } else {
-                                    info!("ProjectAnalysisPhase: analysis stored in graph");
+                                    } else {
+                                        info!("ProjectAnalysisPhase: analysis stored in graph");
+                                    }
+                                }
+                                Ok(Err(e)) => {
+                                    warn!("ProjectAnalysisPhase: analysis failed: {}", e);
+                                }
+                                Err(e) => {
+                                    warn!("ProjectAnalysisPhase: analysis response error: {}", e);
                                 }
                             }
-                            Ok(Err(e)) => {
-                                warn!("ProjectAnalysisPhase: analysis failed: {}", e);
-                            }
-                            Err(e) => {
-                                warn!("ProjectAnalysisPhase: analysis response error: {}", e);
-                            }
                         }
-                    }
 
-                    let _ = tx.send(());
-                },
-                rx,
-                system_tx,
-            )
-        });
+                        let _ = tx.send(());
+                    },
+                    rx,
+                    system_tx,
+                )
+            },
+        );
         // Awaited: a dropped send future would never enqueue `Run`.
         let _ = child_tx.send(StartupTaskMessage::Run).await;
 
@@ -1145,42 +1161,46 @@ impl StartupPhase for LlmConfigPhase {
         let llm_tx = ctx.llm_tx.clone();
         let system_tx = ctx.system_tx.clone();
 
-        let child_tx = spawn_child_system_eager(&ctx.system, ctx.system.registry().clone(), move |_c| {
-            let (tx, rx) = oneshot::channel();
-            StartupTask::new(
-                "llm_config",
-                async move {
-                    // Load the global LLM profiles and the role assignment from
-                    // ~/.spire/<app>/llm-profiles.json (shared across all projects).
-                    // `resolve_llm_configs` gives the concrete entry each role
-                    // uses, so the actor is handed all three at once.
-                    let configs = spire_core::config::resolve_llm_configs();
-                    if !configs.base.api_key.is_empty() {
-                        info!(
+        let child_tx = spawn_child_system_eager(
+            &ctx.system,
+            ctx.system.registry().clone(),
+            move |_c| {
+                let (tx, rx) = oneshot::channel();
+                StartupTask::new(
+                    "llm_config",
+                    async move {
+                        // Load the global LLM profiles and the role assignment from
+                        // ~/.spire/<app>/llm-profiles.json (shared across all projects).
+                        // `resolve_llm_configs` gives the concrete entry each role
+                        // uses, so the actor is handed all three at once.
+                        let configs = spire_core::config::resolve_llm_configs();
+                        if !configs.base.api_key.is_empty() {
+                            info!(
                             "LlmConfigPhase: loading persisted LLM profiles: base={}, planning={}, coding={}",
                             configs.base.model, configs.planning.model, configs.coding.model
                         );
-                        let (ltx, lrx) = oneshot::channel();
-                        if llm_tx
-                            .send(LlmMessage::UpdateConfig {
-                                configs,
-                                reply_to: ltx,
-                            })
-                            .await
-                            .is_ok()
-                        {
-                            let _ = lrx.await;
+                            let (ltx, lrx) = oneshot::channel();
+                            if llm_tx
+                                .send(LlmMessage::UpdateConfig {
+                                    configs,
+                                    reply_to: ltx,
+                                })
+                                .await
+                                .is_ok()
+                            {
+                                let _ = lrx.await;
+                            }
+                        } else {
+                            info!("LlmConfigPhase: no persisted LLM profile with a key found, using defaults");
                         }
-                    } else {
-                        info!("LlmConfigPhase: no persisted LLM profile with a key found, using defaults");
-                    }
-                    info!("LlmConfigPhase: LLM config loaded");
-                    let _ = tx.send(());
-                },
-                rx,
-                system_tx,
-            )
-        });
+                        info!("LlmConfigPhase: LLM config loaded");
+                        let _ = tx.send(());
+                    },
+                    rx,
+                    system_tx,
+                )
+            },
+        );
         // Awaited: a dropped send future would never enqueue `Run`.
         let _ = child_tx.send(StartupTaskMessage::Run).await;
 
@@ -1697,118 +1717,124 @@ impl StartupPhase for IntentsBootstrapPhase {
         let system_tx = ctx.system_tx.clone();
         let project_root = ctx.project_root.clone();
 
-        let child_tx = spawn_child_system_eager(&ctx.system, ctx.system.registry().clone(), move |_c| {
-            let (tx, rx) = oneshot::channel();
-            StartupTask::new(
-                "intents_bootstrap",
-                async move {
-                    // Step 1: Bootstrap static intents from config/intents.json
-                    let config_path = project_root.join("config").join("intents.json");
-                    if config_path.exists() {
-                        info!(
-                            "IntentsBootstrapPhase: loading intents from: {}",
-                            config_path.display()
-                        );
-                        match bootstrap_intents_from_config(&memory_graph_tx, &config_path).await {
-                            Ok(count) => info!(
-                                "IntentsBootstrapPhase: stored {} intent nodes from config",
-                                count
-                            ),
-                            Err(e) => warn!(
+        let child_tx = spawn_child_system_eager(
+            &ctx.system,
+            ctx.system.registry().clone(),
+            move |_c| {
+                let (tx, rx) = oneshot::channel();
+                StartupTask::new(
+                    "intents_bootstrap",
+                    async move {
+                        // Step 1: Bootstrap static intents from config/intents.json
+                        let config_path = project_root.join("config").join("intents.json");
+                        if config_path.exists() {
+                            info!(
+                                "IntentsBootstrapPhase: loading intents from: {}",
+                                config_path.display()
+                            );
+                            match bootstrap_intents_from_config(&memory_graph_tx, &config_path)
+                                .await
+                            {
+                                Ok(count) => info!(
+                                    "IntentsBootstrapPhase: stored {} intent nodes from config",
+                                    count
+                                ),
+                                Err(e) => warn!(
                         "IntentsBootstrapPhase: failed to bootstrap intents from config: {}",
                         e
                     ),
+                            }
+                        } else {
+                            info!("IntentsBootstrapPhase: no config/intents.json found, skipping static bootstrap");
                         }
-                    } else {
-                        info!("IntentsBootstrapPhase: no config/intents.json found, skipping static bootstrap");
-                    }
 
-                    // Foundation intents are compiled in, not read from the project: opening a
-                    // different project must not remove the way to add a board, a chip or a
-                    // component. This runs *after* the config bootstrap because
-                    // `bootstrap_intents_from_config` clears the `intent` subtype before rewriting
-                    // it — an intent seeded earlier would be erased, so the built-in ones always get
-                    // the last word.
-                    let builtin = [
-                        crate::actors::platform_tools::board_capture_intent(),
-                        crate::actors::platform_tools::chip_capture_intent(),
-                        crate::actors::platform_tools::component_create_intent(),
-                        crate::actors::platform_tools::application_create_intent(),
-                    ];
-                    match seed_intents(&memory_graph_tx, &builtin).await {
-                        Ok(count) => info!(
-                            "IntentsBootstrapPhase: stored {} foundation intent node(s)",
-                            count
-                        ),
-                        Err(e) => {
-                            warn!(
-                                "IntentsBootstrapPhase: foundation intent seed failed: {}",
-                                e
-                            )
-                        }
-                    }
-
-                    // Step 2: Bootstrap strategy steps from config/strategy-steps.json
-                    let strategy_config_path =
-                        project_root.join("config").join("strategy-steps.json");
-                    if strategy_config_path.exists() {
-                        info!(
-                            "IntentsBootstrapPhase: loading strategy steps from: {}",
-                            strategy_config_path.display()
-                        );
-                        match bootstrap_strategy_steps(&memory_graph_tx, &strategy_config_path)
-                            .await
-                        {
+                        // Foundation intents are compiled in, not read from the project: opening a
+                        // different project must not remove the way to add a board, a chip or a
+                        // component. This runs *after* the config bootstrap because
+                        // `bootstrap_intents_from_config` clears the `intent` subtype before rewriting
+                        // it — an intent seeded earlier would be erased, so the built-in ones always get
+                        // the last word.
+                        let builtin = [
+                            crate::actors::platform_tools::board_capture_intent(),
+                            crate::actors::platform_tools::chip_capture_intent(),
+                            crate::actors::platform_tools::component_create_intent(),
+                            crate::actors::platform_tools::application_create_intent(),
+                        ];
+                        match seed_intents(&memory_graph_tx, &builtin).await {
                             Ok(count) => info!(
+                                "IntentsBootstrapPhase: stored {} foundation intent node(s)",
+                                count
+                            ),
+                            Err(e) => {
+                                warn!(
+                                    "IntentsBootstrapPhase: foundation intent seed failed: {}",
+                                    e
+                                )
+                            }
+                        }
+
+                        // Step 2: Bootstrap strategy steps from config/strategy-steps.json
+                        let strategy_config_path =
+                            project_root.join("config").join("strategy-steps.json");
+                        if strategy_config_path.exists() {
+                            info!(
+                                "IntentsBootstrapPhase: loading strategy steps from: {}",
+                                strategy_config_path.display()
+                            );
+                            match bootstrap_strategy_steps(&memory_graph_tx, &strategy_config_path)
+                                .await
+                            {
+                                Ok(count) => info!(
                                 "IntentsBootstrapPhase: stored {} strategy step + provider nodes",
                                 count
                             ),
-                            Err(e) => warn!(
-                                "IntentsBootstrapPhase: failed to bootstrap strategy steps: {}",
-                                e
-                            ),
-                        }
-                    } else {
-                        info!("IntentsBootstrapPhase: no config/strategy-steps.json found, skipping strategy bootstrap");
-                    }
-
-                    // Step 3: Discover tools from connected MCP servers
-                    match discover_mcp_tools(&memory_graph_tx, &mcp_client_tx).await {
-                        Ok(count) => {
-                            info!("IntentsBootstrapPhase: stored {} MCP tool nodes", count)
-                        }
-                        Err(e) => {
-                            warn!("IntentsBootstrapPhase: failed to discover MCP tools: {}", e)
-                        }
-                    }
-
-                    // Write a snapshot after bootstrap
-                    let (stx, srx) = oneshot::channel();
-                    if memory_graph_tx
-                        .send(MemoryGraphMessage::Sync { reply_to: stx })
-                        .await
-                        .is_ok()
-                    {
-                        match srx.await {
-                            Ok(Ok(())) => {
-                                info!("IntentsBootstrapPhase: snapshot written after intents bootstrap")
+                                Err(e) => warn!(
+                                    "IntentsBootstrapPhase: failed to bootstrap strategy steps: {}",
+                                    e
+                                ),
                             }
-                            Ok(Err(e)) => {
-                                warn!("IntentsBootstrapPhase: snapshot write failed: {}", e)
+                        } else {
+                            info!("IntentsBootstrapPhase: no config/strategy-steps.json found, skipping strategy bootstrap");
+                        }
+
+                        // Step 3: Discover tools from connected MCP servers
+                        match discover_mcp_tools(&memory_graph_tx, &mcp_client_tx).await {
+                            Ok(count) => {
+                                info!("IntentsBootstrapPhase: stored {} MCP tool nodes", count)
                             }
                             Err(e) => {
-                                warn!("IntentsBootstrapPhase: snapshot response error: {}", e)
+                                warn!("IntentsBootstrapPhase: failed to discover MCP tools: {}", e)
                             }
                         }
-                    }
 
-                    info!("IntentsBootstrapPhase: intents bootstrap complete");
-                    let _ = tx.send(());
-                },
-                rx,
-                system_tx,
-            )
-        });
+                        // Write a snapshot after bootstrap
+                        let (stx, srx) = oneshot::channel();
+                        if memory_graph_tx
+                            .send(MemoryGraphMessage::Sync { reply_to: stx })
+                            .await
+                            .is_ok()
+                        {
+                            match srx.await {
+                                Ok(Ok(())) => {
+                                    info!("IntentsBootstrapPhase: snapshot written after intents bootstrap")
+                                }
+                                Ok(Err(e)) => {
+                                    warn!("IntentsBootstrapPhase: snapshot write failed: {}", e)
+                                }
+                                Err(e) => {
+                                    warn!("IntentsBootstrapPhase: snapshot response error: {}", e)
+                                }
+                            }
+                        }
+
+                        info!("IntentsBootstrapPhase: intents bootstrap complete");
+                        let _ = tx.send(());
+                    },
+                    rx,
+                    system_tx,
+                )
+            },
+        );
         // Awaited: a dropped send future would never enqueue `Run`.
         let _ = child_tx.send(StartupTaskMessage::Run).await;
 

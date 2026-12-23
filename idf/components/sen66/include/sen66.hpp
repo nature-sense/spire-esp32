@@ -157,6 +157,144 @@ public:
     /// device's own rule rather than one this driver adds.
     bool write_voc_state(const VocState& state);
 
+    // ---- device identity and status -----------------------------------------
+
+    /// The firmware version, one word: the major number in the high byte and the minor in the low.
+    struct Version {
+        std::uint8_t major = 0;  ///< Firmware major version
+        std::uint8_t minor = 0;  ///< Firmware minor version
+    };
+
+    /// The device's 32-bit **status word**, decoded into its named flags.
+    ///
+    /// One bit per flag in the two-word status frame (`sen66_device_status`). The error flags are
+    /// **sticky** — they stay set until `read_and_clear_device_status()` or a device reset — while the
+    /// fan-speed warning clears with its condition. The reserved bits are not exposed.
+    struct DeviceStatus {
+        bool fan_error = false;          ///< Fan error
+        bool rht_error = false;          ///< RH/T (SHT) sensor error
+        bool gas_error = false;          ///< Gas sensor error
+        bool co2_1_error = false;        ///< CO₂ sensor 1 error
+        bool co2_2_error = false;        ///< CO₂ sensor 2 error
+        bool hcho_error = false;         ///< HCHO sensor error
+        bool pm_error = false;           ///< Particulate-matter sensor error
+        bool fan_speed_warning = false;  ///< Fan-speed warning
+    };
+
+    /// The product name: a null-padded 32-byte ASCII string (`0xD014`).
+    bool read_product_name(std::array<char, 32>& name);
+
+    /// The product type: a null-padded 32-byte ASCII string (`0xD002`).
+    bool read_product_type(std::array<char, 32>& type);
+
+    /// The firmware version (`0xD100`).
+    bool read_version(Version& version);
+
+    /// The current device status (`0xD206`); the sticky error flags are left set.
+    bool read_device_status(DeviceStatus& status);
+
+    /// The device status **and then clear** every flag (`0xD210`).
+    bool read_and_clear_device_status(DeviceStatus& status);
+
+    /// Reset the device — the same effect as a power cycle (`0xD304`); waits out the 1200 ms restart.
+    bool reset();
+
+    // ---- raw and number-concentration reads ---------------------------------
+
+    /// The part's **raw** measured values: the un-interpolated climate pair and the raw ticks (`0x0405`).
+    struct RawValues {
+        float humidity = 0.0f;        ///< Raw relative humidity [%RH] (÷100)
+        float temperature = 0.0f;     ///< Raw temperature       [°C]  (÷200)
+        std::uint16_t voc_ticks = 0;  ///< Raw VOC ticks, no scale
+        std::uint16_t nox_ticks = 0;  ///< Raw NOx ticks, no scale
+        std::uint16_t co2_ppm = 0;    ///< Non-interpolated CO₂  [ppm]
+    };
+
+    /// Read the raw values (`0x0405`). A channel the part cannot give yet (`0x7FFF`/`0xFFFF`) is
+    /// reported as **false**, not as a number — the same rule the heater pair follows.
+    bool read_raw_values(RawValues& values);
+
+    /// The part's **number concentrations**: five size channels in particles/cm³, each scaled ÷10.
+    struct NumberConcentrations {
+        float pm0_5 = 0.0f;   ///< PM0.5   [particles/cm³]
+        float pm1_0 = 0.0f;   ///< PM1.0   [particles/cm³]
+        float pm2_5 = 0.0f;   ///< PM2.5   [particles/cm³]
+        float pm4_0 = 0.0f;   ///< PM4.0   [particles/cm³]
+        float pm10_0 = 0.0f;  ///< PM10.0  [particles/cm³]
+    };
+
+    /// Read the number concentrations (`0x0316`). A channel the part cannot give yet (`0xFFFF`) is
+    /// reported as **false**, not as a number.
+    bool read_number_concentrations(NumberConcentrations& values);
+
+    // ---- algorithm tuning ---------------------------------------------------
+
+    /// The six **algorithm tuning** words shared by the VOC and NOx engines (`0x60D0` / `0x60E1`).
+    ///
+    /// The same six fields for both engines. The defaults shown are the VOC engine's; the part
+    /// validates each value, and the configuration is volatile (a reset restores the defaults).
+    struct TuningParameters {
+        std::int16_t index_offset = 0;                 ///< Typical index (default 100)
+        std::int16_t learning_time_offset_hours = 0;   ///< Offset learning time, hours (default 12)
+        std::int16_t learning_time_gain_hours = 0;     ///< Gain learning time, hours (default 12)
+        std::int16_t gating_max_duration_minutes = 0;  ///< Max gating duration, minutes (default 180)
+        std::int16_t std_initial = 0;                  ///< Initial std estimate (default 50)
+        std::int16_t gain_factor = 0;                  ///< Gain factor (default 230)
+    };
+
+    /// Read the VOC algorithm tuning parameters (`0x60D0`).
+    bool read_voc_tuning(TuningParameters& parameters);
+
+    /// Write the VOC algorithm tuning parameters (`0x60D0`) — six checksummed argument words.
+    bool write_voc_tuning(const TuningParameters& parameters);
+
+    /// Read the NOx algorithm tuning parameters (`0x60E1`).
+    bool read_nox_tuning(TuningParameters& parameters);
+
+    /// Write the NOx algorithm tuning parameters (`0x60E1`) — six checksummed argument words.
+    bool write_nox_tuning(const TuningParameters& parameters);
+
+    // ---- CO₂ configuration --------------------------------------------------
+
+    /// Whether the CO₂ sensor's **automatic self-calibration** (ASC) is enabled (`0x6711`). Idle only;
+    /// the setting persists across a reset or power cycle.
+    bool read_automatic_self_calibration(bool& enabled);
+
+    /// Enable or disable the CO₂ sensor's ASC (`0x6711`). Idle only; persistent.
+    bool write_automatic_self_calibration(bool enabled);
+
+    /// The ambient pressure used for CO₂ pressure compensation, in hPa (`0x6720`); 700–1200 hPa,
+    /// default 1013. Usable in any state; setting it overrides a sensor altitude.
+    bool read_ambient_pressure(std::uint16_t& pressure_hpa);
+    bool write_ambient_pressure(std::uint16_t pressure_hpa);
+
+    /// The sensor altitude used for CO₂ pressure compensation, in metres (`0x6736`); 0–3000 m, idle
+    /// only, default 0.
+    bool read_sensor_altitude(std::uint16_t& altitude_m);
+    bool write_sensor_altitude(std::uint16_t altitude_m);
+
+    /// Run the CO₂ sensor's **forced recalibration** (FRC, `0x6707`) against `target_ppm` and return the
+    /// correction word. Idle only; the part takes about 500 ms, which this driver waits out before
+    /// reading the feedback. The correction is the raw word (FRC [ppm] = value − 0x8000); **`0xFFFF`**
+    /// means the recalibration failed and is reported as **false**.
+    bool force_co2_recalibration(std::uint16_t target_ppm, std::uint16_t& correction);
+
+    /// Reset the CO₂ sensor's configuration (`0x6754`) — erases its EEPROM settings and the FRC/ASC
+    /// history; idle only; waits out the part's 1400 ms. Not the same as `reset()`.
+    bool co2_factory_reset();
+
+    // ---- temperature compensation -------------------------------------------
+
+    /// Set one of the five **temperature offset** slots (`0x60B2`): `offset` (÷200 °C), `slope`
+    /// (÷10000), `time_constant` (seconds) and `slot` (0..4). Usable in any state; volatile.
+    bool write_temperature_offset(std::int16_t offset, std::int16_t slope, std::uint16_t time_constant,
+                                  std::uint16_t slot);
+
+    /// Set the RH/T engine's **temperature acceleration** parameters (`0x6100`): `k`, `p`, `t1`, `t2`,
+    /// each ÷10. Idle only; volatile.
+    bool write_temperature_acceleration(std::uint16_t k, std::uint16_t p, std::uint16_t t1,
+                                        std::uint16_t t2);
+
 private:
     BusHandle device_;
 };
