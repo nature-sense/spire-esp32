@@ -760,6 +760,15 @@ operation deterministic on a machine with several devices" (`:84`).
 worth running on every protocol edit, and it is the same gate `add_component` promises at
 `components/<id>/test`.
 
+The configure starts in an **empty** `build/` — `clear_host_build` (`src/build/idf_projects.rs`)
+removes it before `cmake -S test -B build`. `--clean-first` empties the object files but not CMake's
+cache, and a cache a *different* CMake wrote is not something a configure can repair: a directory
+half-rewritten by ESP-IDF's vendored 3.30.2 beside a system 4.x — what a shell that once sourced
+`export.sh` leaves behind — dies in the compiler probe (`#include nested too deeply`, a page of
+errors, a sub-second failure) before it reads a source file. The gate would report that as a broken
+compiler on a tree that is fine, which is the one verdict it must never produce; so it does not try to
+tell a good cache from a bad one.
+
 ### 6c. The repair loops
 
 When a gate fails, the failure is fed back rather than thrown away. `verify_generated`

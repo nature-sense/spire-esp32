@@ -2201,3 +2201,91 @@ this phase's alone):
 - **a record-only tree never gains the field.** Its record is the design, not a projection of one, and the
   declaration would be false of it. It may never be written by this renderer at all.
 
+
+## Phase 28 — the gate starts from an empty build, and sen66 covers the whole command table
+
+This is not a phase of `docs/graph-single-source-of-truth-plan.md`. It is the `sen66` work every phase
+since 25 was measured beside, landed in two commits: a fix to the host-test gate, and the driver for
+the command table the rewritten device-facts document states.
+
+| | before | after |
+| --- | --- | --- |
+| the gate's configure | `cmake -S test -B test/build` over whatever `build/` held | `clear_host_build` removes it first |
+| sen66's command words | 9: start, stop, data-ready, read, serial, the heater pair, fan cleaning, VOC state | 26: those 9 and product name/type/version, device status read and clear, reset, raw values, number concentrations, the VOC and NOx tuning sets read and written, CO₂ self-calibration, ambient pressure, sensor altitude, forced recalibration, CO₂ factory reset, temperature offset and acceleration |
+| sen66's header | 10 methods | 32, each reporting failure by returning `false` |
+| `crates/spire-esp32/resources/device-facts/sen66.md` | 99 lines, the commands as prose bullets | 123 lines: a table of the 26 commands (argument, reply, wait), then argument words, framing, reply structure, checksum and what a bad reply looks like |
+
+**The gate: a cache another CMake wrote.** `build_host_test` configures and then builds with
+`--clean-first`, which empties the object files and **not** CMake's cache. A `build/` a different CMake
+wrote is not something a configure can repair: a directory half-rewritten by two versions — ESP-IDF's
+vendored 3.30.2 beside a system 4.x, which is what a shell that once sourced `export.sh` leaves behind
+— dies in the compiler probe (`#include nested too deeply`, a page of errors, a sub-second failure)
+before it reads a source file. At the gate that is a **broken compiler on a tree that is fine**, the
+one verdict the gate must never produce. So the gate does not try to tell a good cache from a bad one:
+`clear_host_build(test_dir)` removes `test/build/` and `build_host_test` calls it before the
+configure — the same decision `--clean-first` is, one layer up. The configure a fresh directory costs
+is small beside the compile the gate always pays for. Docs: §6b of `docs/esp-idf-architecture.md`.
+
+**sen66: the table is the scope.** The rewritten `device-facts/sen66.md` states the part's whole
+conversation, and the driver now answers every row of it: the 26 `kCmd*` constants in `sen66.cpp` are
+the 26 rows of the document's table. The measurement loop is unchanged in shape — start once, watch for
+data-ready, take one nine-word sample, stop — and everything around it is the rest of the table: the
+identity and status group, raw values and number concentrations, the two tuning parameter sets read and
+written, and the CO₂ configuration (self-calibration, pressure, altitude, forced recalibration, factory
+reset) beside the temperature offset and acceleration. The invariants hold across the additions: a
+driver owns its bus handle and takes no board facts, reaches the bus through `bus_write` / `bus_read` /
+`bus_write_read` plus the part's own `bus_delay_ms`, and reports failure by returning `false`, never by
+logging. A reply whose checksum disagrees is still a failed reading, and the forced-recalibration
+correction is the raw feedback word the document names (`0xFFFF` = failed).
+
+**The projection kept its one sentence, and the table stayed in the facts.** The same batch had
+rewritten `description` in `idf/components/sen66/SPIRE.component.yaml` into a catalogue of the
+commands. A projection is not a record: the graph holds the record, `make verify-components` reported
+the copy as `not the file the graph renders for it`, and nothing imports a hand edit back into a record
+(Phase 3 — the import is the store-less first store, and nothing else). The catalogue is protocol, and
+protocol is what the facts document is for, so the line was reverted: the record keeps its one-sentence
+contract ("… read by command over I2C") and the protocol is the table the edit's prompt retrieves. A
+person who wants those words in the record's prose has the door that exists for them —
+`idf_component_spec` (`component_persist::revise_component_spec`), the component pane's **Contract**
+card — which stores the spec and re-renders the copy in the same call, so the two cannot disagree
+afterwards.
+
+**Formatting, carried by the same batch.** `startup_phases.rs`, `composition_graph.rs`,
+`idf_component_edit_tests.rs` and `regenerate_component.rs` were already `cargo fmt --check`-red at HEAD
+— the six diffs Phase 27 named in `idf_projects.rs` were the same red — and the batch is the
+rustfmt-clean form of all five files. Each was checked as pure formatting: the HEAD file run through
+`rustfmt --edition 2021` is byte-identical to the tree's.
+
+Tests at Phase 28:
+
+| Test | What it pins |
+| --- | --- |
+| `a_stale_host_build_directory_is_cleared_before_configure` (`idf_projects.rs`) | a `build/` holding a `CMakeCache.txt` from another version is gone after `clear_host_build`, and a first run with no directory is not an error |
+| `sen66_test` (`idf/components/sen66/test`, `ctest`) | the protocol on the host against the fake bus, in sections for the probe, the measurement loop, the accuracy commands, the VOC state, identity and status, the raw and number-concentration reads, the tuning sets, the CO₂ configuration and temperature compensation — with the malformed answers a bench teaches: a frame too short, a bad checksum, no answer at all |
+
+Gates at Phase 28 (both landings on top of `6fcd570`):
+
+| Gate | Result |
+| --- | --- |
+| `cmake -S idf/components/sen66/test -B <empty dir> && cmake --build … && ctest` | 1/1 passed |
+| `cargo test -p spire-esp32 --lib` | 791 passed, 0 failed, 7 ignored |
+| `cargo test -p spire-esp32 --test idf_component_edit_tests` | 5 passed, 0 failed |
+| `cargo test -p spire-esp32 --test component_spec_tests` | 7 passed, 0 failed |
+| `cargo fmt -p spire-esp32 --check` | clean |
+| `cargo clippy -p spire-esp32 --all-targets` | `EXIT 0`; 19 warnings (16 duplicates), the set Phase 27 measured, none on a line this phase wrote |
+| `make verify-components` | `EXIT 0`, 0 stale projections |
+
+**What is still not true.** Boundaries, named rather than hidden:
+
+- **the installed device-facts corpus predates the document.** `~/.spire/spire-esp32/knowledge/device-facts/docs`
+  holds 11 documents from 22 October and no `sen66.md` (nor `sd_card.md`, `veml7700.md`), so a
+  `regenerate_component sen66` run retrieves nothing of the rewritten protocol until
+  `install_rag_bundles` rewrites the manifests and the corpus is ingested again. The **audit** is
+  unaffected: it reads this build's shipped document, not the store's;
+- **the driver is proved on a host only.** No board ran it, so the passing gate says
+  `Verified::HostOnly`'s caveat and nothing more, and a fake bus cannot tell a wrong wait from a right
+  one;
+- **no composition names sen66.** Nothing in `idf/main` uses the component, so the rewrite moves no
+  product's behaviour;
+- **the record's description is still the one sentence.** Nothing was added to the graph: the long
+  catalogue is not in the record, and this phase's diff is the only place it lives.

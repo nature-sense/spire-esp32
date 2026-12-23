@@ -7386,7 +7386,11 @@ fn scaffold_openers(scaffold: &str) -> Vec<(String, String)> {
         let Some((declared, _)) = code.split_once('=') else {
             continue;
         };
-        let handle = declared.split_whitespace().last().unwrap_or_default().trim();
+        let handle = declared
+            .split_whitespace()
+            .last()
+            .unwrap_or_default()
+            .trim();
         if !is_bare_identifier(handle) {
             continue;
         }
@@ -7608,8 +7612,8 @@ fn reconcile_ctor_params(filled: &str, scaffold: &str) -> String {
     let passed = top_level_arguments(&params[..closed]);
     // The whole token first — the swap a fill makes when it keeps the scaffold's spelling — and then the
     // parameter's type, for a fill that renames as well as reorders.
-    let Some(reordered) = reorder_permutation(&passed, &expected)
-        .or_else(|| reorder_by_types(&passed, &expected))
+    let Some(reordered) =
+        reorder_permutation(&passed, &expected).or_else(|| reorder_by_types(&passed, &expected))
     else {
         return filled.to_string();
     };
@@ -12674,6 +12678,29 @@ pub struct HostTestBuild {
     pub output: String,
 }
 
+/// Remove a component host test's `build/` directory so the configure starts from an empty tree.
+///
+/// `build/` is CMake's own cache, and a cache a *different* CMake wrote is not something a configure
+/// can repair: a directory half-rewritten by two versions — ESP-IDF's vendored 3.30.2 beside a system
+/// 4.x, which is what a shell that once sourced `export.sh` leaves behind — dies in the compiler
+/// probe (`#include nested too deeply`, a page of errors, a sub-second failure) before it reads a
+/// source file. That surfaces at the gate as a broken compiler on a tree that is fine, which is the
+/// one verdict it must never produce.
+///
+/// So the gate does not try to tell a good cache from a bad one: it starts every configure from an
+/// empty `build/`, exactly as it starts every build from empty object files (`--clean-first`). The
+/// configure a fresh directory costs is small beside the compile the gate always pays for, and it is
+/// the rule that is easy to trust — nothing a previous build left on disk can decide what this one
+/// reports.
+fn clear_host_build(test_dir: &Path) -> Result<(), String> {
+    let build = test_dir.join("build");
+    if build.exists() {
+        std::fs::remove_dir_all(&build)
+            .map_err(|e| format!("cannot clear {}: {e}", build.display()))?;
+    }
+    Ok(())
+}
+
 /// Compile a component's host test: `cmake -S test -B test/build`, then
 /// `cmake --build --clean-first`.
 ///
@@ -12692,8 +12719,15 @@ pub struct HostTestBuild {
 ///
 /// `cmake` is the one tool it needs, and a machine without it gets an `Err` naming that — not an empty
 /// error list, which would read as a clean build.
+///
+/// The configure runs in an **empty** `build/` ([`clear_host_build`]): `--clean-first` empties the
+/// object files but not CMake's cache, and a cache a *different* CMake wrote is not something a
+/// configure can repair — it dies in the compiler probe before reading a source file, which the gate
+/// reports as a broken compiler on a tree that is fine. Clearing the directory is the same decision
+/// `--clean-first` is, one layer up.
 pub async fn build_host_test(root: &Path, name: &str) -> Result<HostTestBuild, String> {
     let test_dir = host_test_dir(root, name)?;
+    clear_host_build(&test_dir)?;
 
     let configure = run_cmd(&test_dir, "cmake", &["-S", ".", "-B", "build"])
         .await
@@ -13099,6 +13133,36 @@ mod tests {
         .expect("send InitializeInMemory");
         ready.await.expect("init reply").expect("init");
         tx
+    }
+
+    /// A component's host test never inherits a `build/` directory from an earlier run.
+    ///
+    /// A cache a different CMake wrote — or one left half-rewritten by IDF's vendored 3.30 beside a
+    /// system 4.x — is not something a configure can repair: `cmake` dies in the compiler probe before
+    /// it reads a source file, and the gate reports that as a broken compiler on a tree that is fine.
+    /// So the gate clears `build/` before configuring, and this pins both halves: a stale directory is
+    /// gone, and a first run with no directory is not an error.
+    #[test]
+    fn a_stale_host_build_directory_is_cleared_before_configure() {
+        let dir = tempfile::tempdir().unwrap();
+        let test_dir = dir.path().join("components").join("sps30").join("test");
+        let build = test_dir.join("build");
+        std::fs::create_dir_all(build.join("CMakeFiles").join("3.30.2")).unwrap();
+        std::fs::write(
+            build.join("CMakeCache.txt"),
+            "CMAKE_VERSION:STATIC=3.30.2\n",
+        )
+        .unwrap();
+
+        clear_host_build(&test_dir).expect("a stale build directory is cleared");
+
+        assert!(
+            !build.exists(),
+            "the previous build directory survives, so a cross-version cache could fail the gate again"
+        );
+
+        // The first run has nothing to clear and must not be refused for it.
+        clear_host_build(&test_dir).expect("a missing build directory is nothing to clear");
     }
 
     /// A library's hints are read whole, and a blank one is not a hint.
@@ -14658,15 +14722,19 @@ inline esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t, const uint
                 unit.sleeps = true;
             }
         }
-        let timed =
-            application_scaffold_with_board("pm25-meter", &[], "../sensors", Some(&done), Some(&report))
-                .expect("the timed application scaffolds");
+        let timed = application_scaffold_with_board(
+            "pm25-meter",
+            &[],
+            "../sensors",
+            Some(&done),
+            Some(&report),
+        )
+        .expect("the timed application scaffolds");
         assert!(
             !main_file(&timed).structural,
             "a timed unit's ticker is `main/`'s, so the wiring is still the fill's"
         );
     }
-
 
     /// The fill's **rewrite** of a `spawn` line, caught before a compiler sees it — and reported on the
     /// line that wrote it rather than on the constructor it does not match.
@@ -14884,7 +14952,8 @@ public:
             "the peer the fill declared is put back in the scaffold's order:\n{repaired}"
         );
         assert!(
-            repaired.contains("const veml7700::BusHandle veml7700_handle = board::open_veml7700();"),
+            repaired
+                .contains("const veml7700::BusHandle veml7700_handle = board::open_veml7700();"),
             "and nothing else in the file moves:\n{repaired}"
         );
     }
@@ -14921,7 +14990,8 @@ public:
 "#;
         let repaired = reconcile_filled_with_scaffold(main, filled, &scaffold);
         assert!(
-            repaired.contains("const veml7700::BusHandle veml7700_handle = board::open_veml7700();"),
+            repaired
+                .contains("const veml7700::BusHandle veml7700_handle = board::open_veml7700();"),
             "the opener the scaffold wrote is put back:\n{repaired}"
         );
         assert!(
