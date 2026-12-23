@@ -29,7 +29,11 @@ Three properties fall out of that, and recur in every section below:
   in the tree **twice**: `composition.spire`, the YAML a person opens and edits, and
   `SPIRE.application.json` beside it, the record everything else reads — written *from* the composition,
   so what the fill phase writes is the composition that was reviewed rather than one it invented, and the
-  two can never state different designs (`src/build/idf_projects.rs`).
+  two can never state different designs (`src/build/idf_projects.rs`). What neither file keeps is the
+  design's own history — the graph does: `composition_history`
+  (`src/subsystems/project/composition_history.rs`) appends a version node whenever a decomposition is
+  stored that differs from the latest, carrying the rendered `composition.spire` and the fingerprint the
+  decision carries for it, so a design has a diff and a rollback the two files never had.
 - **Every generated file has a gate.** A component's protocol is gated by its *own host test* — plain
   `cmake`/`ctest`, no board, no chip, no IDF — so it is checked in seconds
   (`src/build/idf_projects.rs:1847`). An application adds `idf.py build`; a free-text change adds host
