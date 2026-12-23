@@ -62,6 +62,16 @@
 //! is stored *about* a composition, exactly like the record: without the anchor there is no project in
 //! this store for the spec to describe, and an orphan copy is worse than none because a reader would
 //! take it for the tree's. Best-effort, like every writer here — the tree is written either way.
+//!
+//! # The version chain
+//!
+//! The anchor's `composition` property is the **current** render, and the `merge_node` that keeps it is
+//! a delete-and-reinsert — so the graph knows the design only as it stands. [`store_composition_graph`]
+//! therefore appends this design to [`super::composition_history`], which owns the versions, the diff
+//! and the rollback: `composition.spire` is the file a person edits and reviews (and git is its
+//! history), while the chain is what the *pipeline* remembers of a design that was decided, edited and
+//! stored again. Version records are their own node type, so nothing here reads one back as part of
+//! the design.
 
 use std::collections::{HashMap, HashSet};
 
@@ -186,6 +196,16 @@ pub async fn store_composition_graph(
                 e.predicate, e.from_name, e.to_name
             ),
         }
+    }
+
+    // Append this design to the graph's own history. The anchor keeps only the current render — and
+    // the store's `merge_node` that keeps it (and every decomposed node) is a delete-and-reinsert — so
+    // the version chain (`composition_history`) is what answers "what did this design say before".
+    // Best effort: a lost version note is not a lost composition, and the store has already succeeded.
+    if let Err(e) =
+        super::composition_history::record_composition_version(mg_tx, project_name, spec).await
+    {
+        warn!("[CompositionPersist] version not recorded for '{project_name}': {e}");
     }
     Some(anchor_id)
 }
@@ -588,6 +608,7 @@ mod tests {
     use super::*;
     use crate::build::application_spec::{examples, parse_spec};
     use crate::build::ScaffoldFile;
+    use crate::subsystems::project::composition_history::VERSION_NODE_TYPE;
     use spire_core::build_types::ProjectStructure;
     use spire_core::models::memory_graph::GraphEdge;
     use std::sync::{Arc, Mutex};
@@ -648,6 +669,37 @@ mod tests {
                                             .is_none_or(|s| n.subtype.as_deref() == Some(s))
                                     })
                                     .filter(|n| name.as_deref().is_none_or(|x| n.name == x))
+                                    .take(limit.unwrap_or(u32::MAX) as usize)
+                                    .cloned()
+                                    .collect();
+                                let _ = reply_to.send(Ok(out));
+                            }
+                            // The version record (`composition_history`) is stored by plain node
+                            // store and found by property, so the double answers both.
+                            MemoryGraphMessage::StoreAttrNode { node, reply_to } => {
+                                nodes.lock().unwrap().push(node.clone());
+                                let _ = reply_to.send(Ok(node));
+                            }
+                            MemoryGraphMessage::QueryAttrNodesWhere {
+                                subtype,
+                                props,
+                                limit,
+                                reply_to,
+                            } => {
+                                let out: Vec<AttrNode> = nodes
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .filter(|n| {
+                                        subtype
+                                            .as_deref()
+                                            .is_none_or(|s| n.subtype.as_deref() == Some(s))
+                                    })
+                                    .filter(|n| {
+                                        props.iter().all(|(k, v)| {
+                                            n.properties.get(k).and_then(|p| p.as_str()) == Some(v)
+                                        })
+                                    })
                                     .take(limit.unwrap_or(u32::MAX) as usize)
                                     .cloned()
                                     .collect();
@@ -718,9 +770,20 @@ mod tests {
 
         let stored = fake.nodes();
         assert_eq!(
-            stored.len(),
+            stored
+                .iter()
+                .filter(|n| n.node_type == MG_NODE_TYPE)
+                .count(),
             g.nodes.len(),
             "one AttrNode per CompositionNode"
+        );
+        assert_eq!(
+            stored
+                .iter()
+                .filter(|n| n.node_type == VERSION_NODE_TYPE)
+                .count(),
+            1,
+            "and one version record beside them, of a type the composition reader never walks"
         );
         let anchor_node = stored
             .iter()
@@ -765,9 +828,20 @@ mod tests {
         }
 
         assert_eq!(
-            fake.nodes().len(),
+            fake.nodes()
+                .iter()
+                .filter(|n| n.node_type == MG_NODE_TYPE)
+                .count(),
             g.nodes.len(),
             "the second store merges onto existing nodes (ids stable)"
+        );
+        assert_eq!(
+            fake.nodes()
+                .iter()
+                .filter(|n| n.node_type == VERSION_NODE_TYPE)
+                .count(),
+            1,
+            "and the identical design is recorded once, not once per store"
         );
         // Node upserts are idempotent; relationships are append-only in the store, so load dedupes.
         assert!(fake.edges().len() >= g.edges.len());

@@ -11,6 +11,7 @@ pub mod component_rows;
 pub mod component_spec;
 pub mod component_status;
 pub mod composition_graph;
+pub mod composition_history;
 pub mod composition_persist;
 pub mod decision;
 pub mod spec;

@@ -29,7 +29,9 @@ It is the **source of truth** for the design. `SPIRE.application.json`, written 
 whenever the two disagree (`idf_projects::read_application_and_sync_record`), so the record cannot go
 on describing a design the file has since changed. Both names deserialize into the same
 `ApplicationSpec`, so there is one composition in two forms — the one a person edits, and the one the
-fill phase reads back.
+fill phase reads back. The **graph** is where the design is stored (`composition_graph::decompose`), and
+its own history — every version of the design the pipeline stored — is the graph's too
+(`composition_history`, Phase 5a of `docs/graph-single-source-of-truth-plan.md`).
 
 ## Why YAML, and how strictly it is read
 
@@ -855,6 +857,15 @@ for a board part with no unit of its own, to that part's resource node), `SENDS_
 receiver, and `HAS_MESSAGE` from an actor to the message type it receives. A resource and a message-set
 hang off the anchor rather than the board or a unit, because a device and a named inbox are the
 application's own claims, not part of the board.
+
+**The graph keeps the versions too.** A stored composition is the design *as it stands* — the anchor's
+`composition` property is the current render, and a re-store replaces the anchor and every decomposed node —
+so the chain is what remembers: every `store_composition_graph` appends a version record
+(`node_type = "idf_composition_version"`, `composition_history`) carrying the number, the rendered
+`composition.spire` at that version, its fingerprint, a one-line summary and the timestamp. Appended, never
+rewritten; an identical re-store records nothing; and a rollback restores an old version **as the next
+version**, so the version rolled back from stays in the chain. Version records are their own node type, so
+reading the composition back never sees one.
 
 For a concrete composition — `env-sensor`, a SEN66 and a VEML7700 merged once a second and pushed over
 BLE — `decompose` yields thirteen nodes; the store attaches a fourteenth, the `design_record` of the

@@ -2027,3 +2027,105 @@ Gates at Phase 25:
   still name symbols this phase deleted (`record_disagreements`, `states_everything`); they are
   historical plans and were left as written.
 
+## Phase 26 — a composition's history is the graph's
+
+The plan is `docs/graph-single-source-of-truth-plan.md`; this is its **Phase 5a**, the first pair after the
+component one — and the direction is not the component one.
+
+Phase 25 could invert its pair because a component's `SPIRE.component.yaml` was a *rendered export*: an
+export cannot also be a record without making "the file and the graph disagree" a question with no answer.
+A composition's file is an **authored** record on purpose: a person writes `composition.spire`, comments and
+all, reviews it in a pull request, and every door in the tree says the same thing — a design changes by
+editing that file (`write_composition` keeps a hand-edited file byte for byte, `save_composition` writes
+what was typed, `design_for_scaffold` lets the tree's design win over the caller's). Inverting *that* would
+cost the one thing a composition has that a record cannot hold: the person's own file.
+
+So the projection rule applies to the derived half, and the graph keeps the half a file cannot:
+
+| | the record | the projection | history / diff / rollback |
+| --- | --- | --- | --- |
+| component spec | the graph | `SPIRE.component.yaml` (`# generated — do not edit`) | `component_history` |
+| composition | `composition.spire` | `SPIRE.application.json` (rewritten on disagreement); the graph's `idf_composition` decomposition | `composition_history` (this phase) |
+
+**What the graph could not answer.** The anchor's `composition` property holds the *current* render, and
+the `merge_node` that keeps it — like every decomposed node — is a delete-and-reinsert. So the graph knew a
+project's design only as it stood: "what did this state before the edit?" had no answer, and there was
+nothing for a rollback to rebuild from. The design record is a single upserted node too, so a decision
+history is not queryable either — only the composition's versions are, and this phase adds them.
+
+**Landed.** `composition_history.rs` appends a **version record** (`node_type = "idf_composition_version"`,
+`subtype = "composition_version"`, named `{project}::composition::v{n}`) from every
+`store_composition_graph`, the way `component_history` appends one from every `store_component_spec`:
+
+- `record_composition_version(graph, project, spec) -> Result<u32, String>` — called by
+  `store_composition_graph`; returns the version standing for that content, new or existing. The
+  fingerprint is `decision::fingerprint(spec)`, the value a `DesignRecord`'s decision carries for the same
+  design — so a rollback to a version a decision was taken on reads `DesignFreshness::Current` again. An
+  **identical** re-store records nothing (a re-scaffold of the same design must not grow the chain).
+- `list_composition_versions(graph, project) -> Result<Vec<CompositionVersion>, String>` — newest first,
+  scoped by the project; a version carries its number, timestamp, fingerprint, a one-line summary (the
+  description's first line capped, or `{project} v{n}` when the design has no prose) and the rendered
+  `composition.spire` at that version (`render_composition`).
+- `diff_composition_versions(graph, project, from, to) -> Result<VersionDiff, String>` — the changed lines
+  between two renders; the LCS line diff is `component_history::diff_rendered`, re-exported
+  (`VersionDiff`, `DiffKind`, `DiffLine`) rather than written a second time.
+- `rollback_composition(graph, project, target_version) -> Result<ApplicationSpec, String>` — parses the
+  version's render back, stores it through `store_composition_graph` and answers the spec, so the
+  rollback **is** the next version: the one it came from stays in the chain. `composition.spire` is not
+  written — the file is the person's.
+
+Version records are their own node type, which is what keeps the composition's own reader blind to them:
+`load_composition_graph` walks `node_type = "idf_composition"` children, so a version is never read back as
+part of the design, exactly as the component versions are never read back as part of the spec.
+
+**Two existing tests moved with it.** `composition_persist`'s `FakeGraph` gained `StoreAttrNode` and
+`QueryAttrNodesWhere` (the two messages the version record uses), and the two stores that asserted "one
+`AttrNode` per `CompositionNode`" now count **composition** nodes and assert the version record beside
+them — one after a store, still one after a second identical store.
+
+Tests at Phase 26:
+
+| Test | What it pins |
+| --- | --- |
+| `a_store_appends_a_version_and_an_identical_re_store_does_not` (`composition_history.rs`) | v1 after the first store with the neutral `pm25-meter v1` summary; an identical re-store appends nothing; an edited design is v2, newest first, rendering `render_composition` and carrying a new fingerprint |
+| `one_projects_versions_are_not_anothers` | two projects keep two chains; `pm25-meter` has only its own v1 |
+| `diffing_two_versions_reports_only_the_changed_lines` | from the bare meter to the described one: exactly one added line, the description; the framework and board lines are omitted |
+| `diffing_an_absent_version_is_refused` | `no composition version 9` by name |
+| `a_rollback_restores_the_old_design_as_a_new_version_and_keeps_the_history` | rollback to v1 appends v3 with v1's fingerprint, keeps v2, `load_composition_graph` now states the restored design, and a design record taken on v1 reads `Current` again |
+| `rolling_back_to_an_absent_version_is_refused` | `no composition version 4` by name |
+| `a_versions_fingerprint_is_the_one_a_decision_on_it_carries` | the version's fingerprint equals `DesignRecord::now(&spec, …).decision.fingerprint` for the same design, and an edited design is another fingerprint |
+| `storing_then_loading_a_composition_roundtrips_through_the_memory_graph` (moved) | one `idf_composition` node per `CompositionNode` **plus** one version record, of a type the composition reader never walks |
+| `restoring_a_composition_upserts_nodes_and_load_dedupes_relationships` (moved) | a second identical store leaves one version record, not two |
+
+Gates at Phase 26 (measured on the working tree, which also carries the in-flight `sen66` work):
+
+| Gate | Result |
+| --- | --- |
+| `cargo check -p spire-esp32 --all-targets` | `EXIT 0` |
+| `cargo test -p spire-esp32 --lib composition_history` | 7 passed, 0 failed |
+| `cargo test -p spire-esp32 --lib composition_persist` | 12 passed, 0 failed |
+| `cargo test -p spire-esp32 --lib` | 789 passed, 0 failed, 7 ignored |
+| `cargo test -p spire-esp32` (full: 31 targets, then the 2 the failing binary cut short, plus doc-tests) | 34 test-result lines: 1029 passed, 4 failed, 21 ignored — the 4 are `system_flow_tests` at `cmake` configure (Ninja is not installed on this machine), the same 4 as at Phase 25 |
+| `cargo test -p spire-esp32 --test targeted_edit_live_measurement --test tool_orchestrator_tests` | 30 passed, 0 failed, 2 ignored (cargo stops at the first failing binary, so these ran on their own) |
+| `rustfmt --edition 2021 --check` on `composition_history.rs`, `composition_persist.rs`, `mod.rs` | clean |
+| `cargo clippy -p spire-esp32 --all-targets` | `EXIT 0`; the tree's pre-existing warnings are all there, and none names a line in `composition_history.rs` or `composition_persist.rs` |
+
+**What is still not true.** Boundaries, named rather than hidden:
+
+- **nothing reads the chain yet.** `composition_history` is an API the store keeps, exactly as
+  `component_history` is: no door, tool or screen lists the versions, diffs two of them or rolls a design
+  back. The chain exists so the store's own answers can be asked; wiring a door is the phase that would
+  have to say what a rollback does to `composition.spire`;
+- **the file's history is still git's.** `composition.spire` is the record, so a person's edits are
+  versioned by their commits; the graph's chain holds the designs the *pipeline* stored (a scaffold, an
+  accepted design, a rollback) — complements, not substitutes;
+- **`SPIRE.application.json` carries no generated marker.** The component projection opens with
+  `# generated — do not edit`; JSON has no comments, so declaring the record generated is a shape decision
+  (a reserved field, which `parse_spec` ignores today) rather than a copy of the component one. The record
+  is already write-only and rewritten on disagreement, so the rule holds and the declaration does not;
+- **the design record is one upserted node.** `store_design_record` overwrites the previous decision
+  (`Decision.version` counts them), so the *decisions* are not a chain the way the compositions now are;
+- **boards and catalogue rows are untouched.** They are the rest of Phase 5's pair list and neither has a
+  graph record yet, so the direction there is the component one and each needs its own section in the plan
+  before any code moves.
+
