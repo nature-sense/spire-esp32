@@ -2206,7 +2206,9 @@ this phase's alone):
 
 This is not a phase of `docs/graph-single-source-of-truth-plan.md`. It is the `sen66` work every phase
 since 25 was measured beside, landed in two commits: a fix to the host-test gate, and the driver for
-the command table the rewritten device-facts document states.
+the command table the rewritten device-facts document states. Two follow-ups closed the gaps the
+landing named — the record's description revised through `idf_component_spec`'s own body, and the
+store's `device-facts` corpus re-installed and re-ingested — and both are stated below.
 
 | | before | after |
 | --- | --- | --- |
@@ -2250,6 +2252,32 @@ person who wants those words in the record's prose has the door that exists for 
 card — which stores the spec and re-renders the copy in the same call, so the two cannot disagree
 afterwards.
 
+**The catalogue then went through the door, and it is the record that says it now.** The door was
+reported as unreachable on a machine whose app is not up, which is what a coordinator method is from a
+shell; so the door has a shell form — `crates/spire-esp32/examples/revise_component_spec.rs` — driving
+the same `component_persist::revise_component_spec` (the same `check_kind`, the same `validate`, the
+same answer) against the library's own store at `idf/.spire/data`, with the app quit and the store
+copied to `/tmp` first. The answer: `changed: true`, `source: filled` — the door the record already
+arrived through, re-decided rather than rewritten, since revising a fill's prose is not un-filling it —
+and the rendered `SPIRE.component.yaml` came back **byte-identical to the copy the hand edit had made**:
+stored spec, recorded decision and render in one call. `make verify-components` afterwards: 19 asked,
+3 shipped (3 with a leftover spec), 0 problem(s), 0 stale projection(s). The record's `description` is
+the 797-character table of the 26 commands; its `invariants`, `provides`, `device` and `facts` are the
+ones it already had.
+
+**And the store's facts follow the shipped document.** The `device-facts` corpus the store held had
+been installed by a binary that predated the rewrite. Two calls bring it level, in this order and for
+this reason: `install_rag_bundles` (under `SPIRE_APP_NAME=spire-esp32`, or it installs into
+`~/.spire/spire/knowledge`, which the app never opens) rewrites the nine manifests and copies each
+shipped document into `~/.spire/spire-esp32/knowledge/device-facts/docs` — 11 documents → 14, gaining
+`sen66.md`, `sd_card.md` and `veml7700.md`, `sen66.md` byte-identical to the shipped one; the ingest is
+the separate, deliberate step, `rag_ingest_check device-facts` (spire-core, the real embedder):
+`INGEST OK domain=device-facts chunks=14 entities=0 rels=0 skipped=[]`, and `rag_domain_check
+device-facts` reads back 14 chunks and one source row. Nothing was duplicated by the re-ingest: a
+chunk's node name is `sha256(domain:rel:index)[..16]`, so an unchanged document merges on the node it
+already has and only the three new documents add theirs. `regenerate_component sen66` now retrieves the
+protocol its record names.
+
 **Formatting, carried by the same batch.** `startup_phases.rs`, `composition_graph.rs`,
 `idf_component_edit_tests.rs` and `regenerate_component.rs` were already `cargo fmt --check`-red at HEAD
 — the six diffs Phase 27 named in `idf_projects.rs` were the same red — and the batch is the
@@ -2275,17 +2303,26 @@ Gates at Phase 28 (both landings on top of `6fcd570`):
 | `cargo clippy -p spire-esp32 --all-targets` | `EXIT 0`; 19 warnings (16 duplicates), the set Phase 27 measured, none on a line this phase wrote |
 | `make verify-components` | `EXIT 0`, 0 stale projections |
 
+The two follow-ups, in the order they ran (the app quit throughout: it holds `idf/.spire/data` and the
+knowledge store):
+
+| Command | Result |
+| --- | --- |
+| `cp -R idf/.spire/data /tmp/spire-data-before-phase28` | the store as the landings left it, kept in case the door wrote wrong |
+| `revise_component_spec sen66 --description-file /tmp/sen66-description.txt` | `changed: true`, `source: filled`; `SPIRE.component.yaml` byte-identical to the reverted hand edit |
+| `make verify-components` | `EXIT 0`; 19 asked, 3 shipped, 0 problem(s), 0 stale projection(s) |
+| `SPIRE_APP_NAME=spire-esp32 cargo run -p spire-esp32 --example install_rag_bundles` | 9 corpora installed into `~/.spire/spire-esp32/knowledge`; `device-facts/docs` 11 → 14 documents |
+| `SPIRE_APP_NAME=spire-esp32 cargo run --example rag_ingest_check device-facts` (spire-core) | `INGEST OK domain=device-facts chunks=14 entities=0 rels=0 skipped=[]`; `LIST_SOURCES` one row, `status=ok chunks=14 files=14` |
+| `SPIRE_APP_NAME=spire-esp32 cargo run --example rag_domain_check device-facts` (spire-core) | `device-facts  chunks=14  src_rows=1  entities=0`, read from a fresh process |
+
 **What is still not true.** Boundaries, named rather than hidden:
 
-- **the installed device-facts corpus predates the document.** `~/.spire/spire-esp32/knowledge/device-facts/docs`
-  holds 11 documents from 22 October and no `sen66.md` (nor `sd_card.md`, `veml7700.md`), so a
-  `regenerate_component sen66` run retrieves nothing of the rewritten protocol until
-  `install_rag_bundles` rewrites the manifests and the corpus is ingested again. The **audit** is
-  unaffected: it reads this build's shipped document, not the store's;
 - **the driver is proved on a host only.** No board ran it, so the passing gate says
   `Verified::HostOnly`'s caveat and nothing more, and a fake bus cannot tell a wrong wait from a right
   one;
 - **no composition names sen66.** Nothing in `idf/main` uses the component, so the rewrite moves no
   product's behaviour;
-- **the record's description is still the one sentence.** Nothing was added to the graph: the long
-  catalogue is not in the record, and this phase's diff is the only place it lives.
+- **the corpus was ingested through a harness, not from RagView.** The 14 chunks are the store's, and
+  `rag_domain_check` reads them back from a fresh process; what has not happened is the app's own
+  RagView ingest and notice of it, so the pane's idea of the corpus is refreshed the next time the app
+  runs.
