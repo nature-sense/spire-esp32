@@ -33,6 +33,15 @@ fill phase reads back. The **graph** is where the design is stored (`composition
 its own history — every version of the design the pipeline stored — is the graph's too
 (`composition_history`, Phase 5a of `docs/graph-single-source-of-truth-plan.md`).
 
+The record says on its own face that it is not the one to edit: its **first field** is
+`"generated": "written from composition.spire — do not edit"`, a key `ApplicationSpec` does not declare
+and `parse_spec` therefore drops — the JSON form of the `# generated — do not edit` comment the rendered
+`SPIRE.component.yaml` opens with, since JSON has no comments. `idf_projects::render_application_record`
+writes it first, and both writers of the record — the scaffold and the sync — go through it. A record
+that lacks it was not written from a composition: it differs from what the composition renders to and is
+rewritten once, and a tree whose record is the only statement of its design (scaffolded before
+`composition.spire` existed) is never rewritten and never gains the field.
+
 ## Why YAML, and how strictly it is read
 
 It is **YAML**, for the one thing JSON cannot carry: comments. A composition is read by a person, and
@@ -817,6 +826,7 @@ nothing to resolve against.
 | `application_spec::parse_composition` | parse a `composition.spire` (or any YAML/JSON spec text) into an `ApplicationSpec`, strictly |
 | `application_spec::parse_spec` | the same for the JSON record, tolerating a ```` ```json ```` fence |
 | `idf_projects::render_composition` | render an `ApplicationSpec` back to YAML — what the scaffold writes |
+| `idf_projects::render_application_record` | render the JSON record: `generated` first, then the spec's fields — what both the scaffold and the sync write |
 | `idf_projects::read_application` | read a project's design **without writing**: `composition.spire` when it is there, otherwise `SPIRE.application.json` |
 | `idf_projects::read_application_and_sync_record` | the same, and rewrite the record from the composition when they disagree |
 | `idf_projects::design_that_holds_together` | parse-then-`validate` **and** the board resolution (`board_compat`), refusing by file name with every broken rule listed |

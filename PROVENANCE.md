@@ -2129,3 +2129,75 @@ Gates at Phase 26 (measured on the working tree, which also carries the in-fligh
   graph record yet, so the direction there is the component one and each needs its own section in the plan
   before any code moves.
 
+
+## Phase 27 — the record says on its own face that it is not the record
+
+The plan is `docs/graph-single-source-of-truth-plan.md`; this is what its **Phase 5b** had left as a
+decision. The two pairs Phase 5b names are unchanged and still move no code: a **board's** authority is the
+catalogue YAML with the graph nodes a projection `BootstrapPlatforms` deletes and reseeds, and a
+**catalogue row** needs nothing at all because `component_rows::Row` is a `&'static` table that is already
+the single authority. What this phase lands is the third thing Phase 5b stated: the declaration
+`SPIRE.application.json` carries.
+
+| | before | after |
+| --- | --- | --- |
+| the record's form | two `serde_json::to_string_pretty` calls, one per writer | `idf_projects::render_application_record`, called by both |
+| the record's face | nothing says what the file is | `"generated": "written from composition.spire — do not edit"` first |
+| a record found without it | — | differs from what the composition renders to, rewritten once, then byte-stable |
+
+**Why a field and not a comment.** The rendered component copy opens with `# generated — do not edit`
+(`component_spec::RENDERED_MARKER`); JSON has no comments. So the declaration is the reserved key
+`generated`, which `ApplicationSpec` (`spire-core/src/app_model/application.rs`) does not declare — the
+struct carries no `deny_unknown_fields` and `parse_spec` is a plain `serde_json::from_str`, so the key is
+dropped by construction. **No `spire-core` change**: the field is a line of the projection, not part of the
+design, and nothing has to keep it true because the renderer writes it every time.
+
+**Landed** (all in `crates/spire-esp32/src/build/idf_projects.rs`):
+
+- `APPLICATION_GENERATED` — the sentence: `written from composition.spire — do not edit`;
+- `render_application_record(spec) -> Result<String, String>` — the record: the declaration first, then the
+  spec's own fields in the order the struct declares them. A private wrapper with `#[serde(flatten)]`
+  rather than a `serde_json::Value`, because a `Value` is a `BTreeMap` and would sort every field of the
+  record alphabetically;
+- both writers routed through it — `application_scaffold` (the `structural` record written beside
+  `composition.spire`) and `read_application_and_sync_record` (the sync). Neither has a `to_string_pretty`
+  of the record left, so neither can emit one without the declaration.
+
+**Only where the record is a projection.** `read_application_and_sync_record` returns before writing when
+there is no `composition.spire`, so a tree whose record is its only statement of its design (scaffolded
+before the composition existed) is never rewritten and never gains a field that would be untrue of it.
+Docs: `docs/composition-format.md` (the paragraph and the reading/writing table), `docs/glossary.md` (the
+*record* bullet), `docs/graph-single-source-of-truth-plan.md` (status, the Phase 5 and 5b headings, and the
+landed paragraph).
+
+Tests at Phase 27:
+
+| Test | What it pins |
+| --- | --- |
+| `the_record_declares_itself_generated_and_reads_back_as_its_design` | the record opens with `"generated"`, its value is `APPLICATION_GENERATED`, and `parse_spec` reads the record back **equal** to the spec — the two halves of the reserved field |
+| `a_record_without_the_declaration_is_given_it_once_and_then_left_alone` | a record as scaffolds used to write it is rewritten by the sync into exactly `render_application_record(spec)`, and a second sync leaves the bytes alone |
+| `reading_a_design_writes_nothing_and_settling_it_writes_the_record` (extended) | the record-only tree keeps a record that carries no declaration — the sync wrote nothing into it |
+
+Gates at Phase 27 (the `sen66` work was set aside for the edit and restored after, so the numbers are
+this phase's alone):
+
+| Gate | Result |
+| --- | --- |
+| `cargo test -p spire-esp32 --lib idf_projects::tests` | 161 passed, 0 failed, 2 ignored |
+| `cargo test -p spire-esp32 --lib` | 790 passed, 0 failed, 7 ignored |
+| `cargo clippy -p spire-esp32 --all-targets` | `EXIT 0`; 19 warnings (16 duplicates), none on a line this phase wrote |
+| `rustfmt --edition 2021 --check crates/spire-esp32/src/build/idf_projects.rs` | 6 diffs, all six already at HEAD (`7354`, `7576`, `14626`, `14635`, `14852`, `14889`) and **none** in the new code — the tree was `cargo fmt --check`-red on this file before this phase, and the in-flight `sen66` work is what reformats those six |
+
+**What is still not true.** Boundaries, named rather than hidden:
+
+- **Phase 26's third bullet is answered.** "`SPIRE.application.json` carries no generated marker" — it does
+  now, as a reserved field; the rest of that bullet (the record is write-only and rewritten on
+  disagreement) is unchanged;
+- **boards are untouched.** The catalogue YAML stays the record, the graph nodes stay the projection, and
+  there is still no chain for a board — Phase 5b says what the move would be (`platform_version`, a type
+  `BootstrapPlatforms` cannot delete) and why a render out of the graph is not in reach yet;
+- **catalogue rows are untouched, and need nothing.** The row table is the only authority already;
+- **nothing reads the chain yet.** `composition_history` is still an API with no door;
+- **a record-only tree never gains the field.** Its record is the design, not a projection of one, and the
+  declaration would be false of it. It may never be written by this renderer at all.
+

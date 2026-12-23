@@ -66,4 +66,6 @@ is told to catch up.
   carries a person's edit.
 - **`SPIRE.application.json`** is the *record* — generated from the composition, and rewritten
   whenever the two disagree. Nothing is designed in it; it exists so the fill phase, the graph and the
-  dashboard read one spec instead of parsing YAML each.
+  dashboard read one spec instead of parsing YAML each. It opens with the reserved field
+  `"generated": "written from composition.spire — do not edit"`, which `ApplicationSpec` does not
+  declare and a parse drops: the JSON form of the component copy's `# generated — do not edit` comment.

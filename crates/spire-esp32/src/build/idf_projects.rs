@@ -844,12 +844,7 @@ pub fn application_scaffold_with_answers(
         });
         files.push(ScaffoldFile {
             path: APPLICATION_FILE.to_string(),
-            content: format!(
-                "{}\n",
-                serde_json::to_string_pretty(application).map_err(|e| {
-                    format!("the decomposition could not be written as JSON: {e}")
-                })?
-            ),
+            content: render_application_record(application)?,
             structural: true,
             ..Default::default()
         });
@@ -1831,6 +1826,45 @@ pub fn render_composition(spec: &ApplicationSpec) -> Result<String, String> {
         .map_err(|e| format!("the composition could not be written as YAML: {e}"))
 }
 
+/// **What a record declares itself to be**, in the value of its reserved `generated` field — the JSON
+/// form of the sentences [`ComponentSpec`](crate::subsystems::project::component_spec::ComponentSpec)
+/// opens its rendered copy with.
+///
+/// The composition opens with a `# generated — do not edit` comment, and the record beside it cannot:
+/// JSON has no comments. So the declaration is a **field** — the key `generated`, which
+/// [`ApplicationSpec`] does not declare.
+pub const APPLICATION_GENERATED: &str = "written from composition.spire — do not edit";
+
+/// [`APPLICATION_FILE`] as it is written: the declaration first, then the spec's own fields.
+///
+/// [`APPLICATION_GENERATED`] is a key the struct does not name, and `ApplicationSpec` carries no
+/// `deny_unknown_fields`, so
+/// [`parse_spec`](crate::build::application_spec::parse_spec) reads the record back as the spec it was
+/// written from — a key the reader ignores is the JSON form of the comment a YAML parser skips. It is
+/// a line of the projection and not part of the design, written **once, by the renderer**, so neither
+/// writer can produce a record that lacks it: a record without it is a record nobody wrote from a
+/// composition.
+///
+/// The declaration is true of every record this emits and of no other: a tree that carries only
+/// [`APPLICATION_FILE`], scaffolded before [`COMPOSITION_FILE`] existed, has no composition to be
+/// generated from, is never rewritten, and so never gains a field saying otherwise.
+pub fn render_application_record(spec: &ApplicationSpec) -> Result<String, String> {
+    // A wrapper rather than a `serde_json::Value`: a `Value` is a `BTreeMap`, which would reorder every
+    // field of the record alphabetically, and the order the struct declares is the one a person reads.
+    #[derive(serde::Serialize)]
+    struct ApplicationRecord<'a> {
+        generated: &'static str,
+        #[serde(flatten)]
+        design: &'a ApplicationSpec,
+    }
+    let record = serde_json::to_string_pretty(&ApplicationRecord {
+        generated: APPLICATION_GENERATED,
+        design: spec,
+    })
+    .map_err(|e| format!("the composition could not be written as JSON: {e}"))?;
+    Ok(format!("{record}\n"))
+}
+
 /// The design a project carries, **read without writing**: [`COMPOSITION_FILE`] when it is there —
 /// it is the source — and otherwise [`APPLICATION_FILE`], which is all an application scaffolded
 /// before the composition existed carries.
@@ -2003,7 +2037,9 @@ pub(crate) fn design_that_holds_together(
 /// **`composition.spire` is the source.** When it is there, it is what is parsed and what the fill
 /// phase is handed, and [`APPLICATION_FILE`] is *rewritten from it* whenever the record is missing or
 /// says something else — so the record cannot go on describing a composition a person has since
-/// edited, which is the one failure a second copy on disk can have.
+/// edited, which is the one failure a second copy on disk can have. The write goes through
+/// [`render_application_record`], so a record written here carries the declaration a record written by
+/// the scaffold does — and a record found without one differs, and is rewritten once.
 ///
 /// Writing on a read is deliberate, and narrow. The only way the two can differ is that a person
 /// edited the composition, which is the supported way to change a design; and the callers are ones
@@ -2023,11 +2059,7 @@ pub fn read_application_and_sync_record(root: &Path) -> Result<Option<Applicatio
         return Ok(None);
     };
     // Written only when it actually differs, so an unchanged project is not rewritten on every read.
-    let record = format!(
-        "{}\n",
-        serde_json::to_string_pretty(&spec)
-            .map_err(|e| format!("the composition could not be written as JSON: {e}"))?
-    );
+    let record = render_application_record(&spec)?;
     let path = root.join(APPLICATION_FILE);
     if std::fs::read_to_string(&path).ok().as_deref() != Some(record.as_str()) {
         std::fs::write(&path, &record).map_err(|e| {
@@ -20823,6 +20855,93 @@ units:
             std::fs::read_to_string(legacy.path().join(APPLICATION_FILE)).unwrap(),
             compact,
             "and the record it is read from is not rewritten"
+        );
+        assert!(
+            !compact.contains(APPLICATION_GENERATED),
+            "a tree that has no composition to be generated from is not told that it was"
+        );
+    }
+
+    /// **The record says on its own face that it is not the record**, and still reads as the design it
+    /// was written from — the two halves of the reserved field, which only work together.
+    ///
+    /// The declaration is a key [`ApplicationSpec`] does not name, so the parse has to ignore it: that
+    /// is the whole reason this is a field and not a note beside the file. What it buys is a person who
+    /// opens `SPIRE.application.json` to change the design reading, before they edit, that the edit is
+    /// regenerated away from `composition.spire`.
+    #[test]
+    fn the_record_declares_itself_generated_and_reads_back_as_its_design() {
+        use crate::build::application_spec::{examples, parse_spec};
+
+        let spec = parse_spec(examples::PM25_METER).expect("the worked example parses");
+        let record = render_application_record(&spec).expect("the record renders");
+
+        assert!(
+            record.starts_with("{\n  \"generated\": "),
+            "the declaration is the first thing the file says: {record}"
+        );
+        let declared: serde_json::Value = serde_json::from_str(&record).expect("it is JSON");
+        assert_eq!(
+            declared["generated"].as_str(),
+            Some(APPLICATION_GENERATED),
+            "and it is the sentence the copy's marker carries, in the field's words"
+        );
+        assert_eq!(
+            parse_spec(&record).expect("the record reads back"),
+            spec,
+            "a key the reader does not name is not part of the design"
+        );
+    }
+
+    /// **A record written before the declaration existed is rewritten once, and then left alone.**
+    ///
+    /// The declaration is part of what the renderer produces, so a record without it differs from the
+    /// one the composition renders to — the existing rule rewrites it, gains the field, and the next
+    /// read finds the two equal and writes nothing. That is what makes the marker safe to add to
+    /// records already on disk: it is not a migration, it is the same disagreement the sync already
+    /// resolves.
+    #[test]
+    fn a_record_without_the_declaration_is_given_it_once_and_then_left_alone() {
+        use crate::build::application_spec::{examples, parse_spec};
+
+        let spec = parse_spec(examples::PM25_METER).expect("the worked example parses");
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join(COMPOSITION_FILE),
+            render_composition(&spec).unwrap(),
+        )
+        .unwrap();
+        // The record as every scaffold before the declaration wrote it: the spec's JSON, nothing else.
+        let undeclared = format!("{}\n", serde_json::to_string_pretty(&spec).unwrap());
+        std::fs::write(root.path().join(APPLICATION_FILE), &undeclared).unwrap();
+
+        assert_eq!(
+            read_application(root.path()).expect("it reads"),
+            Some(spec.clone()),
+            "the record is the design until it is rewritten"
+        );
+        assert_eq!(
+            read_application_and_sync_record(root.path()).expect("it settles"),
+            Some(spec.clone())
+        );
+        let settled = std::fs::read_to_string(root.path().join(APPLICATION_FILE)).unwrap();
+        assert_eq!(
+            settled,
+            render_application_record(&spec).expect("the record renders"),
+            "the record it disagreed with is now the one the renderer writes"
+        );
+        assert_ne!(settled, undeclared, "and that is the declared form");
+
+        // Read again: the record is already what the composition renders to, so the byte comparison
+        // the sync makes holds and there is no write to make.
+        assert_eq!(
+            read_application_and_sync_record(root.path()).expect("it settles again"),
+            Some(spec)
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join(APPLICATION_FILE)).unwrap(),
+            settled,
+            "an unchanged project is not rewritten on every read"
         );
     }
 
