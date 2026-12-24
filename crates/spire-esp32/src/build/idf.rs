@@ -197,6 +197,14 @@ pub async fn run_idf_build(path: &Path, opts: &BuildOptions) -> Result<BuildOutp
     // Before the configure: a `REQUIRES` naming a component that does not exist is a manifest
     // mistake, and CMake's own message for it names neither the manifest nor the reason.
     refuse_missing_dependencies(path)?;
+    // And for the same reason before the configure: a chip the installed ESP-IDF does not list
+    // fails inside CMake as a missing toolchain file, which says "broken install" where the truth is
+    // "this IDF is older than the chip". Resolved through `resolve_idf_install` rather than
+    // `install_for_build`: in an exported shell the install that runs is the one `IDF_PATH` names,
+    // which is the same one both resolve to.
+    if let Some(resolved) = crate::build::idf_env::resolve_idf_install() {
+        refuse_unsupported_target(&resolved, &plan.chip)?;
+    }
     let install = crate::build::idf_env::install_for_build();
     crate::build::generic_helpers::run_build_spec(
         path,
@@ -219,8 +227,11 @@ pub async fn run_idf_flash(
     let platform = idf_platform("flash", opts)?;
     let plan = idf_flash_plan(&platform, port)
         .ok_or_else(|| format!("platform '{}' has no ESP-IDF flash", platform.id))?;
-    // A flash configures first, so it meets the same manifests a build does — and the same refusal.
+    // A flash configures first, so it meets the same manifests a build does — and the same refusals.
     refuse_missing_dependencies(path)?;
+    if let Some(resolved) = crate::build::idf_env::resolve_idf_install() {
+        refuse_unsupported_target(&resolved, &plan.chip)?;
+    }
     let install = crate::build::idf_env::install_for_build();
     crate::build::generic_helpers::run_build_spec(
         path,
@@ -269,6 +280,91 @@ fn refuse_missing_dependencies(path: &Path) -> Result<(), String> {
         library.as_deref(),
         &missing,
     ))
+}
+
+/// **Refuse a build whose chip the installed ESP-IDF does not know.**
+///
+/// `idf.py` never checks `IDF_TARGET` against its own target list before configuring: on v5.5.5 a
+/// build for `esp32s31` runs CMake and dies in `targets.cmake` with
+/// `Toolchain file .../tools/cmake/toolchain-esp32s31.cmake not found` — which reads as an install
+/// that is damaged rather than as a version that predates the chip. `esp32s31` is a target of
+/// ESP-IDF v6.1 and not of v5.5.5, and nothing short of this says so.
+///
+/// The list is the install's own — [`idf_targets_of`], read from `tools/idf_py_actions/constants.py`
+/// — so no table in this module has to keep in step with IDF. Declines when there is no install or
+/// when that file cannot be read as the two lists: a build with no install fails at the environment
+/// in words that say so, and an IDF that words its constants differently must not have every target
+/// refused.
+fn refuse_unsupported_target(
+    install: &crate::build::idf_env::IdfInstall,
+    chip: &str,
+) -> Result<(), String> {
+    let targets = idf_targets_of(&install.idf_path);
+    if targets.is_empty() || targets.iter().any(|target| target == chip) {
+        return Ok(());
+    }
+    Err(format!(
+        "ESP-IDF {} (at {}) does not accept target '{chip}': it builds {}. The chip needs an \
+         ESP-IDF whose target list includes it — install a newer ESP-IDF and point \
+         SPIRE_IDF_EXPORT at its export.sh.",
+        idf_version_of(&install.idf_path),
+        install.idf_path.display(),
+        targets.join(", "),
+    ))
+}
+
+/// The targets `idf.py` accepts: `SUPPORTED_TARGETS` plus `PREVIEW_TARGETS`, read out of the
+/// install's `tools/idf_py_actions/constants.py` — the two lists its argparse `TargetChoice` is
+/// built from. Empty when the file or the lists are not there, which every caller reads as "this
+/// install does not tell us", never as "no target is supported".
+fn idf_targets_of(idf_path: &Path) -> Vec<String> {
+    let source = std::fs::read_to_string(
+        idf_path
+            .join("tools")
+            .join("idf_py_actions")
+            .join("constants.py"),
+    )
+    .unwrap_or_default();
+    let mut targets: Vec<&str> = Vec::new();
+    for name in ["SUPPORTED_TARGETS", "PREVIEW_TARGETS"] {
+        let Some(start) = source.find(&format!("{name} = [")) else {
+            continue;
+        };
+        let Some(len) = source[start..].find(']') else {
+            continue;
+        };
+        targets.extend(source[start..start + len].split('\'').skip(1).step_by(2));
+    }
+    targets
+        .into_iter()
+        .map(|target| target.trim().to_string())
+        .filter(|target| !target.is_empty())
+        .collect()
+}
+
+/// The install's version, out of `tools/cmake/version.cmake` (`IDF_VERSION_{MAJOR,MINOR,PATCH}`),
+/// falling back to the directory name the installer gave it — an install has no `version.txt`.
+fn idf_version_of(idf_path: &Path) -> String {
+    let cmake = std::fs::read_to_string(idf_path.join("tools").join("cmake").join("version.cmake"))
+        .unwrap_or_default();
+    let part = |name: &str| {
+        let prefix = format!("set({name} ");
+        cmake
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(prefix.as_str()))
+            .map(|rest| rest.trim_end_matches(')').trim().to_string())
+    };
+    match (
+        part("IDF_VERSION_MAJOR"),
+        part("IDF_VERSION_MINOR"),
+        part("IDF_VERSION_PATCH"),
+    ) {
+        (Some(major), Some(minor), Some(patch)) => format!("v{major}.{minor}.{patch}"),
+        _ => idf_path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "unknown".to_string()),
+    }
 }
 
 /// The ESP-IDF build module.
@@ -619,6 +715,127 @@ mod tests {
         (temp, install)
     }
 
+    /// The same install, plus a `tools/idf_py_actions/constants.py` listing the targets it admits —
+    /// the two lists `idf.py`'s argparse target choice is built from.
+    fn fake_install_listing(
+        supported: &[&str],
+        preview: &[&str],
+    ) -> (TempDir, crate::build::idf_env::IdfInstall) {
+        let (temp, install) = fake_install();
+        let list = |targets: &[&str]| {
+            targets
+                .iter()
+                .map(|target| format!("'{target}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let actions = install.idf_path.join("tools/idf_py_actions");
+        std::fs::create_dir_all(&actions).unwrap();
+        std::fs::write(
+            actions.join("constants.py"),
+            format!(
+                "SUPPORTED_TARGETS = [{}]\nPREVIEW_TARGETS = [{}]\nVERBOSE = True\n",
+                list(supported),
+                list(preview),
+            ),
+        )
+        .unwrap();
+        (temp, install)
+    }
+
+    /// **A chip the installed ESP-IDF does not list is refused before CMake runs**, naming the
+    /// version, the targets the install *does* build and the way out. `esp32s31` on v5.5.5 is the
+    /// case this exists for: `idf.py` runs CMake there and `targets.cmake` reports a missing
+    /// `toolchain-esp32s31.cmake`, which reads as a damaged install rather than an older one.
+    #[test]
+    fn a_target_the_install_does_not_list_is_refused() {
+        let (_temp, install) = fake_install_listing(&["esp32", "esp32s2", "esp32s3"], &["esp32c5"]);
+
+        let error = refuse_unsupported_target(&install, "esp32s31")
+            .expect_err("esp32s31 is in neither list");
+        assert!(
+            error.contains("does not accept target 'esp32s31'"),
+            "{error}"
+        );
+        assert!(
+            error.contains("it builds esp32, esp32s2, esp32s3, esp32c5"),
+            "both lists are named: {error}"
+        );
+        assert!(error.contains("v5.5.5"), "the version is named: {error}");
+        assert!(
+            error.contains("SPIRE_IDF_EXPORT"),
+            "the way out is named: {error}"
+        );
+
+        assert!(
+            refuse_unsupported_target(&install, "esp32s3").is_ok(),
+            "a listed target is not refused"
+        );
+        assert!(
+            refuse_unsupported_target(&install, "esp32c5").is_ok(),
+            "a preview target is a target — the argparse choice is built from both lists"
+        );
+    }
+
+    /// An install whose targets cannot be read is **not** a reason to refuse anything: the gate
+    /// declines, and the build fails where it always did, rather than turning "cannot tell" into
+    /// "every chip is unsupported".
+    #[test]
+    fn a_target_is_not_refused_when_the_install_lists_none() {
+        let (_temp, install) = fake_install();
+        assert!(
+            !install
+                .idf_path
+                .join("tools/idf_py_actions/constants.py")
+                .exists(),
+            "the fixture has no constants.py to read"
+        );
+        assert!(
+            refuse_unsupported_target(&install, "esp32s31").is_ok(),
+            "no target list must not mean no target exists"
+        );
+    }
+
+    /// The gate against the **real** install: a chip no ESP-IDF lists is refused with this install's
+    /// own target list in the message, and a chip it does list is not. The unit tests above use a
+    /// synthesised `constants.py`; this one is what proves the real file is the one read.
+    ///
+    /// The chip is deliberately one no IDF has: `esp32s31` is the case that motivated the gate, but
+    /// it stops being refused the day this machine's install is v6.1, and a test that failed then
+    /// would be reporting the upgrade as a defect.
+    ///
+    /// ```sh
+    /// cargo test -p spire-esp32 --lib the_target_gate_refuses_a_chip_no_install_lists -- --ignored
+    /// ```
+    #[test]
+    #[ignore = "reads the ESP-IDF on this machine"]
+    fn the_target_gate_refuses_a_chip_no_install_lists() {
+        let Some(install) = crate::build::idf_env::resolve_idf_install() else {
+            eprintln!("skipping: no ESP-IDF install on this machine");
+            return;
+        };
+        let error = refuse_unsupported_target(&install, "esp32-not-a-chip")
+            .expect_err("no ESP-IDF lists a chip by that name");
+        let version = idf_version_of(&install.idf_path);
+        println!("{error}");
+        assert!(
+            error.contains("does not accept target 'esp32-not-a-chip'"),
+            "the target is named: {error}"
+        );
+        assert!(
+            error.contains(&format!("ESP-IDF {version}")),
+            "the version is named: {error}"
+        );
+        assert!(
+            error.contains("esp32s3"),
+            "the install's real targets are in the message: {error}"
+        );
+        assert!(
+            refuse_unsupported_target(&install, "esp32s3").is_ok(),
+            "{version} lists esp32s3, so nothing is refused"
+        );
+    }
+
     /// Given an install, the spec names the program **and** the script — the venv's interpreter on
     /// the install's `tools/idf.py` — and states the environment, while `IDF_TARGET` stays the
     /// platform's fact and is stated exactly once.
@@ -959,5 +1176,211 @@ mod tests {
         println!("bsp:         {:?}", platform.bsp);
         println!("build spec:  {:?}", spec_from_idf_plan(plan));
         println!("flash spec:  {:?}", spec_from_idf_plan(flash));
+    }
+
+    /// **Every chip the catalogue defines today is planned for its own target.** The binding is
+    /// `architecture.cpu` → `IDF_TARGET`, with no chip table in this module to keep in step, and
+    /// the chips the catalogue currently defines are these seven. Held over each of them so a
+    /// binding that read something else — a board's own id, or a chip-style guess — would fail for
+    /// every one, not only the esp32s3 the other tests use.
+    #[test]
+    fn every_defined_chip_is_planned_for_its_own_target() {
+        for cpu in [
+            "esp32", "esp32s3", "esp32c3", "esp32c5", "esp32c6", "esp32p4", "esp32s31",
+        ] {
+            let chip = board(IDF_OS, cpu);
+            assert_eq!(idf_chip(&chip).as_deref(), Some(cpu), "{cpu}");
+            let plan = idf_plan(&chip, &BuildOptions::default())
+                .unwrap_or_else(|| panic!("{cpu} plans a build"));
+            assert_eq!(plan.chip, cpu, "{cpu} builds for its own target");
+            assert_eq!(
+                plan.env,
+                vec![("IDF_TARGET".to_string(), cpu.to_string())],
+                "{cpu} carries its own target"
+            );
+            let flash = idf_flash_plan(&chip, Some(Path::new("/dev/ttyUSB0")))
+                .unwrap_or_else(|| panic!("{cpu} plans a flash"));
+            assert_eq!(
+                flash.env,
+                vec![("IDF_TARGET".to_string(), cpu.to_string())],
+                "{cpu} flashes its own target"
+            );
+        }
+    }
+
+    /// The **real** stores, end to end: every chip the catalogue defines is planned for its own
+    /// `IDF_TARGET`, and every board the catalogue defines resolves to its chip's target and gets it
+    /// written into `sdkconfig.defaults` as `CONFIG_IDF_TARGET`. The fixtures above prove the
+    /// binding; this proves the catalogue the build is actually handed agrees with it.
+    ///
+    /// Reads `~/.spire/<app>/{chips,boards}`, so it skips when the stores are not present. A test
+    /// binary has no application name of its own, so `SPIRE_APP_NAME` (or `SPIRE_CHIP_DIR` /
+    /// `SPIRE_BOARD_DIR`) has to point at the app whose stores hold them:
+    ///
+    /// ```sh
+    /// SPIRE_APP_NAME=spire-esp32 cargo test -p spire-esp32 --lib \
+    ///     the_real_catalogue_generates_each_chips_target -- --nocapture
+    /// ```
+    #[test]
+    fn the_real_catalogue_generates_each_chips_target() {
+        let _lock = crate::PLATFORM_DIR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let chips_dir = Platform::default_chip_dir();
+        if !chips_dir.is_dir() {
+            eprintln!("skipping: {} not present", chips_dir.display());
+            return;
+        }
+        let chips =
+            Platform::load_directory(&chips_dir).expect("the chip store loads and validates");
+        assert!(!chips.is_empty(), "{} holds chips", chips_dir.display());
+        let mut targets: Vec<String> = Vec::new();
+        for chip in &chips {
+            let cpu = chip.architecture.cpu.trim();
+            assert_eq!(chip.os, IDF_OS, "{} is an ESP-IDF chip", chip.id);
+            assert!(
+                !cpu.is_empty(),
+                "{} states the target it is built for",
+                chip.id
+            );
+            // The chip's id is the word `sdkconfig.defaults` writes as `CONFIG_IDF_TARGET`, while
+            // `architecture.cpu` is what the build passes as `IDF_TARGET`. They have to be the same
+            // word, or one of the two is a target `idf.py` does not know — held here so a chip
+            // cannot be added with the two diverging (`esp32-s31` once was, against `esp32s31`).
+            assert_eq!(
+                chip.id, cpu,
+                "{} names itself `{}` but its target is `{cpu}` — the id is the target",
+                chip.id, chip.id
+            );
+            let plan = idf_plan(chip, &BuildOptions::default())
+                .unwrap_or_else(|| panic!("{} plans a build", chip.id));
+            assert_eq!(plan.chip, cpu, "{} builds for its own target", chip.id);
+            assert_eq!(
+                plan.env,
+                vec![("IDF_TARGET".to_string(), cpu.to_string())],
+                "{} carries its target in the environment",
+                chip.id
+            );
+            let flash =
+                idf_flash_plan(chip, None).unwrap_or_else(|| panic!("{} plans a flash", chip.id));
+            assert_eq!(
+                flash.env,
+                vec![("IDF_TARGET".to_string(), cpu.to_string())],
+                "{} flashes its own target",
+                chip.id
+            );
+            targets.push(cpu.to_string());
+        }
+        println!("chips ({}): {}", chips.len(), targets.join(", "));
+
+        let boards_dir = Platform::default_board_dir();
+        if !boards_dir.is_dir() {
+            eprintln!("skipping boards: {} not present", boards_dir.display());
+            return;
+        }
+        let boards = Platform::load_boards_in(&boards_dir).expect("the board store loads");
+        for board in &boards {
+            // A board states its chip by catalogue id and no target of its own: `build_facts` is
+            // what brings the silicon's `architecture` across, and that is what a build receives.
+            let resolved = board.build_facts();
+            let cpu = resolved.architecture.cpu.trim();
+            let chip = board.chip_id();
+            assert!(
+                !cpu.is_empty(),
+                "{} resolves to a chip that states its target",
+                board.id
+            );
+            // The build plan passes `architecture.cpu` as `IDF_TARGET`, while `sdkconfig.defaults`
+            // writes the board's chip **id** as `CONFIG_IDF_TARGET`. They are the same word only
+            // while the chip's id is its target, so a chip whose id and `cpu` differ is caught here
+            // rather than written out as a target `idf.py` does not know.
+            assert_eq!(
+                chip, cpu,
+                "{} names chip `{chip}`, whose target is `{cpu}` — the two must be the same word",
+                board.id
+            );
+            assert!(
+                targets.iter().any(|target| target == cpu),
+                "{} resolves chip `{chip}` to target `{cpu}`, which no chip in the store defines",
+                board.id
+            );
+
+            let spec: crate::build::application_spec::ApplicationSpec = serde_yaml::from_str(
+                &format!("framework: actors\nboard:\n  chip: {chip}\nunits: []\n"),
+            )
+            .expect("the composition parses");
+            let out = crate::build::idf_projects::application_scaffold(
+                "target-check",
+                &[],
+                "../spire-idf",
+                Some(&spec),
+            )
+            .expect("the application scaffolds");
+            let sdkconfig = out
+                .files
+                .iter()
+                .find(|file| file.path == crate::build::idf_projects::CONFIG_FILE)
+                .expect("sdkconfig.defaults is emitted");
+            assert!(
+                sdkconfig
+                    .content
+                    .contains(&format!("CONFIG_IDF_TARGET=\"{cpu}\"")),
+                "{} writes its chip's target into the defaults:\n{}",
+                board.id,
+                sdkconfig.content
+            );
+        }
+        println!(
+            "boards ({}): each resolves its chip's target into CONFIG_IDF_TARGET",
+            boards.len()
+        );
+    }
+
+    /// The same catalogue against the **installed** ESP-IDF: a chip whose target the install does
+    /// not accept stops the build at `idf.py set-target`, so the target has to be one `idf.py`
+    /// itself lists. `esp32s31` is why this exists — it is a real target of ESP-IDF v6.x, and not of
+    /// the v5.5.5 install, and nothing short of this says so.
+    ///
+    /// Ignored like [`dump_idf_registry_entry`]: it reads the stores and this machine's ESP-IDF.
+    ///
+    /// ```sh
+    /// SPIRE_APP_NAME=spire-esp32 cargo test -p spire-esp32 --lib \
+    ///     every_catalogue_chip_is_a_target_the_installed_idf_supports -- --ignored
+    /// ```
+    #[test]
+    #[ignore = "reads the platform stores from ~/.spire/<app> and the ESP-IDF on this machine"]
+    fn every_catalogue_chip_is_a_target_the_installed_idf_supports() {
+        let _lock = crate::PLATFORM_DIR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(install) = crate::build::idf_env::resolve_idf_install() else {
+            eprintln!("skipping: no ESP-IDF install on this machine");
+            return;
+        };
+        let version = idf_version_of(&install.idf_path);
+        let targets = idf_targets_of(&install.idf_path);
+        assert!(
+            !targets.is_empty(),
+            "ESP-IDF {version} lists no targets in tools/idf_py_actions/constants.py",
+        );
+        let chips = Platform::load_directory(Platform::default_chip_dir())
+            .expect("the chip store loads and validates");
+        let missing: Vec<String> = chips
+            .iter()
+            .filter(|chip| {
+                !targets
+                    .iter()
+                    .any(|target| target == chip.architecture.cpu.trim())
+            })
+            .map(|chip| format!("{} (target {})", chip.id, chip.architecture.cpu.trim()))
+            .collect();
+        println!("ESP-IDF {version} targets: {}", targets.join(", "));
+        assert!(
+            missing.is_empty(),
+            "ESP-IDF {version} does not accept {} — it takes {}; a chip outside that list needs a \
+             newer ESP-IDF",
+            missing.join(", "),
+            targets.join(", ")
+        );
     }
 }

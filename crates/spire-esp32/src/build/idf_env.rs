@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use super::generic_helpers::{run_cmd, run_cmd_with_env};
+use super::generic_helpers::run_cmd_with_env;
 
 /// The directory an ESP-IDF install and its tools live under when nothing overrides it.
 pub const DEFAULT_TOOLS_PATH_DIR: &str = ".espressif";
@@ -479,7 +479,10 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 /// What `idf_tools.py check` says, in the two ways that matter here.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ToolCheck {
-    /// Required tools the check could not find anywhere — the ones that make `export.sh` abort.
+    /// Required tools the check could not find anywhere — the ones that make `export.sh` abort,
+    /// named by the check's own `ERROR:` line. Tools IDF installs only on request (`qemu-xtensa`,
+    /// `qemu-riscv32`) are never listed here: they are not required, so nothing is missing without
+    /// them.
     pub missing: Vec<String>,
     /// Tools it found only in `PATH`, at a version IDF does not accept.
     pub unsupported: Vec<String>,
@@ -488,14 +491,22 @@ pub struct ToolCheck {
 /// Read `idf_tools.py check`'s output.
 ///
 /// The check prints a per-tool block (`Checking tool <name>` then indented status lines) and, when
-/// required tools are absent, an `ERROR:` line naming them. Both are read: the error line is
-/// authoritative for *required* tools, and the blocks catch a tool with no version anywhere even if
-/// the error line is formatted differently in another IDF version. A tool with a `PATH` version is
-/// **not** missing — `openocd-esp32` is found in `PATH` here and IDF accepts it.
+/// required tools are absent, an `ERROR:` line naming them. **Only the error line decides
+/// *missing***, because the blocks cannot: a tool that is merely *optional* and was never installed
+/// (`qemu-xtensa`, `qemu-riscv32` — `install: on_request`) prints exactly the same
+/// `no version found in PATH` line as a required tool that is absent, and nothing else. `check`
+/// itself only appends a tool to its not-found list when its install type is `always` — the same
+/// condition that makes it print the error line — so reading "no version line ⇒ missing" reports
+/// every optional tool as missing: the doctor would tell a person to install qemu (under "tools
+/// `export.sh` needs") and a repair would download it to fix nothing.
+///
+/// The blocks are still read for the other thing they carry: a `PATH` version IDF **refuses**
+/// (`version found in PATH: 4.3.1: not supported` / `not compatible`) is *unsupported* — that tool
+/// exists, it is the wrong one. A tool with an accepted `PATH` version is not missing either:
+/// `openocd-esp32` is found in `PATH` here and IDF accepts it.
 pub fn parse_idf_tools_check(output: &str) -> ToolCheck {
     let mut check = ToolCheck::default();
     let mut current: Option<String> = None;
-    let mut have_version = false;
     for line in output.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("ERROR:") {
@@ -506,32 +517,16 @@ pub fn parse_idf_tools_check(output: &str) -> ToolCheck {
             }
         }
         if let Some(name) = trimmed.strip_prefix("Checking tool ") {
-            // A new block begins: the previous one, if it never named a version, is missing.
-            if let Some(previous) = current.replace(name.trim().to_string()) {
-                if !have_version {
-                    push_unique(&mut check.missing, &previous);
-                }
-            }
-            have_version = false;
+            current = Some(name.trim().to_string());
             continue;
         }
         if let Some(name) = current.as_ref() {
-            if trimmed.starts_with("version found in PATH:")
-                || trimmed.starts_with("version installed in tools directory:")
-            {
-                have_version = true;
-            }
             // `version found in PATH: 4.3.1: not supported` / `not compatible`.
             if trimmed.contains("in PATH")
                 && (trimmed.contains("not supported") || trimmed.contains("not compatible"))
             {
                 push_unique(&mut check.unsupported, name);
             }
-        }
-    }
-    if let Some(previous) = current {
-        if !have_version {
-            push_unique(&mut check.missing, &previous);
         }
     }
     check
@@ -600,7 +595,10 @@ pub struct IdfEnvReport {
     /// Tools found in `PATH` at a version IDF will not use — reported even when IDF's own copy is
     /// installed, because it is *why* the system `cmake`/`ninja`/`openocd` is not the one used.
     pub unsupported: Vec<String>,
-    /// Whether `export.sh` activates in its own subshell — the user-facing "is my IDF set up?".
+    /// Whether `export.sh` activates in its own subshell, handed the venv this module found — the
+    /// user-facing "is this IDF exportable?". Run in the caller's bare environment it would measure
+    /// the **launching shell** instead: `export.sh` derives the venv name from the first `python3`
+    /// on `PATH`, so a bundle-launched process gets `false` on a machine whose `export.sh` works.
     pub export_sh_works: bool,
     /// Whether `idf.py --version` runs through the venv python, which is what a build needs.
     pub idf_py_runs: bool,
@@ -675,7 +673,7 @@ async fn doctor_install(install: &IdfInstall) -> IdfEnvReport {
         None => ToolCheck::default(),
     };
 
-    let export_sh_works = export_sh_activates(install).await;
+    let export_sh_works = export_sh_activates(install, &env).await;
 
     let repair_command = match (python.as_ref(), check.missing.is_empty()) {
         (Some(py), false) => Some(format!(
@@ -794,11 +792,26 @@ async fn run_tool_export(
     }
 }
 
-/// Whether `export.sh` activates in a subshell.
+/// Whether `export.sh` activates in a subshell — **handed the environment this module hands a
+/// build**.
 ///
 /// Run in its own shell, on purpose: a source that fails half-way must not leave a broken
 /// environment behind it — the same reason `run-with-idf.sh` sources it in a subshell first.
-async fn export_sh_activates(install: &IdfInstall) -> bool {
+///
+/// Handed [`IdfInstall::env`] rather than run bare, and that is the point: `export.sh` →
+/// `detect_python.sh` → `activate.py` **derives** the venv from the first `python3` on `PATH`
+/// (`idf5.5_py3.14_env` for a 3.14, `idf5.5_py3.9_env` for Apple's 3.9.6), so run in the caller's
+/// own environment it answers a question about the **launching shell** and not about the install: a
+/// process started from a bundle (`PATH=/usr/bin:/bin`) got `false` on a machine whose `export.sh`
+/// works in every terminal, and the report then told a person their shell was broken when it was
+/// the launch that was bare. With `IDF_PYTHON_ENV_PATH` stated — a fact this module already holds,
+/// and holds by *listing* — `export.sh` activates on this machine from `env -i PATH=/usr/bin:/bin`
+/// and `idf.py --version` prints `ESP-IDF v5.5.5-dirty` (measured by hand).
+///
+/// What is still measured is everything `export.sh` does after that, which is the half this flag
+/// exists for: `activate_venv.py` runs `idf_tools.py export`, so a required tool with no installed
+/// copy (the debug tools, `openocd-esp32`) still fails the activation and still sets this `false`.
+async fn export_sh_activates(install: &IdfInstall, env: &[(String, String)]) -> bool {
     let script = install.export_sh();
     if !script.is_file() {
         return false;
@@ -808,7 +821,7 @@ async fn export_sh_activates(install: &IdfInstall) -> bool {
         shell_quote(&script)
     );
     matches!(
-        run_cmd(&install.idf_path, "bash", &["-c", &command]).await,
+        run_cmd_with_env(&install.idf_path, "bash", &["-c", &command], env).await,
         Ok(output) if output.success
     )
 }
@@ -957,10 +970,10 @@ ERROR: The following required tools were not found: xtensa-esp-elf-gdb riscv32-e
         assert_eq!(
             check.missing,
             vec![
-                "riscv32-esp-elf-gdb".to_string(),
-                "xtensa-esp-elf-gdb".to_string()
+                "xtensa-esp-elf-gdb".to_string(),
+                "riscv32-esp-elf-gdb".to_string()
             ],
-            "exactly the two debug tools the check could not find"
+            "exactly the two debug tools the check's own error line could not find, in its order"
         );
         assert!(
             !check.missing.iter().any(|name| name == "openocd-esp32"),
@@ -969,20 +982,37 @@ ERROR: The following required tools were not found: xtensa-esp-elf-gdb riscv32-e
         assert!(check.unsupported.is_empty(), "nothing here is unsupported");
     }
 
-    /// A tool with no version in `PATH` *or* in the tools directory is missing even when the
-    /// `ERROR:` line is absent — an IDF that words its summary differently must not go unnoticed.
+    /// An **optional** tool that was never installed is not missing: `qemu-xtensa` and
+    /// `qemu-riscv32` are `install: on_request`, and `idf_tools.py check` prints
+    /// `no version found in PATH` for them and nothing else — the exact block a required tool that
+    /// is absent prints. Only the `ERROR:` line, which `check` writes when a tool it wants is an
+    /// `install: always` one, tells the two apart. This is the shape a real v5.5.5 check prints on a
+    /// machine with no qemu: the toolchain installed, no error line, and the two optional tools
+    /// named as found nowhere.
     #[test]
-    fn the_check_parser_finds_a_tool_with_no_version_anywhere() {
+    fn the_check_parser_does_not_call_an_optional_tool_missing() {
         let output = "\
 Checking tool xtensa-esp-elf
 \txtensa-esp-elf
-\t    version installed in tools directory: 14.2.0_20241119
-Checking tool openocd-esp32
-\topenocd
+\t    no version found in PATH
+\t    version installed in tools directory: esp-14.2.0_20260121
+Checking tool esp-rom-elfs
+\tesp-rom-elfs
+\t    no version found in PATH
+\t    version installed in tools directory: 20241011
+Checking tool qemu-xtensa
+\tqemu-xtensa
+\t    no version found in PATH
+Checking tool qemu-riscv32
+\tqemu-riscv32
 \t    no version found in PATH
 ";
         let check = parse_idf_tools_check(output);
-        assert_eq!(check.missing, vec!["openocd-esp32".to_string()]);
+        assert!(
+            check.missing.is_empty(),
+            "no `ERROR:` line means the check wants nothing installed; qemu is `on_request`: {:?}",
+            check.missing
+        );
     }
 
     /// A `PATH` version IDF refuses is reported apart from a missing tool: it exists, it is wrong.
@@ -1059,8 +1089,8 @@ Not using an unsupported version of tool ninja found in PATH: 1.13.2. To use it,
         assert_eq!(
             merged.missing,
             vec![
-                "riscv32-esp-elf-gdb".to_string(),
                 "xtensa-esp-elf-gdb".to_string(),
+                "riscv32-esp-elf-gdb".to_string(),
                 "openocd-esp32".to_string()
             ],
             "check's findings first, then export's, each named once"
@@ -1365,7 +1395,9 @@ Not using an unsupported version of tool ninja found in PATH: 1.13.2. To use it,
     /// The live check: this machine's own ESP-IDF, asked the same questions a user would.
     ///
     /// Ignored by default because it needs an install and a venv to be present — it is the test to
-    /// run by hand when the environment is what is in question.
+    /// run by hand when the environment is what is in question. Run it from a bare environment too
+    /// (`env -i HOME=… PATH=/usr/bin:/bin …`): the report has to be the same, because `export.sh` is
+    /// handed the synthesised environment rather than the caller's.
     #[tokio::test]
     #[ignore = "requires a real ESP-IDF install (~/.espressif)"]
     async fn the_live_environment_is_found_and_tested() {
@@ -1373,6 +1405,117 @@ Not using an unsupported version of tool ninja found in PATH: 1.13.2. To use it,
         eprintln!("{report:#?}");
         assert!(report.found, "no ESP-IDF found: {}", report.detail);
         assert!(report.idf_py_runs, "idf.py does not run: {}", report.detail);
+        // An install that has every tool it asks for activates `export.sh` **whatever shell the
+        // doctor runs in**: the venv is stated (`IDF_PYTHON_ENV_PATH`), so `export.sh` no longer
+        // derives one from the first `python3` on `PATH`. Conditional on `missing`, because a
+        // machine with a tool to install is legitimately not exportable yet — that is the repair's
+        // job, not this assertion's.
+        if report.missing.is_empty() {
+            assert!(
+                report.export_sh_works,
+                "nothing is missing, so `export.sh` must activate: {}",
+                report.detail
+            );
+        }
+    }
+
+    /// The first directory on `path` that provides `exe` — what a bare `Command::new(exe)` resolves
+    /// to, with the separator and the extension the platform uses.
+    fn first_bin_on_path(path: &str, exe: &str) -> Option<PathBuf> {
+        let exe = if cfg!(windows) {
+            format!("{exe}.exe")
+        } else {
+            exe.to_string()
+        };
+        path.split(if cfg!(windows) { ';' } else { ':' })
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(PathBuf::from)
+            .map(|dir| dir.join(&exe))
+            .find(|candidate| candidate.is_file())
+    }
+
+    /// The environment a build is **handed** when this process carries none of its own:
+    /// [`install_for_build`] plus [`IdfInstall::env`], checked name by name on the machine that has
+    /// to run it.
+    ///
+    /// The doctor proves `export.sh` *activates*; this proves the other half — the environment
+    /// **synthesised** for a process that never sourced anything puts the right tool behind each
+    /// name. `python` is what `idf.py`'s `#!/usr/bin/env python` shebang resolves, and this machine
+    /// has system copies of `cmake` (4.x in `/usr/local/bin`) and no `ninja` at all, so a `PATH`
+    /// assembled in the wrong order builds with them or not at all.
+    ///
+    /// Ignored by default because it needs a real install (`~/.espressif`).
+    #[tokio::test]
+    #[ignore = "requires a real ESP-IDF install (~/.espressif)"]
+    async fn the_synthesised_environment_resolves_every_tool_to_the_install() {
+        let install = resolve_idf_install().expect("an ESP-IDF install on this machine");
+        let env = install.env();
+        let path = env
+            .iter()
+            .find(|(key, _)| key == "PATH")
+            .map(|(_, value)| value.clone())
+            .expect("the synthesised environment states PATH");
+
+        for key in [
+            "IDF_PATH",
+            "IDF_TOOLS_PATH",
+            "IDF_PYTHON_ENV_PATH",
+            "ESP_ROM_ELF_DIR",
+        ] {
+            assert!(
+                env.iter().any(|(stated, _)| stated == key),
+                "{key} is part of the environment a build runs in: {env:?}"
+            );
+        }
+
+        // `python` — what the shebang resolves — is the venv's, in front of every other interpreter
+        // this machine has.
+        let venv_bin = install
+            .python()
+            .expect("the venv interpreter")
+            .parent()
+            .map(Path::to_path_buf)
+            .expect("the venv has a bin directory");
+        assert!(
+            first_python_bin_dir(Some(&path))
+                .map(|dir| same_dir(&dir, &venv_bin))
+                .unwrap_or(false),
+            "`python` on the synthesised PATH is not the venv's ({}): {path}",
+            venv_bin.display()
+        );
+
+        // `cmake` and `ninja` come from the tools directory IDF installed, never from the system.
+        let tools = install.tools_path.join("tools");
+        for exe in ["cmake", "ninja"] {
+            let resolved = first_bin_on_path(&path, exe)
+                .unwrap_or_else(|| panic!("no `{exe}` on the synthesised PATH: {path}"));
+            assert!(
+                resolved.starts_with(&tools),
+                "`{exe}` resolved to {} — outside the tools directory {}",
+                resolved.display(),
+                tools.display()
+            );
+        }
+
+        // And the whole point of it: `idf.py` runs in that environment, through the venv, and
+        // names the install it is.
+        let (python, idf_py) = install
+            .idf_py_invocation()
+            .expect("a venv interpreter and idf.py");
+        let output = run_cmd_with_env(
+            &install.idf_path,
+            &python.to_string_lossy(),
+            &[&idf_py.to_string_lossy(), "--version"],
+            &env,
+        )
+        .await
+        .expect("running idf.py --version");
+        assert!(
+            output.success && output.output.contains("ESP-IDF v"),
+            "`idf.py --version` in the synthesised environment: {}",
+            output.output
+        );
     }
 
     /// The live **repair** — the whole point of the module, run against the real `~/.espressif`.

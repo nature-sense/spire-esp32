@@ -811,12 +811,27 @@ something a person should have to derive from `idf.py`'s refusal.
 `resolve_idf_install` (`:308`) finds the install the way `build/run-with-idf.sh` does — `SPIRE_IDF_EXPORT`,
 then `IDF_PATH`, then the newest `<tools>/esp-idf/<version>` — and finds the venv **by listing**, never by
 deriving its name: `idf5.5_py3.14_env` is what the installer wrote, and a name that is *found* cannot
-drift from a name that is *guessed*. `doctor_idf_environment` (`:601`) then runs `idf.py --version`
+drift from a name that is *guessed*. **`export.sh` guesses it**, from the first `python3` on `PATH`
+(`detect_python.sh` → `idf_tools.get_python_env_path()`): launched from a bundle that is Apple's 3.9.6,
+so it looks for `idf5.5_py3.9_env`, finds nothing, and aborts — on a machine whose `export.sh` works in
+every terminal. That is why the doctor hands the activation the **same environment it hands a build**
+rather than running `export.sh` bare: bare, `export_sh_works` measured the *launching shell* (`false`
+from `open`, `true` from a terminal, for one install) instead of the install. With `IDF_PYTHON_ENV_PATH`
+stated, `env -i PATH=/usr/bin:/bin` activates it and `idf.py --version` prints `ESP-IDF v5.5.5-dirty` —
+measured by hand, and the live `the_live_environment_is_found_and_tested` reports `export_sh_works: true`
+from a bundle-like `env -i PATH=/usr/bin:/bin` as well as from a terminal. `doctor_idf_environment` (`:614`)
+then runs `idf.py --version`
 through the venv's own python (so no shell and no shim are needed), asks `export.sh` to activate in its
-own subshell, and reads **both** tool commands (`:480`, `:536`): `idf_tools.py check`, whose `ERROR:` line
-names the required tools it cannot find and whose per-tool blocks catch a tool with no version anywhere
-even when the summary is worded differently; and `idf_tools.py export`, which is what `export.sh` itself
-runs.
+own subshell, and reads **both** tool commands (`:507`, `:546`): `idf_tools.py check`, whose `ERROR:` line
+names the required tools it cannot find — the *only* thing that decides `missing`, because the per-tool
+blocks cannot: a tool IDF installs only on request and was never installed (`qemu-xtensa`,
+`qemu-riscv32`, `install: on_request`) prints exactly the same `no version found in PATH` block as a
+missing required one, and `check` itself appends a tool to its not-found list only when the install type
+is `always` — the same condition that makes it print the error line. Reading the blocks as "no version
+line ⇒ missing" therefore called two optional tools missing on this machine, under the sentence "tools
+`export.sh` needs", and handed the repair a download of qemu that fixes nothing. The blocks are still
+read, for the second thing they carry: a `PATH` version IDF refuses (`4.3.1: not supported`) is
+`unsupported`. And `idf_tools.py export`, which is what `export.sh` itself runs.
 
 **The two disagree, and the disagreement is the whole reason both are read.** `check` accepts a tool
 found only in `PATH` — on this machine `openocd-esp32` at `0.12.0` — while `export` demands one
@@ -887,6 +902,17 @@ env -u IDF_PATH -u IDF_TOOLS_PATH -u IDF_PYTHON_ENV_PATH -u SPIRE_IDF_EXPORT \
     cargo test -p spire-esp32 --lib a_chip_build_runs_on_the_injected_environment \
     -- --ignored --nocapture
 ```
+
+**Refused before CMake, when the install is merely older than the chip.** `idf.py` never checks
+`IDF_TARGET` against its own target list: on v5.5.5 a build for `esp32s31` runs CMake and dies in
+`targets.cmake` with `Toolchain file .../tools/cmake/toolchain-esp32s31.cmake not found`, which reads as a
+damaged install rather than a version that predates the chip. `refuse_unsupported_target` (`:298`) reads the
+install's own `SUPPORTED_TARGETS`/`PREVIEW_TARGETS` (`tools/idf_py_actions/constants.py`, the two lists
+`idf.py`'s argparse choice is built from) and refuses by name — the version, the targets the install *does*
+build, and `SPIRE_IDF_EXPORT` as the way out. An install whose list cannot be read is never a refusal:
+"cannot tell" must not become "no target exists". Both `run_idf_build` and `run_idf_flash` refuse, beside
+`refuse_missing_dependencies` and for the same reason — a wrong `REQUIRES` is a manifest mistake CMake
+cannot name, and this is a version CMake cannot name.
 
 `build/run-with-idf.sh` remains the way to launch with an environment a person *chose*, and the way to build
 or flash by hand in the environment the app will use. It is no longer the only way a chip build can work.
