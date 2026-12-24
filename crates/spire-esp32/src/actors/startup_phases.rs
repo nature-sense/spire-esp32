@@ -21,7 +21,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::actors::{
     CoordinatorMessage, LlmMessage, McpClientMessage, MemoryGraphMessage, ProgressMessage,
@@ -112,8 +112,19 @@ pub enum PhaseResult {
     InProgress,
     /// Phase has completed — the system should advance to the next phase.
     Complete,
-    /// Phase encountered a fatal error.
+    /// Phase encountered an error the rest of startup can proceed past.
+    ///
+    /// A [`PhaseGroup`] logs it and marks the sub-phase complete: an absent embedder or an
+    /// unreachable board leaves the other sub-phases able to serve.
     Failed(String),
+    /// Phase refused something the system's state depends on — startup must not proceed.
+    ///
+    /// Unlike [`Failed`](Self::Failed), a [`PhaseGroup`] stops its sub-phases and hands this to
+    /// the chain, which hands it to `SystemActor` and fails initialization. It is for a refusal
+    /// that would otherwise leave the system running against state it cannot trust — a platform
+    /// catalogue that does not load, where "no boards" and "a board that would not parse" are
+    /// different answers.
+    Fatal(String),
 }
 
 /// A single initialization phase.
@@ -264,6 +275,17 @@ impl StartupPhase for PhaseGroup {
                         e
                     );
                     self.completed.insert(phase.name().to_string());
+                }
+                PhaseResult::Fatal(e) => {
+                    error!(
+                        "PhaseGroup[{}]: sub-phase '{}' is fatal: {}",
+                        self_name,
+                        phase.name(),
+                        e
+                    );
+                    // Not stepped past: the remaining sub-phases would run against state this
+                    // one was responsible for, and startup is already refused.
+                    return PhaseResult::Fatal(e);
                 }
                 PhaseResult::InProgress => {
                     // Will complete via handle_message
@@ -672,10 +694,14 @@ impl StartupPhase for PlatformBootstrapPhase {
                 PhaseResult::Complete
             }
             Err(e) => {
-                warn!("SystemActor: platform bootstrap failed: {e}");
-                // Non-fatal — a missing/empty seed dir just yields an empty
-                // platform list (and clears any stale nodes).
-                PhaseResult::Complete
+                // Fatal, deliberately: an *absent or empty* store is an empty list and seeds
+                // fine (the normal case), so the only way to get here is a catalogue that does
+                // not load — a malformed entry, an unknown field, a chip whose triple is not
+                // the one it builds with. Stepping past it would leave the system offering "no
+                // boards" for a board that exists but was refused, which is the answer this
+                // phase exists to prevent.
+                error!("SystemActor: platform catalogue refused: {e}");
+                PhaseResult::Fatal(format!("platform catalogue refused: {e}"))
             }
         }
     }
@@ -1399,6 +1425,7 @@ impl StartupPhase for PhaseChain {
                     self.current_index += 1;
                 }
                 PhaseResult::Failed(e) => return PhaseResult::Failed(e),
+                PhaseResult::Fatal(e) => return PhaseResult::Fatal(e),
                 PhaseResult::InProgress => {
                     info!(
                         "PhaseChain[{}]: phase '{}' in progress ({}/{})",
@@ -1471,6 +1498,7 @@ impl StartupPhase for PhaseChain {
                             self.current_index += 1;
                         }
                         PhaseResult::Failed(e) => return PhaseResult::Failed(e),
+                        PhaseResult::Fatal(e) => return PhaseResult::Fatal(e),
                         PhaseResult::InProgress => {
                             info!(
                                 "PhaseChain[{}]: phase '{}' in progress ({}/{})",
@@ -1488,6 +1516,7 @@ impl StartupPhase for PhaseChain {
                 PhaseResult::Complete
             }
             PhaseResult::Failed(e) => PhaseResult::Failed(e),
+            PhaseResult::Fatal(e) => PhaseResult::Fatal(e),
             PhaseResult::InProgress => PhaseResult::InProgress,
         }
     }

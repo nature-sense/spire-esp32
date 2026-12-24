@@ -11,7 +11,7 @@
 //! are legible to the query a codegen step will call.
 
 use spire_core::actors::{Actor, MemoryGraphActor, MemoryGraphMessage};
-use spire_esp32::actors::platform_codec::platform_seed_payload;
+use spire_esp32::actors::platform_codec::platform_seed_payload_in;
 use spire_esp32::capabilities::resolved_profile;
 use spire_esp32::platform::Platform;
 use tokio::sync::{mpsc, oneshot};
@@ -101,10 +101,11 @@ async fn the_resolved_profile_reads_the_seeded_capability_graph() {
 
     // Seed through the real writer: the same payload the app and the CLI send.
     let graph = spawn_graph().await;
-    let payload: Vec<serde_json::Value> = Platform::load_registry()
+    let stores = Platform::stores();
+    let payload: Vec<serde_json::Value> = Platform::load_registry_in(&stores)
         .unwrap()
         .iter()
-        .map(platform_seed_payload)
+        .map(|p| platform_seed_payload_in(p, &stores))
         .collect();
     let (t, r) = oneshot::channel();
     graph

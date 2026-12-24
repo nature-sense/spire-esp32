@@ -3844,7 +3844,7 @@ mod tests {
             dir.path().join("esp32s3.yaml"),
             "id: esp32s3\nname: ESP32-S3\nos: esp-idf\narchitecture:\n  \
              cpu_family: xtensa\n  cpu: esp32s3\n  endian: little\n  \
-             target_triple: xtensa-esp32s3-elf\n",
+             target_triple: xtensa-esp32s3-espidf\n",
         )
         .unwrap();
         let _env = SpirePlatformDirGuard::set(dir.path());

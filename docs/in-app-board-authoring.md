@@ -138,7 +138,10 @@ entries) is:
 
 1. Research: docs page → wiki → schematic PDF (inflate streams for net labels) → platform
    BSP header/source on GitHub → ESP component registry. Never trust a pin that only one
-   source states; carry `# CONFIRM from schematic` when the schematic is not readable.
+   source states; carry `# CONFIRM from schematic` when the schematic is not readable. Every
+   factual line in `library_hints` takes the same marker — `# Source: <url | document>` when
+   confirmed, `# CONFIRM from <source>` when not — because the hints are prose a model reads as
+   authoritative and nothing at load time can check them.
 2. Write `chips/*.yaml` (new silicon) then `boards/*.yaml` (`realized`, `devices`, `pins`,
    `companions`, `library_hints`).
 3. Validate: `ruby -ryaml` both files; restart the app and confirm the seed count

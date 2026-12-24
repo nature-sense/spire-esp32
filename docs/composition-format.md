@@ -848,7 +848,8 @@ nodes and edges (`composition_graph::decompose`), one node per entity, and rebui
 (`reconstruct(decompose(spec)) == spec`). The files are renderings of that spec — `composition.spire` the
 one a person edits, `SPIRE.application.json` the record the fill phase reads — written from the graph,
 never parsed straight into code. Editing the file stays the supported way to change a design: the graph is
-re-written from it.
+re-written from it. The wider map — the three stores, the envelope every node and edge shares, the version
+chains and the KnowledgeStore — is `docs/graph-structure.md`.
 
 | node | holds |
 | --- | --- |

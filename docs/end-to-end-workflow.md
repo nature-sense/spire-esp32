@@ -92,7 +92,11 @@ Four things in that file matter to the rest of the system, and none of them is i
   design's new device is checked against: `0x6B` is free only because this file says `0x18` is taken.
 - **`bsp:`** — the support package, written into the application's dependency manifest.
 - **`library_hints:`** — prose from the board's author, handed to the model verbatim, because "no
-  external RTC and no crystal" is a fact no schema holds.
+  external RTC and no crystal" is a fact no schema holds. Its provenance is a **convention**, not a
+  field: a factual line carries `# Source: <url | document>` above it, or `# CONFIRM from <source>`
+  when it is unverified, and a line with neither is an unsourced assertion. The markers are YAML
+  comments, so the loader neither checks nor refuses them — which is why the rule is stated where
+  the hints are written (`docs/in-app-board-authoring.md`) and not enforced at load.
 
 The board is authored in the app (`docs/in-app-board-authoring.md`); the rule that governs it is
 simple: **a board states what someone has read off a schematic, and refuses to guess.** A pin that is

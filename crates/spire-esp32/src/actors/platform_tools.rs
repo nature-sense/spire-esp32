@@ -34,14 +34,23 @@ pub fn static_tool_definitions() -> Vec<ToolInfo> {
             name: "platform/validate".to_string(),
             description: "Validate a board or chip definition *before* writing it. Pass either `yaml` \
                           (inline) or `path` (a file) — not both. Checks the YAML parses, the typed \
-                          `Platform` structure is complete (`id`, `name`, `os`), every capability and \
-                          device role is in the vocabulary, and every stated capability property \
-                          matches its structure (type and `enum` options). Returns `{ok, refusals, \
-                          schema_error, parse_error, preview}` — and, when anything is refused, \
-                          `vocabulary`: the allowed categories, paths and structures, so the next attempt \
-                          can be a correction rather than another guess. `preview` is exactly what the \
-                          graph seeder would store, so a refusal here is the same refusal the \
-                          catalogue would give."
+                          `Platform` structure is complete (`id`, `name`, `os`), a chip states its \
+                          full core set (`family`, `architecture`, `capabilities` and \
+                          `library_hints` too — absent fields are named in `missing`), the \
+                          loader's own schema rules hold (an unknown field, a board's field on a \
+                          chip, an ESP-IDF board restating its chip's build facts, a \
+                          `target_triple` naming another chip — either the vendor gcc's spelling \
+                          or rustc's is accepted for the right chip), every capability and device \
+                          role is in the vocabulary, and every stated capability property matches \
+                          its structure (type and `enum` options). \
+                          Returns `{ok, missing, refusals, schema_error, parse_error, preview}` — \
+                          and, when anything is refused, `vocabulary`: the allowed categories, paths \
+                          and structures, so the next attempt can be a correction rather than another \
+                          guess. `preview` is exactly what the graph seeder would store, so a refusal \
+                          here is the same refusal the catalogue would give. `library_hints` is free \
+                          prose: its `# Source:` / `# CONFIRM from` provenance markers are YAML \
+                          comments, which the parse drops, so this tool neither reads nor refuses \
+                          them."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -57,7 +66,7 @@ pub fn static_tool_definitions() -> Vec<ToolInfo> {
                     "kind": {
                         "type": "string",
                         "enum": ["board", "chip"],
-                        "description": "Entry kind; inferred from `chip`/`realized`/`devices`/`pins` when omitted"
+                        "description": "Entry kind; inferred from `chip`/`realized`/`devices`/`pins`/`companions` when omitted"
                     }
                 }
             }),
@@ -197,11 +206,70 @@ fn read_input(args: &Value) -> Result<(String, String), String> {
     }
 }
 
+/// The **same core fields every chip states**, present in the YAML or named in `missing`.
+///
+/// A chip is silicon, so its entry is a fixed set rather than whatever a capture happened to
+/// research: consistency is a fact the validator checks, not a habit the prompt hopes for. The set
+/// is the `Platform` fields a chip owns — identity (`id`, `name`), the build world (`os`), the
+/// grouping (`family`), the prose the implementation prompt reads (`library_hints`) — plus the
+/// silicon's own capabilities, checked separately below and in [`CHIP_REQUIRED_ARCH_FIELDS`].
+const CHIP_REQUIRED_FIELDS: [&str; 6] = [
+    "id",
+    "name",
+    "os",
+    "family",
+    "library_hints",
+    "capabilities",
+];
+
+/// The `architecture:` members a chip states. `cpu` is the load-bearing one — it becomes
+/// `IDF_TARGET` ([`crate::build::idf::idf_chip`]) — and the other three are the target facts the
+/// graph carries and the UI shows.
+const CHIP_REQUIRED_ARCH_FIELDS: [&str; 4] = ["cpu_family", "cpu", "endian", "target_triple"];
+
+/// The chip fields a document leaves out or leaves empty, **named** so the next attempt can fill
+/// them instead of guessing what was wrong.
+///
+/// The shape is read from the parsed YAML (`doc`), not from the deserialised `Platform`: the struct
+/// defaults `architecture`, `family` and `library_hints`, so a serde parse would accept an entry
+/// that omitted them — and "accepted" is exactly the drift this check exists to stop.
+fn missing_chip_fields(doc: &Value) -> Vec<String> {
+    let mut missing = Vec::new();
+    for field in CHIP_REQUIRED_FIELDS {
+        let present = if field == "capabilities" {
+            doc.get(field)
+                .and_then(Value::as_object)
+                .is_some_and(|block| !block.is_empty())
+        } else {
+            doc.get(field)
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty())
+        };
+        if !present {
+            missing.push(field.to_string());
+        }
+    }
+    for field in CHIP_REQUIRED_ARCH_FIELDS {
+        let present = doc
+            .get("architecture")
+            .and_then(|architecture| architecture.get(field))
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty());
+        if !present {
+            missing.push(format!("architecture.{field}"));
+        }
+    }
+    missing
+}
+
 /// Validate one document and return the diagnostic the tool surfaces.
 ///
 /// This is the same check the seeder performs, in the same order: a YAML syntax error, then the
-/// typed `Platform` structure, then the vocabulary. The `preview` is the seeder's own input
-/// ([`seeder_input`]), so a value the model inspects here is the value the graph will hold.
+/// typed `Platform` structure, then the catalogue schema ([`Platform::validate_doc`] — the loader's
+/// own rules, so a document this tool refuses is one `Platform::load` refuses too), then the
+/// vocabulary. A **chip** is also held to its core field set ([`missing_chip_fields`]). The
+/// `preview` is the seeder's own input ([`seeder_input`]), so a value the model inspects here is
+/// the value the graph will hold.
 fn validate_text(kind_hint: Option<&str>, text: &str) -> Value {
     let doc: Value = match serde_yaml::from_str(text) {
         Ok(doc) => doc,
@@ -213,6 +281,7 @@ fn validate_text(kind_hint: Option<&str>, text: &str) -> Value {
                 "name": Value::Null,
                 "parse_error": e.to_string(),
                 "schema_error": Value::Null,
+                "missing": [],
                 "refusals": [],
                 "preview": Value::Null,
             });
@@ -220,13 +289,16 @@ fn validate_text(kind_hint: Option<&str>, text: &str) -> Value {
     };
 
     let kind = entry_kind(&doc, kind_hint);
-    // The loader's own deserialisation: a missing `os` (or a malformed `architecture`) would make
-    // `Platform::load` skip the file silently, which reads exactly like "no such board".
+    // The loader's own deserialisation: a missing `os` (or a malformed `architecture`) makes
+    // `Platform::load` refuse the file, so it is refused here first, before any other check.
     let schema_error = serde_yaml::from_str::<Platform>(text)
         .err()
         .map(|e| e.to_string());
 
-    let mut refusals: Vec<String> = Vec::new();
+    // The loader's schema rules — unknown field, board field on a chip, build facts restated on an
+    // ESP-IDF board, a triple naming another chip — seeded first so the vocabulary checks below
+    // add to them rather than replace them.
+    let mut refusals: Vec<String> = Platform::validate_doc(&doc);
     for key in ["capabilities", "realized"] {
         if let Some(block) = doc.get(key) {
             // Two halves of one discipline: the *name* has to be in the vocabulary, and the *value*
@@ -249,9 +321,17 @@ fn validate_text(kind_hint: Option<&str>, text: &str) -> Value {
     refusals.sort();
     refusals.dedup();
 
+    // A chip is a fixed set of core fields: whatever the document leaves out is named, so a
+    // capture fills it rather than writing a chip with no `architecture` and no refusal.
+    let missing = if kind == "chip" {
+        missing_chip_fields(&doc)
+    } else {
+        Vec::new()
+    };
+
     let preview = seeder_input(&blocks_of(&doc));
     let refused = !refusals.is_empty();
-    let ok = schema_error.is_none() && !refused;
+    let ok = schema_error.is_none() && !refused && missing.is_empty();
 
     let mut result = json!({
         "ok": ok,
@@ -260,6 +340,7 @@ fn validate_text(kind_hint: Option<&str>, text: &str) -> Value {
         "name": doc.get("name"),
         "parse_error": Value::Null,
         "schema_error": schema_error,
+        "missing": missing,
         "refusals": refusals,
         "preview": preview,
     });
@@ -633,13 +714,16 @@ the reload.
 
 1. If the silicon is new, write `chips/<chip>.yaml` first: `id`, `name`, `os: esp-idf`, `family`,
    `architecture` (`cpu_family`, `cpu`, `endian`, `target_triple`), `library_hints`, and
-   `capabilities:` — only what the **silicon** can do. Do not put board facts here.
+   `capabilities:` — only what the **silicon** can do, and all of them required (a chip's core set
+   is fixed; `platform/validate` names any absent field in `missing`). Do not put board facts here.
 2. Then write `boards/<id>.yaml`: `id` (kebab-case), `name`, `os: esp-idf`, `chip`, and, when the
    vendor publishes one, `bsp` in its **namespaced** form (`espressif/m5stack_core_s3`).
    Optionally `image`, then `realized`, `devices`, `pins`, `companions`, `library_hints`.
 
 The split is strict: **chip facts on the chip, measured facts on the board.** A triple or a radio
-belongs to the silicon; a GPIO, a strap, a part address and a bus belong to the board.
+belongs to the silicon; a GPIO, a strap, a part address and a bus belong to the board. A chip owns
+its own build facts, so it may also state `toolchain`, `sysroot` and `device`; what it may never
+carry is a board's blocks — `chip`, `bsp`, `image`, `realized`, `devices`, `pins`, `companions`.
 
 - `realized:` — what the board provides, **nested by category**: `io: { usb: { role: device } }`
   (the category is the outer key; the one dotted key `io.usb: { ... }` is refused). A capability
@@ -650,6 +734,7 @@ belongs to the silicon; a GPIO, a strap, a part address and a bus belong to the 
   `sd`, `grove: { a: { i2c: [SDA, SCL] } }`. A Grove port written as a tree is addressed `grove.a`.
 - `companions:` — silicon the board carries for a capability its host chip lacks.
 - `library_hints:` — prose the implementation prompt reads: bus sharing, strapping pins, API traps.
+  Mark each factual line with `# Source:` or `# CONFIRM from` (the honesty rules below).
 
 ### Honesty rules — these are not optional
 
@@ -662,10 +747,16 @@ belongs to the silicon; a GPIO, a strap, a part address and a bus belong to the 
   otherwise. Use `platform/validate` and fix the spelling; do not invent a new name.
 - Cite the source in a YAML comment (`# Source: ...`) when a fact is not obvious, and mark an
   unverified one `# CONFIRM from <source>`.
+- `library_hints:` is prose a model reads **as authoritative** and no schema can check whether it
+  is true, so its provenance is a **convention** you keep: put `# Source: <url | document>` above
+  each factual line it states, and `# CONFIRM from <source>` above one you could not confirm. A
+  hint line with neither is an unsourced assertion — leave it out rather than assert it. The
+  markers are YAML comments, so `platform/validate` cannot see them and will not refuse a hint for
+  missing one; keeping them is the only record that survives.
 
 ### The loop
 
-1. `platform/validate { yaml: <chip YAML>, kind: "chip" }` → fix `refusals`/`schema_error` until `ok`.
+1. `platform/validate { yaml: <chip YAML>, kind: "chip" }` → fix `missing`/`refusals`/`schema_error` until `ok`.
 2. `platform/write { kind: "chip", content: <chip YAML> }`.
 3. `platform/validate { yaml: <board YAML>, kind: "board" }` → fix until `ok`.
 4. `platform/write { kind: "board", content: <board YAML> }`.
@@ -712,15 +803,22 @@ independent sources (SDK docs + datasheet) is a fact.
 
 ### Write one file — `chips/<chip>.yaml`
 
-The chip holds only what belongs to the **silicon**:
+The chip holds only what belongs to the **silicon**, and states the **same core fields every
+time** — the set is fixed, and `platform/validate` names whichever is absent in `missing` rather
+than writing a chip that quietly omitted one:
 
-- `id` (kebab-case), `name`, `os: esp-idf`, `family` (e.g. `esp32s3`).
-- `architecture:` — `cpu_family`, `cpu`, `endian`, and the `target_triple` the compiler is invoked
-  with.
+- `id` (kebab-case), `name`, `os: esp-idf`, `family` — the family name the variant belongs to
+  (`esp32`), not the chip's own id (`esp32s3`).
+- `architecture:` — `cpu_family` (`xtensa` or `riscv`), `cpu` (the `IDF_TARGET` the build is
+  invoked for), `endian` (`little` or `big`), and the `target_triple` the compiler is invoked with
+  — either spelling of *this chip's* triple: the vendor gcc's (`xtensa-esp32s3-elf`, or the
+  family-wide `riscv32-esp-elf`) or rustc's (`xtensa-esp32s3-espidf`, `riscv32imc-esp-espidf`). A
+  triple copied from another chip is refused by name.
 - `capabilities:` — what the silicon can do, **nested by category**: `radio: { wifi: { ... },
   bluetooth: { ... } }`, `sensing: { ... }`, and so on (never the one dotted key
   `radio.wifi: { ... }`). Never a board's display or a GPIO here.
-- `library_hints:` — prose the implementation prompt reads about the silicon.
+- `library_hints:` — prose the implementation prompt reads about the silicon; mark each factual
+  line with `# Source:` or `# CONFIRM from` (the honesty rules below).
 
 **Do not write a board.** This is a chip capture: no `pins`, no `devices`, no `companions`, no
 `realized` — those are board facts. If the user also wants a board captured, that is the **Add
@@ -735,10 +833,16 @@ board…** flow, not this one.
   `platform/validate` and fix the spelling; do not invent a new name.
 - Cite the source in a YAML comment (`# Source: ...`) when a fact is not obvious, and mark an
   unverified one `# CONFIRM from <source>`.
+- `library_hints:` is prose a model reads **as authoritative** and no schema can check whether it
+  is true, so its provenance is a **convention** you keep: put `# Source: <url | document>` above
+  each factual line it states, and `# CONFIRM from <source>` above one you could not confirm. A
+  hint line with neither is an unsourced assertion — leave it out rather than assert it. The
+  markers are YAML comments, so `platform/validate` cannot see them and will not refuse a hint for
+  missing one; keeping them is the only record that survives.
 
 ### The loop
 
-1. `platform/validate { yaml: <chip YAML>, kind: "chip" }` → fix `refusals`/`schema_error` until `ok`.
+1. `platform/validate { yaml: <chip YAML>, kind: "chip" }` → fix `missing`/`refusals`/`schema_error` until `ok`.
 2. `platform/write { kind: "chip", content: <chip YAML> }`.
 3. `platforms/reload` → the chip is in the catalogue once the write reported `written: true`.
 
@@ -1718,8 +1822,9 @@ mod tests {
 
     fn valid_chip() -> String {
         "id: esp32test\nname: ESP32-Test\nos: esp-idf\nfamily: esp32\n\
+         library_hints: \"- IDF target esp32test\"\n\
          architecture:\n  cpu_family: xtensa\n  cpu: esp32test\n  endian: little\n  \
-         target_triple: xtensa-esp32test-elf\n\
+         target_triple: xtensa-esp32test-espidf\n\
          capabilities:\n  radio:\n    wifi: { standard: \"802.11bgn\", bands: [\"2.4g\"] }\n"
             .to_string()
     }
@@ -1741,16 +1846,76 @@ mod tests {
         assert_eq!(out["kind"], json!("chip"));
         assert_eq!(out["preview"]["capabilities"], json!(["radio.wifi"]));
         assert_eq!(out["refusals"], json!([]));
+        assert_eq!(out["missing"], json!([]));
         assert_eq!(out["schema_error"], Value::Null);
     }
 
+    /// A chip's core set is fixed and **enforced**: an omitted `architecture` is refused with every
+    /// absent field named, not accepted because `Platform` defaults the block — the drift that let
+    /// the companion entries carry capabilities alone.
+    #[test]
+    fn a_chip_without_architecture_is_refused_by_named_field() {
+        let yaml = "id: esp32test\nname: ESP32-Test\nos: esp-idf\nfamily: esp32\n\
+                    library_hints: \"- IDF target esp32test\"\n\
+                    capabilities:\n  radio:\n    wifi: { standard: \"802.11bgn\", bands: [\"2.4g\"] }\n";
+        let out = validate_text(Some("chip"), yaml);
+        assert_eq!(out["ok"], json!(false), "{out}");
+        assert!(
+            out["schema_error"].is_null(),
+            "the typed structure parses; it is the core set that refuses: {out}"
+        );
+        let missing = out["missing"].as_array().unwrap();
+        for field in [
+            "architecture.cpu_family",
+            "architecture.cpu",
+            "architecture.endian",
+            "architecture.target_triple",
+        ] {
+            assert!(
+                missing.iter().any(|m| m == field),
+                "{field} must be named: {out}"
+            );
+        }
+    }
+
+    /// `family` and `library_hints` are part of the same fixed set, and the report is exact: a
+    /// present `architecture` is not named.
+    #[test]
+    fn a_chip_without_family_or_library_hints_is_refused_by_name() {
+        let yaml = "id: esp32test\nname: ESP32-Test\nos: esp-idf\n\
+                    architecture:\n  cpu_family: xtensa\n  cpu: esp32test\n  endian: little\n  \
+                    target_triple: xtensa-esp32test-espidf\n\
+                    capabilities:\n  radio:\n    wifi: { standard: \"802.11bgn\", bands: [\"2.4g\"] }\n";
+        let out = validate_text(Some("chip"), yaml);
+        assert_eq!(out["ok"], json!(false), "{out}");
+        let missing = out["missing"].as_array().unwrap();
+        for field in ["family", "library_hints"] {
+            assert!(
+                missing.iter().any(|m| m == field),
+                "{field} must be named: {out}"
+            );
+        }
+        assert!(
+            !missing
+                .iter()
+                .any(|m| m.as_str().unwrap_or("").starts_with("architecture.")),
+            "a present architecture must not be named: {out}"
+        );
+    }
+
     /// A board infers its kind from the blocks it declares, so the agent does not have to repeat
-    /// what the document already says.
+    /// what the document already says. The chip core set does not apply to it: a board gets its
+    /// architecture from the chip it names.
     #[test]
     fn a_valid_board_is_inferred_from_its_blocks() {
         let out = validate_text(None, &valid_board());
         assert_eq!(out["ok"], json!(true), "{out}");
         assert_eq!(out["kind"], json!("board"));
+        assert_eq!(
+            out["missing"],
+            json!([]),
+            "the chip core set must not refuse a board: {out}"
+        );
         assert!(
             out["preview"]["realizes"].as_array().is_some(),
             "the board's realized capabilities are previewed: {out}"
@@ -1855,6 +2020,30 @@ mod tests {
             assert!(
                 guidance.contains("one dotted key") && guidance.contains("unknown category"),
                 "the flat key's refusal is named: {guidance}"
+            );
+        }
+    }
+
+    /// `library_hints` is prose a model reads as authoritative and no schema can check whether it
+    /// is true, so its provenance is a **convention**: both captures must be told the marker
+    /// syntax (`# Source:` / `# CONFIRM from`), that an unmarked line is an unsourced assertion,
+    /// and that `platform/validate` cannot see the markers because they are YAML comments.
+    #[test]
+    fn the_capture_guidance_requires_provenance_markers_on_library_hints() {
+        for guidance in [board_capture_guidance(), chip_capture_guidance()] {
+            for expected in ["`# Source:", "`# CONFIRM from"] {
+                assert!(
+                    guidance.contains(expected),
+                    "the marker syntax `{expected}` is stated: {guidance}"
+                );
+            }
+            assert!(
+                guidance.contains("unsourced assertion"),
+                "an unmarked hint line is named for what it is: {guidance}"
+            );
+            assert!(
+                guidance.contains("cannot see them"),
+                "the guidance says the markers are comments `platform/validate` cannot check: {guidance}"
             );
         }
     }

@@ -200,6 +200,9 @@ impl SystemActor {
             PhaseResult::Failed(e) => {
                 self.fail_initialization(ctx, e).await;
             }
+            PhaseResult::Fatal(e) => {
+                self.fail_initialization(ctx, e).await;
+            }
             PhaseResult::InProgress => {
                 // Phase is running in background — it will send PhaseEvent when done.
                 // No polling needed; completion is signaled via oneshot channels.
@@ -234,6 +237,9 @@ impl SystemActor {
                 }
             }
             PhaseResult::Failed(e) => {
+                self.fail_initialization(ctx, e).await;
+            }
+            PhaseResult::Fatal(e) => {
                 self.fail_initialization(ctx, e).await;
             }
             PhaseResult::InProgress => {

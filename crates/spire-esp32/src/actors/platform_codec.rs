@@ -131,8 +131,19 @@ pub fn platform_to_registry_json(p: &Platform) -> serde_json::Value {
 /// found no array to iterate, seeding platform nodes and **no capabilities at all** — which is why
 /// this is a function with a test rather than three lines inside a startup phase.
 pub fn platform_seed_payload(p: &Platform) -> serde_json::Value {
+    platform_seed_payload_in(p, &crate::platform::Platform::stores())
+}
+
+/// [`platform_seed_payload`] against a store list the caller has **already derived**.
+///
+/// The blocks are read from `stores`, never re-derived from the environment: a caller that just
+/// looked the entry up through [`crate::platform::Platform::load_registry_in`] has asked once, and
+/// a second `stores()` read can answer differently — an entry the lookup *found* then seeds with
+/// no capability blocks at all. One derivation, handed to both reads, is what keeps the entry and
+/// its blocks the same file, the same rule [`capability_blocks_in`] draws.
+pub fn platform_seed_payload_in(p: &Platform, stores: &[std::path::PathBuf]) -> serde_json::Value {
     let mut node = platform_to_registry_json(p);
-    if let Some(blocks) = capability_blocks(p) {
+    if let Some(blocks) = capability_blocks_in(p, stores) {
         node["capability_blocks"] = crate::capability_vocabulary::seeder_input(&blocks);
     }
     node
@@ -146,9 +157,16 @@ pub fn platform_seed_payload(p: &Platform) -> serde_json::Value {
 /// device nodes it wrote last time before rewriting them, so this is idempotent — the property that
 /// makes it safe to call after every capture instead of restarting.
 pub async fn seed_platforms(graph: &mpsc::Sender<MemoryGraphMessage>) -> Result<usize, String> {
-    let platforms = crate::platform::Platform::load_registry()
+    // One derivation of the three stores, handed to both the lookup and the block read: a second
+    // `stores()` read can be answered by a different list, and an entry the lookup found would
+    // then seed with no capability blocks. See `Platform::load_registry_in`.
+    let stores = crate::platform::Platform::stores();
+    let platforms = crate::platform::Platform::load_registry_in(&stores)
         .map_err(|e| format!("cannot read the platform stores: {e}"))?;
-    let payload: Vec<serde_json::Value> = platforms.iter().map(platform_seed_payload).collect();
+    let payload: Vec<serde_json::Value> = platforms
+        .iter()
+        .map(|p| platform_seed_payload_in(p, &stores))
+        .collect();
     let count = payload.len();
 
     let (tx, rx) = oneshot::channel();
@@ -366,6 +384,22 @@ mod capability_block_tests {
         assert!(
             blocks.get("realized").is_none() && blocks.get("companions").is_none(),
             "the raw keys must not travel: the seeder reads `realizes`/`carries`: {blocks}"
+        );
+
+        // The store list is the only input: handed the board's store the payload carries its
+        // blocks, handed no store it carries none — whatever the environment says. That is what
+        // lets a lookup and its blocks come from one derivation.
+        assert!(
+            platform_seed_payload_in(&board, std::slice::from_ref(&boards))
+                .get("capability_blocks")
+                .is_some(),
+            "a list naming the board's store attaches the blocks"
+        );
+        assert!(
+            platform_seed_payload_in(&board, &[])
+                .get("capability_blocks")
+                .is_none(),
+            "an empty list attaches no blocks — the environment is not read again"
         );
     }
 }

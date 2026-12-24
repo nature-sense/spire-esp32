@@ -381,25 +381,42 @@ fn build_app_state() -> AppState {
         {
             use spire_core::actors::MemoryGraphMessage as MgMsg;
 
-            let platforms: Vec<serde_json::Value> = crate::platform::Platform::load_registry()
-                .unwrap_or_default()
-                .iter()
-                .map(crate::actors::platform_codec::platform_seed_payload)
-                .collect();
-            let count = platforms.len();
-            let (t, r) = tokio::sync::oneshot::channel();
-            let _ = knowledge_graph_tx
-                .send(MgMsg::BootstrapPlatforms {
-                    platforms,
-                    reply_to: t,
-                })
-                .await;
-            match r.await {
-                Ok(Ok(())) => tracing::info!(
-                    "KnowledgeStore: platform + capability graph seeded ({count} entries)"
+            // A refused catalogue is not "no boards": the seed is **skipped**, not sent empty —
+            // an empty payload would clear the graph's platform nodes and read exactly like a
+            // catalogue with no entries. The FFI never sends `SystemMessage::Initialize`, so there
+            // is no phase chain to fail here (the CLI's `PlatformBootstrapPhase` returns `Fatal`);
+            // the refusal is logged and the graph left as it was.
+            // One derivation of the three stores, handed to both the lookup and the block read —
+            // see `Platform::load_registry_in`: a second `stores()` read can be answered by a
+            // different list, and an entry the lookup found would then seed with no blocks.
+            let stores = crate::platform::Platform::stores();
+            match crate::platform::Platform::load_registry_in(&stores) {
+                Ok(catalogue) => {
+                    let platforms: Vec<serde_json::Value> = catalogue
+                        .iter()
+                        .map(|p| crate::actors::platform_codec::platform_seed_payload_in(p, &stores))
+                        .collect();
+                    let count = platforms.len();
+                    let (t, r) = tokio::sync::oneshot::channel();
+                    let _ = knowledge_graph_tx
+                        .send(MgMsg::BootstrapPlatforms {
+                            platforms,
+                            reply_to: t,
+                        })
+                        .await;
+                    match r.await {
+                        Ok(Ok(())) => tracing::info!(
+                            "KnowledgeStore: platform + capability graph seeded ({count} entries)"
+                        ),
+                        Ok(Err(e)) => tracing::warn!("KnowledgeStore: platform seed failed: {e}"),
+                        Err(e) => {
+                            tracing::warn!("KnowledgeStore: platform seed response error: {e}")
+                        }
+                    }
+                }
+                Err(e) => tracing::error!(
+                    "KnowledgeStore: platform catalogue refused, platform seed skipped: {e}"
                 ),
-                Ok(Err(e)) => tracing::warn!("KnowledgeStore: platform seed failed: {e}"),
-                Err(e) => tracing::warn!("KnowledgeStore: platform seed response error: {e}"),
             }
         }
 
