@@ -181,8 +181,25 @@ pub async fn seed_platforms(graph: &mpsc::Sender<MemoryGraphMessage>) -> Result<
 /// `None` when the entry declares none of them, which is the common case: a board with no declared
 /// capabilities is not an error, it is a board with no declared capabilities.
 pub fn capability_blocks(platform: &crate::platform::Platform) -> Option<serde_json::Value> {
+    capability_blocks_in(platform, &crate::platform::Platform::stores())
+}
+
+/// [`capability_blocks`] against a store list the caller has **already derived**.
+///
+/// The three stores are the environment's answer — `$SPIRE_BOARD_DIR`, `$SPIRE_PLATFORM_DIR`,
+/// `$SPIRE_CHIP_DIR`, each falling back to the next — so asking for them is a read of a
+/// process-global, and two reads are not one answer. A caller that looks an entry up and then wants
+/// its blocks (`BoardFacts::load`) has already asked once; asking again can be answered by a
+/// different list, and an entry the lookup *found* then has no blocks at all: a board that
+/// "declares no wiring at all", which refuses a design for what moved under the process rather than
+/// for anything the design says. One derivation, handed to both reads, is what keeps the entry and
+/// its blocks the same file.
+pub fn capability_blocks_in(
+    platform: &crate::platform::Platform,
+    stores: &[std::path::PathBuf],
+) -> Option<serde_json::Value> {
     let name = format!("{}.yaml", platform.id);
-    let path = crate::platform::Platform::stores()
+    let path = stores
         .iter()
         .map(|dir| dir.join(&name))
         .find(|path| path.is_file())?;
@@ -243,6 +260,49 @@ mod capability_block_tests {
         assert!(
             capability_blocks(&plain).is_none(),
             "nothing declared, nothing sent"
+        );
+    }
+
+    /// **The blocks are read from the store list handed in, not derived from the environment a
+    /// second time.**
+    ///
+    /// `BoardFacts::load` finds a board and then reads its blocks. Deriving the three stores afresh
+    /// for that second read let a store that moved between the two reads answer the lookup and miss
+    /// the blocks — a board *found* and returned with no `pins` at all, so a design was refused for
+    /// wiring the board declares ("it declares no wiring at all") because of what a process-global
+    /// did in between. The list is an argument now, and this pins that it is the only input: the
+    /// environment's own stores hold the entry throughout, so what decides is the list.
+    #[test]
+    fn the_blocks_come_from_the_store_list_handed_in_and_not_from_the_environment() {
+        let _lock = crate::PLATFORM_DIR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let boards = tmp.path().join("boards");
+        std::fs::create_dir_all(&boards).unwrap();
+        let _env = crate::platform::PlatformDirGuard::set(&boards);
+
+        std::fs::write(
+            boards.join("wired.yaml"),
+            "id: wired\nname: Wired\nos: esp-idf\npins:\n  i2c: { sda: GPIO7, scl: GPIO8 }\n",
+        )
+        .unwrap();
+        let board = crate::platform::Platform::load_directory(&boards)
+            .unwrap()
+            .pop()
+            .unwrap();
+
+        assert!(
+            capability_blocks(&board).is_some(),
+            "the environment's stores do hold the entry, which is what makes the list decisive"
+        );
+        assert!(
+            capability_blocks_in(&board, &[boards.clone()]).is_some(),
+            "a list naming the board's store finds its blocks"
+        );
+        assert!(
+            capability_blocks_in(&board, &[]).is_none(),
+            "a list that omits the store finds nothing — the environment is not read again"
         );
     }
 
