@@ -430,17 +430,16 @@ impl StartupPhase for GraphInitPhase {
 
 // ── VocabularyInstallPhase ──────────────────────────────────────────────────
 
-/// Installs the **capability overlay** (`capability_overlay`) before anything reads the vocabulary.
+/// Installs the **capability overlay** — the `capability_vocabulary` node in the graph, laid over
+/// the embedded grammar — before anything reads the vocabulary.
 ///
 /// First in `parallel_init`, and the group runs its sub-phases one after another (`PhaseGroup::start`
-/// awaits each in turn), so this precedes `PlatformBootstrapPhase` — which is the ordering that
-/// matters, because the seeder reads the vocabulary and a board naming a capability the overlay adds
-/// must not be warned about as unknown.
+/// awaits each in turn), so this precedes `PlatformBootstrapPhase` and the graphs it reads are
+/// initialized (`GraphInitPhase` is serial and first).
 ///
-/// It needs the graph for nothing and always completes: an absent overlay is the normal case, and a
-/// refused or unreadable one is logged by
-/// [`crate::capability_overlay::install_and_report`] while the embedded grammar stands. Startup must
-/// not fail over a file a person may fix.
+/// It always completes: no overlay node is the normal case, and a refused or unreadable one is
+/// logged by [`crate::capability_overlay::install_and_report`] while the embedded grammar stands.
+/// Startup must not fail over a document a person may correct.
 pub struct VocabularyInstallPhase;
 
 #[async_trait]
@@ -453,7 +452,7 @@ impl StartupPhase for VocabularyInstallPhase {
         ctx.publish_progress("loading_vocabulary", "Loading the capability overlay", 10.0)
             .await;
         info!("SystemActor: installing the capability overlay");
-        let _ = crate::capability_overlay::install_and_report();
+        let _ = crate::capability_overlay::install_and_report(&ctx.memory_graph_tx).await;
         PhaseResult::Complete
     }
 
@@ -663,10 +662,16 @@ impl StartupPhase for McpBootstrapPhase {
 
 // ── PlatformBootstrapPhase ──────────────────────────────────────────────────
 
-/// Seed cross-compilation platform definitions from the global YAML dir
-/// (`~/.spire/platforms/*.yaml` or `$SPIRE_PLATFORM_DIR`) into the graph on
-/// startup. The graph is the canonical store — the YAML files are only the
-/// seed, mirroring how MCP config is bootstrapped.
+/// Read the cross-compilation catalogue out of the graph on startup.
+///
+/// The graph **is** the catalogue: there is nothing to seed and no file to read. This reads what
+/// the graph holds and publishes it as the process's catalogue — the answer
+/// [`crate::platform::Platform::from_registry`] gives a wizard or a build for the rest of the run.
+/// `platforms/reload` runs the same read.
+///
+/// A failed read is `Fatal`: stepping past it would leave the system offering "no boards" for a
+/// catalogue it could not read, which is the answer this phase exists to prevent. An *empty* graph
+/// is a successful read of an empty catalogue.
 pub struct PlatformBootstrapPhase;
 
 #[async_trait]
@@ -682,35 +687,18 @@ impl StartupPhase for PlatformBootstrapPhase {
             32.0,
         )
         .await;
-        info!("SystemActor: bootstrapping platform definitions into graph");
+        info!("SystemActor: reading the platform catalogue out of the graph");
 
-        // One implementation for both the startup seed and `platforms/reload`: the **union** of
-        // boards, the Linux SBCs and chips, the flattened capability blocks the seeder consumes,
-        // and the read-back that makes the graph the registry for the rest of the process. Sharing
-        // it is what keeps an in-app capture and a restart from disagreeing about the catalogue.
-        //
-        // **Startup imports only what the graph does not hold yet.** The graph is the catalogue: an
-        // entry it already holds under the current schema is the record, and a restart must not put
-        // a stale fixture back over an edited board. `platforms/reload` is the explicit re-import.
-        match crate::actors::platform_codec::seed_platforms(
-            &ctx.memory_graph_tx,
-            crate::actors::platform_codec::SeedMode::MissingOnly,
-        )
-        .await
-        {
-            Ok(count) => {
-                info!("SystemActor: platform definitions bootstrapped into graph ({count})");
+        match crate::platform_catalogue::load_catalogue(&ctx.memory_graph_tx).await {
+            Ok(catalogue) => {
+                let count = catalogue.len();
+                crate::platform::Platform::publish_catalogue(catalogue);
+                info!("SystemActor: platform catalogue read ({count} entries)");
                 PhaseResult::Complete
             }
             Err(e) => {
-                // Fatal, deliberately: an *absent or empty* store is an empty list and seeds
-                // fine (the normal case), so the only way to get here is a catalogue that does
-                // not load — a malformed entry, an unknown field, a chip whose triple is not
-                // the one it builds with. Stepping past it would leave the system offering "no
-                // boards" for a board that exists but was refused, which is the answer this
-                // phase exists to prevent.
-                error!("SystemActor: platform catalogue refused: {e}");
-                PhaseResult::Fatal(format!("platform catalogue refused: {e}"))
+                error!("SystemActor: platform catalogue could not be read: {e}");
+                PhaseResult::Fatal(format!("platform catalogue could not be read: {e}"))
             }
         }
     }

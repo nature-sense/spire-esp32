@@ -2,8 +2,15 @@
 
 This document records the design for moving the platform catalogue (boards, chips and
 cross-targets) from "YAML on disk with the graph as a projection" to "the graph is the
-record; YAML/JSON are projections". It is the plan the implementation follows, and the
-decisions taken along the way.
+record". It is the plan the implementation followed, and the decisions taken along the way.
+
+**Where it landed: there is no catalogue file.** Phase 6 (below) removed the file layer
+outright — there is no seed, no import, no one-time migration and no fallback. `boards/`
+holds a board's **picture** and nothing else; the capability vocabulary's additions live on
+a `capability_vocabulary` node rather than in a `capabilities.yaml`; and nothing in the
+tree reads or writes a catalogue YAML file. The embedded grammar
+(`spire-core/src/app_model/capabilities.yaml`, `include_str!`) stays: it is compiled in and
+is the floor an overlay may only add to.
 
 ## The problem
 
@@ -34,8 +41,8 @@ on every startup and every lookup (`Platform::load_registry`, `Platform::from_re
 - **Reads tolerate the lock being held.** Reading the catalogue must never fail because a
   write is in flight.
 - **Seeding is create-if-missing**, once, so a graph that was edited is authoritative.
-- **Files become export/import only.** `platform/write` renders the entry to YAML; capture
-  imports YAML into the graph. Neither is the store.
+- ~~**Files become import-only.**~~ *Finished in Phase 6:* the files are gone. A capture
+  publishes to the graph and nothing else, and there is nothing left on disk to import from.
 
 ## Decisions taken
 
@@ -80,19 +87,23 @@ on every startup and every lookup (`Platform::load_registry`, `Platform::from_re
     startup path (`platforms` the graph already holds are the record). `SeedMode::Replace` is
     `platforms/reload`, which re-publishes every entry through `platform_write::publish`. Two
     different requests, one mechanism each.
-11. **A write publishes, then exports.** `platform/write` and `platform/set_image` go through
-    `platform_write::publish` (node, edges, version) and render the entry to YAML afterwards, so an
-    entry without its export is a missing projection rather than a fact that exists only in a file.
-    The export names a picture that sits in the store by its bare file name (the graph holds the
-    resolved path); a picture elsewhere, or an `http(s)` URL, renders as it is.
+11. **A write publishes and writes no file.** `platform/write` and `platform/set_image` go through
+    `platform_write::publish` (node, edges, version) and stop there: the catalogue is the graph, so
+    nothing is rendered beside it. The YAML stores are the seed the graph imports from — once on
+    startup (`SeedMode::MissingOnly`) and on request through `platforms/reload` (`SeedMode::Replace`)
+    — and a file a capture wrote would be a second copy that can disagree with the record.
+    `platform/set_image` still copies the chosen picture into the board store: the picture is the
+    asset the screen draws and the entry carries its absolute path, and no catalogue YAML is
+    re-rendered.
 12. **A writer reads the entry as the graph holds it.** `platform_catalogue::entry_in` (no chip facts
     merged) is what a write starts from: `resolve` is for readers, and a resolved board published
-    back would stamp its chip's `architecture`/`toolchain`/`sysroot` on the board node and into its
-    export — the restatement the catalogue schema refuses.
+    back would stamp its chip's `architecture`/`toolchain`/`sysroot` on the board node — the
+    restatement the catalogue schema refuses.
 13. **A render states only what the entry states.** `to_catalogue_doc` drops `architecture`,
-    `toolchain` and `sysroot` when they are exactly their defaults, because the render is the export
-    and the version body: an ESP-IDF board's render that restated its chip's build facts would be a
-    file the loader refuses, and the next startup refuses the whole catalogue.
+    `toolchain` and `sysroot` when they are exactly their defaults, because the render is the
+    version body on `platform_version` nodes: an ESP-IDF board's render that restated its chip's
+    build facts would be a document the catalogue does not accept, so the chain would carry a body
+    no reader could trust.
 14. **A `via` edge is released by the caller that knows the declaration.** `via` runs capability →
     chip and records nothing about which entry declared it, so the graph-side writer cannot tell a
     stale one from another entry's. `platform_write::publish` releases the pairs the entry declared
@@ -150,9 +161,9 @@ on every startup and every lookup (`Platform::load_registry`, `Platform::from_re
   readers publish (decision 15), and a catalogue resolves a board's build facts from its own chip
   (decision 16).
 - **Phase 3 — writes to the graph (done here).** `platform/write` publishes the entry
-  (`UpsertPlatform` + `platform_write::publish`) and renders it to YAML as an export;
-  `platform/set_image` reads the entry from the graph, sets `image` and publishes it, and its
-  line-based YAML edit is gone. Both tools are bound to the graph by
+  (`UpsertPlatform` + `platform_write::publish`) and writes no file; `platform/set_image` reads the
+  entry from the graph, copies the picture into the board store, sets `image` and publishes it —
+  its line-based YAML edit is gone. Both tools are bound to the graph by
   `register_platform_write`, beside `register_platform_reload`.
 - **Phase 4 — seeding is create-if-missing (done here).** `BootstrapPlatforms` seeds a node only
   when it is absent (or still a legacy file-derived node), so an edited graph is never clobbered;
@@ -166,6 +177,17 @@ on every startup and every lookup (`Platform::load_registry`, `Platform::from_re
   `library_hints:` record form and the `provenance:` map instead of `# Source:` comments,
   `validate_doc` refuses a `confirmed` fact that names no `source`, and `platform/validate` reports
   the unconfirmed ones in `unconfirmed`.
+- **Phase 6 — the files are gone (done here).** The last readers of the YAML stores were deleted,
+  not deprecated: `seed_platforms`/`SeedMode`, `Platform::{load, load_directory, load_boards*,
+  load_registry_in, chip_facts_in, device_platforms_in, stores, default_chip_dir,
+  default_platform_dir}`, the file-based `capability_blocks_in`, `platform/validate { path }` and
+  the `platforms/list` file fallback are all gone. Every add path that had been file-only has a
+  graph/tool alternative: entries through `platform/write`, the vocabulary through
+  `capabilities/add`. `platforms/reload` is a **read-back** (the catalogue and the vocabulary out
+  of the graph), as are the CLI's `PlatformBootstrapPhase` and the FFI's startup read. The one
+  thing still on disk is a board's picture, copied into `boards/` by `platform/set_image`. With no
+  seed, a fresh store starts with an empty catalogue until entries are captured — an empty answer
+  instead of a second one.
 
 ## Provenance, as it stands
 
@@ -177,16 +199,17 @@ A fact's origin is data, not a comment:
   `realized.media.camera`) to `{ source?, confirmed }`;
 - `confirmed: true` must name a `source` (`validate_doc`, so the loader and `platform/validate`
   agree); `source` with `confirmed: false` is the honest open state, reported and never refused;
-- a seed in the old block-scalar spelling still loads and converts on its first export;
+- a seed in the old block-scalar spelling still loads (decision 18);
 - the configuration screen renders each hint with its origin (`Source: …` or `To confirm, from: …`)
   and decodes a prose block from an older core the same way the Rust reader does
   (`LibraryHints` in `ui/swift/Sources/SpireUI/Models/Platform.swift`).
 
 ## Invariants
 
-- One authority per fact: the graph. A file is a projection.
+- One authority per fact: the graph. There is no second record — no seed file, no export, no
+  fallback read. `boards/` holds pictures; the vocabulary overlay is a graph node.
 - A version chain is append-only; rollback appends.
 - Reading never fails because a write is in flight.
 - Nothing on the hot path re-reads the file it just derived from.
-- A synchronous lookup answers from the graph's last answer, never a file, once the graph has
-  answered for that store list — and only for **that** store list.
+- A synchronous lookup answers from the graph's last answer, never a file. Before the graph has
+  answered the catalogue is empty, which is the truth about what the process knows.

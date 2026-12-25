@@ -13,7 +13,7 @@
 //! The prose it writes is not invented here: it is [`component_rows`], the one table of what each
 //! component's own headers already say — the kind from `CMakeLists.txt` (re-checked with
 //! `check_kind`), the bus from the component's bus header, the capability paths from
-//! `capabilities.yaml` (embedded grammar plus the app's overlay), the description from the header's
+//! the capability vocabulary (embedded grammar plus the app's overlay), the description from the header's
 //! module doc and the facts from the `device-facts` corpus. The app's `idf_component_backfill` tool
 //! reads the same table, so this example and that tool cannot disagree about what a component is.
 //!

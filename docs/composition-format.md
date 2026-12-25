@@ -240,9 +240,10 @@ Each path is checked against the **capability vocabulary** (`capability_vocabula
 NVRAM), and nested paths like `media.video.encode`
 are names a device may take. A path the vocabulary does not know is a **misspelling** rather than a new
 thing — the difference being that someone named the new one — so it is refused rather than read as "this
-application has none". A name is added to the grammar in `capabilities.yaml` in the app's config
-directory (the additive overlay Phase 21 installed, read at startup and on `platforms/reload`), and it
-reaches this check, the picker and the capture prompt at once because all of them read one tree. A bare
+application has none". A name is added to the grammar with the `capabilities/add` tool
+(the additive overlay Phase 21 installed and Phase 6 moved onto the `capability_vocabulary` graph
+node, read at startup and on `platforms/reload`), and it reaches this check, the picker and the
+capture prompt at once because all of them read one tree. A bare
 `role: "sensing.temperature"` is accepted as **sugar** for a one-element
 list, so a composition written before multi-role parts existed still parses.
 

@@ -1,21 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 NatureSense
 
-//! Board-authoring tools — `platform/validate`, `platform/write`, `platforms/reload`.
+//! Board-authoring tools — `platform/validate`, `platform/write`, `platforms/reload`,
+//! `capabilities/add`.
 //!
-//! These are the three primitives the `board/capture` intent needs to do what used to happen
-//! outside the app: turn researched facts into a catalogue entry, check them against the same
-//! vocabulary the seeder uses, and land them in the graph the rest of the app reads.
+//! These are the primitives the `board/capture` intent needs to do what used to happen outside the
+//! app: turn researched facts into a catalogue entry, check them against the same vocabulary the
+//! writer uses, and land them in the graph the rest of the app reads.
 //!
-//! **The graph is the catalogue** (see `docs/platform-graph-source-of-truth.md`), so the two tools
-//! that write need the graph the startup phase seeded and the composer registers them with that
-//! exact sender: `platform/write` ([`register_platform_write`](crate::actors::register_platform_write))
-//! and `platforms/reload` ([`register_platform_reload`](crate::actors::register_platform_reload)).
-//! Only `platform/validate` is graph-free and registered by
+//! **The graph is the catalogue** (see `docs/platform-graph-source-of-truth.md`), so every tool that
+//! touches it needs the graph and the composer registers it with that exact sender:
+//! `platform/write` ([`register_platform_write`](crate::actors::register_platform_write)),
+//! `platforms/reload` ([`register_platform_reload`](crate::actors::register_platform_reload)) and
+//! `capabilities/add` ([`register_capability_add`](crate::actors::register_capability_add)). Only
+//! `platform/validate` is graph-free and registered by
 //! [`build_default_registry`](crate::actors::build_default_registry).
 //!
-//! `platform/write` publishes one entry into the graph and **renders** the entry to YAML as an
-//! export beside the other catalogue files; the file is a projection of the entry, never the record.
+//! No tool here writes a file: `platform/write` publishes one entry into the graph,
+//! `capabilities/add` writes the vocabulary overlay node, and `platforms/reload` reads both back.
+//! `boards/` holds pictures and nothing else.
 
 use crate::capability_vocabulary::{
     malformed_capabilities, seeder_input, unknown_device_roles, unknown_names,
@@ -37,12 +40,12 @@ pub fn static_tool_definitions() -> Vec<ToolInfo> {
     vec![
         ToolInfo {
             name: "platform/validate".to_string(),
-            description: "Validate a board or chip definition *before* writing it. Pass either `yaml` \
-                          (inline) or `path` (a file) — not both. Checks the YAML parses, the typed \
+            description: "Validate a board or chip definition *before* writing it. Pass the YAML \
+                          as `yaml` (the document text). Checks the YAML parses, the typed \
                           `Platform` structure is complete (`id`, `name`, `os`), a chip states its \
                           full core set (`family`, `architecture`, `capabilities` and \
                           `library_hints` too — absent fields are named in `missing`), the \
-                          loader's own schema rules hold (an unknown field, a board's field on a \
+                          catalogue schema rules hold (an unknown field, a board's field on a \
                           chip, an ESP-IDF board restating its chip's build facts, a \
                           `target_triple` naming another chip — either the vendor gcc's spelling \
                           or rustc's is accepted for the right chip), every capability and device \
@@ -51,7 +54,7 @@ pub fn static_tool_definitions() -> Vec<ToolInfo> {
                           Returns `{ok, missing, refusals, schema_error, parse_error, preview}` — \
                           and, when anything is refused, `vocabulary`: the allowed categories, paths \
                           and structures, so the next attempt can be a correction rather than another \
-                          guess. `preview` is exactly what the graph seeder would store, so a refusal \
+                          guess. `preview` is exactly what the graph writer would store, so a refusal \
                           here is the same refusal the catalogue would give. Provenance is checked too: a fact \
                           (a `library_hints:` record or a `provenance:` entry) marked `confirmed` must name \
                           its `source`, and one whose origin is stated but unconfirmed is listed in \
@@ -62,11 +65,7 @@ pub fn static_tool_definitions() -> Vec<ToolInfo> {
                 "properties": {
                     "yaml": {
                         "type": "string",
-                        "description": "The YAML text to validate (mutually exclusive with `path`)"
-                    },
-                    "path": {
-                        "type": "string",
-                        "description": "A YAML file to validate (mutually exclusive with `yaml`)"
+                        "description": "The YAML text to validate"
                     },
                     "kind": {
                         "type": "string",
@@ -87,14 +86,14 @@ pub fn write_tool_definition() -> ToolInfo {
         description:
             "Write a validated board or chip definition into the catalogue. The **graph** \
                       is the record: the entry is published as a graph node with the capability, \
-                      pin and device edges it declares, a catalogue version is appended, and the \
-                      entry is then rendered to YAML beside the other catalogue files as an export \
-                      (a projection of the graph entry, never the master). `kind` picks the export \
-                      store (`boards/` or `chips/`), `content` is the YAML, and `id` defaults to \
-                      the YAML's own `id:`. Refuses to write anything `platform/validate` would \
-                      refuse, refuses a path escape, and will not replace an entry the catalogue \
-                      already holds unless `overwrite: true`. The entry reads back immediately — \
-                      no `platforms/reload` is needed for a write."
+                      pin and device edges it declares and a catalogue version is appended. \
+                      Nothing is written to disk — the catalogue is the graph and there is no \
+                      file to write. `kind` is the entry's kind \
+                      (`board` or `chip`), `content` is the YAML, and `id` defaults to the YAML's \
+                      own `id:`. Refuses to write anything `platform/validate` would refuse and \
+                      will not replace an entry the catalogue already holds unless \
+                      `overwrite: true`. The entry reads back immediately — no `platforms/reload` \
+                      is needed for a write."
                 .to_string(),
         input_schema: json!({
             "type": "object",
@@ -103,7 +102,7 @@ pub fn write_tool_definition() -> ToolInfo {
                 "content": { "type": "string", "description": "The YAML text to write" },
                 "id": {
                     "type": "string",
-                    "description": "File stem; defaults to the YAML's `id:` and must match it when given"
+                    "description": "Entry id; defaults to the YAML's `id:` and must match it when given"
                 },
                 "overwrite": {
                     "type": "boolean",
@@ -120,18 +119,15 @@ pub fn reload_tool_definition() -> ToolInfo {
     ToolInfo {
         name: "platforms/reload".to_string(),
         description:
-            "Re-import the platform catalogue from `boards/` and `chips/` into the graph. \
-                      This is the explicit \"re-read the files\" request: every entry is replaced \
-                      from its file, including the capability, pin and device edges it declares. \
-                      It is not what a capture needs — `platform/write` already lands in the graph \
-                      — and it is not what startup does, which imports only the entries the graph \
-                      does not hold yet so an edited catalogue is never clobbered. Pass `board` to \
-                      get that board's resolved profile back in the same call — the read-back a \
-                      capture uses to prove the entry it just wrote resolves as intended. Re-reads \
-                      the capability overlay \
-                      (`capabilities.yaml` in the app's config directory) first, so a capability \
-                      name added there is in force for this seed — and a refused overlay comes \
-                      back as `vocabulary: {refused: [...]}` rather than a failure."
+            "Re-read the platform catalogue and the capability overlay out of the graph. \
+                      The graph **is** the catalogue, so there is nothing to import: this reads \
+                      what the graph holds back into the process — the catalogue a wizard or a \
+                      build resolves against, and the capability additions over the embedded \
+                      grammar. It is not what a capture needs — `platform/write` already lands in \
+                      the graph and reads back immediately — and startup does the same read. Pass \
+                      `board` to get that board's resolved profile back in the same call. A \
+                      capability document the grammar refuses comes back as \
+                      `vocabulary: {refused: [...]}` rather than a failure."
                 .to_string(),
         input_schema: json!({
             "type": "object",
@@ -141,6 +137,40 @@ pub fn reload_tool_definition() -> ToolInfo {
                     "description": "A board id to resolve after reloading (returns `profile`)"
                 }
             }
+        }),
+    }
+}
+
+/// The definition of `capabilities/add` — the graph/tool alternative to editing a vocabulary file.
+///
+/// Registered beside `platform/write` because the document it writes **is** a graph node: the one
+/// `capability_vocabulary` node the overlay lives on.
+pub fn add_tool_definition() -> ToolInfo {
+    ToolInfo {
+        name: "capabilities/add".to_string(),
+        description:
+            "Add names to the capability vocabulary. The vocabulary's floor is embedded; the \
+                      additions a person makes live on a graph node, and this is how they are \
+                      written — there is no file to edit. `categories` is a `categories:` document: \
+                      add a whole category, a name under a category, or a new option to an \
+                      `enum[...]` on a name the grammar already has. Additive only — a retype, a \
+                      property the grammar does not name, or anything that would remove or \
+                      reinterpret a name is refused whole and changes nothing. The addition merges \
+                      into the stored overlay, is installed into the running vocabulary at once (so \
+                      `platform/validate`, the role picker and the capture prompt see it \
+                      immediately), and needs no restart. Returns `{ok, paths}` — the capability \
+                      paths the addition brought into the vocabulary — or `{ok: false, refusals: \
+                      [...]}` naming each refused path and property."
+                .to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "categories": {
+                    "type": "object",
+                    "description": "The additions, as a `categories:` document: `{ <category>: { <name>: { <property>: <type spec> } } }`, where a type spec is `str`, `int`, `bool`, `float`, `[T]`, `enum[a, b]` or a nested block"
+                }
+            },
+            "required": ["categories"]
         }),
     }
 }
@@ -161,8 +191,7 @@ pub fn static_handler(name: String) -> ToolHandler {
 }
 
 /// The `platform/write` handler — bound to the graph the startup phase seeded, the same sender
-/// `platforms/reload` is given: the entry a capture writes **is** a graph node, and the YAML file is
-/// its export.
+/// `platforms/reload` is given: the entry a capture writes **is** a graph node, and nothing else.
 pub fn write_handler(graph: mpsc::Sender<MemoryGraphMessage>) -> ToolHandler {
     Arc::new(move |args| {
         let graph = graph.clone();
@@ -170,25 +199,27 @@ pub fn write_handler(graph: mpsc::Sender<MemoryGraphMessage>) -> ToolHandler {
     })
 }
 
-/// The `platforms/reload` handler — bound to the graph the startup phase seeded.
+/// The `platforms/reload` handler — bound to the graph the catalogue lives in.
+///
+/// A **read-back**, not a write: the graph is the catalogue, so reloading is reading what it holds
+/// into the process. Two readings, and both are in force for the rest of the call:
+///
+/// * the vocabulary first, so a capability name added through `capabilities/add` is in force for
+///   the profile read below;
+/// * then the catalogue, which is what a synchronous lookup (`Platform::from_registry`) answers
+///   from.
 pub fn reload_handler(graph_tx: mpsc::Sender<MemoryGraphMessage>) -> ToolHandler {
     Arc::new(move |args| {
         let tx = graph_tx.clone();
         Box::pin(async move {
-            // The vocabulary first, and in this same call: a board naming a capability added to the
-            // overlay while the app was running is seeded and profiled below, so "add the name and
-            // reload" is the whole of it — a restart is not part of adding a name.
-            let vocabulary = crate::capability_overlay::install_and_report();
+            let vocabulary = crate::capability_overlay::install_and_report(&tx).await;
 
-            // `Replace`: reload is the explicit "re-read the files" request, the opposite of startup,
-            // which imports only what the graph does not hold yet.
-            let count = crate::actors::platform_codec::seed_platforms(
-                &tx,
-                crate::actors::platform_codec::SeedMode::Replace,
-            )
-            .await?;
+            let catalogue = crate::platform_catalogue::load_catalogue(&tx).await?;
+            let count = catalogue.len();
+            crate::platform::Platform::publish_catalogue(catalogue);
+
             let mut out = json!({ "ok": true, "count": count });
-            // Reported only when there is something to say, so an install with no overlay replies
+            // Reported only when there is something to say, so a reload with no overlay replies
             // exactly as it did before: additive, never a new key saying "nothing happened".
             match vocabulary {
                 Ok(crate::capability_overlay::Overlay::Absent) => {}
@@ -211,6 +242,39 @@ pub fn reload_handler(graph_tx: mpsc::Sender<MemoryGraphMessage>) -> ToolHandler
     })
 }
 
+/// The `capabilities/add` handler — bound to the graph the overlay node lives in.
+pub fn add_handler(graph: mpsc::Sender<MemoryGraphMessage>) -> ToolHandler {
+    Arc::new(move |args| {
+        let graph = graph.clone();
+        Box::pin(async move { add_capabilities(&graph, &args).await })
+    })
+}
+
+/// Fold one `categories:` document into the stored overlay, install it, and report what it added.
+///
+/// A refusal is the answer, not an error: the caller gets the same refusals
+/// [`crate::capability_vocabulary::merged`] produces, every one naming the path and the property,
+/// so the next attempt is a correction rather than another guess.
+async fn add_capabilities(
+    graph: &mpsc::Sender<MemoryGraphMessage>,
+    args: &Value,
+) -> Result<Value, String> {
+    let additions = crate::capability_overlay::additions_from_args(args)?;
+    let added = crate::capability_overlay::add(graph, &additions).await?;
+    if !added.installed {
+        return Ok(json!({
+            "ok": false,
+            "installed": false,
+            "refusals": added.refusals,
+        }));
+    }
+    Ok(json!({
+        "ok": true,
+        "installed": true,
+        "paths": added.paths,
+    }))
+}
+
 // ============================================================================
 // validate
 // ============================================================================
@@ -223,23 +287,12 @@ fn validate(args: &Value) -> Result<Value, String> {
     Ok(result)
 }
 
-/// The inline text and where it came from — `path` and `yaml` are mutually exclusive, because two
-/// inputs would leave the caller guessing which one was checked.
+/// The inline YAML text. `yaml` is the only input: there is no file to read a document from, so a
+/// caller that has a document in hand passes it as text.
 fn read_input(args: &Value) -> Result<(String, String), String> {
-    match (arg_str(args, "yaml"), arg_str(args, "path")) {
-        (Some(yaml), None) => Ok((yaml, "inline".to_string())),
-        (None, Some(path)) => {
-            let path = PathBuf::from(&path);
-            let text = std::fs::read_to_string(&path)
-                .map_err(|e| format!("platform/validate: cannot read {}: {e}", path.display()))?;
-            Ok((text, path.display().to_string()))
-        }
-        (Some(_), Some(_)) => {
-            Err("platform/validate: pass either `yaml` or `path`, not both".to_string())
-        }
-        (None, None) => {
-            Err("platform/validate: pass `yaml` (inline) or `path` (a file)".to_string())
-        }
+    match arg_str(args, "yaml") {
+        Some(yaml) => Ok((yaml, "inline".to_string())),
+        None => Err("platform/validate: pass `yaml` (the document text)".to_string()),
     }
 }
 
@@ -310,7 +363,7 @@ fn missing_chip_fields(doc: &Value) -> Vec<String> {
 /// Validate one document and return the diagnostic the tool surfaces.
 ///
 /// This is the same check the seeder performs, in the same order: a YAML syntax error, then the
-/// typed `Platform` structure, then the catalogue schema ([`Platform::validate_doc`] — the loader's
+/// typed `Platform` structure, then the catalogue schema ([`Platform::validate_doc`] — the same
 /// own rules, so a document this tool refuses is one `Platform::load` refuses too), then the
 /// vocabulary. A **chip** is also held to its core field set ([`missing_chip_fields`]). The
 /// `preview` is the seeder's own input ([`seeder_input`]), so a value the model inspects here is
@@ -456,19 +509,18 @@ fn blocks_of(doc: &Value) -> Value {
 // write
 // ============================================================================
 
-/// Write a validated entry into the catalogue: **the graph is the record**, the YAML file is its
-/// export.
+/// Write a validated entry into the catalogue: **the graph is the record**, and the write is the
+/// whole of it — no file is written.
 ///
-/// The entry is published first ([`crate::platform_write::publish`] — node, capability/pin/device
-/// edges, a catalogue version) and only then rendered beside the other catalogue files. Publishing
-/// first is what makes the two halves honest: a file with no entry behind it would read as a
-/// catalogue entry the graph does not have, while an entry without its export is only a missing
-/// projection of a fact the graph holds.
+/// The entry is published ([`crate::platform_write::publish`] — node, capability/pin/device edges,
+/// a catalogue version); nothing else happens. There is no catalogue file to keep in step: a file
+/// written from here would be a second copy that can disagree, and a copy that disagrees with the
+/// record is worse than no copy.
 ///
 /// The entry published is the **parsed** one, not the text: what reaches the graph is the same
-/// document [`validate_text`] accepted, capability blocks included. A bare `image:` is resolved
-/// against the store it exports into (the graph holds one absolute path) and the export names it by
-/// bare file name again, so the file re-resolves to the same path.
+/// document [`validate_text`] accepted, capability blocks included. An `image:` is carried as the
+/// entry states it — a bare local name names no file the graph could draw, so a picture is attached
+/// through `platform/set_image`, which copies the file and publishes its absolute path.
 async fn write(graph: &mpsc::Sender<MemoryGraphMessage>, args: &Value) -> Result<Value, String> {
     let kind = arg_str(args, "kind").ok_or("platform/write: 'kind' is required (board|chip)")?;
     if kind != "board" && kind != "chip" {
@@ -495,10 +547,9 @@ async fn write(graph: &mpsc::Sender<MemoryGraphMessage>, args: &Value) -> Result
         }));
     }
 
-    let declared_id = validation["id"].as_str().ok_or_else(|| {
-        "platform/write: the YAML has no string `id:` — the export file is named from it"
-            .to_string()
-    })?;
+    let declared_id = validation["id"]
+        .as_str()
+        .ok_or_else(|| "platform/write: the YAML has no string `id:`".to_string())?;
     let id = match arg_str(args, "id") {
         Some(id) if id != declared_id => {
             return Ok(json!({
@@ -514,7 +565,7 @@ async fn write(graph: &mpsc::Sender<MemoryGraphMessage>, args: &Value) -> Result
 
     // The parse lifts the capability blocks (`realized:`, `pins:`, …) off the top level onto the
     // model, which is what the graph write carries.
-    let mut entry = Platform::parse_catalogue_yaml(&content).map_err(|e| {
+    let entry = Platform::parse_catalogue_yaml(&content).map_err(|e| {
         format!("platform/write: the YAML that validated does not parse into an entry: {e}")
     })?;
     if entry.id != id {
@@ -526,113 +577,45 @@ async fn write(graph: &mpsc::Sender<MemoryGraphMessage>, args: &Value) -> Result
         }));
     }
 
-    let filename = safe_filename(&id)?;
-    let dir = store_for(&kind);
-    let path = dir.join(&filename);
-    // `safe_filename` admits no separator, so the join cannot escape `dir`; assert it anyway,
-    // because this is the one write the agent can aim at the filesystem.
-    if path.parent() != Some(dir.as_path()) {
-        return Err(format!(
-            "platform/write: refusing to write outside {}",
-            dir.display()
-        ));
-    }
+    let id = bare_id(&id)?;
 
-    // What the catalogue already holds is the **graph**. A file with no entry behind it is an export
-    // left over from somewhere, and replacing it loses nothing the graph records — but an author's
-    // fixture is still a fixture, so `overwrite` guards both and the reply says which one held it.
+    // What the catalogue already holds is the **graph**. `overwrite` is the only way past it: a
+    // second capture of the same id is a correction, not an accidental duplicate.
     let held = crate::platform_catalogue::resolve(graph, &id).await?;
-    if (held.is_some() || path.exists()) && !overwrite {
+    if held.is_some() && !overwrite {
         return Ok(json!({
             "ok": false,
             "written": false,
-            "path": path.display().to_string(),
-            "in_graph": held.is_some(),
             "error": "already exists; pass `overwrite: true` to replace it",
             "validation": validation,
         }));
     }
 
-    resolve_image(&mut entry, &dir);
     crate::platform_write::publish(graph, &entry).await?;
-
-    // The export, rendered from the entry the graph now holds — never the other way round.
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("platform/write: cannot create {}: {e}", dir.display()))?;
-    let yaml = export_catalogue_yaml(&entry, &dir);
-    std::fs::write(&path, yaml.as_bytes()).map_err(|e| {
-        format!(
-            "platform/write: the entry is in the graph, but its export {} could not be written: {e}",
-            path.display()
-        )
-    })?;
 
     Ok(json!({
         "ok": true,
         "written": true,
         "graph": true,
-        "path": path.display().to_string(),
-        "bytes": yaml.len(),
         "validation": validation,
     }))
 }
 
-/// A bare `image:` names a file beside the store the entry lives in; the graph holds the resolved
-/// absolute path, which is what every reader draws (`platforms/config`, the configuration screen).
-/// An `http(s)` URL is left alone — the same rule [`Platform::load`] applies to a file.
-fn resolve_image(platform: &mut Platform, dir: &Path) {
-    let Some(image) = platform.image.as_deref() else {
-        return;
-    };
-    let remote = image.starts_with("http://") || image.starts_with("https://");
-    if remote || Path::new(image).is_absolute() {
-        return;
-    }
-    platform.image = Some(dir.join(image).to_string_lossy().into_owned());
-}
-
-/// The entry **rendered for the file**: its catalogue YAML, with a picture that sits in `dir` named
-/// by its bare file name.
+/// `id` as the graph node name: a bare stem, no separator and no `..`.
 ///
-/// The graph holds the resolved path (one value, unambiguous for every reader); the export names
-/// the picture the way an author does — relative to itself — so the file re-resolves to the same
-/// path. Every other field renders exactly as the graph holds it.
-fn export_catalogue_yaml(platform: &Platform, dir: &Path) -> String {
-    let mut document = platform.clone();
-    if let Some(image) = &platform.image {
-        if let Ok(name) = Path::new(image).strip_prefix(dir) {
-            document.image = Some(name.to_string_lossy().into_owned());
-        }
-    }
-    document.render_catalogue_yaml()
-}
-
-/// A board lives in the board store, a chip in the chip store; both respect
-/// `$SPIRE_BOARD_DIR`/`$SPIRE_CHIP_DIR`, as the loader does.
-fn store_for(kind: &str) -> PathBuf {
-    if kind == "board" {
-        Platform::default_board_dir()
-    } else {
-        Platform::default_chip_dir()
-    }
-}
-
-/// `id` to `<id>.yaml`, refusing anything that is not a bare file stem.
-///
-/// This is the confinement: no separator and no `..` means the only path a write can name is a
-/// direct child of the store, so an `id` read out of a webpage cannot aim the write elsewhere.
-fn safe_filename(id: &str) -> Result<String, String> {
+/// The id is what a `via` edge and a `platforms/config` key name, so a value that could read as a
+/// path somewhere else is refused here rather than stored and discovered later.
+fn bare_id(id: &str) -> Result<String, String> {
     let id = id.trim();
-    let stem = id.strip_suffix(".yaml").unwrap_or(id);
-    if stem.is_empty() {
+    if id.is_empty() {
         return Err("platform/write: `id` must not be empty".to_string());
     }
-    if stem.contains('/') || stem.contains('\\') || stem.contains("..") {
+    if id.contains('/') || id.contains('\\') || id.contains("..") {
         return Err(format!(
-            "platform/write: `id` '{id}' must be a bare file stem (no separators or '..')"
+            "platform/write: `id` '{id}' must be a bare stem (no separators or '..')"
         ));
     }
-    if !stem
+    if !id
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     {
@@ -640,23 +623,24 @@ fn safe_filename(id: &str) -> Result<String, String> {
             "platform/write: `id` '{id}' may contain only letters, digits, '-', '_' and '.'"
         ));
     }
-    Ok(format!("{stem}.yaml"))
+    Ok(id.to_string())
 }
 
 // ============================================================================
 // set image
 // ============================================================================
 
-/// Attach a picture to a board: copy the chosen image beside the board's export and publish the
-/// entry with `image:` set, so `platforms/config` carries the resolved absolute path and the
+/// Attach a picture to a board: copy the chosen image into the board store and publish the entry
+/// with `image:` set, so `platforms/config` carries the resolved absolute path and the
 /// configuration screen can draw the picture without a restart.
 ///
 /// **The board is read from the graph**, which is the record, and the entry goes back there with
 /// `image:` set on it ([`crate::platform_write::publish`]: node, edges, a catalogue version). The
-/// YAML beside it is an export and is re-rendered from that entry afterwards, naming the picture by
-/// its bare file name. Nothing is edited line by line any more — a line edit made the file the
-/// master of a fact the graph is supposed to own, and the comment it was protecting is what the
-/// structured `provenance:` map now carries.
+/// picture is the one file this writes — it is the asset the screen draws — and no catalogue YAML
+/// is re-rendered: the graph entry is the record, and the file beside it is not kept in step.
+/// Nothing is edited line by line any more — a line edit made the file the master of a fact the
+/// graph is supposed to own, and the comment it was protecting is what the structured
+/// `provenance:` map now carries.
 pub async fn set_board_image(
     graph: &mpsc::Sender<MemoryGraphMessage>,
     args: &Value,
@@ -689,16 +673,6 @@ pub async fn set_board_image(
     platform.image = Some(dest.to_string_lossy().into_owned());
     crate::platform_write::publish(graph, &platform).await?;
 
-    // The export follows the record: the board's YAML is re-rendered from the entry just published,
-    // so the file names the picture too and a fresh graph seeded from it still draws the picture.
-    let export = dir.join(safe_filename(&board)?);
-    let yaml = export_catalogue_yaml(&platform, &dir);
-    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&export, yaml)) {
-        return Err(format!(
-            "platform/set_image: the picture is on the board in the graph, but its export {} could not be written: {e}",
-            export.display()
-        ));
-    }
     Ok(json!({
         "ok": true,
         "image": dest.display().to_string(),
@@ -808,7 +782,7 @@ could not fully extract, write it with the source you could not confirm it again
 A round may carry **several** tool calls — the runner executes every call in it before the next
 model turn — so batch them. One round can ask the vendor page, the wiki and the registry together;
 another can validate the chip and the board. A capture has a bounded number of rounds, and spending
-one per call is how a correct capture runs out of steps before it writes either file.
+one per call is how a correct capture runs out of steps before it writes either entry.
 
 Do not re-run a call that already gave its answer: a second identical `platform/validate` on a
 document that returned `ok` spends a round and changes nothing. Validate once, write, then move on to
@@ -816,12 +790,16 @@ the reload.
 
 ### Write in this order
 
-1. If the silicon is new, write `chips/<chip>.yaml` first: `id`, `name`, `os: esp-idf`, `family`,
-   `architecture` (`cpu_family`, `cpu`, `endian`, `target_triple`), `library_hints`, and
+The catalogue is the **graph**, not a directory: `platform/write` publishes the entry and writes no
+file, so there is nothing on disk to check it against. Read an entry back with `platforms/reload`
+below, never by looking for a file.
+
+1. If the silicon is new, write the **chip** first (`kind: "chip"`): `id`, `name`, `os: esp-idf`,
+   `family`, `architecture` (`cpu_family`, `cpu`, `endian`, `target_triple`), `library_hints`, and
    `capabilities:` — only what the **silicon** can do, and all of them required (a chip's core set
    is fixed; `platform/validate` names any absent field in `missing`). Do not put board facts here.
-2. Then write `boards/<id>.yaml`: `id` (kebab-case), `name`, `os: esp-idf`, `chip`, and, when the
-   vendor publishes one, `bsp` in its **namespaced** form (`espressif/m5stack_core_s3`).
+2. Then write the **board** (`kind: "board"`): `id` (kebab-case), `name`, `os: esp-idf`, `chip`,
+   and, when the vendor publishes one, `bsp` in its **namespaced** form (`espressif/m5stack_core_s3`).
    Optionally `image`, then `realized`, `devices`, `pins`, `companions`, `library_hints`.
 
 The split is strict: **chip facts on the chip, measured facts on the board.** A triple or a radio
@@ -849,7 +827,10 @@ carry is a board's blocks — `chip`, `bsp`, `image`, `realized`, `devices`, `pi
 - Never widen an `enum` value to something the vocabulary does not list — a refusal from
   `platform/validate` is the answer, not a reason to rename the capability.
 - A capability or device role you cannot find in the vocabulary is a **typo** until proven
-  otherwise. Use `platform/validate` and fix the spelling; do not invent a new name.
+  otherwise. Use `platform/validate` and fix the spelling; do not invent a new name. A part whose
+  capability nobody has named yet (a BMP280's `sensing.pressure`) is `capabilities/add` — one
+  additive call that names it with its structure — and never a rename to a name that happens to
+  exist.
 - **Every fact you state carries its origin.** A fact is `{ source: <url | document>, confirmed:
   true }` when you read it in a source, and `{ source: <where to confirm it>, confirmed: false }`
   when you saw it once and could not confirm it. `platform/validate` **refuses** a fact marked
@@ -883,14 +864,12 @@ carry is a board's blocks — `chip`, `bsp`, `image`, `realized`, `devices`, `pi
 
 1. `platform/validate { yaml: <chip YAML>, kind: "chip" }` → fix `missing`/`refusals`/`schema_error` until `ok`.
 2. `platform/write { kind: "chip", content: <chip YAML> }` → the chip is in the catalogue once the
-   write reported `written: true`: the graph is the catalogue and the file beside it is the entry's
-   export.
+   write reported `written: true`: the graph is the catalogue, and the write writes nothing else.
 3. `platform/validate { yaml: <board YAML>, kind: "board" }` → fix until `ok`.
 4. `platform/write { kind: "board", content: <board YAML> }`.
 5. `platforms/reload { board: "<id>" }` → read `profile`: every capability the board declares must
    be there, and `via` must be the right chip for each one. This is your read-back, not a second
-   write — the write has already landed — and since it re-imports the exported file it also proves
-   the export is a document the catalogue accepts.
+   write — the write has already landed, and the profile is read from the graph the write went to.
 6. If the profile is wrong, fix the YAML with `overwrite: true` and repeat from 5.
 
 Do not report success until `platform/write` returned `written: true` and the profile shows the
@@ -900,10 +879,10 @@ capabilities and `via` chips you intended. If a value is unverified, say which o
 /// The **prose** half of the guidance appended to the chat system prompt when the matched intent is
 /// `chip/capture`. [`chip_capture_guidance`] puts the capability vocabulary beneath it.
 ///
-/// A chip capture is the narrower half of a board capture: it writes **only** `chips/<chip>.yaml`
-/// and never a board. The workflow is otherwise the same discipline — ask, research, validate,
-/// write, reload — because the failure mode is the same: an invented triple or capability is a
-/// build that lies about the silicon.
+/// A chip capture is the narrower half of a board capture: it writes **only** a chip
+/// (`kind: "chip"`) and never a board. The workflow is otherwise the same discipline — ask,
+/// research, validate, write, reload — because the failure mode is the same: an invented triple or
+/// capability is a build that lies about the silicon.
 pub const CHIP_CAPTURE_PROSE: &str = r#"## Chip capture
 
 You are capturing a **chip** — the silicon a board is built around — into Spire's catalogue. The
@@ -930,7 +909,10 @@ source. Research starts once a chip is named.
 A fact stated by **one** source is a candidate, not a fact. A triple or a CPU name stated by two
 independent sources (SDK docs + datasheet) is a fact.
 
-### Write one file — `chips/<chip>.yaml`
+### Write one entry — a chip
+
+The catalogue is the **graph**, not a directory: `platform/write` publishes the entry and writes no
+file, so there is nothing on disk to look for.
 
 The chip holds only what belongs to the **silicon**, and states the **same core fields every
 time** — the set is fixed, and `platform/validate` names whichever is absent in `missing` rather
@@ -959,7 +941,9 @@ board…** flow, not this one.
 - Never widen an `enum` value to something the vocabulary does not list — a refusal from
   `platform/validate` is the answer, not a reason to rename the capability.
 - A capability you cannot find in the vocabulary is a **typo** until proven otherwise. Use
-  `platform/validate` and fix the spelling; do not invent a new name.
+  `platform/validate` and fix the spelling; do not invent a new name. A capability nobody has named
+  yet is `capabilities/add` — one additive call that names it with its structure — and never a
+  rename to a name that happens to exist.
 - **Every fact you state carries its origin.** A fact is `{ source: <url | document>, confirmed:
   true }` when you read it in a source, and `{ source: <where to confirm it>, confirmed: false }`
   when you saw it once and could not confirm it. `platform/validate` **refuses** a fact marked
@@ -995,7 +979,8 @@ board…** flow, not this one.
 2. `platform/write { kind: "chip", content: <chip YAML> }`.
 
 The chip is in the catalogue once the write reported `written: true` — the graph is the catalogue, so
-no reload is needed. `platforms/reload` re-imports the files and is not part of a chip capture.
+no reload is needed. `platforms/reload` reads the catalogue back out of the graph and is not part of a
+chip capture.
 
 Do not report success until `platform/write` returned `written: true`. If a value is unverified, say
 which one and why.
@@ -1437,12 +1422,15 @@ pub fn component_audit_guidance(name: &str, kind: &str, root: &str) -> String {
 /// has nothing to explore — the model asks which board, as the guidance requires.
 ///
 /// Both captures share this surface: a chip capture writes the same YAML through the same
-/// `platform/*` tools, just one file instead of two.
+/// `platform/*` tools, just one entry instead of two.
 pub const CAPTURE_TOOLS: &[&str] = &[
     // Author the document.
     "platform/validate",
     "platform/write",
     "platforms/reload",
+    // Name a capability the grammar does not have yet — a person's addition, not a way past a
+    // refusal.
+    "capabilities/add",
     // Research the vendor's page, wiki and the registry.
     "search/web",
     "search/web_extract",
@@ -2143,7 +2131,7 @@ mod tests {
     }
 
     /// A document that parses but cannot become a `Platform` is caught here rather than skipped
-    /// silently by the loader.
+    /// silently by the validator.
     #[test]
     fn a_missing_required_field_is_a_schema_error() {
         let out = validate_text(Some("chip"), "id: x\nname: X\n");
@@ -2226,7 +2214,7 @@ mod tests {
         }
     }
 
-    /// A fact marked `confirmed` must name its origin; the refusal is the loader's own rule, so
+    /// A fact marked `confirmed` must name its origin; the refusal is the catalogue schema's own rule, so
     /// `platform/validate` and the catalogue load cannot disagree about it.
     #[test]
     fn a_confirmed_fact_without_a_source_is_refused() {
@@ -2308,17 +2296,14 @@ mod tests {
         );
     }
 
-    /// The confinement is the file name: no separator and no `..` leaves only a direct child of
-    /// the store.
+    /// The id is the graph node name: a bare stem, with no separator and no `..`.
     #[test]
-    fn an_id_is_confined_to_a_bare_stem() {
-        assert_eq!(
-            safe_filename("m5stack-core-s3").unwrap(),
-            "m5stack-core-s3.yaml"
-        );
-        assert_eq!(safe_filename("waveshare.yaml").unwrap(), "waveshare.yaml");
+    fn an_id_is_a_bare_stem() {
+        assert_eq!(bare_id("m5stack-core-s3").unwrap(), "m5stack-core-s3");
+        assert_eq!(bare_id("waveshare.yaml").unwrap(), "waveshare.yaml");
+        assert_eq!(bare_id("  spaced  ").unwrap(), "spaced");
         for bad in ["../evil", "a/b", "a\\b", "..", "", "a b"] {
-            assert!(safe_filename(bad).is_err(), "{bad:?} should be refused");
+            assert!(bare_id(bad).is_err(), "{bad:?} should be refused");
         }
     }
 
@@ -2341,37 +2326,8 @@ mod tests {
         tx
     }
 
-    /// Scopes store directories to a fixture and restores them on drop.
-    struct StoreEnv {
-        previous: Vec<(&'static str, Option<String>)>,
-    }
-
-    impl StoreEnv {
-        fn set(pairs: &[(&'static str, &Path)]) -> Self {
-            let previous = pairs
-                .iter()
-                .map(|(key, _)| (*key, std::env::var(key).ok()))
-                .collect();
-            for (key, value) in pairs {
-                std::env::set_var(key, value);
-            }
-            Self { previous }
-        }
-    }
-
-    impl Drop for StoreEnv {
-        fn drop(&mut self) {
-            for (key, value) in &self.previous {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-        }
-    }
-
     /// `platform/write` is not a way around validation: refused content reaches neither the graph
-    /// nor the export, and the diagnostic comes back so the model can fix it.
+    /// nor anything else, and the diagnostic comes back so the model can fix it.
     #[tokio::test]
     async fn a_write_refuses_content_validation_would_refuse() {
         let graph = spawn_graph("write-refused").await;
@@ -2390,17 +2346,13 @@ mod tests {
         assert_eq!(out["validation"]["ok"], json!(false));
     }
 
-    /// The write lands **in the graph** — the record — and renders the entry beside the other
-    /// catalogue files; it refuses to clobber by default and replaces with `overwrite: true`.
-    /// `SPIRE_BOARD_DIR` scopes the export, as it scopes the loader.
+    /// The write lands **in the graph** — the record — and reports no file, because there is no file
+    /// to write. It refuses to clobber by default and replaces with `overwrite: true`.
     #[tokio::test]
-    async fn a_write_lands_in_the_graph_and_renders_the_board_store() {
-        let _lock = crate::PLATFORM_DIR_TEST_LOCK
+    async fn a_write_lands_in_the_graph_and_reports_no_file() {
+        let _lock = crate::PLATFORM_CATALOGUE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let tmp = tempfile::tempdir().unwrap();
-        let boards = tmp.path().join("boards");
-        let _env = StoreEnv::set(&[("SPIRE_BOARD_DIR", &boards)]);
         let graph = spawn_graph("write-board").await;
 
         let first = write(
@@ -2412,6 +2364,10 @@ mod tests {
         assert_eq!(first["ok"], json!(true), "{first}");
         assert_eq!(first["written"], json!(true));
         assert_eq!(first["graph"], json!(true));
+        assert!(
+            first.get("path").is_none() && first.get("bytes").is_none(),
+            "a write reports no file: {first}"
+        );
 
         // The record: the graph holds the entry, capability blocks included.
         let held = crate::platform_catalogue::resolve(&graph, "test-board")
@@ -2422,17 +2378,6 @@ mod tests {
         let blocks = held.blocks.as_ref().expect("the blocks travelled");
         assert_eq!(blocks["pins"]["led"]["pin"], "GPIO8");
 
-        // The export: the entry rendered, so the file is a projection rather than the input text.
-        let path = boards.join("test-board.yaml");
-        let exported = std::fs::read_to_string(&path).expect("the export was written");
-        let reparsed = Platform::parse_catalogue_yaml(&exported).expect("the export parses");
-        assert_eq!(reparsed.id, "test-board");
-        assert_eq!(
-            reparsed.render_catalogue_yaml(),
-            exported,
-            "the export is the canonical render of the entry: {exported}"
-        );
-
         let again = write(
             &graph,
             &json!({ "kind": "board", "content": valid_board() }),
@@ -2440,8 +2385,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(again["ok"], json!(false), "{again}");
-        assert_eq!(again["in_graph"], json!(true), "the graph held it: {again}");
         assert_eq!(again["written"], json!(false));
+        assert!(
+            again["error"].as_str().unwrap_or("").contains("already exists"),
+            "the refusal names the clash: {again}"
+        );
 
         let replaced = write(
             &graph,
@@ -2456,17 +2404,12 @@ mod tests {
         assert_eq!(replaced["ok"], json!(true), "{replaced}");
     }
 
-    /// A chip write lands in the **chip** export store (never the board one), and the same clobber
-    /// rules apply. `SPIRE_CHIP_DIR` scopes it, as it scopes the loader.
+    /// A chip write lands in the **graph** like any other entry, and the same clobber rules apply.
     #[tokio::test]
-    async fn a_chip_write_lands_in_the_chip_store_not_the_board_store() {
-        let _lock = crate::PLATFORM_DIR_TEST_LOCK
+    async fn a_chip_write_lands_in_the_graph() {
+        let _lock = crate::PLATFORM_CATALOGUE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let tmp = tempfile::tempdir().unwrap();
-        let chips = tmp.path().join("chips");
-        let boards = tmp.path().join("boards");
-        let _env = StoreEnv::set(&[("SPIRE_CHIP_DIR", &chips), ("SPIRE_BOARD_DIR", &boards)]);
         let graph = spawn_graph("write-chip").await;
 
         let first = write(&graph, &json!({ "kind": "chip", "content": valid_chip() }))
@@ -2475,14 +2418,12 @@ mod tests {
         assert_eq!(first["ok"], json!(true), "{first}");
         assert_eq!(first["written"], json!(true));
         assert!(
-            chips.join("esp32test.yaml").exists(),
-            "the chip's export was not written to the chip store"
+            crate::platform_catalogue::resolve(&graph, "esp32test")
+                .await
+                .expect("read the catalogue")
+                .is_some(),
+            "the chip is not in the graph"
         );
-        assert!(
-            !boards.join("esp32test.yaml").exists(),
-            "a chip must never land in the board store"
-        );
-
         let again = write(&graph, &json!({ "kind": "chip", "content": valid_chip() }))
             .await
             .unwrap();
@@ -2505,8 +2446,8 @@ mod tests {
         assert_eq!(replaced["ok"], json!(true), "{replaced}");
     }
 
-    /// Attaching a picture copies it beside the board store under its bare file name — the file is
-    /// the board's face, and its export names it relative to itself.
+    /// Attaching a picture copies it into the board store under its bare file name — the file is
+    /// the board's face, and the graph holds its absolute path.
     #[test]
     fn a_picture_is_copied_beside_the_board_store() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2521,68 +2462,6 @@ mod tests {
         assert_eq!(dest, boards.join("photo.png"));
         assert!(dest.exists(), "the picture was copied beside the board");
         assert!(picture.exists(), "the original must be copied, not moved");
-    }
-
-    /// **The export names a picture relative to itself, and the graph holds one absolute path.**
-    ///
-    /// A board whose picture sits in the store renders `image: photo.png` — the way an author writes
-    /// it, so the export re-resolves to the same path — while a picture anywhere else (or an `http`
-    /// URL) is rendered as it is, because no file beside the export could name it.
-    #[test]
-    fn the_export_names_a_picture_beside_the_board_by_its_bare_file_name() {
-        let tmp = tempfile::tempdir().unwrap();
-        let boards = tmp.path().join("boards");
-        std::fs::create_dir_all(&boards).unwrap();
-
-        let mut board =
-            Platform::parse_catalogue_yaml("id: demo\nname: Demo\nos: esp-idf\nchip: esp32test\n")
-                .expect("parse");
-        board.image = Some(boards.join("photo.png").to_string_lossy().into_owned());
-        let rendered = export_catalogue_yaml(&board, &boards);
-        assert!(
-            rendered.contains("image: photo.png"),
-            "the export names the picture beside it: {rendered}"
-        );
-        assert!(
-            !rendered.contains(&boards.to_string_lossy().to_string()),
-            "the export carries no absolute path: {rendered}"
-        );
-
-        // A picture outside the store, and a URL, are rendered as they are.
-        for foreign in ["https://example.com/board.png", "/somewhere/else/pic.png"] {
-            board.image = Some(foreign.to_string());
-            let rendered = export_catalogue_yaml(&board, &boards);
-            assert!(
-                rendered.contains(&format!("image: {foreign}")),
-                "a picture with no file beside the export keeps its value: {rendered}"
-            );
-        }
-    }
-
-    /// A bare `image:` is resolved against the store it lives in, so the graph holds the absolute
-    /// path every reader draws; an absolute path or an `http(s)` URL is left alone, as the loader
-    /// leaves it.
-    #[test]
-    fn a_bare_image_name_resolves_against_the_store() {
-        let tmp = tempfile::tempdir().unwrap();
-        let boards = tmp.path().join("boards");
-        let mut board =
-            Platform::parse_catalogue_yaml("id: demo\nname: Demo\nos: linux\nimage: photo.png\n")
-                .expect("parse");
-        resolve_image(&mut board, &boards);
-        assert_eq!(
-            board.image.as_deref(),
-            Some(boards.join("photo.png").to_string_lossy().as_ref())
-        );
-
-        for untouched in ["https://example.com/pic.png", "/already/absolute.png"] {
-            let mut board = Platform::parse_catalogue_yaml(&format!(
-                "id: demo\nname: Demo\nos: linux\nimage: {untouched}\n"
-            ))
-            .expect("parse");
-            resolve_image(&mut board, &boards);
-            assert_eq!(board.image.as_deref(), Some(untouched));
-        }
     }
 
     /// The picture name is confined to the board store: no separators, and only image extensions.

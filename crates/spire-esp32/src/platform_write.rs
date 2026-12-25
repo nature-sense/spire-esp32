@@ -5,8 +5,8 @@
 //!
 //! [`crate::platform_catalogue`] is the read authority and [`crate::platform_history`] the version
 //! chain; this module is the door a write comes through. An entry is published as a graph node plus
-//! the edges its capability blocks declare ([`MemoryGraphMessage::UpsertPlatform`]) — the same
-//! writer the file import uses — and a version is appended when the content moved.
+//! the edges its capability blocks declare ([`MemoryGraphMessage::UpsertPlatform`]) — the one
+//! graph writer there is — and a version is appended when the content moved.
 //!
 //! # The one deletion a single-entry write has to make for itself
 //!
@@ -20,7 +20,7 @@
 //! # History never fails a write
 //!
 //! The version chain is the record of what changed, not a gate on the change: a history write that
-//! fails is logged and the publish still answers `Ok`, exactly as the seed does.
+//! fails is logged and the publish still answers `Ok`, exactly as the graph write does.
 
 use std::collections::BTreeSet;
 
@@ -29,7 +29,7 @@ use spire_core::models::memory_graph::RelationshipType;
 use spire_core::subsystems::graph::memory_graph::MemoryGraphMessage;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::actors::platform_codec::platform_seed_payload_in;
+use crate::actors::platform_codec::platform_seed_payload;
 use crate::capability_vocabulary::seeder_input;
 use crate::platform::Platform;
 
@@ -37,8 +37,8 @@ use crate::platform::Platform;
 /// declares, and append a version when its content moved.
 ///
 /// `platform.blocks` must already carry the entry's capability blocks ([`Platform::parse_catalogue_yaml`]
-/// or a graph decode both fill it): the payload hands them to the seeder, so an entry published
-/// without them would replace a board's edges with none.
+/// or a graph decode both fill it): the payload hands them to the graph writer, so an entry
+/// published without them would replace a board's edges with none.
 pub async fn publish(
     graph: &mpsc::Sender<MemoryGraphMessage>,
     platform: &Platform,
@@ -52,7 +52,7 @@ pub async fn publish(
         claimed.extend(via_pairs(other.blocks.as_ref()));
     }
 
-    let payload = platform_seed_payload_in(platform, &[]);
+    let payload = platform_seed_payload(platform);
     let (tx, rx) = oneshot::channel();
     graph
         .send(MemoryGraphMessage::UpsertPlatform {

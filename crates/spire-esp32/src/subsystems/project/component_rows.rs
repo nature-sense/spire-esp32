@@ -57,7 +57,7 @@ pub struct Row {
     pub description: &'static str,
     /// `Some` only for a driver: the bus its own `_bus.hpp` includes.
     pub bus: Option<&'static str>,
-    /// The capability paths its job names, from `capabilities.yaml` — the grammar embedded from
+    /// The capability paths its job names, from the vocabulary — the grammar embedded from
     /// `spire-core` plus whatever the app's overlay added.
     pub provides: &'static [&'static str],
     /// What the **build** must be told for the component to work — see [`Requirements`].

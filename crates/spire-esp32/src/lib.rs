@@ -39,10 +39,9 @@ pub mod subsystems;
 /// targets + their boards) lives here in [`platform`].
 pub use spire_core::actors::{Actor, ToolInfo};
 
-/// Test-only lock serializing in-process tests that read or mutate the
-/// process-global `SPIRE_PLATFORM_DIR` env var (`build_manager` fixtures set
-/// it; cargo/CMake scaffold tests read it via `Platform::from_registry`).
-/// Acquire it for the duration of any test touching `SPIRE_PLATFORM_DIR`.
+/// Test-only lock serializing in-process tests that publish to the process-global catalogue
+/// snapshot (`Platform::publish_catalogue`, which `Platform::from_registry` reads).
+/// Acquire it for the duration of any test that publishes a catalogue or depends on one.
 ///
 /// Take it **tolerantly** — `lock().unwrap_or_else(|poisoned| poisoned.into_inner())`, not
 /// `lock().unwrap()` — because a plain `unwrap` keeps a failure expensive: the first test to panic
@@ -50,7 +49,36 @@ pub use spire_core::actors::{Actor, ToolInfo};
 /// of its own assertion. That turns one real failure into a wall of unrelated ones, which is what
 /// happened when this lock was first shared by three modules' tests.
 #[doc(hidden)]
-pub static PLATFORM_DIR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub static PLATFORM_CATALOGUE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Publish a catalogue for the duration of one test and put back what was there before.
+///
+/// The snapshot is a process-global and `cargo test` runs a binary's tests in parallel: a test that
+/// leaves its own catalogue behind makes every later lookup in the binary answer with it. Hold
+/// [`PLATFORM_CATALOGUE_TEST_LOCK`] around this and the assertions that read it.
+#[cfg(test)]
+pub(crate) struct CatalogueGuard {
+    previous: Option<Vec<crate::platform::Platform>>,
+}
+
+#[cfg(test)]
+impl CatalogueGuard {
+    pub(crate) fn publish(catalogue: Vec<crate::platform::Platform>) -> Self {
+        let previous = crate::platform::Platform::catalogue_snapshot();
+        crate::platform::Platform::publish_catalogue(catalogue);
+        Self { previous }
+    }
+}
+
+#[cfg(test)]
+impl Drop for CatalogueGuard {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            Some(catalogue) => crate::platform::Platform::publish_catalogue(catalogue),
+            None => crate::platform::Platform::clear_catalogue(),
+        }
+    }
+}
 
 pub mod capabilities;
 pub mod capability_overlay;

@@ -1,5 +1,13 @@
 # A capability name is a line in a file, not a rebuild
 
+> **Superseded in part (Phase 6).** The overlay this plan landed on disk — `capabilities.yaml` in the
+> app's config directory — is gone. Its additions now live on a `capability_vocabulary` node in the
+> shared knowledge store, written with the `capabilities/add` tool and read at startup and on
+> `platforms/reload`; there is no file to open. The rule set, the merge and the refusals are
+> unchanged, and so is the embedded floor (`spire-core/src/app_model/capabilities.yaml`,
+> `include_str!`). Everything below about *the file* describes Phase 21 as it landed; see
+> `docs/platform-graph-source-of-truth.md` Phase 6 for where it ended up.
+
 Status: **Landed — Phase 21.** Written against `7db5aa4` in this repo and `97386ad` in `spire-core`; landed
 as this repo's commit beside `spire-core`'s `594fe85`. Line numbers are the ones the plan was written
 against — this repo's unless a path says otherwise — so `PROVENANCE.md`'s Phase 21 section carries the ones

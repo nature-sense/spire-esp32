@@ -364,41 +364,28 @@ fn build_app_state() -> AppState {
         }
 
         // ── The capability overlay ──
-        // A person's `capabilities.yaml`, before anything resolves a capability name. The CLI does
-        // this in `VocabularyInstallPhase`; the FFI never sends `SystemMessage::Initialize`, so it
-        // installs here — and the seed below reads the vocabulary to sort a board's names into known
-        // and unknown, so a name the overlay adds has to be in force by then. `install_and_report`
-        // logs every outcome and never fails the boot: absent is the normal case.
-        let _ = crate::capability_overlay::install_and_report();
+        // A person's capability additions — the `capability_vocabulary` node in this store, laid
+        // over the embedded grammar — before anything resolves a capability name. The CLI does this
+        // in `VocabularyInstallPhase`; the FFI never sends `SystemMessage::Initialize`, so it
+        // installs here. `install_and_report` logs every outcome and never fails the boot: no
+        // overlay node is the normal case and means the embedded grammar.
+        let _ = crate::capability_overlay::install_and_report(&knowledge_graph_tx).await;
 
-        // ── Seed the platform + capability graph ──
-        // The registry (boards + chips) is user-level, so it belongs in the shared knowledge store
-        // rather than a project graph. The CLI runs this through `PlatformBootstrapPhase`; the FFI
-        // never sends `SystemMessage::Initialize` (the phase chain waits for `project/open`), so
-        // without this step the app would never write the platform or capability nodes and edges —
-        // and the capability seeder would be invisible here. `platform_seed_payload` flattens each
-        // entry's capability blocks into the structure `spire-core`'s seeder consumes.
-        {
-            // The **one** seed both entry points use (`PlatformBootstrapPhase` for the CLI, this
-            // one for the FFI): it imports what the graph does not hold yet, attaches each entry's
-            // capability blocks once, records a catalogue version, and publishes the graph's answer
-            // as the process's catalogue. A refused catalogue is not "no boards": `seed_platforms`
-            // returns the refusal before sending anything, so the graph is left as it was — the
-            // FFI never sends `SystemMessage::Initialize`, so there is no phase chain to fail here
-            // (the CLI's `PlatformBootstrapPhase` returns `Fatal`).
-            match crate::actors::platform_codec::seed_platforms(
-                &knowledge_graph_tx,
-                crate::actors::platform_codec::SeedMode::MissingOnly,
-            )
-            .await
-            {
-                Ok(count) => tracing::info!(
-                    "KnowledgeStore: platform + capability graph seeded ({count} entries)"
-                ),
-                Err(e) => tracing::error!(
-                    "KnowledgeStore: platform catalogue refused, platform seed skipped: {e}"
-                ),
+        // ── Read the platform catalogue ──
+        // The catalogue (boards + chips) is user-level, so it lives in the shared knowledge store
+        // rather than a project graph. The CLI runs the same read in `PlatformBootstrapPhase`; the
+        // FFI never sends `SystemMessage::Initialize` (the phase chain waits for `project/open`), so
+        // without this step the process would have no catalogue for the whole of its life — and the
+        // capability profile and the build's platform resolution would both be empty. There is
+        // nothing to seed: the graph **is** the catalogue, and this reads what it holds into the
+        // process.
+        match crate::platform_catalogue::load_catalogue(&knowledge_graph_tx).await {
+            Ok(catalogue) => {
+                let count = catalogue.len();
+                crate::platform::Platform::publish_catalogue(catalogue);
+                tracing::info!("KnowledgeStore: platform catalogue read ({count} entries)");
             }
+            Err(e) => tracing::error!("KnowledgeStore: platform catalogue could not be read: {e}"),
         }
 
         // ── Seed the foundation intents ──
@@ -695,13 +682,15 @@ fn build_app_state() -> AppState {
         )
         .await
         .expect("build tool registry");
-        // `platform/write` and `platforms/reload` must both write the **knowledge** store: that is
-        // where this composer seeds the catalogue (the project graph is not up until a project is
-        // opened).
+        // `platform/write`, `platforms/reload` and `capabilities/add` all bind the **knowledge**
+        // store: that is where this composer holds the catalogue and the vocabulary overlay (the
+        // project graph is not up until a project is opened).
         crate::actors::register_platform_write(&tool_registry, knowledge_graph_tx.clone())
             .expect("register platform write");
         crate::actors::register_platform_reload(&tool_registry, knowledge_graph_tx.clone())
             .expect("register platform reload");
+        crate::actors::register_capability_add(&tool_registry, knowledge_graph_tx.clone())
+            .expect("register capability add");
         let (tool_router_tx, _) = system.spawn(ToolRouterActor::new(tool_registry, mcp_client_tx.clone()));
         let (tools_tx, _) = system.spawn(ToolsActor::new(tool_router_tx.clone()));
 

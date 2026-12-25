@@ -253,7 +253,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `set_app_name(env!("CARGO_PKG_NAME"))`), and every per-application convention — the platform
     // catalogue a build resolves a chip against, the LLM config, knowledge — is scoped by that name.
     // A standalone run that left it at the neutral default read `~/.spire/spire`, where this
-    // application's seeds are not: `Platform::load_registry()` came back empty, so no id resolved,
+    // application's catalogue and knowledge are not: `Platform::from_registry` resolved nothing,
     // so `opts_with_declared_platform` had nothing to route on and an ESP-IDF tree was built with
     // the cmake module — `cmake --build build` on a tree that has never been configured, which
     // fails in forty milliseconds and names no file. `idf.py build` is the invocation that both
@@ -617,11 +617,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await
     .expect("build tool registry");
-    // `platform/write` and `platforms/reload` both write the graph this CLI's startup phase seeded.
+    // `platform/write`, `platforms/reload` and `capabilities/add` all bind the graph the CLI's
+    // startup phase read the catalogue and the vocabulary overlay out of.
     spire_esp32::actors::register_platform_write(&tool_registry, memory_graph_tx.clone())
         .expect("register platform write");
     spire_esp32::actors::register_platform_reload(&tool_registry, memory_graph_tx.clone())
         .expect("register platform reload");
+    spire_esp32::actors::register_capability_add(&tool_registry, memory_graph_tx.clone())
+        .expect("register capability add");
     let (tool_router_tx, _tool_router_handle) =
         system.spawn(ToolRouterActor::new(tool_registry, mcp_client_tx.clone()));
 

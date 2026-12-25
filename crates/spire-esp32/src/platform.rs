@@ -7,21 +7,19 @@
 //! CPU architecture, toolchain, target sysroot, and (optionally) the board it
 //! runs on. This module owns both the data types and the registry behavior:
 //!
-//! - YAML seed loading (`~/.spire/platforms/*.yaml`, `$SPIRE_PLATFORM_DIR` override)
+//! - The catalogue's decoded entries ([`Platform::catalogue`], [`Platform::from_registry`])
 //! - The MCP config for a platform's board (`device.mcp`)
 //!
-//! **The graph is the record; the YAML is a projection.** The catalogue on disk — the union of
-//! `boards/`, `platforms/` and `chips/` under the application directory — is retired as the source
-//! and kept as the seed/export form: an entry's whole content (its typed fields **and** its
-//! capability `blocks`, plus the `provenance` of each fact) lives on its graph node and in that
-//! node's version history (`crate::platform_history`). See
-//! `docs/platform-graph-source-of-truth.md` for the phases and the invariants.
+//! **The graph is the catalogue, and there is nothing else.** An entry's whole content — its typed
+//! fields **and** its capability `blocks`, plus the `provenance` of each fact — lives on its graph
+//! node and in that node's version history (`crate::platform_history`). No file on disk is read or
+//! written; `boards/` holds pictures and nothing else. See `docs/platform-graph-source-of-truth.md`
+//! for the invariants.
 //!
-//! [`Platform::load_registry`] answers from the **last catalogue the graph gave an async reader**
-//! ([`Platform::publish_catalogue`]), which is what a synchronous lookup with no graph handle can
-//! know; it falls back to the stores only while the graph has not answered for this process's store
-//! list. The stores are the import fixture (`crate::actors::platform_codec::seed_platforms`) and the
-//! export (`crate::platform_write`), never the record.
+//! [`Platform::catalogue`] answers from the **last catalogue the graph gave an async reader**
+//! ([`Platform::publish_catalogue`]), which is all a synchronous lookup with no graph handle can
+//! know; a process the graph has not answered for yet has an empty catalogue, not a file fallback.
+//! [`crate::platform_write`] publishes to the graph and nothing else.
 //! The generic MCP client stays in `spire-core` — this module just builds a
 //! [`spire_core::mcp::client::McpServerConfig`] from it.
 //!
@@ -31,8 +29,6 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -42,10 +38,8 @@ use std::sync::Mutex;
 
 /// A cross-compilation platform target (e.g. Raspberry Pi 5, Rock 3C).
 ///
-/// The graph is the canonical store for these; the YAML files under
-/// `~/.spire/platforms/*.yaml` are only the seed used on startup. Every
-/// property is stored as an individual typed key on a `Platform` graph node
-/// (never a JSON fragment).
+/// The graph is the only store for these: there is no catalogue file. Every property is stored as
+/// an individual typed key on a `Platform` graph node (never a JSON fragment).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Platform {
     /// Stable identifier, also the graph node name (e.g. "rpi5", "rock3c").
@@ -205,7 +199,8 @@ pub struct LibraryHint {
 /// block scalar the seeds on disk were written in before a hint carried an origin
 /// (`library_hints: |-` with one statement per line); it is still read so an existing seed loads,
 /// and it states what it always stated: one hint per non-empty line, no origin recorded. Rendering
-/// always writes the records, so a seed converts the first time the entry is exported.
+/// always writes the records, so a seed converts the first time the entry is rendered (the version
+/// body `crate::platform_history` stores).
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum HintSpellings {
@@ -419,7 +414,7 @@ pub enum PlatformKind {
 }
 
 // ============================================================================
-// Catalogue schema — one rule set, shared by the loader and `platform/validate`
+// Catalogue schema — one rule set, shared by `platform/validate` and `platform/write`
 // ============================================================================
 
 /// The one runtime this tree builds: ESP-IDF.
@@ -490,9 +485,8 @@ const BOARD_ONLY_FIELDS: [&str; 7] = [
 
 /// Which schema a catalogue document is held to, read from the document itself.
 ///
-/// Derived rather than passed in, so the loader and `platform/validate` cannot disagree: a
-/// document's `os` and whether it declares a board decide the rules, not which store it was found
-/// in or what a caller guessed.
+/// Derived rather than passed in, so `platform/validate` and `platform/write` cannot disagree: a
+/// document's `os` and whether it declares a board decide the rules, not what a caller guessed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EntryShape {
     /// No board declaration — the entry is **its own target**: an ESP-IDF chip, a Linux SoC, or a
@@ -601,17 +595,13 @@ fn esp_idf_triple_refusal(cpu: &str, cpu_family: &str, triple: &str) -> Option<S
     }
 }
 
-/// The catalogue the graph last answered, keyed by the store list it is about.
+/// The catalogue the graph last answered.
 ///
-/// [`Platform::load_registry`] and [`Platform::from_registry`] are synchronous and hold no graph
-/// handle, so what they can answer is the last catalogue the graph gave an async caller. It is kept
-/// here **under the stores it was read for**: [`Platform::stores`] is the environment's answer, so
-/// a snapshot published for one catalogue cannot answer a lookup about another. That is what keeps
-/// two tests that scope `SPIRE_PLATFORM_DIR` differently from reading each other's seeds, and what
-/// makes a snapshot left over from another catalogue a *miss* — a file read — rather than a wrong
-/// entry.
-static CATALOGUE_SNAPSHOTS: Mutex<BTreeMap<Vec<PathBuf>, Vec<Platform>>> =
-    Mutex::new(BTreeMap::new());
+/// [`Platform::catalogue`] and [`Platform::from_registry`] are synchronous and hold no graph
+/// handle, so what they can answer is the last catalogue the graph gave an async caller. `None`
+/// before any answer: a process whose graph has not been read has an empty catalogue, which is the
+/// truth about what it knows — there is no file to fall back to.
+static CATALOGUE_SNAPSHOT: Mutex<Option<Vec<Platform>>> = Mutex::new(None);
 
 impl Platform {
     /// True for a board a firmware project targets; false for a host or a Linux cross-target.
@@ -627,22 +617,13 @@ impl Platform {
         self.os == "esp-idf"
     }
 
-    /// The build facts for a chip id, from the chip store.
+    /// The build facts for a chip id, from the catalogue the graph last answered.
     ///
-    /// `None` when the chip is unknown, which is a **refusal, not a default**: a board
-    /// naming a chip nobody has described cannot be built, and inventing a triple is
-    /// how you build for the wrong silicon.
+    /// `None` when the catalogue does not hold the chip, which is a **refusal, not a default**: a
+    /// board naming a chip nobody has described cannot be built, and inventing a triple is how you
+    /// build for the wrong silicon.
     pub fn chip_facts(id: &str) -> Option<Platform> {
-        Self::chip_facts_in(Self::default_chip_dir(), id)
-    }
-
-    /// [`Self::chip_facts`] against an explicit directory, so the lookup is testable
-    /// without the process-global `SPIRE_CHIP_DIR`.
-    pub fn chip_facts_in(dir: impl AsRef<Path>, id: &str) -> Option<Platform> {
-        Self::load_directory(dir)
-            .ok()?
-            .into_iter()
-            .find(|chip| chip.id == id)
+        Self::catalogue().into_iter().find(|chip| chip.id == id)
     }
 
     /// Which kind of thing this entry names — the axis the platforms list groups by.
@@ -791,78 +772,11 @@ impl Platform {
         Ok(platform)
     }
 
-    /// Load a platform definition from a YAML file.
-    ///
-    /// The document is held to the catalogue schema ([`Self::validate_doc`]) **before** the typed
-    /// parse: an unknown field, a board field on a chip, or a triple naming another chip is an
-    /// error naming the file and every problem, not an entry silently shaped by whatever the parser
-    /// ignored. An invalid entry fails the load — and therefore startup — so a catalogue that
-    /// cannot be trusted cannot present itself as "no boards".
-    pub fn load(path: impl AsRef<Path>) -> Result<Platform> {
-        let path = path.as_ref();
-        let raw = fs::read_to_string(path)
-            .with_context(|| format!("failed to read platform YAML: {}", path.display()))?;
-        let doc: serde_json::Value = serde_yaml::from_str(&raw)
-            .with_context(|| format!("failed to parse platform YAML: {}", path.display()))?;
-        let refusals = Self::validate_doc(&doc);
-        if !refusals.is_empty() {
-            anyhow::bail!(
-                "{} is not a valid catalogue entry: {}",
-                path.display(),
-                refusals.join("; ")
-            );
-        }
-        let mut platform: Platform = serde_yaml::from_str(&raw)
-            .with_context(|| format!("failed to parse platform YAML: {}", path.display()))?;
-        // A picture named as a bare filename is relative to the YAML that named it. Resolve it here,
-        // once, so every reader (the graph, `platforms/config`, Swift) gets one absolute path and no
-        // consumer has to know where the catalogue lives. An http(s) URL is left alone.
-        if let Some(image) = platform.image.as_deref() {
-            let remote = image.starts_with("http://") || image.starts_with("https://");
-            if !remote && !Path::new(image).is_absolute() {
-                if let Some(dir) = path.parent() {
-                    platform.image = Some(dir.join(image).to_string_lossy().into_owned());
-                }
-            }
-        }
-        Ok(platform)
-    }
-
-    /// Load every platform definition from a directory of `.yaml` files.
-    ///
-    /// **An invalid entry fails the whole load.** A file that does not parse or does not satisfy
-    /// [`Self::validate_doc`] used to be skipped with a warning, which read exactly like "no such
-    /// board": the entry vanished and nothing said why. Now its error — naming the file and the
-    /// field — is the load's answer, so the startup phase (and the app's seed) can refuse instead
-    /// of serving half a catalogue. An *empty* directory is still an empty list, not an error.
-    pub fn load_directory(dir: impl AsRef<Path>) -> Result<Vec<Platform>> {
-        let dir = dir.as_ref();
-        let mut out = Vec::new();
-        let mut entries = fs::read_dir(dir)
-            .with_context(|| format!("failed to read platform dir: {}", dir.display()))?
-            .collect::<Result<Vec<_>, _>>()
-            .context("read_dir iterator failed")?;
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let path = entry.path();
-            let is_yaml = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e == "yaml" || e == "yml")
-                .unwrap_or(false);
-            if !is_yaml {
-                continue;
-            }
-            out.push(Platform::load(&path)?);
-        }
-        Ok(out)
-    }
-
     /// Check one catalogue document against the schema and return **every** refusal it earns.
     ///
-    /// This is the single rule set the loader ([`Self::load`]) and the `platform/validate` tool
-    /// both apply, so a document the tool calls valid is one the loader accepts — and a capture
-    /// that drifts cannot pass the tool and then be quietly ignored on the next start.
+    /// This is the single rule set `platform/validate` and `platform/write` both apply, so a
+    /// document the tool calls valid is one the graph accepts — and a capture that drifts cannot
+    /// pass the tool and then be quietly refused on the next read.
     ///
     /// The shape is read from the document, not from a caller's hint, because the two questions
     /// "is this a board?" and "may it restate build facts?" have different answers for a Linux
@@ -966,7 +880,7 @@ impl Platform {
             }
         }
 
-        // The provenance rule, applied by the loader and by `platform/validate` alike: a fact
+        // The provenance rule, applied by `platform/validate` and `platform/write` alike: a fact
         // marked confirmed names the origin it was confirmed from.
         refusals.extend(Self::provenance_refusals(doc));
 
@@ -1078,85 +992,28 @@ impl Platform {
         (true, String::new())
     }
 
-    /// Discover the **board** directory: `$SPIRE_BOARD_DIR` or, by default, `boards/`
-    /// **beside the platform store**.
+    /// Discover the **picture** directory: `$SPIRE_BOARD_DIR` or, by default, `boards/` under the
+    /// application's config directory.
     ///
-    /// The three stores are one catalogue's three answers — what do I have, what does its
-    /// silicon need, what can I pick — so wherever `$SPIRE_PLATFORM_DIR` points them, the
-    /// rest follow. Without that, scoping the platform store in a fixture (or a CI
-    /// container) would scope one and reach into the developer's home directory for the
-    /// other two, which is a green test that means nothing.
+    /// The one thing `boards/` still holds. The catalogue lives in the graph and nothing here reads
+    /// an entry out of a file, but a board's picture is an asset the screen draws, so the file a
+    /// person picks is copied here (`platform/set_image`) and its absolute path stored on the node.
     pub fn default_board_dir() -> PathBuf {
         if let Ok(dir) = std::env::var("SPIRE_BOARD_DIR") {
             if !dir.trim().is_empty() {
                 return PathBuf::from(dir);
             }
         }
-        Self::store_beside_platform_store("boards")
-    }
-
-    /// `name/`, sitting beside the platform store — the structure `~/.spire/<app>/{platforms,
-    /// chips,boards}` already has.
-    fn store_beside_platform_store(name: &str) -> PathBuf {
-        Self::default_platform_dir()
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(name)
-    }
-
-    /// Every board in the board store.
-    ///
-    /// Returns the `Result` rather than swallowing it: an *empty* store (not yet
-    /// seeded) and a store that *failed* to read are different answers, and only the
-    /// caller can decide what a missing catalogue means.
-    pub fn load_boards() -> Result<Vec<Platform>> {
-        Self::load_boards_in(Self::default_board_dir())
-    }
-
-    /// [`Self::load_boards`] against an explicit directory, so the store is testable
-    /// without the process-global `SPIRE_BOARD_DIR`.
-    pub fn load_boards_in(dir: impl AsRef<Path>) -> Result<Vec<Platform>> {
-        Self::load_directory(dir)
-    }
-
-    /// Discover the **chip-facts** directory: `$SPIRE_CHIP_DIR` or `chips/` beside the
-    /// platform store.
-    ///
-    /// A board declares `chip:`; this is where that id's build facts live — the stock
-    /// triple, the vendor HAL, the flash tool. Separate from the board list because a
-    /// chip is not a thing a picker offers: it is what a board *is*.
-    pub fn default_chip_dir() -> PathBuf {
-        if let Ok(dir) = std::env::var("SPIRE_CHIP_DIR") {
-            if !dir.trim().is_empty() {
-                return PathBuf::from(dir);
-            }
-        }
-        Self::store_beside_platform_store("chips")
-    }
-
-    /// Discover the seed platform directory: `$SPIRE_PLATFORM_DIR` (for
-    /// tests/CI/containers) or the application-scoped
-    /// `~/.spire/<app>/platforms`.
-    ///
-    /// The scope is the same one `spire-core::config` uses, so one application's
-    /// board catalogue cannot surface in another's.
-    pub fn default_platform_dir() -> PathBuf {
-        if let Ok(dir) = std::env::var("SPIRE_PLATFORM_DIR") {
-            if !dir.trim().is_empty() {
-                return PathBuf::from(dir);
-            }
-        }
-        spire_core::config::config_dir().join("platforms")
+        spire_core::config::config_dir().join("boards")
     }
 
     /// Load a single platform by id from the catalogue.
     ///
-    /// The catalogue is whatever [`Self::load_registry`] answers: the graph's last answer for this
-    /// process's stores, or the stores themselves while the graph has not answered. Resolving is
-    /// [`Self::from_catalogue`], so a board is compiled with the build facts of the chip **in that
-    /// same catalogue** — one derivation, read once.
+    /// The catalogue is whatever [`Self::catalogue`] answers — the graph's last answer for this
+    /// process. Resolving is [`Self::from_catalogue`], so a board is compiled with the build facts
+    /// of the chip **in that same catalogue** — one derivation, read once.
     pub fn from_registry(id: &str) -> Option<Platform> {
-        Self::from_catalogue(id, &Self::load_registry().ok()?)
+        Self::from_catalogue(id, &Self::catalogue())
     }
 
     /// Resolve `id` against a catalogue passed in — the pure half of
@@ -1171,8 +1028,8 @@ impl Platform {
     /// The chip is looked up **in `catalogue`**, not in the chip store: a catalogue resolves against
     /// itself. [`Self::build_facts`] is the same rule for an entry handed its own way, and it reads
     /// the store — a second source a catalogue read must not reach for, and one that answers `None`
-    /// for a chip that lives only in the graph (a captured chip has an export, but the record is the
-    /// node). A board whose chip the catalogue does not hold keeps its own facts, which is what
+    /// for a chip that lives only in the graph (a captured chip has no file at all — the record is
+    /// the node). A board whose chip the catalogue does not hold keeps its own facts, which is what
     /// `build_facts` does for a chip nobody has described.
     pub fn from_catalogue(id: &str, catalogue: &[Platform]) -> Option<Platform> {
         let entry = catalogue.iter().find(|p| p.id == id)?;
@@ -1186,101 +1043,46 @@ impl Platform {
         })
     }
 
-    /// The three stores, in resolution order — the most specific thing an id can name first.
+    /// Publish the catalogue the graph just answered.
     ///
-    /// A board says what you have, a chip says what its silicon needs, and `platforms/` holds
-    /// the entries that predate the split. Order is precedence: see [`Self::load_registry`].
-    pub fn stores() -> [PathBuf; 3] {
-        [
-            Self::default_board_dir(),
-            Self::default_platform_dir(),
-            Self::default_chip_dir(),
-        ]
-    }
-
-    /// Publish the catalogue the graph just answered, for the stores this process is scoped to.
-    ///
-    /// The publishing points are the ones that hold a graph and have an answer from it: the seed
-    /// ([`crate::actors::platform_codec::seed_platforms`], which is also `platforms/reload`), every
-    /// write ([`crate::platform_write::publish`]) and the listing (`platforms/list`). Each hands
-    /// over the catalogue **the graph** answered — never one derived from the files, or the
-    /// snapshot would be the second source this migration removes.
+    /// The publishing points are the ones that hold a graph and have an answer from it: the
+    /// catalogue read at startup (`PlatformBootstrapPhase`, and the FFI's own read), every write
+    /// ([`crate::platform_write::publish`]) and the listing (`platforms/list`). Each hands over the
+    /// catalogue **the graph** answered — there is no other source to hand over.
     pub fn publish_catalogue(catalogue: Vec<Platform>) {
-        let mut snapshots = Self::catalogue_snapshots();
-        snapshots.insert(Self::stores().to_vec(), catalogue);
+        *Self::catalogue_snapshot_lock() = Some(catalogue);
     }
 
-    /// The last catalogue the graph answered for `stores`, or `None` when it has not answered for
-    /// exactly these stores.
-    ///
-    /// `None` is a miss, not an empty catalogue: the caller reads the files instead, which is the
-    /// pre-graph answer and still right for a process whose graph has not been read yet.
-    pub fn catalogue_snapshot_in(stores: &[PathBuf]) -> Option<Vec<Platform>> {
-        Self::catalogue_snapshots().get(stores).cloned()
+    /// The last catalogue the graph answered, or `None` when it has not answered yet.
+    pub fn catalogue_snapshot() -> Option<Vec<Platform>> {
+        Self::catalogue_snapshot_lock().clone()
     }
 
-    /// The snapshot map, with a poisoned lock treated as "whatever was published": a test that
-    /// panicked mid-publish must not take the catalogue down for the rest of the process.
-    fn catalogue_snapshots() -> std::sync::MutexGuard<'static, BTreeMap<Vec<PathBuf>, Vec<Platform>>>
-    {
-        CATALOGUE_SNAPSHOTS
+    /// The snapshot, with a poisoned lock treated as "whatever was published": a test that panicked
+    /// mid-publish must not take the catalogue down for the rest of the process.
+    fn catalogue_snapshot_lock() -> std::sync::MutexGuard<'static, Option<Vec<Platform>>> {
+        CATALOGUE_SNAPSHOT
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Every entry the catalogue holds — the boards, the Linux SBCs and the chips — as one
-    /// list, **deduplicated by id**.
+    /// Every entry the catalogue holds — the boards, the Linux SBCs and the chips — as one list.
     ///
-    /// One catalogue, two answers: what can I pick (`boards/`), and what is its silicon
-    /// (`chips/`) — plus the legacy `platforms/`, normally absent now, which held the
-    /// entries the split distributed. Every reader wants
-    /// the same list, so the union lives here rather than in each of them — deduplicated,
-    /// because an entry half-moved between two stores must resolve once, not twice, or a
-    /// listing shows it twice and a build resolves it ambiguously. Precedence is
-    /// [`Self::stores`]' order, so the board store's copy of an id wins.
-    ///
-    /// A store that is **absent** contributes nothing — `boards/` and `chips/` only exist once
-    /// there is something in them — while a store that is present and unreadable is an error
-    /// rather than an empty list. That is the distinction [`Self::load_boards`] draws, and it
-    /// matters: "I have no chips" and "I could not read my chips" are different answers.
-    ///
-    /// **The graph's answer wins over the files.** When the graph has answered for these stores
-    /// ([`Self::publish_catalogue`]), that answer *is* the catalogue and no file is read: the files
-    /// are the seed and the export, and reading them behind the record is what the migration
-    /// removes. A process whose graph has not answered yet falls back to
-    /// [`Self::load_registry_in`], which is the import reader and reads only files.
-    pub fn load_registry() -> Result<Vec<Platform>> {
-        let stores = Self::stores();
-        if let Some(catalogue) = Self::catalogue_snapshot_in(&stores) {
-            return Ok(catalogue);
-        }
-        Self::load_registry_in(&stores)
+    /// Empty until the graph answers: a process that has not read its catalogue knows nothing, and
+    /// saying so is the truth. What a reader wants is always the same list, and the graph's read
+    /// (`crate::platform_catalogue::load_catalogue`) deduplicates by id, so this is the answer that
+    /// one read gave.
+    pub fn catalogue() -> Vec<Platform> {
+        Self::catalogue_snapshot().unwrap_or_default()
     }
 
-    /// [`Self::load_registry`] against a store list the caller has **already derived**.
+    /// Forget the catalogue the graph answered — back to "the graph has not answered yet".
     ///
-    /// `Self::stores` is the environment's answer — `$SPIRE_BOARD_DIR`, `$SPIRE_PLATFORM_DIR`,
-    /// `$SPIRE_CHIP_DIR`, the first and last falling back to the platform store's sibling — so
-    /// asking is a read of a process-global and two reads are not one answer. A caller that looks
-    /// an entry up here and then reads its capability blocks (`platform_seed_payload`) has already
-    /// asked once; asking again can be answered by a different list, and an entry the lookup
-    /// *found* then seeds with **no capability blocks at all** — capabilities silently gone from
-    /// the graph. One derivation, handed to both reads, is what keeps the entry and its blocks the
-    /// same file: the same rule `capability_blocks_in` draws for the blocks.
-    pub fn load_registry_in(stores: &[PathBuf]) -> Result<Vec<Platform>> {
-        let mut seen = std::collections::HashSet::new();
-        let mut out = Vec::new();
-        for dir in stores {
-            if !dir.is_dir() {
-                continue;
-            }
-            for platform in Self::load_directory(dir)? {
-                if seen.insert(platform.id.clone()) {
-                    out.push(platform);
-                }
-            }
-        }
-        Ok(out)
+    /// Test-only: a test that publishes a catalogue restores what was there, and "there was none"
+    /// is a state to restore too.
+    #[cfg(test)]
+    pub(crate) fn clear_catalogue() {
+        *Self::catalogue_snapshot_lock() = None;
     }
 
     /// Graph/MCP name of this platform's device server, e.g. `device-rpi5`.
@@ -1329,26 +1131,16 @@ impl Platform {
         })
     }
 
-    /// Every registered platform that declares a device MCP endpoint
-    /// (`device.mcp.url`), in registry order.
+    /// Every platform the catalogue holds that declares a device MCP endpoint (`device.mcp.url`).
+    ///
+    /// Read from the catalogue the graph last answered: there is no store to fall back to, so a
+    /// process whose catalogue has not been read registers no device servers — which is the truth
+    /// about what it knows.
     pub fn device_platforms() -> Vec<Platform> {
-        Self::device_platforms_in(Self::default_platform_dir())
-    }
-
-    /// Every platform in `dir` that declares a device MCP endpoint.
-    pub fn device_platforms_in(dir: impl AsRef<Path>) -> Vec<Platform> {
-        match Self::load_directory(dir) {
-            Ok(platforms) => platforms
-                .into_iter()
-                .filter(|platform| platform.device_server_name().is_some())
-                .collect(),
-            Err(e) => {
-                // An invalid entry fails the whole directory, and this caller returns a `Vec`:
-                // log it rather than let the failure present as "no devices".
-                tracing::error!("device_platforms: {e}");
-                Vec::new()
-            }
-        }
+        Self::catalogue()
+            .into_iter()
+            .filter(|platform| platform.device_server_name().is_some())
+            .collect()
     }
 }
 
@@ -1358,52 +1150,13 @@ impl From<&Platform> for PlatformToolchain {
     }
 }
 
-/// Set `SPIRE_PLATFORM_DIR` for a test and restore it on drop.
-///
-/// The variable is process-global, so a test using this must hold
-/// [`crate::PLATFORM_DIR_TEST_LOCK`] for its whole body; the guard only owns the value, which is
-/// the part that is easy to forget to restore. A hermetic platform registry is how a test can
-/// name a family the machine does not have (an rp2040 today) without depending on the user's
-/// `~/.spire/platforms`.
-#[cfg(test)]
-pub(crate) struct PlatformDirGuard {
-    previous: Option<String>,
-}
-
-#[cfg(test)]
-impl PlatformDirGuard {
-    pub(crate) fn set(dir: impl AsRef<Path>) -> Self {
-        let previous = std::env::var("SPIRE_PLATFORM_DIR").ok();
-        std::env::set_var("SPIRE_PLATFORM_DIR", dir.as_ref());
-        Self { previous }
-    }
-}
-
-#[cfg(test)]
-impl Drop for PlatformDirGuard {
-    fn drop(&mut self) {
-        match &self.previous {
-            Some(prev) => std::env::set_var("SPIRE_PLATFORM_DIR", prev),
-            None => std::env::remove_var("SPIRE_PLATFORM_DIR"),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
-    fn write_yaml(dir: &Path, name: &str, content: &str) {
-        fs::create_dir_all(dir).unwrap();
-        let mut f = fs::File::create(dir.join(name)).unwrap();
-        f.write_all(content.as_bytes()).unwrap();
-    }
-
-    /// A **complete** platform YAML. `load_directory` refuses an invalid file and fails the
-    /// whole load, so a fixture with a field its shape forbids no longer vanishes with a
-    /// warning — it fails every test that loads the directory, which is what makes the
-    /// schema drift visible here instead of as "no such board" at runtime.
+    /// A **complete** platform YAML document: the target's own build facts, which is what a Linux
+    /// SBC or a standalone cross-target states. A document is the authoring form `platform/validate`
+    /// and `platform/write` read; nothing on disk is involved.
     fn platform_yaml(id: &str, name: &str) -> String {
         format!(
             "id: {id}\nname: {name}\nos: linux\n\
@@ -1420,29 +1173,20 @@ mod tests {
     /// screen and the wizard cannot disagree about which is which.
     #[test]
     fn kind_separates_linux_boards_from_bare_metal_chips() {
-        let tmp = tempfile::tempdir().unwrap();
         // The Linux entry is a board because it **names its chip**, not because its `os` is
         // linux — now that the SBCs name their SoCs, `os` no longer decides this at all.
-        write_yaml(
-            tmp.path(),
-            "rpi5.yaml",
-            &format!("{}chip: broadcom-bcm2712\n", platform_yaml("rpi5", "Pi 5")),
-        );
-        write_yaml(
-            tmp.path(),
-            "esp32c3.yaml",
+        let board = Platform::parse_catalogue_yaml(&format!(
+            "{}chip: broadcom-bcm2712\n",
+            platform_yaml("rpi5", "Pi 5")
+        ))
+        .expect("the board parses");
+        let chip = Platform::parse_catalogue_yaml(
             &platform_yaml("esp32c3", "ESP32-C3").replace("os: linux", "os: esp-hal"),
-        );
-        let by_id: std::collections::HashMap<String, Platform> =
-            Platform::load_directory(tmp.path())
-                .unwrap()
-                .into_iter()
-                .map(|p| (p.id.clone(), p))
-                .collect();
-        assert_eq!(by_id.len(), 2, "both fixtures must load");
+        )
+        .expect("the chip parses");
 
-        assert_eq!(by_id["rpi5"].kind(), PlatformKind::Board);
-        assert_eq!(by_id["esp32c3"].kind(), PlatformKind::Chip);
+        assert_eq!(board.kind(), PlatformKind::Board);
+        assert_eq!(chip.kind(), PlatformKind::Chip);
     }
 
     /// A board is **built** with its chip's facts — that is what naming the chip buys. It keeps
@@ -1450,37 +1194,24 @@ mod tests {
     /// described is not filled in with a guess.
     #[test]
     fn a_board_is_built_with_its_chips_facts() {
-        let _lock = crate::PLATFORM_DIR_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let tmp = tempfile::tempdir().unwrap();
-        let (platforms, chips, boards) = (
-            tmp.path().join("platforms"),
-            tmp.path().join("chips"),
-            tmp.path().join("boards"),
-        );
-        for dir in [&platforms, &chips, &boards] {
-            std::fs::create_dir_all(dir).unwrap();
-        }
-        let _env = crate::platform::PlatformDirGuard::set(&platforms);
-
-        write_yaml(
-            &chips,
-            "esp32s3.yaml",
+        let chip = Platform::parse_catalogue_yaml(
             "id: esp32s3\nname: ESP32-S3\nos: esp-idf\narchitecture:\n  cpu_family: xtensa\n  \
              cpu: esp32s3\n  endian: little\n  target_triple: xtensa-esp32s3-espidf\n",
-        );
-        write_yaml(
-            &boards,
-            "m5stack-core-s3.yaml",
+        )
+        .expect("the chip parses");
+        let board = Platform::parse_catalogue_yaml(
             "id: m5stack-core-s3\nname: M5Stack Core S3\nos: esp-idf\nchip: esp32s3\n",
-        );
-
-        let board = Platform::load_boards_in(&boards).unwrap().pop().unwrap();
+        )
+        .expect("the board parses");
         assert!(
             board.architecture.target_triple.is_empty(),
             "the board states no triple of its own"
         );
+
+        let _lock = crate::PLATFORM_CATALOGUE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _catalogue = crate::CatalogueGuard::publish(vec![board.clone(), chip]);
 
         let built = board.build_facts();
         assert_eq!(built.id, "m5stack-core-s3", "the board keeps its name");
@@ -1495,24 +1226,18 @@ mod tests {
         );
 
         // Nothing to defer to: a chip is its own build facts.
-        let chip = Platform::chip_facts_in(&chips, "esp32s3").unwrap();
+        let facts = Platform::chip_facts("esp32s3").expect("the chip resolves");
         assert_eq!(
-            chip.build_facts().architecture.target_triple,
+            facts.build_facts().architecture.target_triple,
             "xtensa-esp32s3-espidf"
         );
 
         // A chip nobody has described leaves the board's own (empty) facts alone: loudly empty
         // beats quietly wrong.
-        write_yaml(
-            &boards,
-            "mystery.yaml",
+        let mystery = Platform::parse_catalogue_yaml(
             "id: mystery\nname: Mystery\nos: esp-idf\nchip: nobody-described-this\n",
-        );
-        let mystery = Platform::load_boards_in(&boards)
-            .unwrap()
-            .into_iter()
-            .find(|p| p.id == "mystery")
-            .unwrap();
+        )
+        .expect("the board parses");
         assert!(
             mystery.build_facts().architecture.target_triple.is_empty(),
             "an unknown chip is a refusal, not a guessed triple"
@@ -1521,168 +1246,97 @@ mod tests {
 
     /// A board can be authored **without** `architecture`: its chip supplies the
     /// triple, so restating it per board would be two sources for one fact. This is
-    /// the exact structure the store conversion writes.
+    /// the exact structure a captured board has.
     #[test]
     fn a_board_entry_need_not_restate_its_chips_architecture() {
-        let tmp = tempfile::tempdir().unwrap();
-        write_yaml(
-            tmp.path(),
-            "m5stack-core-s3.yaml",
+        let board = Platform::parse_catalogue_yaml(
             "id: m5stack-core-s3\nname: M5Stack Core S3\nos: esp-hal\nchip: esp32s3\n\
              library_hints: the board's own facts, not the silicon's\n",
-        );
+        )
+        .expect("a board with no architecture still parses");
 
-        let boards = Platform::load_boards_in(tmp.path()).expect("the store reads");
-        assert_eq!(boards.len(), 1, "a board with no architecture still loads");
-        assert_eq!(boards[0].chip_id(), "esp32s3");
+        assert_eq!(board.chip_id(), "esp32s3");
         assert!(
-            boards[0].architecture.target_triple.is_empty(),
+            board.architecture.target_triple.is_empty(),
             "the board states no triple; its chip does"
         );
     }
 
-    /// The stores move together: scoping the platform store must scope the chips and
-    /// boards with it, or a fixture scopes one store and reaches into a developer's home
-    /// directory for the others — a green test that would mean nothing.
+    /// The catalogue is the graph's answer and nothing else: a chip nobody's board names is in the
+    /// same list as the boards, and a board resolves to the chip it declares. Before the graph has
+    /// answered the list is empty — a process that has not read its catalogue knows nothing.
     #[test]
-    fn the_other_stores_sit_beside_the_platform_store() {
-        let _lock = crate::PLATFORM_DIR_TEST_LOCK
+    fn the_catalogue_is_the_graphs_answer() {
+        let _lock = crate::PLATFORM_CATALOGUE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let tmp = tempfile::tempdir().unwrap();
-        let platforms = tmp.path().join("platforms");
-        std::fs::create_dir_all(&platforms).unwrap();
-        let _env = crate::platform::PlatformDirGuard::set(&platforms);
-
-        assert_eq!(Platform::default_chip_dir(), tmp.path().join("chips"));
-        assert_eq!(Platform::default_board_dir(), tmp.path().join("boards"));
-    }
-
-    /// The registry is the **union** of the three stores, deduplicated by id: a chip resolves
-    /// though no board names it, a board resolves though it is not a build target, and an id
-    /// present in two stores — which is what a half-finished move looks like — resolves once.
-    #[test]
-    fn the_registry_is_the_union_of_the_stores() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (platforms, chips, boards) = (
-            tmp.path().join("platforms"),
-            tmp.path().join("chips"),
-            tmp.path().join("boards"),
-        );
-        for dir in [&platforms, &chips, &boards] {
-            std::fs::create_dir_all(dir).unwrap();
-        }
-        let _lock = crate::PLATFORM_DIR_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _env = crate::platform::PlatformDirGuard::set(&platforms);
-
-        write_yaml(
-            &platforms,
-            "rpi5.yaml",
-            "id: rpi5\nname: Raspberry Pi 5\nos: linux\n",
-        );
-        write_yaml(
-            &chips,
-            "esp32s3.yaml",
-            "id: esp32s3\nname: ESP32-S3\nos: esp-idf\n",
-        );
-        write_yaml(
-            &boards,
-            "m5stack-core-s3.yaml",
+        let chip = Platform::parse_catalogue_yaml(
+            "id: esp32s3\nname: ESP32-S3\nos: esp-idf\narchitecture:\n  cpu_family: xtensa\n  \
+             cpu: esp32s3\n  endian: little\n  target_triple: xtensa-esp32s3-espidf\n",
+        )
+        .expect("the chip parses");
+        let board = Platform::parse_catalogue_yaml(
             "id: m5stack-core-s3\nname: M5Stack Core S3\nos: esp-idf\nchip: esp32s3\n",
-        );
-        // Half-moved: the same id in a later store must not add a second entry, and must not
-        // shadow the earlier one either.
-        write_yaml(
-            &chips,
-            "rpi5.yaml",
-            "id: rpi5\nname: a stale copy\nos: linux\n",
-        );
+        )
+        .expect("the board parses");
+        let _catalogue = crate::CatalogueGuard::publish(vec![chip, board]);
 
-        let registry = Platform::load_registry().expect("the union reads");
-        let ids: Vec<&str> = registry.iter().map(|p| p.id.as_str()).collect();
+        let ids: Vec<String> = Platform::catalogue().into_iter().map(|p| p.id).collect();
         assert_eq!(
             ids,
-            vec!["m5stack-core-s3", "rpi5", "esp32s3"],
-            "boards, then platforms, then chips — each id once"
+            vec!["esp32s3", "m5stack-core-s3"],
+            "every entry the graph answered is in the one list"
         );
-        let rpi5 = registry.iter().find(|p| p.id == "rpi5").expect("rpi5");
-        assert_eq!(rpi5.name, "Raspberry Pi 5", "the earlier store's copy wins");
 
-        let board = Platform::from_registry("m5stack-core-s3").expect("the board resolves");
+        let resolved = Platform::from_registry("m5stack-core-s3").expect("the board resolves");
         assert_eq!(
-            board.chip_id(),
+            resolved.chip_id(),
             "esp32s3",
             "and carries the chip it declares"
         );
-    }
-
-    /// The board store reads boards that declare their chip — which is the whole
-    /// conversion, expressed in one fixture.
-    #[test]
-    fn the_board_store_reads_boards_that_declare_their_chip() {
-        let tmp = tempfile::tempdir().unwrap();
-        write_yaml(
-            tmp.path(),
-            "m5stack-core-s3.yaml",
-            &platform_yaml("m5stack-core-s3", "M5Stack Core S3")
-                .replace("os: linux", "os: esp-hal\nchip: esp32s3"),
+        assert_eq!(
+            resolved.architecture.target_triple, "xtensa-esp32s3-espidf",
+            "with that chip's build facts"
         );
-
-        let boards = Platform::load_boards_in(tmp.path()).expect("the store reads");
-        assert_eq!(boards.len(), 1);
-        assert_eq!(boards[0].chip_id(), "esp32s3");
     }
 
     /// A board's `chip:` resolves to that chip's facts, and an unknown chip is a
-    ///**refusal** rather than a guess.
-    ///
-    /// `chip_facts_in` takes the store explicitly, so this needs no `SPIRE_CHIP_DIR`
-    /// guard and cannot leak into a parallel test.
+    /// **refusal** rather than a guess.
     #[test]
     fn a_chips_facts_resolve_by_id_and_an_unknown_chip_is_none() {
-        let tmp = tempfile::tempdir().unwrap();
-        write_yaml(
-            tmp.path(),
-            "esp32s3.yaml",
+        let _lock = crate::PLATFORM_CATALOGUE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _catalogue = crate::CatalogueGuard::publish(vec![Platform::parse_catalogue_yaml(
             "id: esp32s3\nname: ESP32-S3\nos: esp-idf\nfamily: esp32\narchitecture:\n  \
              cpu_family: xtensa\n  cpu: esp32s3\n  endian: little\n  \
              target_triple: xtensa-esp32s3-espidf\n",
-        );
+        )
+        .expect("the chip parses")]);
 
-        let facts = Platform::chip_facts_in(tmp.path(), "esp32s3").expect("the chip resolves");
+        let facts = Platform::chip_facts("esp32s3").expect("the chip resolves");
         assert_eq!(facts.id, "esp32s3");
         assert!(facts.is_embedded(), "an ESP-IDF chip is embedded");
         assert_eq!(facts.chip_id(), "esp32s3", "a chip resolves to itself");
         assert!(
-            Platform::chip_facts_in(tmp.path(), "esp32c9").is_none(),
+            Platform::chip_facts("esp32c9").is_none(),
             "an unknown chip is a refusal, not a guessed triple"
         );
     }
 
     /// A board declares the chip it carries, and the declaration is what resolves.
     ///
-    /// The fallback to the entry's own id is what lets the store convert one entry at
-    /// a time: a chip-structured seed (`esp32c3`, no `chip:`) keeps resolving to itself
-    /// until its board names it.
+    /// The fallback to the entry's own id is what lets the catalogue convert one entry at a time: a
+    /// chip-structured entry (`esp32c3`, no `chip:`) keeps resolving to itself until a board names
+    /// it.
     #[test]
     fn a_board_declares_the_chip_it_carries() {
-        let tmp = tempfile::tempdir().unwrap();
-        write_yaml(
-            tmp.path(),
-            "m5stack-core-s3.yaml",
-            &platform_yaml("m5stack-core-s3", "M5Stack Core S3")
-                .replace("os: linux", "os: esp-hal\nchip: esp32s3"),
-        );
-        write_yaml(
-            tmp.path(),
-            "esp32c3.yaml",
-            &platform_yaml("esp32c3", "ESP32-C3"),
-        );
-        let all = Platform::load_directory(tmp.path()).unwrap();
-        let board = all.iter().find(|p| p.id == "m5stack-core-s3").unwrap();
-        let chip_entry = all.iter().find(|p| p.id == "esp32c3").unwrap();
+        let board = Platform::parse_catalogue_yaml(
+            "id: m5stack-core-s3\nname: M5Stack Core S3\nos: esp-hal\nchip: esp32s3\n",
+        )
+        .expect("the board parses");
+        let chip_entry = Platform::parse_catalogue_yaml(&platform_yaml("esp32c3", "ESP32-C3"))
+            .expect("the chip parses");
 
         assert_eq!(board.chip_id(), "esp32s3", "the declaration wins");
         assert_eq!(
@@ -1695,18 +1349,14 @@ mod tests {
     /// `from_catalogue` resolves against the slice it is given and nothing else: an id the
     /// catalogue does not hold is `None`, never a fallback to another source.
     ///
-    /// The catalogue is a parameter rather than a process-global on purpose — a test could
-    /// not otherwise exercise the lookup without racing the filesystem.
+    /// The catalogue is a parameter rather than a process-global on purpose — a test could not
+    /// otherwise exercise the lookup without racing whatever catalogues another test published.
     #[test]
     fn from_catalogue_resolves_against_the_given_slice_only() {
-        let tmp = tempfile::tempdir().unwrap();
-        write_yaml(
-            tmp.path(),
-            "graph-only.yaml",
-            &platform_yaml("graph-only", "From the graph"),
-        );
-        let catalogue = Platform::load_directory(tmp.path()).unwrap();
-        assert_eq!(catalogue.len(), 1, "the fixture must load as one platform");
+        let catalogue = vec![
+            Platform::parse_catalogue_yaml(&platform_yaml("graph-only", "From the graph"))
+                .expect("the entry parses"),
+        ];
 
         assert_eq!(
             Platform::from_catalogue("graph-only", &catalogue).map(|p| p.name),
@@ -1718,171 +1368,45 @@ mod tests {
         );
     }
 
-    /// `from_registry` reads the catalogue stores — the one source there is.
-    #[test]
-    fn from_registry_reads_the_catalogue_stores() {
-        let _lock = crate::PLATFORM_DIR_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let tmp = tempfile::tempdir().unwrap();
-        write_yaml(tmp.path(), "rpi5.yaml", &platform_yaml("rpi5", "Rasp Pi"));
-        let _guard = crate::platform::PlatformDirGuard::set(tmp.path());
-
-        assert_eq!(
-            Platform::from_registry("rpi5").map(|p| p.name),
-            Some("Rasp Pi".to_string())
-        );
-    }
-
     /// The catalogue the graph answered is what the synchronous lookup reads — and a board's build
     /// facts come from the chip **in that catalogue**, so the lookup needs no file at all.
-    ///
-    /// The exports are deleted before the lookup: a snapshot that still reached for the chip store
-    /// would answer with the board's own (empty) facts, which is exactly the second source this
-    /// removes.
     #[test]
-    fn a_published_catalogue_answers_the_synchronous_lookup_without_a_file() {
-        let _lock = crate::PLATFORM_DIR_TEST_LOCK
+    fn a_published_catalogue_answers_the_synchronous_lookup() {
+        let _lock = crate::PLATFORM_CATALOGUE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let tmp = tempfile::tempdir().unwrap();
-        let (platforms, chips, boards) = (
-            tmp.path().join("platforms"),
-            tmp.path().join("chips"),
-            tmp.path().join("boards"),
-        );
-        let _env = crate::platform::PlatformDirGuard::set(&platforms);
-        write_yaml(
-            &chips,
-            "esp32s3.yaml",
-            "id: esp32s3\nname: ESP32-S3\nos: esp-idf\narchitecture:\n  cpu_family: xtensa\n  \
-             cpu: esp32s3\n  endian: little\n  target_triple: xtensa-esp32s3-espidf\n",
-        );
-        write_yaml(
-            &boards,
-            "m5stack-core-s3.yaml",
-            "id: m5stack-core-s3\nname: M5Stack Core S3\nos: esp-idf\nchip: esp32s3\n",
-        );
+        let _catalogue = crate::CatalogueGuard::publish(vec![
+            Platform::parse_catalogue_yaml(
+                "id: esp32s3\nname: ESP32-S3\nos: esp-idf\narchitecture:\n  \
+                 cpu_family: xtensa\n  cpu: esp32s3\n  endian: little\n  \
+                 target_triple: xtensa-esp32s3-espidf\n",
+            )
+            .expect("the chip parses"),
+            Platform::parse_catalogue_yaml(
+                "id: m5stack-core-s3\nname: M5Stack Core S3\nos: esp-idf\nchip: esp32s3\n",
+            )
+            .expect("the board parses"),
+        ]);
 
-        // Before the graph has answered, the lookup reads the stores — the import fixture.
-        let catalogue = Platform::load_registry().expect("the stores read");
-        assert_eq!(catalogue.len(), 2, "the fixture is one board and its chip");
-
-        // Then the graph answers, and the answer is what a synchronous lookup gets.
-        Platform::publish_catalogue(catalogue);
-        std::fs::remove_dir_all(&boards).unwrap();
-        std::fs::remove_dir_all(&chips).unwrap();
-
-        let board = Platform::from_registry("m5stack-core-s3")
-            .expect("the graph's board resolves with its exports gone");
+        let board = Platform::from_registry("m5stack-core-s3").expect("the board resolves");
         assert_eq!(
             board.architecture.target_triple, "xtensa-esp32s3-espidf",
-            "the chip's facts came from the catalogue, not the chip store"
+            "the chip's facts came from the catalogue"
         );
         assert_eq!(
             board.name, "M5Stack Core S3",
             "and the board keeps its name"
         );
         assert_eq!(
-            Platform::load_registry().expect("the graph answers").len(),
+            Platform::catalogue().len(),
             2,
-            "the listing is the snapshot, not the deleted files"
+            "the listing is the snapshot the graph answered"
         );
-    }
-
-    /// A snapshot answers only for the store list it was published under: two catalogues in one
-    /// process never answer each other's lookups, and a store list nobody published for reads its
-    /// files.
-    #[test]
-    fn a_catalogue_published_for_one_store_list_does_not_answer_another() {
-        let _lock = crate::PLATFORM_DIR_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let first = tempfile::tempdir().unwrap();
-        let second = tempfile::tempdir().unwrap();
-
-        {
-            let _env = crate::platform::PlatformDirGuard::set(first.path().join("platforms"));
-            write_yaml(
-                &first.path().join("boards"),
-                "first-board.yaml",
-                "id: first-board\nname: First\nos: esp-idf\nchip: first-chip\n",
-            );
-            Platform::publish_catalogue(Platform::load_registry().expect("the stores read"));
-        }
-
-        let _env = crate::platform::PlatformDirGuard::set(second.path().join("platforms"));
-        write_yaml(
-            &second.path().join("boards"),
-            "second-board.yaml",
-            "id: second-board\nname: Second\nos: esp-idf\nchip: second-chip\n",
-        );
-        assert!(
-            Platform::from_registry("first-board").is_none(),
-            "the first catalogue's snapshot does not answer for the second store list"
-        );
-        assert_eq!(
-            Platform::from_registry("second-board").map(|p| p.name),
-            Some("Second".to_string()),
-            "the second store list has no snapshot, so its files answer"
-        );
-    }
-
-    /// `load_registry_in` reads only the store list it is handed — the environment is not consulted
-    /// again, which is what lets a lookup and its blocks come from one derivation.
-    #[test]
-    fn load_registry_in_reads_only_the_list_handed_in() {
-        let tmp = tempfile::tempdir().unwrap();
-        write_yaml(tmp.path(), "rpi5.yaml", &platform_yaml("rpi5", "Rasp Pi"));
-
-        let listing =
-            Platform::load_registry_in(&[tmp.path().to_path_buf()]).expect("the list reads");
-        assert_eq!(
-            listing.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
-            vec!["rpi5"],
-            "the handed list is the source"
-        );
-        assert!(
-            Platform::load_registry_in(&[])
-                .expect("an empty list reads")
-                .is_empty(),
-            "an empty list names no store, so the environment is not read"
-        );
-    }
-
-    #[test]
-    fn load_cubie_a7s_platform_from_user_registry() {
-        // The real user-level seed (write by the platform tooling). Kept as a
-        // smoke test so an invalid a7s.yaml fails loudly at test time.
-        let path = std::path::Path::new(std::env::var("HOME").unwrap_or_default().as_str())
-            .join(".spire")
-            .join("platforms")
-            .join("a7s.yaml");
-        if !path.exists() {
-            eprintln!("skipping: {} not present", path.display());
-            return;
-        }
-        let p = Platform::load(&path).expect("a7s platform YAML must parse");
-        assert_eq!(p.id, "a7s");
-        assert_eq!(p.name, "Cubie A7S");
-        assert_eq!(p.os, "linux");
-        assert_eq!(p.architecture.cpu_family, "aarch64");
-        assert_eq!(p.architecture.target_triple, "aarch64-linux-gnu");
-        assert_eq!(p.architecture.march.as_deref(), Some("armv8.2-a+crc"));
-        // The linker path is machine-specific (Homebrew vs cross-toolchain);
-        // only assert that a linker is declared.
-        assert!(p.toolchain.ld.is_some(), "a7s must declare a linker");
-        // The sysroot path is machine-specific ("sysroots/a7s" or
-        // "/opt/cross/sysroot/cubie-a7s"); assert it references the platform.
-        assert!(p.sysroot.root.contains("a7s"), "sysroot must reference a7s");
     }
 
     #[test]
     fn load_rock3c_platform_from_yaml() {
-        let tmp = tempfile::tempdir().unwrap();
-        write_yaml(
-            tmp.path(),
-            "rock3c.yaml",
+        let p = Platform::parse_catalogue_yaml(
             r#"
 id: rock3c
 name: Rock 3C
@@ -1908,9 +1432,8 @@ sysroot:
     - ${SYSROOT}/usr/lib/aarch64-linux-gnu/pkgconfig
     - ${SYSROOT}/usr/share/pkgconfig
 "#,
-        );
-
-        let p = Platform::load(tmp.path().join("rock3c.yaml")).unwrap();
+        )
+        .expect("the entry parses");
         assert_eq!(p.id, "rock3c");
         assert_eq!(p.os, "linux");
         assert_eq!(p.architecture.target_triple, "aarch64-linux-gnu");
@@ -1922,49 +1445,42 @@ sysroot:
         );
     }
 
-    /// "Is this an embedded platform" is what the create-project wizard filters on, so it must
+    /// \"Is this an embedded platform\" is what the create-project wizard filters on, so it must
     /// answer for the one embedded runtime this tree builds and must not claim a Linux
     /// cross-target — nor the retired bare-metal spellings, which no module here can build.
     #[test]
     fn is_embedded_is_esp_idf_only() {
-        let tmp = tempfile::tempdir().unwrap();
-        write_yaml(
-            tmp.path(),
-            "esp32c6.yaml",
-            "id: esp32c6\nname: ESP32-C6\nos: esp-idf\narchitecture:\n  cpu_family: riscv\n  \
-             cpu: esp32c6\n  endian: little\n  target_triple: riscv32imac-esp-espidf\n",
-        );
-        write_yaml(
-            tmp.path(),
-            "rp2040.yaml",
-            "id: rp2040\nname: RP2040\nos: rp2040\narchitecture:\n  cpu_family: arm\n  \
-             cpu: cortex-m0plus\n  endian: little\n  target_triple: thumbv6m-none-eabi\n",
-        );
-        write_yaml(
-            tmp.path(),
-            "esp32c3.yaml",
-            "id: esp32c3\nname: ESP32-C3\nos: esp-hal\narchitecture:\n  cpu_family: riscv\n  \
-             cpu: esp32c3\n  endian: little\n  target_triple: riscv32imc-unknown-none-elf\n",
-        );
-        write_yaml(
-            tmp.path(),
-            "rpi5.yaml",
-            "id: rpi5\nname: Raspberry Pi 5\nos: linux\narchitecture:\n  cpu_family: aarch64\n  \
-             cpu: armv8-a\n  endian: little\n  target_triple: aarch64-linux-gnu\n",
-        );
-
-        let embedded = |name: &str| Platform::load(tmp.path().join(name)).unwrap().is_embedded();
-        assert!(embedded("esp32c6.yaml"), "ESP-IDF is the embedded runtime");
+        let embedded = |yaml: &str| {
+            Platform::parse_catalogue_yaml(yaml)
+                .expect("the entry parses")
+                .is_embedded()
+        };
         assert!(
-            !embedded("rp2040.yaml"),
+            embedded(
+                "id: esp32c6\nname: ESP32-C6\nos: esp-idf\narchitecture:\n  cpu_family: riscv\n  \
+                 cpu: esp32c6\n  endian: little\n  target_triple: riscv32imac-esp-espidf\n"
+            ),
+            "ESP-IDF is the embedded runtime"
+        );
+        assert!(
+            !embedded(
+                "id: rp2040\nname: RP2040\nos: rp2040\narchitecture:\n  cpu_family: arm\n  \
+                 cpu: cortex-m0plus\n  endian: little\n  target_triple: thumbv6m-none-eabi\n"
+            ),
             "bare-metal RP2040 was retired with the Rust HAL"
         );
         assert!(
-            !embedded("esp32c3.yaml"),
+            !embedded(
+                "id: esp32c3\nname: ESP32-C3\nos: esp-hal\narchitecture:\n  cpu_family: riscv\n  \
+                 cpu: esp32c3\n  endian: little\n  target_triple: riscv32imc-unknown-none-elf\n"
+            ),
             "bare-metal esp-hal was retired with the Rust HAL"
         );
         assert!(
-            !embedded("rpi5.yaml"),
+            !embedded(
+                "id: rpi5\nname: Raspberry Pi 5\nos: linux\narchitecture:\n  cpu_family: aarch64\n  \
+                 cpu: armv8-a\n  endian: little\n  target_triple: aarch64-linux-gnu\n"
+            ),
             "a Linux cross-target is a board we ssh into, not one we flash"
         );
     }
@@ -1973,16 +1489,13 @@ sysroot:
     /// compilation target: its family (what a single backend keys off), its target triple,
     /// and the free-text hints that *focus* a generated implementation.
     ///
-    /// Two variants of one family are loaded together on purpose: same `family: esp32`, but
+    /// Two variants of one family are read together on purpose: same `family: esp32`, but
     /// `xtensa-esp32s3-espidf` vs `riscv32imac-esp-espidf` — Xtensa and RISC-V are different
     /// toolchains, so these are two platforms, not one with a runtime switch. That is why
     /// the unit of `Platform` is the variant.
     #[test]
     fn load_esp32_variants_from_yaml() {
-        let tmp = tempfile::tempdir().unwrap();
-        write_yaml(
-            tmp.path(),
-            "esp32c6.yaml",
+        let c6 = Platform::parse_catalogue_yaml(
             r#"
 id: esp32c6
 name: ESP32-C6
@@ -1997,10 +1510,9 @@ architecture:
 # string (a block scalar would keep its trailing newline).
 library_hints: RISC-V RV32IMAC; no std-vs-no_std choice on this family.
 "#,
-        );
-        write_yaml(
-            tmp.path(),
-            "esp32s3.yaml",
+        )
+        .expect("the variant parses");
+        let s3 = Platform::parse_catalogue_yaml(
             r#"
 id: esp32s3
 name: ESP32-S3
@@ -2012,34 +1524,33 @@ architecture:
   endian: little
   target_triple: xtensa-esp32s3-espidf
 "#,
-        );
+        )
+        .expect("the variant parses");
 
-        let c6 = Platform::load(tmp.path().join("esp32c6.yaml")).unwrap();
         assert_eq!(c6.os, "esp-idf");
         assert_eq!(c6.family.as_deref(), Some("esp32"));
         assert_eq!(c6.architecture.target_triple, "riscv32imac-esp-espidf");
         let hints = c6
             .library_hints
             .as_deref()
-            .expect("the hints come from the YAML");
+            .expect("the hints come from the entry");
         assert_eq!(
             hints.iter().map(|h| h.text.as_str()).collect::<Vec<_>>(),
             vec!["RISC-V RV32IMAC; no std-vs-no_std choice on this family."],
-            "the prose the wizard shows and the fill prompt injects comes from the YAML"
+            "the prose the wizard shows and the fill prompt injects comes from the entry"
         );
         assert!(
             hints[0].source.is_none() && !hints[0].confirmed,
-            "a block scalar states no origin, so none is claimed for it"
+            "no origin was stated, so none is claimed for it"
         );
 
         // One family, two compilation targets.
-        let all = Platform::load_directory(tmp.path()).unwrap();
-        assert_eq!(all.len(), 2);
+        let both = [c6, s3];
         assert!(
-            all.iter().all(|p| p.family.as_deref() == Some("esp32")),
-            "both variants share the family: {all:?}"
+            both.iter().all(|p| p.family.as_deref() == Some("esp32")),
+            "both variants share the family"
         );
-        let triples: Vec<&str> = all
+        let triples: Vec<&str> = both
             .iter()
             .map(|p| p.architecture.target_triple.as_str())
             .collect();
@@ -2049,6 +1560,7 @@ architecture:
             "different architectures are different platforms: {triples:?}"
         );
     }
+
 
     /// Target-level sysroot sanity: a nonexistent or unpopulated sysroot must be
     /// flagged (the cross-build gate), while a populated one and host platforms
@@ -2184,72 +1696,6 @@ architecture:
             blocks: None,
         };
         assert!(host.sysroot_ok().0, "host must pass");
-    }
-
-    #[test]
-    fn discover_directory() {
-        let tmp = tempfile::tempdir().unwrap();
-        write_yaml(
-            tmp.path(),
-            "rpi5.yaml",
-            r#"
-id: rpi5
-name: Raspberry Pi 5
-os: linux
-architecture:
-  cpu_family: arm
-  cpu: armv8
-  endian: little
-  target_triple: arm-linux-gnueabihf
-toolchain:
-  c: clang
-  cpp: clang++
-  ar: llvm-ar
-  strip: llvm-strip
-  pkgconfig: /usr/bin/pkg-config
-sysroot:
-  root: /opt/rpi5-sysroot
-  lib_dirs:
-    - ${SYSROOT}/usr/lib/arm-linux-gnueabihf
-"#,
-        );
-        // A non-yaml file must be ignored.
-        write_yaml(tmp.path(), "README.txt", "not a platform");
-
-        let platforms = Platform::load_directory(tmp.path()).unwrap();
-        assert_eq!(platforms.len(), 1);
-        assert_eq!(platforms[0].id, "rpi5");
-    }
-
-    /// A picture named as a bare filename is resolved against the YAML that named it — one absolute
-    /// path reaches the graph, so no client has to know where the catalogue lives. An `http(s)` URL
-    /// is already absolute and is left alone.
-    #[test]
-    fn a_board_picture_resolves_beside_its_yaml_and_urls_are_left_alone() {
-        let tmp = tempfile::tempdir().unwrap();
-        write_yaml(
-            tmp.path(),
-            "board.yaml",
-            "id: board\nname: Board\nos: esp-idf\nchip: esp32s3\nimage: board.png\n",
-        );
-        write_yaml(
-            tmp.path(),
-            "remote.yaml",
-            "id: remote\nname: Remote\nos: linux\nchip: broadcom-bcm2712\n\
-             image: https://example.com/board.png\n",
-        );
-
-        let loaded = Platform::load_directory(tmp.path()).unwrap();
-        let board = loaded.iter().find(|p| p.id == "board").expect("board");
-        let expected = tmp.path().join("board.png").to_string_lossy().into_owned();
-        assert_eq!(board.image.as_deref(), Some(expected.as_str()));
-
-        let remote = loaded.iter().find(|p| p.id == "remote").expect("remote");
-        assert_eq!(
-            remote.image.as_deref(),
-            Some("https://example.com/board.png"),
-            "a URL is not a path to join"
-        );
     }
 
     /// A platform's `device:` block is what turns a target into something Spire
@@ -2399,15 +1845,14 @@ sysroot:
         assert!(platform.device_mcp_config().is_none());
     }
 
-    /// `device_platforms_in()` is the coordinator's view of the registry: only
-    /// platforms with a board. Takes an explicit directory so the test never
-    /// touches the process-global `SPIRE_PLATFORM_DIR`.
+    /// `device_platforms()` is the coordinator's view of the catalogue: only entries with a device
+    /// endpoint, read from the catalogue the graph answered.
     #[test]
     fn device_platforms_filters_the_registry() {
-        let tmp = tempfile::tempdir().unwrap();
-        write_yaml(
-            tmp.path(),
-            "rpi5.yaml",
+        let _lock = crate::PLATFORM_CATALOGUE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let rpi5 = Platform::parse_catalogue_yaml(
             r#"
 id: rpi5
 name: Raspberry Pi 5
@@ -2428,10 +1873,9 @@ device:
   mcp:
     url: http://rpi5.local:8737/mcp
 "#,
-        );
-        write_yaml(
-            tmp.path(),
-            "host.yaml",
+        )
+        .expect("rpi5 parses");
+        let host = Platform::parse_catalogue_yaml(
             r#"
 id: host
 name: Host
@@ -2449,9 +1893,11 @@ toolchain:
 sysroot:
   root: ""
 "#,
-        );
+        )
+        .expect("host parses");
+        let _catalogue = crate::CatalogueGuard::publish(vec![rpi5, host]);
 
-        let devices = Platform::device_platforms_in(tmp.path());
+        let devices = Platform::device_platforms();
 
         assert_eq!(devices.len(), 1, "host has no board: {devices:?}");
         assert_eq!(devices[0].id, "rpi5");
@@ -2461,9 +1907,10 @@ sysroot:
         );
     }
 
+
     // ============================================================================
-    // Catalogue schema — `validate_doc`, the one rule set the loader and the
-    // capture tool's `platform/validate` share
+    // Catalogue schema — `validate_doc`, the one rule set `platform/validate` and
+    // `platform/write` share
     // ============================================================================
 
     /// The refusals a YAML document earns, exactly as `Platform::load` asks for them: the document
@@ -2748,27 +2195,6 @@ sysroot:
 
     /// The caller-facing proof: one invalid entry fails the whole directory load and the error
     /// names the file and the field — no entry vanishes with a warning and reads as "no boards".
-    #[test]
-    fn one_invalid_entry_fails_the_whole_directory_load() {
-        let _lock = crate::PLATFORM_DIR_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let tmp = tempfile::tempdir().unwrap();
-        write_yaml(
-            tmp.path(),
-            "esp32s3.yaml",
-            "id: esp32s3\nname: ESP32-S3\nos: esp-idf\narchitecture:\n  cpu_family: xtensa\n  \
-             cpu: esp32s3\n  endian: little\n  target_triple: xtensa-esp-elf\n",
-        );
-        let err = Platform::load_directory(tmp.path())
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("esp32s3.yaml") && err.contains("`target_triple` is `xtensa-esp-elf`"),
-            "the failure names the file and the field: {err}"
-        );
-    }
-
     /// A catalogue entry renders and parses back with its **capability blocks** at top level and its
     /// **structured provenance** — the two things the old reader recovered by re-parsing the file.
     /// The render is the version history's canonical form, so this round-trip is what makes a
@@ -2828,7 +2254,7 @@ sysroot:
             rendered.contains("text: the Grove port shares I2C with the internal bus")
                 && rendered.contains("source: https://example.com/pinout")
                 && rendered.contains("confirmed: true"),
-            "the hints render as records, so a seed converts the first time it is exported: \
+            "the hints render as records, so a seed converts the first time it is rendered: \
              {rendered}"
         );
 
@@ -2842,7 +2268,7 @@ sysroot:
     }
 
     /// A seed written in the block-scalar spelling still loads: one hint per non-empty line, no
-    /// origin claimed for any of them — and the export writes the record form.
+    /// origin claimed for any of them — and the render writes the record form.
     #[test]
     fn a_prose_hint_block_scalar_loads_as_lines_with_no_origin() {
         let yaml = "id: esp32c6\nname: ESP32-C6\nos: esp-idf\nfamily: esp32\n\
@@ -2861,7 +2287,7 @@ sysroot:
         let rendered = chip.render_catalogue_yaml();
         assert!(
             rendered.contains("text:") && rendered.contains("confirmed: false"),
-            "the export writes the record form: {rendered}"
+            "the render writes the record form: {rendered}"
         );
         assert!(
             !rendered.contains("library_hints: |"),
@@ -2869,7 +2295,7 @@ sysroot:
         );
     }
 
-    /// The provenance rule, at the loader: a fact marked confirmed names its origin, and a hint that
+    /// The provenance rule, in the schema: a fact marked confirmed names its origin, and a hint that
     /// puts its origin in the `provenance:` map is refused by name (that was the pre-record
     /// spelling). An origin that is stated but unconfirmed is honest and is not refused.
     #[test]
@@ -2923,11 +2349,11 @@ sysroot:
         );
     }
 
-    /// **A rendered board is a document the loader accepts.** The render is what `platform/write`
-    /// exports and what a fresh graph is seeded from, so a board whose render restated its chip's
-    /// build facts — the model always holds `architecture`, `toolchain` and `sysroot`, empty or
-    /// defaulted — would export a file `validate_doc` refuses, and the next startup would refuse the
-    /// whole catalogue.
+    /// **A rendered board is a document the loader accepts.** The render is the version body
+    /// `platform_history` stores (and the form an entry is written in), so a board whose render
+    /// restated its chip's build facts — the model always holds `architecture`, `toolchain` and
+    /// `sysroot`, empty or defaulted — would be a document `validate_doc` refuses, and the chain
+    /// would carry a body no reader could trust.
     #[test]
     fn a_rendered_board_is_a_catalogue_document_the_loader_accepts() {
         let yaml = "id: m5stack-core-s3\nname: M5Stack Core S3\nos: esp-idf\nchip: esp32s3\n\
@@ -2938,7 +2364,7 @@ sysroot:
         assert_eq!(
             Platform::validate_doc(&doc),
             Vec::<String>::new(),
-            "the rendered board is refused by the loader: {rendered}"
+            "the rendered board is refused by the schema: {rendered}"
         );
         for absent in ["architecture", "toolchain", "sysroot"] {
             assert!(

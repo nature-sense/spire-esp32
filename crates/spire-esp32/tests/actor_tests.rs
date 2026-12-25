@@ -2765,24 +2765,29 @@ async fn test_project_build_root_gating_and_set() {
 
 // ── Device (on-hardware) MCP servers ────────────────────────────────────────
 
-/// Restores `SPIRE_PLATFORM_DIR` when the test ends, pass or fail. The var is
-/// process-global, so a leaked value would leak into every other test.
-struct PlatformDirEnv(Option<String>);
+/// Publish a catalogue for the duration of one test and put back what was there before — the
+/// catalogue snapshot is a process-global, so a test that leaves its own behind makes every later
+/// lookup in this binary answer with it.
+struct CatalogueEnv(Option<Vec<spire_esp32::platform::Platform>>);
 
-impl PlatformDirEnv {
-    fn at(dir: &std::path::Path) -> Self {
-        let previous = std::env::var("SPIRE_PLATFORM_DIR").ok();
-        std::env::set_var("SPIRE_PLATFORM_DIR", dir);
+impl CatalogueEnv {
+    fn publish(yaml: &[&str]) -> Self {
+        let previous = spire_esp32::platform::Platform::catalogue_snapshot();
+        let catalogue = yaml
+            .iter()
+            .map(|doc| {
+                spire_esp32::platform::Platform::parse_catalogue_yaml(doc)
+                    .expect("the fixture parses")
+            })
+            .collect();
+        spire_esp32::platform::Platform::publish_catalogue(catalogue);
         Self(previous)
     }
 }
 
-impl Drop for PlatformDirEnv {
+impl Drop for CatalogueEnv {
     fn drop(&mut self) {
-        match &self.0 {
-            Some(dir) => std::env::set_var("SPIRE_PLATFORM_DIR", dir),
-            None => std::env::remove_var("SPIRE_PLATFORM_DIR"),
-        }
+        spire_esp32::platform::Platform::publish_catalogue(self.0.take().unwrap_or_default());
     }
 }
 
@@ -2791,16 +2796,12 @@ impl Drop for PlatformDirEnv {
 /// from the graph, and reached only deliberately — a board that isn't there
 /// fails cleanly and bounded instead of parking the MCP client.
 #[tokio::test]
-// Serializing the process-global `SPIRE_PLATFORM_DIR` is the whole point of the
-// guard, so it is intentionally held across awaits (same as the build_manager
-// fixtures that mutate the registry).
+// The catalogue is a process-global, so the guard is intentionally held across awaits.
 #[allow(clippy::await_holding_lock)]
 async fn test_device_servers_come_from_the_platform_registry() {
-    let _guard = spire_esp32::PLATFORM_DIR_TEST_LOCK.lock().unwrap();
+    let _guard = spire_esp32::PLATFORM_CATALOGUE_TEST_LOCK.lock().unwrap();
 
-    let platform_dir = tempfile::tempdir().expect("platform dir");
-    std::fs::write(
-        platform_dir.path().join("rpi5.yaml"),
+    let _catalogue = CatalogueEnv::publish(&[
         r#"
 id: rpi5
 name: Raspberry Pi 5
@@ -2824,11 +2825,7 @@ device:
   deploy:
     dest: /home/pi/ai-traps
 "#,
-    )
-    .expect("write rpi5.yaml");
-    // Host-only: no board, so it must never show up as a device.
-    std::fs::write(
-        platform_dir.path().join("host.yaml"),
+        // Host-only: no board, so it must never show up as a device.
         r#"
 id: host
 name: Host
@@ -2846,9 +2843,7 @@ toolchain:
 sysroot:
   root: ""
 "#,
-    )
-    .expect("write host.yaml");
-    let _env = PlatformDirEnv::at(platform_dir.path());
+    ]);
 
     let system = ActorSystem::new();
     let (graph_tx, _) = system.spawn(MemoryGraphActor::new());
@@ -3111,7 +3106,7 @@ sysroot:
 #[ignore = "requires a live board running spire-target-mcp (see ISSUES.md 3f)"]
 #[allow(clippy::await_holding_lock)]
 async fn live_device_test_runs_a_cross_built_binary_on_the_board() {
-    let _guard = spire_esp32::PLATFORM_DIR_TEST_LOCK.lock().unwrap();
+    let _guard = spire_esp32::PLATFORM_CATALOGUE_TEST_LOCK.lock().unwrap();
 
     let binary = std::env::var("SPIRE_LIVE_DEVICE_BINARY")
         .expect("set SPIRE_LIVE_DEVICE_BINARY to the cross-built test binary to deploy");

@@ -10,8 +10,6 @@ use crate::platform::{
     Platform, PlatformArchitecture, PlatformDeploy, PlatformDevice, PlatformDeviceMcp,
     PlatformSysroot, PlatformToolchain,
 };
-use spire_core::subsystems::graph::memory_graph::MemoryGraphMessage;
-use tokio::sync::{mpsc, oneshot};
 
 /// Serialize a platform definition into the registry JSON structure the knowledge
 /// crate stores as a `Platform` node.
@@ -137,312 +135,85 @@ pub fn platform_to_registry_json(p: &Platform) -> serde_json::Value {
     })
 }
 
-/// A platform as the **bootstrap payload**: the registry JSON (the typed props) with the entry's
-/// capability blocks attached, **flattened** for the seeder.
+/// A platform as the **write payload**: the registry JSON (the typed props) with the entry's
+/// capability blocks attached, **flattened** for the graph writer.
 ///
 /// The seeder lives in `spire-core`, which does not depend on this crate, so it cannot walk the
-/// registry's YAML trees; it consumes the flattened structure
+/// registry's trees; it consumes the flattened structure
 /// [`crate::capability_vocabulary::seeder_input`] produces — `capabilities` as node names,
-/// `realizes`/`carries` as edge lists, `pins` passed through. Attaching the *raw* blocks
-/// ([`capability_blocks`]) instead would compile and read fine on this side while the other side
-/// found no array to iterate, seeding platform nodes and **no capabilities at all** — which is why
-/// this is a function with a test rather than three lines inside a startup phase.
-pub fn platform_seed_payload(p: &Platform) -> serde_json::Value {
-    platform_seed_payload_in(p, &crate::platform::Platform::stores())
-}
-
-/// [`platform_seed_payload`] against a store list the caller has **already derived**.
+/// `realizes`/`carries` as edge lists, `pins` passed through. Attaching the *raw* blocks instead
+/// would compile and read fine on this side while the other side found no array to iterate, seeding
+/// platform nodes and **no capabilities at all** — which is why this is a function with a test
+/// rather than three lines inside a write.
 ///
-/// The blocks are read from `stores`, never re-derived from the environment: a caller that just
-/// looked the entry up through [`crate::platform::Platform::load_registry_in`] has asked once, and
-/// a second `stores()` read can answer differently — an entry the lookup *found* then seeds with
-/// no capability blocks at all. One derivation, handed to both reads, is what keeps the entry and
-/// its blocks the same file, the same rule [`capability_blocks_in`] draws.
-pub fn platform_seed_payload_in(p: &Platform, stores: &[std::path::PathBuf]) -> serde_json::Value {
+/// The blocks come from the entry itself ([`Platform::blocks`]) and nowhere else: there is no file
+/// to fall back to, so a `Platform` that declares nothing is a platform with no capabilities.
+pub fn platform_seed_payload(p: &Platform) -> serde_json::Value {
     let mut node = platform_to_registry_json(p);
-    if let Some(blocks) = capability_blocks_in(p, stores) {
-        node["capability_blocks"] = crate::capability_vocabulary::seeder_input(&blocks);
+    if let Some(blocks) = &p.blocks {
+        node["capability_blocks"] = crate::capability_vocabulary::seeder_input(blocks);
     }
     node
-}
-
-/// How a seed treats an entry the graph already holds.
-///
-/// The difference is a *policy*, not a mechanism: the graph is the catalogue, so an entry it holds
-/// under the current schema is the record. Startup must never overwrite it — the files are the
-/// import fixture that used to be the master, and clobbering an edited board with a stale fixture is
-/// the failure this whole migration removes. An explicit `platforms/reload` is the opposite request:
-/// "re-read the fixtures now", which replaces what the graph holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SeedMode {
-    /// Write only the entries the graph does not hold yet — the startup path.
-    MissingOnly,
-    /// Replace every entry from the catalogue files — `platforms/reload`.
-    Replace,
-}
-
-/// Import the catalogue from the YAML stores into `graph`. Returns the number of entries the files
-/// hold.
-///
-/// The **same** graph the startup phase seeded must be passed: the app seeds its shared knowledge
-/// store, the CLI its project graph.
-///
-/// [`SeedMode::MissingOnly`] leaves every entry the graph already holds under the current catalogue
-/// schema exactly as it is (the graph-side writer in `spire-core` decides that, entry by entry), so
-/// re-running startup is a no-op for an edited catalogue; [`SeedMode::Replace`] publishes each entry
-/// through [`crate::platform_write::publish`], which replaces the node, its edges and the `via` edges
-/// it no longer declares.
-///
-/// Each entry's blocks are attached once, before both the payload and the history read them; the
-/// seeded entries are then recorded as catalogue versions ([`crate::platform_history`]), so the
-/// chain reflects every change the seed imports and an unchanged entry appends nothing.
-pub async fn seed_platforms(
-    graph: &mpsc::Sender<MemoryGraphMessage>,
-    mode: SeedMode,
-) -> Result<usize, String> {
-    // One derivation of the three stores, handed to both the lookup and the block read: a second
-    // `stores()` read can be answered by a different list, and an entry the lookup found would
-    // then seed with no capability blocks. See `Platform::load_registry_in`.
-    let stores = crate::platform::Platform::stores();
-    let mut platforms = crate::platform::Platform::load_registry_in(&stores)
-        .map_err(|e| format!("cannot read the platform stores: {e}"))?;
-    // Attach each entry's blocks **once**, here: the seed payload, the version render and the
-    // fingerprint then all read the same trees, instead of the payload re-reading the file behind
-    // the entry's back.
-    for platform in &mut platforms {
-        platform.blocks = capability_blocks_in(platform, &stores);
-    }
-    let count = platforms.len();
-
-    match mode {
-        SeedMode::MissingOnly => {
-            let payload: Vec<serde_json::Value> = platforms
-                .iter()
-                .map(|p| platform_seed_payload_in(p, &stores))
-                .collect();
-            let (tx, rx) = oneshot::channel();
-            graph
-                .send(MemoryGraphMessage::BootstrapPlatforms {
-                    platforms: payload,
-                    reply_to: tx,
-                })
-                .await
-                .map_err(|_| "memory graph unavailable".to_string())?;
-            match rx.await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => return Err(format!("platform bootstrap failed: {e}")),
-                Err(e) => return Err(format!("platform bootstrap response error: {e}")),
-            }
-        }
-        // One entry at a time through the same door a capture writes through, so a reload and an
-        // edit cannot disagree about what an entry's write does.
-        SeedMode::Replace => {
-            for platform in &platforms {
-                crate::platform_write::publish(graph, platform).await?;
-            }
-        }
-    }
-
-    // Append a catalogue version for any entry whose content moved. The seed has already landed, so
-    // a history write that fails is logged and the seed still answers: the chain is the record, not
-    // a gate on the catalogue being seeded. Recording an unchanged entry is a no-op, so a
-    // regenerate that changes nothing cannot grow the chain.
-    for platform in &platforms {
-        if let Err(e) = crate::platform_history::record_platform_version(graph, platform).await {
-            tracing::warn!(
-                "[PlatformCodec] could not record a version of '{}': {e}",
-                platform.id
-            );
-        }
-    }
-
-    // **Read the graph back and publish it as the process's catalogue.** Not the list above: under
-    // `MissingOnly` the graph kept every entry it already held, which is not what the files say — an
-    // edited board the files do not carry is in the graph and must be in the snapshot too. This is
-    // the one read that makes `Platform::load_registry` / `from_registry` answer as the graph does
-    // for the rest of the process, and it is why the reload is a read-back rather than a second
-    // write. A failed read-back is logged, not returned: the catalogue is seeded either way, and the
-    // next reader that reaches the graph publishes again.
-    match crate::platform_catalogue::load_catalogue(graph).await {
-        Ok(catalogue) => crate::platform::Platform::publish_catalogue(catalogue),
-        Err(e) => tracing::warn!("[PlatformCodec] the catalogue was seeded but not read back: {e}"),
-    }
-    Ok(count)
-}
-
-/// The capability blocks an entry declares — `capabilities:`, `realized:`, `pins:`, `companions:`,
-/// `devices:` — as the raw trees they were written as.
-///
-/// A `Platform` decoded from a graph node carries them (`Platform::blocks`), and those answer
-/// directly — one derivation, not a second read. An entry loaded straight from YAML has them at the
-/// top level of its document instead, so those are read from the catalogue file. Raw on purpose:
-/// these are trees a flat prop map cannot hold, so they travel as they were written.
-///
-/// `None` when the entry declares none of them, which is the common case: a board with no declared
-/// capabilities is not an error, it is a board with no declared capabilities.
-pub fn capability_blocks(platform: &crate::platform::Platform) -> Option<serde_json::Value> {
-    capability_blocks_in(platform, &crate::platform::Platform::stores())
-}
-
-/// [`capability_blocks`] against a store list the caller has **already derived**.
-///
-/// The three stores are the environment's answer — `$SPIRE_BOARD_DIR`, `$SPIRE_PLATFORM_DIR`,
-/// `$SPIRE_CHIP_DIR`, each falling back to the next — so asking for them is a read of a
-/// process-global, and two reads are not one answer. A caller that looks an entry up and then wants
-/// its blocks (`BoardFacts::load`) has already asked once; asking again can be answered by a
-/// different list, and an entry the lookup *found* then has no blocks at all: a board that
-/// "declares no wiring at all", which refuses a design for what moved under the process rather than
-/// for anything the design says. One derivation, handed to both reads, is what keeps the entry and
-/// its blocks the same file.
-pub fn capability_blocks_in(
-    platform: &crate::platform::Platform,
-    stores: &[std::path::PathBuf],
-) -> Option<serde_json::Value> {
-    // If the entry already carries its blocks — a graph node decoded by the codec — use them rather
-    // than re-reading the file: one derivation, not a second source. A `Platform` loaded straight
-    // from YAML has `blocks == None` (the catalogue keeps them at top level), so this still falls
-    // through to the store read for the seed path.
-    if let Some(blocks) = &platform.blocks {
-        return Some(blocks.clone());
-    }
-    let name = format!("{}.yaml", platform.id);
-    let path = stores
-        .iter()
-        .map(|dir| dir.join(&name))
-        .find(|path| path.is_file())?;
-    let doc: serde_json::Value = serde_yaml::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
-    let mut out = serde_json::Map::new();
-    for key in ["capabilities", "realized", "pins", "companions", "devices"] {
-        if let Some(block) = doc.get(key) {
-            out.insert(key.to_string(), block.clone());
-        }
-    }
-    (!out.is_empty()).then(|| serde_json::Value::Object(out))
 }
 
 #[cfg(test)]
 mod capability_block_tests {
     use super::*;
 
-    /// The blocks come back as **written** — a tree, not flattened — and an entry that declares none
-    /// returns `None` rather than an empty object, so "declares nothing" stays distinguishable from
-    /// "declares something empty".
+    /// A board declaring nothing produces the registry JSON and no `capability_blocks` at all: the
+    /// flattened block list is omitted rather than written empty, so "declares nothing" stays
+    /// distinguishable from "declares something empty".
     #[test]
-    fn capability_blocks_come_back_as_a_tree() {
-        let _lock = crate::PLATFORM_DIR_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let tmp = tempfile::tempdir().unwrap();
-        let (platforms, chips) = (tmp.path().join("platforms"), tmp.path().join("chips"));
-        std::fs::create_dir_all(&platforms).unwrap();
-        std::fs::create_dir_all(&chips).unwrap();
-        let _env = crate::platform::PlatformDirGuard::set(&platforms);
-
-        std::fs::write(
-            chips.join("esp32p4.yaml"),
-            "id: esp32p4\nname: ESP32-P4\nos: esp-idf\ncapabilities:\n  media:\n    video:\n      \
-             encode: { codec: h264 }\n",
-        )
-        .unwrap();
-        std::fs::write(
-            platforms.join("plain.yaml"),
-            "id: plain\nname: Plain\nos: linux\n",
-        )
-        .unwrap();
-
-        let chip = crate::platform::Platform::load_directory(&chips)
-            .unwrap()
-            .pop()
-            .unwrap();
-        let blocks = capability_blocks(&chip).expect("the chip declares capabilities");
-        assert_eq!(
-            blocks["capabilities"]["media"]["video"]["encode"]["codec"], "h264",
-            "the tree survives intact"
-        );
-
-        let plain = crate::platform::Platform::load_directory(&platforms)
-            .unwrap()
-            .pop()
-            .unwrap();
+    fn a_platform_declaring_no_blocks_carries_none() {
+        let platform = Platform {
+            id: "plain".into(),
+            name: "Plain".into(),
+            os: "linux".into(),
+            architecture: PlatformArchitecture::default(),
+            toolchain: PlatformToolchain::default(),
+            sysroot: PlatformSysroot::default(),
+            device: None,
+            family: None,
+            chip: None,
+            bsp: None,
+            image: None,
+            library_hints: None,
+            provenance: None,
+            blocks: None,
+        };
         assert!(
-            capability_blocks(&plain).is_none(),
-            "nothing declared, nothing sent"
+            platform_seed_payload(&platform).get("capability_blocks").is_none(),
+            "nothing declared, nothing attached"
         );
     }
 
-    /// **The blocks are read from the store list handed in, not derived from the environment a
-    /// second time.**
-    ///
-    /// `BoardFacts::load` finds a board and then reads its blocks. Deriving the three stores afresh
-    /// for that second read let a store that moved between the two reads answer the lookup and miss
-    /// the blocks — a board *found* and returned with no `pins` at all, so a design was refused for
-    /// wiring the board declares ("it declares no wiring at all") because of what a process-global
-    /// did in between. The list is an argument now, and this pins that it is the only input: the
-    /// environment's own stores hold the entry throughout, so what decides is the list.
-    #[test]
-    fn the_blocks_come_from_the_store_list_handed_in_and_not_from_the_environment() {
-        let _lock = crate::PLATFORM_DIR_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let tmp = tempfile::tempdir().unwrap();
-        let boards = tmp.path().join("boards");
-        std::fs::create_dir_all(&boards).unwrap();
-        let _env = crate::platform::PlatformDirGuard::set(&boards);
-
-        std::fs::write(
-            boards.join("wired.yaml"),
-            "id: wired\nname: Wired\nos: esp-idf\npins:\n  i2c: { sda: GPIO7, scl: GPIO8 }\n",
-        )
-        .unwrap();
-        let board = crate::platform::Platform::load_directory(&boards)
-            .unwrap()
-            .pop()
-            .unwrap();
-
-        assert!(
-            capability_blocks(&board).is_some(),
-            "the environment's stores do hold the entry, which is what makes the list decisive"
-        );
-        assert!(
-            capability_blocks_in(&board, &[boards.clone()]).is_some(),
-            "a list naming the board's store finds its blocks"
-        );
-        assert!(
-            capability_blocks_in(&board, &[]).is_none(),
-            "a list that omits the store finds nothing — the environment is not read again"
-        );
-    }
-
-    /// The bootstrap payload carries the blocks **flattened** into the structure `spire-core`'s seeder
+    /// The payload carries the blocks **flattened** into the structure `spire-core`'s writer
     /// consumes — `capabilities` as names, `realizes`/`carries`/`devices` as edge/part lists — never
-    /// the raw tree.
-    /// A raw tree compiles and reads fine on this side while the seeder finds no array to iterate,
-    /// seeding platform nodes and no capability nodes or edges at all; this is the test that pins
-    /// the handoff, which nothing on either side covered before.
+    /// the raw tree. A raw tree compiles and reads fine on this side while the writer finds no array
+    /// to iterate, seeding platform nodes and no capability nodes or edges at all; this is the test
+    /// that pins the handoff.
     #[test]
-    fn the_seed_payload_flattens_the_blocks_the_seeder_consumes() {
-        let _lock = crate::PLATFORM_DIR_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let tmp = tempfile::tempdir().unwrap();
-        let (boards, platforms) = (tmp.path().join("boards"), tmp.path().join("platforms"));
-        std::fs::create_dir_all(&boards).unwrap();
-        std::fs::create_dir_all(&platforms).unwrap();
-        let _env = crate::platform::PlatformDirGuard::set(&platforms);
-
-        std::fs::write(
-            boards.join("board.yaml"),
-            "id: board\nname: Board\nos: esp-idf\nchip: esp32p4\n\
-             realized:\n  media:\n    camera: { interface: mipi-csi, via: esp32p4 }\n\
-             devices:\n  display: { role: media.camera, part: GC0308, bus: camera }\n\
-             companions:\n  - chip: esp32c5\n    role: radio\n",
-        )
-        .unwrap();
-
-        let board = crate::platform::Platform::load_directory(&boards)
-            .unwrap()
-            .pop()
-            .unwrap();
+    fn the_write_payload_flattens_the_blocks_the_writer_consumes() {
+        let board = Platform {
+            id: "board".into(),
+            name: "Board".into(),
+            os: "esp-idf".into(),
+            architecture: PlatformArchitecture::default(),
+            toolchain: PlatformToolchain::default(),
+            sysroot: PlatformSysroot::default(),
+            device: None,
+            family: None,
+            chip: Some("esp32p4".into()),
+            bsp: None,
+            image: None,
+            library_hints: None,
+            provenance: None,
+            blocks: Some(serde_json::json!({
+                "realized": { "media": { "camera": { "interface": "mipi-csi", "via": "esp32p4" } } },
+                "devices": { "display": { "role": "media.camera", "part": "GC0308", "bus": "camera" } },
+                "companions": [{ "chip": "esp32c5", "role": "radio" }]
+            })),
+        };
         let payload = platform_seed_payload(&board);
         let blocks = payload
             .get("capability_blocks")
@@ -450,7 +221,7 @@ mod capability_block_tests {
 
         assert!(
             blocks["capabilities"].is_array(),
-            "the seeder iterates an array of names: {blocks}"
+            "the writer iterates an array of names: {blocks}"
         );
         assert_eq!(blocks["capabilities"], serde_json::json!(["media.camera"]));
         assert_eq!(blocks["realizes"][0]["capability"], "media.camera");
@@ -462,7 +233,7 @@ mod capability_block_tests {
         assert_eq!(
             blocks["devices"][0]["roles"],
             serde_json::json!(["media.camera"]),
-            "a bare `role:` is normalized to a one-role list, the structure the seeder iterates"
+            "a bare `role:` is normalized to a one-role list, the structure the writer iterates"
         );
         assert_eq!(blocks["devices"][0]["properties"]["part"], "GC0308");
         assert!(
@@ -472,49 +243,8 @@ mod capability_block_tests {
         );
         assert!(
             blocks.get("realized").is_none() && blocks.get("companions").is_none(),
-            "the raw keys must not travel: the seeder reads `realizes`/`carries`: {blocks}"
+            "the raw keys must not travel: the writer reads `realizes`/`carries`: {blocks}"
         );
-
-        // The store list is the only input: handed the board's store the payload carries its
-        // blocks, handed no store it carries none — whatever the environment says. That is what
-        // lets a lookup and its blocks come from one derivation.
-        assert!(
-            platform_seed_payload_in(&board, std::slice::from_ref(&boards))
-                .get("capability_blocks")
-                .is_some(),
-            "a list naming the board's store attaches the blocks"
-        );
-        assert!(
-            platform_seed_payload_in(&board, &[])
-                .get("capability_blocks")
-                .is_none(),
-            "an empty list attaches no blocks — the environment is not read again"
-        );
-    }
-
-    /// A platform that already carries its blocks — decoded from a graph node — answers from the
-    /// model, not the file: the store list can be empty and the blocks still come back. The same
-    /// "one derivation" property, now that the blocks travel on the entry itself.
-    #[test]
-    fn a_platform_carrying_its_blocks_answers_from_the_model_not_the_file() {
-        let board = Platform {
-            id: "wired".into(),
-            name: "Wired".into(),
-            os: "esp-idf".into(),
-            architecture: PlatformArchitecture::default(),
-            toolchain: PlatformToolchain::default(),
-            sysroot: PlatformSysroot::default(),
-            device: None,
-            family: None,
-            chip: Some("esp32s3".into()),
-            bsp: None,
-            image: None,
-            library_hints: None,
-            provenance: None,
-            blocks: Some(serde_json::json!({ "pins": { "i2c": { "sda": "GPIO7" } } })),
-        };
-        let blocks = capability_blocks_in(&board, &[]).expect("the model's blocks are used");
-        assert_eq!(blocks["pins"]["i2c"]["sda"], "GPIO7");
     }
 }
 
@@ -625,7 +355,7 @@ mod tests {
     use super::*;
     use crate::platform::{Platform, PlatformArchitecture, PlatformSysroot, PlatformToolchain};
 
-    /// An embedded variant, as the struct the CLI and the seed loader produce.
+    /// An embedded variant, as the struct a capture produces.
     fn esp32c6() -> Platform {
         Platform {
             id: "esp32c6".into(),

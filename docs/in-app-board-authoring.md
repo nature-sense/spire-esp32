@@ -100,16 +100,18 @@ The capability vocabulary is `include_str!("capabilities.yaml")` in
 `spire_core::app_model::capability_vocabulary` — **compiled into the binary**
 (the yaml sits beside the module in `spire-core/src/app_model/`), and that copy is the
 **floor**. Adding a board/chip *within the existing vocabulary* (like the ESP32-C6) is
-data-only, no rebuild. Adding a genuinely new capability *name* is a line in
-`capabilities.yaml` in the app's config directory: Phase 21 made the vocabulary
-runtime-loadable as an **additive overlay**, so "one line in the vocabulary" is a data
-write + re-seed instead of a recompile.
+data-only, no rebuild. Adding a genuinely new capability *name* is an addition over that
+floor: Phase 21 made the vocabulary runtime-loadable as an **additive overlay** and Phase 6
+moved the overlay off the disk — its additions live on a `capability_vocabulary` node in the
+shared knowledge store and are written with the `capabilities/add` tool, so "one line in the
+vocabulary" is a tool call instead of a recompile.
 
-The overlay is read at startup (`VocabularyInstallPhase`) and again on `platforms/reload`
-(`capability_overlay.rs`), and it may add a name, an `enum[...]` option or a category —
-never remove or change the structure of what the binary validates against, because a file that could
-weaken a structure would make every "strict on structure" guarantee local to the machine it was
-checked on. So a new *name* is a person's to add; a new *structure* is still a rebuild.
+The overlay is read at startup (`VocabularyInstallPhase`, and the FFI's own read) and again on
+`platforms/reload` (`capability_overlay.rs`), and it may add a name, an `enum[...]` option or a
+category — never remove or change the structure of what the binary validates against, because an
+overlay that could weaken a structure would make every "strict on structure" guarantee local to
+the machine it was checked on. So a new *name* is a person's to add; a new *structure* is still a
+rebuild.
 `docs/runtime-loadable-vocabulary-plan.md` is the plan that took the fork.
 
 ## MVP vs later

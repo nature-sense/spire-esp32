@@ -145,34 +145,30 @@ impl BoardFacts {
         }
     }
 
-    /// Read a board out of **the catalogue** — the graph's last answer when the graph has one, the
-    /// `boards/` store only while it has none (`Platform::load_registry`), so the facts a design is
-    /// checked against are the facts the graph holds and a board captured into the graph is checked
-    /// against what it says now, not against an older export.
+    /// Read a board out of **the catalogue** — the graph's last answer
+    /// ([`crate::platform::Platform::catalogue`]) — so the facts a design is checked against are the
+    /// facts the graph holds, and a board captured into the graph is checked against what it says
+    /// now, not against an older export. There is no store to fall back to.
     ///
     /// One read of the catalogue serves the entry, its blocks and its chip: the chip is looked up in
-    /// the same slice ([`crate::platform_catalogue::entry_in`]), never in a second store read, so a
-    /// store that moved under the process cannot make a board that was *found* come back with no
-    /// `pins` at all — the design then refused for hardware the board does have ("it declares no
-    /// wiring at all").
+    /// the same slice ([`crate::platform_catalogue::entry_in`]), never in a second read, so a board
+    /// that was *found* cannot come back with no `pins` at all — the design then refused for
+    /// hardware the board does have ("it declares no wiring at all").
     pub fn load(board_id: &str) -> Result<BoardFacts, String> {
         let id = board_id.trim();
         if id.is_empty() {
             return Err("the design names no board".to_string());
         }
-        let stores = crate::platform::Platform::stores();
-        let catalogue = crate::platform::Platform::load_registry()
-            .map_err(|e| format!("the board catalogue could not be read: {e}"))?;
+        let catalogue = crate::platform::Platform::catalogue();
         let platform = crate::platform_catalogue::entry_in(&catalogue, id).ok_or_else(|| {
             format!(
-                "'{id}' is not a board in this machine's catalogue — a board is \
-                 `boards/<id>.yaml`, and its `id:` is the name a design states"
+                "'{id}' is not a board in this machine's catalogue — a board is captured into \
+                 the catalogue first, and its id is the name a design states"
             )
         })?;
-        // A graph entry carries its blocks; a file-derived one does not (`Platform::blocks` is the
-        // node's field), so `capability_blocks_in` falls back to reading the same store list.
-        let mut blocks = crate::actors::platform_codec::capability_blocks_in(&platform, &stores)
-            .unwrap_or(Value::Null);
+        // A graph entry carries its blocks on its node (`Platform::blocks`); an entry that declares
+        // none has none — there is no file to read them from.
+        let mut blocks = platform.blocks.clone().unwrap_or(Value::Null);
         // **A board declares what it realizes; its chip declares what the silicon *is*.** Most boards
         // do not restate the chip's radio, and one that did would be a second source for a fact the
         // chip already states. So the chip's `capabilities:` is folded into the block here — with the
@@ -184,7 +180,7 @@ impl BoardFacts {
             .map(str::trim)
             .filter(|chip| !chip.is_empty())
             .and_then(|chip| crate::platform_catalogue::entry_in(&catalogue, chip))
-            .and_then(|chip| crate::actors::platform_codec::capability_blocks_in(&chip, &stores))
+            .and_then(|chip| chip.blocks)
             .and_then(|chip_blocks| chip_blocks.get("capabilities").cloned());
         if let Some(chip_capabilities) = chip_capabilities {
             if !blocks.is_object() {

@@ -3,7 +3,7 @@
 
 //! **The catalogue read** — the graph's `Platform` nodes as [`Platform`] entries.
 //!
-//! The catalogue lives in the graph (see `docs/platform-graph-source-of-truth.md`); this module is
+//! The catalogue lives in the graph and nowhere else (see `docs/platform-graph-source-of-truth.md`); this module is
 //! the one reader that turns the graph's `Platform` nodes back into the typed entries every caller
 //! works with. One reader, so "what does the graph hold" has one answer: the listing, a resolution
 //! and any later caller all decode through [`catalogue_from_nodes`], which is also the only place
@@ -12,11 +12,8 @@
 //! # One derivation, no second source
 //!
 //! [`resolve_in`] takes a board's build facts from the **chip in the same catalogue** rather than
-//! from a file on disk — it is [`Platform::from_catalogue`], the same rule the synchronous lookup
-//! applies. `Platform::build_facts` reads the chip store, which is right for an entry loaded out of
-//! YAML, but a catalogue read from the graph must not then consult a file for half of its answer —
-//! that is the second source this migration exists to remove. A chip the catalogue does not hold
-//! leaves the board's own facts alone, exactly as `build_facts` does.
+//! from anywhere else — it is [`Platform::from_catalogue`], the same rule the synchronous lookup
+//! applies. A chip the catalogue does not hold leaves the board's own facts alone.
 //!
 //! # The sync lookup reads this module's answer, through a snapshot
 //!
@@ -29,9 +26,9 @@
 //!
 //! # An empty graph is an empty catalogue, not an error
 //!
-//! A graph that has not been seeded yet answers with no nodes. That is a state a caller may fall
-//! back from (the YAML seeds are still the import fixtures); a *failed* read is an `Err` and stays
-//! one, because "no entries" and "could not read entries" are different answers.
+//! A graph that holds no catalogue yet answers with no nodes — a fresh store, before anything is
+//! captured. That is an empty catalogue, not an error; a *failed* read is an `Err` and stays one,
+//! because "no entries" and "could not read entries" are different answers.
 
 use serde_json::Value;
 use spire_core::subsystems::graph::memory_graph::MemoryGraphMessage;
@@ -43,8 +40,7 @@ use crate::platform::Platform;
 /// Every catalogue entry the graph holds, in the store's order, deduplicated by id.
 ///
 /// The graph keys a platform node by its id (`id` is the node name), so a duplicate is a store
-/// accident rather than two entries; the first one wins, the same precedence rule the YAML union
-/// (`Platform::load_registry_in`) draws, so a listing cannot show one entry twice.
+/// accident rather than two entries; the first one wins, so a listing cannot show one entry twice.
 pub async fn load_catalogue(
     graph: &mpsc::Sender<MemoryGraphMessage>,
 ) -> Result<Vec<Platform>, String> {
@@ -106,9 +102,8 @@ pub fn resolve_in(catalogue: &[Platform], id: &str) -> Option<Platform> {
 /// This is the form a write must start from. [`resolve_in`] exists for *readers*: a build or a
 /// wizard wants a board's triple, and taking it from the chip in the same catalogue is one
 /// derivation. A writer must not: a resolved board carries its chip's `architecture`, `toolchain`
-/// and `sysroot`, so publishing it would stamp those facts on the board node and render them into
-/// the board's export — a board restating its chip's build facts, which is exactly what the
-/// catalogue schema refuses.
+/// and `sysroot`, so publishing it would stamp those facts on the board node — a board restating
+/// its chip's build facts, which is exactly what the catalogue schema refuses.
 pub fn entry_in(catalogue: &[Platform], id: &str) -> Option<Platform> {
     catalogue.iter().find(|p| p.id == id).cloned()
 }

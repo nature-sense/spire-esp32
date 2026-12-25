@@ -1,28 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 NatureSense
 
-//! End-to-end test for `platforms/reload` (`platform_codec::seed_platforms`): write catalogue YAML
-//! the way a capture does, seed the real graph, and prove the entry reads back — then edit it and
-//! prove the re-seed **replaces** the old capability instead of accumulating it.
+//! End-to-end tests for the catalogue as **the graph, and nothing else**: an entry published into
+//! the real memory-graph actor reads back through `resolved_profile`, an edit replaces what was
+//! there, and a read-back (`platforms/reload`) answers with what the graph holds.
 //!
-//! The graph is the same actor the app runs, so this is the reload half of the `board/capture`
-//! loop: a capture whose board does not appear in `resolved_profile` has not succeeded. Since the
-//! graph became the catalogue, the two seeds are different requests: startup imports **only** what
-//! the graph does not hold (`SeedMode::MissingOnly`), while `platforms/reload` replaces every entry
-//! from its file (`SeedMode::Replace`) — both are exercised here.
+//! Nothing here writes a catalogue file and nothing reads one: the entries are published through
+//! `platform_write::publish` — the door a capture uses — and the only thing on disk is a board's
+//! **picture**, which is an asset the screen draws rather than a definition.
 
 use spire_core::actors::{Actor, MemoryGraphActor, MemoryGraphMessage};
-use spire_esp32::actors::platform_codec::{platform_json_to_spire, seed_platforms, SeedMode};
-use spire_esp32::actors::platform_tools::{reload_handler, set_board_image};
+use spire_esp32::actors::platform_codec::platform_json_to_spire;
+use spire_esp32::actors::platform_tools::{add_handler, reload_handler, set_board_image, write_handler};
 use spire_esp32::capabilities::resolved_profile;
+use spire_esp32::platform::Platform;
 use tokio::sync::{mpsc, oneshot};
 
-/// Scopes the three catalogue stores to a fixture and restores them on drop.
-struct StoreGuard {
+/// Scopes an environment variable and restores it on drop.
+struct EnvGuard {
     previous: Vec<(&'static str, Option<String>)>,
 }
 
-impl StoreGuard {
+impl EnvGuard {
     fn set(pairs: &[(&'static str, &std::path::Path)]) -> Self {
         let previous = pairs
             .iter()
@@ -35,7 +34,7 @@ impl StoreGuard {
     }
 }
 
-impl Drop for StoreGuard {
+impl Drop for EnvGuard {
     fn drop(&mut self) {
         for (key, value) in &self.previous {
             match value {
@@ -63,45 +62,56 @@ async fn spawn_graph(name: &str) -> mpsc::Sender<MemoryGraphMessage> {
     tx
 }
 
+/// Publish a catalogue for the duration of one test and put back what was there before.
+///
+/// The snapshot is a process-global, and a test that leaves its own catalogue behind makes every
+/// later lookup in this binary answer with it. `None` and an empty catalogue answer the same
+/// lookup, so an empty one is what "there was nothing" is restored to.
+struct CatalogueGuard {
+    previous: Option<Vec<Platform>>,
+}
+
+impl CatalogueGuard {
+    fn publish(catalogue: Vec<Platform>) -> Self {
+        let previous = Platform::catalogue_snapshot();
+        Platform::publish_catalogue(catalogue);
+        Self { previous }
+    }
+}
+
+impl Drop for CatalogueGuard {
+    fn drop(&mut self) {
+        Platform::publish_catalogue(self.previous.take().unwrap_or_default());
+    }
+}
+
+/// A catalogue entry from the YAML a capture would have written, capability blocks included — the
+/// form `platform/write` parses and [`spire_esp32::platform_write::publish`] publishes.
+fn entry(yaml: &str) -> Platform {
+    Platform::parse_catalogue_yaml(yaml).expect("the fixture parses")
+}
+
 #[tokio::test]
-async fn a_capture_lands_in_the_graph_and_a_reload_replaces_it() {
-    let _lock = spire_esp32::PLATFORM_DIR_TEST_LOCK
+async fn a_captured_entry_reads_back_and_an_edit_replaces_it() {
+    let _lock = spire_esp32::PLATFORM_CATALOGUE_TEST_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    let tmp = tempfile::tempdir().unwrap();
-    let (boards, chips, platforms) = (
-        tmp.path().join("boards"),
-        tmp.path().join("chips"),
-        tmp.path().join("platforms"),
-    );
-    for dir in [&boards, &chips, &platforms] {
-        std::fs::create_dir_all(dir).unwrap();
-    }
-    let _env = StoreGuard::set(&[
-        ("SPIRE_BOARD_DIR", &boards),
-        ("SPIRE_CHIP_DIR", &chips),
-        ("SPIRE_PLATFORM_DIR", &platforms),
-    ]);
-
-    std::fs::write(
-        chips.join("esp32p4.yaml"),
+    let graph = spawn_graph("capture").await;
+    let chip = entry(
         "id: esp32p4\nname: ESP32-P4\nos: esp-idf\ncapabilities:\n  media:\n    \
          display: { interface: mipi-dsi }\n",
-    )
-    .unwrap();
-    std::fs::write(
-        boards.join("m5.yaml"),
+    );
+    let board = entry(
         "id: m5\nname: M5\nos: esp-idf\nchip: esp32p4\nrealized:\n  media:\n    \
          display: { interface: mipi-dsi, via: esp32p4 }\n",
-    )
-    .unwrap();
-
-    let graph = spawn_graph("capture").await;
-    let count = seed_platforms(&graph, SeedMode::MissingOnly)
+    );
+    spire_esp32::platform_write::publish(&graph, &chip)
         .await
-        .expect("seed");
-    assert_eq!(count, 2, "one board and one chip");
+        .expect("publish the chip");
+    spire_esp32::platform_write::publish(&graph, &board)
+        .await
+        .expect("publish the board");
 
     let profile = resolved_profile(&graph, "m5").await.expect("profile");
     let realizes = profile["realizes"].as_array().expect("realizes");
@@ -114,155 +124,88 @@ async fn a_capture_lands_in_the_graph_and_a_reload_replaces_it() {
         "the host chip is not the via: {profile}"
     );
 
-    // Re-capture with a different capability set: the reload must replace, not accumulate. This is
-    // the explicit re-import (`Replace`): startup would have left the edited entry alone.
-    std::fs::write(
-        boards.join("m5.yaml"),
+    // Re-capture with a different capability set: the write replaces, it does not accumulate.
+    let edited = entry(
         "id: m5\nname: M5\nos: esp-idf\nchip: esp32p4\nrealized:\n  io:\n    \
          usb: { role: device }\n",
-    )
-    .unwrap();
-
-    let count = seed_platforms(&graph, SeedMode::Replace)
+    );
+    spire_esp32::platform_write::publish(&graph, &edited)
         .await
-        .expect("re-seed");
-    assert_eq!(count, 2);
+        .expect("publish the edit");
 
     let profile = resolved_profile(&graph, "m5").await.expect("profile");
     let realizes = profile["realizes"].as_array().expect("realizes");
     assert!(
         realizes.iter().any(|r| r["capability"] == "io.usb"),
-        "the edited board was not re-seeded: {profile}"
+        "the edited board did not land: {profile}"
     );
     assert!(
         !realizes.iter().any(|r| r["capability"] == "media.display"),
-        "the old realization survived a reload instead of being replaced: {profile}"
+        "the old realization survived the edit instead of being replaced: {profile}"
     );
 }
 
 /// **The synchronous lookup answers as the graph does.** `Platform::from_registry` holds no graph
-/// handle, so it reads the catalogue the graph last answered (`Platform::publish_catalogue`). The
-/// seed publishes that answer, so the lookup resolves a board with its chip's build facts — and it
-/// keeps resolving **the graph's** content after the export is rewritten behind its back, because
-/// the file is a projection and the node is the record. A write through the graph door
-/// (`platform_write::publish`) is visible at once: no reload, no restart.
+/// handle, so it reads the catalogue the graph last answered (`Platform::publish_catalogue`).
+/// Publishing through the graph door hands the catalogue forward, so the lookup resolves a board
+/// with its chip's build facts the moment the write lands — no reload, no restart.
 #[tokio::test]
-async fn the_synchronous_lookup_answers_from_the_graph_not_the_store() {
-    let _lock = spire_esp32::PLATFORM_DIR_TEST_LOCK
+async fn the_synchronous_lookup_answers_from_the_graph() {
+    let _lock = spire_esp32::PLATFORM_CATALOGUE_TEST_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-    let tmp = tempfile::tempdir().unwrap();
-    let (boards, chips, platforms) = (
-        tmp.path().join("boards"),
-        tmp.path().join("chips"),
-        tmp.path().join("platforms"),
-    );
-    for dir in [&boards, &chips, &platforms] {
-        std::fs::create_dir_all(dir).unwrap();
-    }
-    let _env = StoreGuard::set(&[
-        ("SPIRE_BOARD_DIR", &boards),
-        ("SPIRE_CHIP_DIR", &chips),
-        ("SPIRE_PLATFORM_DIR", &platforms),
-    ]);
-
-    std::fs::write(
-        chips.join("esp32p4.yaml"),
-        "id: esp32p4\nname: ESP32-P4\nos: esp-idf\narchitecture:\n  cpu_family: riscv\n  \
-         cpu: esp32p4\n  endian: little\n  target_triple: riscv32imafc-esp-espidf\n",
-    )
-    .unwrap();
-    std::fs::write(
-        boards.join("m5.yaml"),
-        "id: m5\nname: M5\nos: esp-idf\nchip: esp32p4\n",
-    )
-    .unwrap();
+    let _catalogue = CatalogueGuard::publish(Vec::new());
 
     let graph = spawn_graph("snapshot").await;
-    seed_platforms(&graph, SeedMode::MissingOnly)
-        .await
-        .expect("seed");
-
-    let board = spire_esp32::platform::Platform::from_registry("m5")
-        .expect("the seeded board resolves synchronously");
-    assert_eq!(board.name, "M5");
-    assert_eq!(
-        board.architecture.target_triple, "riscv32imafc-esp-espidf",
-        "the build facts came from the chip in the catalogue the graph answered"
+    let chip = entry(
+        "id: esp32p4\nname: ESP32-P4\nos: esp-idf\narchitecture:\n  cpu_family: riscv\n  \
+         cpu: esp32p4\n  endian: little\n  target_triple: riscv32imafc-esp-espidf\n",
     );
+    let board = entry("id: m5\nname: M5\nos: esp-idf\nchip: esp32p4\n");
+    spire_esp32::platform_write::publish(&graph, &chip)
+        .await
+        .expect("publish the chip");
+    spire_esp32::platform_write::publish(&graph, &board)
+        .await
+        .expect("publish the board");
 
-    // The export is rewritten outside the graph: the record is the node, so the lookup stands.
-    std::fs::write(
-        boards.join("m5.yaml"),
-        "id: m5\nname: Renamed In The File\nos: esp-idf\nchip: esp32p4\n",
-    )
-    .unwrap();
+    let resolved = Platform::from_registry("m5").expect("the published board resolves synchronously");
+    assert_eq!(resolved.name, "M5");
     assert_eq!(
-        spire_esp32::platform::Platform::from_registry("m5").map(|p| p.name),
-        Some("M5".to_string()),
-        "a rewritten export does not move the synchronous lookup"
+        resolved.architecture.target_triple, "riscv32imafc-esp-espidf",
+        "the build facts came from the chip in the catalogue the graph answered"
     );
 
     // A write through the graph door: the entry the graph holds, renamed and published.
     let catalogue = spire_esp32::platform_catalogue::load_catalogue(&graph)
         .await
         .expect("the graph answers");
-    let mut entry = spire_esp32::platform_catalogue::entry_in(&catalogue, "m5")
+    let mut renamed = spire_esp32::platform_catalogue::entry_in(&catalogue, "m5")
         .expect("the graph holds the board");
-    entry.name = "M5 Renamed In The Graph".to_string();
-    spire_esp32::platform_write::publish(&graph, &entry)
+    renamed.name = "M5 Renamed In The Graph".to_string();
+    spire_esp32::platform_write::publish(&graph, &renamed)
         .await
         .expect("publish");
     assert_eq!(
-        spire_esp32::platform::Platform::from_registry("m5").map(|p| p.name),
+        Platform::from_registry("m5").map(|p| p.name),
         Some("M5 Renamed In The Graph".to_string()),
         "a capture is visible to the synchronous lookup without a reload"
     );
 }
 
-/// **Add Picture…**, end to end: a chosen file is copied beside the board, the **graph entry**
-/// carries the picture, and the board's export is re-rendered from that entry — so `platforms/config`
-/// draws the picture, and a fresh graph seeded from the export draws it too.
-///
-/// The record is the graph: the entry is read from it, `image:` is set on the entry, and the write
-/// publishes it (node, edges, a version). The file is the projection, so the `# Source:` **comment**
-/// is gone after the re-render — a comment is not a fact an entry holds. `provenance:` is the
-/// carrier now, which is why the fixture states one and the export keeps it.
+/// **Add Picture…**, end to end: a chosen file is copied into the board picture directory and the
+/// **graph entry** carries the picture — so `platforms/config` draws it and no catalogue file is
+/// touched (there is none).
 #[tokio::test]
 async fn a_chosen_picture_is_copied_beside_the_board_and_reads_back_from_the_graph() {
-    let _lock = spire_esp32::PLATFORM_DIR_TEST_LOCK
+    let _lock = spire_esp32::PLATFORM_CATALOGUE_TEST_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let tmp = tempfile::tempdir().unwrap();
-    let (boards, chips, platforms) = (
-        tmp.path().join("boards"),
-        tmp.path().join("chips"),
-        tmp.path().join("platforms"),
-    );
-    for dir in [&boards, &chips, &platforms] {
-        std::fs::create_dir_all(dir).unwrap();
-    }
-    let _env = StoreGuard::set(&[
-        ("SPIRE_BOARD_DIR", &boards),
-        ("SPIRE_CHIP_DIR", &chips),
-        ("SPIRE_PLATFORM_DIR", &platforms),
-    ]);
-
-    std::fs::write(
-        chips.join("esp32p4.yaml"),
-        "id: esp32p4\nname: ESP32-P4\nos: esp-idf\n",
-    )
-    .unwrap();
-    // A captured board: provenance the capture recorded, and no `image:` yet.
-    std::fs::write(
-        boards.join("m5.yaml"),
-        "id: m5\nname: M5\nos: esp-idf\nchip: esp32p4\n\
-         provenance:\n  pins.i2c.sda:\n    source: https://shop.example/m5\n    confirmed: true\n\
-         realized:\n  media:\n    display: { interface: mipi-dsi, via: esp32p4 }\n",
-    )
-    .unwrap();
+    let boards = tmp.path().join("boards");
+    std::fs::create_dir_all(&boards).unwrap();
+    let _env = EnvGuard::set(&[("SPIRE_BOARD_DIR", &boards)]);
 
     // The file a person picks, in a directory of its own — so the copy is observable.
     let pictures = tmp.path().join("pictures");
@@ -271,9 +214,14 @@ async fn a_chosen_picture_is_copied_beside_the_board_and_reads_back_from_the_gra
     std::fs::write(&picked, b"\x89PNG\r\n\x1a\n").unwrap();
 
     let graph = spawn_graph("picture").await;
-    seed_platforms(&graph, SeedMode::MissingOnly)
+    let board = entry(
+        "id: m5\nname: M5\nos: esp-idf\nchip: esp32p4\n\
+         provenance:\n  pins.i2c.sda:\n    source: https://shop.example/m5\n    confirmed: true\n\
+         realized:\n  media:\n    display: { interface: mipi-dsi, via: esp32p4 }\n",
+    );
+    spire_esp32::platform_write::publish(&graph, &board)
         .await
-        .expect("seed before the picture");
+        .expect("publish before the picture");
 
     let args = serde_json::json!({
         "board": "m5",
@@ -288,6 +236,40 @@ async fn a_chosen_picture_is_copied_beside_the_board_and_reads_back_from_the_gra
     assert!(picked.is_file(), "the original must be copied, not moved");
 
     // What `platforms/config` decodes: the node's props, read back the way the screen reads them.
+    let served = served_platform(&graph, "m5").await;
+    assert_eq!(
+        served.image.as_deref(),
+        Some(copied.to_str().unwrap()),
+        "the configuration screen would draw no picture"
+    );
+    assert!(
+        served
+            .provenance
+            .as_ref()
+            .is_some_and(|p| p.get("pins.i2c.sda").is_some_and(|e| e.confirmed)),
+        "the provenance the entry carried did not survive the picture write"
+    );
+
+    // The picture directory holds the picture and nothing else: no catalogue file is written beside
+    // it, because the graph is the record.
+    let written: Vec<String> = std::fs::read_dir(&boards)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(written, vec!["M5 Core.png".to_string()]);
+
+    // Adding the same file again is the same entry: the graph still carries one picture.
+    set_board_image(&graph, &args).await.expect("re-attach");
+    assert_eq!(
+        served_platform(&graph, "m5").await.image.as_deref(),
+        Some(copied.to_str().unwrap()),
+        "the picture accumulated instead of being replaced"
+    );
+}
+
+/// The entry as `platforms/config` reads it: the node's own props, decoded back to a `Platform`.
+async fn served_platform(graph: &mpsc::Sender<MemoryGraphMessage>, id: &str) -> Platform {
     let (t, r) = oneshot::channel();
     graph
         .send(MemoryGraphMessage::GetPlatforms { reply_to: t })
@@ -296,170 +278,115 @@ async fn a_chosen_picture_is_copied_beside_the_board_and_reads_back_from_the_gra
     let nodes = r.await.expect("get reply").expect("get platforms");
     let node = nodes
         .iter()
-        .find(|n| n["id"] == "m5")
-        .expect("the board is in the graph");
-    let served = platform_json_to_spire(node).expect("the node decodes to a platform");
-    assert_eq!(
-        served.image.as_deref(),
-        Some(copied.to_str().unwrap()),
-        "the configuration screen would draw no picture"
-    );
-
-    // The export is the render of that entry: the picture by bare file name, and the provenance the
-    // entry holds — not the comments the file used to carry.
-    let yaml = std::fs::read_to_string(boards.join("m5.yaml")).unwrap();
-    assert!(
-        yaml.contains("image: M5 Core.png"),
-        "the export does not name the picture: {yaml}"
-    );
-    assert!(
-        yaml.contains("provenance:"),
-        "the export lost the entry's provenance: {yaml}"
-    );
-
-    // Adding the same file again is the same entry, so the export does not grow a second picture.
-    set_board_image(&graph, &args).await.expect("re-attach");
-    let yaml = std::fs::read_to_string(boards.join("m5.yaml")).unwrap();
-    assert_eq!(
-        yaml.matches("image:").count(),
-        1,
-        "the image accumulated instead of being replaced: {yaml}"
-    );
+        .find(|n| n["id"] == id)
+        .unwrap_or_else(|| panic!("'{id}' is not in the graph"));
+    platform_json_to_spire(node).expect("the node decodes to a platform")
 }
 
-/// **A name added while the app was running is picked up by the next reload** — the live half of the
-/// phase: `platforms/reload` re-reads the overlay beside `seed_platforms`, so "restart the app" is
-/// not part of adding a capability.
+/// **A name added while the app was running is in force for the next write** — the live half of the
+/// vocabulary: `capabilities/add` writes the overlay node and installs it, and `platforms/reload`
+/// reads it back out of the graph. No restart anywhere in the loop.
 ///
-/// Driven through the **handler**, not `seed_platforms`, because the claim is about the tool a capture
-/// calls: before the file exists the seeder drops `sensing.pressure` (it is not a name the vocabulary
-/// knows, and a dropped name reads exactly like a board with no pressure sensor), and after it exists
-/// — with no re-spawn and no restart — the same call returns the profile with the capability in it.
+/// Driven through the **handlers**, because the claim is about the tools a capture calls: before the
+/// addition the board's `sensing.pressure` role is dropped (a name the vocabulary does not know, and
+/// a dropped name reads exactly like a board with no pressure sensor), and after it the same board
+/// writes and reads back with the device in it.
 #[tokio::test]
-async fn a_reload_picks_up_a_name_added_while_the_app_was_running() {
-    let _lock = spire_esp32::PLATFORM_DIR_TEST_LOCK
+async fn a_name_added_while_the_app_was_running_is_used_by_the_next_write() {
+    let _lock = spire_esp32::PLATFORM_CATALOGUE_TEST_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-    let tmp = tempfile::tempdir().unwrap();
-    let (boards, chips, platforms) = (
-        tmp.path().join("boards"),
-        tmp.path().join("chips"),
-        tmp.path().join("platforms"),
-    );
-    for dir in [&boards, &chips, &platforms] {
-        std::fs::create_dir_all(dir).unwrap();
-    }
-    // The overlay starts **absent**, which is the normal case and the honest "before".
-    let overlay = tmp.path().join("capabilities.yaml");
-    assert!(
-        !overlay.exists(),
-        "the fixture must start without an overlay"
-    );
-    let _env = StoreGuard::set(&[
-        ("SPIRE_BOARD_DIR", &boards),
-        ("SPIRE_CHIP_DIR", &chips),
-        ("SPIRE_PLATFORM_DIR", &platforms),
-        ("SPIRE_VOCABULARY_FILE", &overlay),
-    ]);
-
-    std::fs::write(
-        chips.join("esp32p4.yaml"),
-        "id: esp32p4\nname: ESP32-P4\nos: esp-idf\n",
-    )
-    .unwrap();
-    // A board with a BMP280 on its internal bus: a real part whose role the grammar does not name.
-    std::fs::write(
-        boards.join("env.yaml"),
-        "id: env\nname: Environmental sense\nos: esp-idf\nchip: esp32p4\n\
-         devices:\n  bmp280: { role: sensing.pressure, part: BMP280, bus: i2c_internal }\n",
-    )
-    .unwrap();
 
     let graph = spawn_graph("overlay").await;
+    let write = write_handler(graph.clone());
+    let add = add_handler(graph.clone());
     let reload = reload_handler(graph.clone());
-    let args = serde_json::json!({ "board": "env" });
 
-    let before = reload(args.clone()).await.expect("reload");
-    assert_eq!(before["ok"], true, "the reload failed: {before}");
-    assert_eq!(before["count"], 2, "one board and one chip");
-    assert!(
-        before.get("vocabulary").is_none(),
-        "an absent overlay must reply exactly as before: {before}"
-    );
-    assert!(
-        !mentions_pressure(&before["profile"]),
-        "the unknown role was stored before the name existed: {before}"
-    );
-
-    // Write the overlay the way a person does — while the app is running.
-    std::fs::write(
-        &overlay,
-        "categories:\n  sensing:\n    pressure: { unit: \"enum[kpa, hpa]\" }\n",
-    )
-    .unwrap();
-
-    // The same call again, with no restart in between: it re-reads the file, then seeds.
-    let after = reload(args).await.expect("reload after the overlay");
+    // A board with a BMP280 on its internal bus: a real part whose role the grammar does not name.
+    let board = "id: env\nname: Environmental sense\nos: esp-idf\nchip: esp32p4\n\
+                 devices:\n  bmp280: { role: sensing.pressure, part: BMP280, bus: i2c_internal }\n";
+    let first = write(serde_json::json!({ "kind": "board", "content": board }))
+        .await
+        .expect("write the board");
     assert_eq!(
-        after["vocabulary"], "installed",
-        "the reload did not install the overlay it was handed: {after}"
+        first["ok"], false,
+        "a role the vocabulary does not know must be refused, not dropped: {first}"
     );
     assert!(
-        mentions_pressure(&after["profile"]),
-        "the reload did not pick up the name added while the app was running: {after}"
+        first["validation"]["refusals"].to_string().contains("sensing.pressure"),
+        "the refusal does not name the role a person has to add: {first}"
+    );
+    assert!(
+        spire_esp32::platform_catalogue::entry_in(
+            &spire_esp32::platform_catalogue::load_catalogue(&graph)
+                .await
+                .expect("the graph answers"),
+            "env"
+        )
+        .is_none(),
+        "a refused board must not be in the graph"
     );
 
-    // Leave the process as it was found.
-    spire_esp32::capability_overlay::install_at(&tmp.path().join("absent.yaml"))
-        .expect("restore the floor");
+    // Add the name the way a person does — while the app is running, through the tool.
+    let added = add(serde_json::json!({
+        "categories": { "sensing": { "pressure": { "unit": "enum[kpa, hpa]" } } }
+    }))
+    .await
+    .expect("capabilities/add replies");
+    assert_eq!(added["ok"], true, "the addition was refused: {added}");
+    assert!(
+        added["paths"]
+            .as_array()
+            .is_some_and(|paths| paths.iter().any(|p| p == "sensing.pressure")),
+        "the addition did not name what it added: {added}"
+    );
+
+    // The reload a capture runs: the vocabulary comes back out of the graph, and the catalogue with
+    // it. Nothing is re-imported; both readings are what the graph already held.
+    let reloaded = reload(serde_json::json!({})).await.expect("reload");
+    assert_eq!(
+        reloaded["vocabulary"], "installed",
+        "the reload did not read the overlay out of the graph: {reloaded}"
+    );
+
+    // The same board, written again now that the name is known: the device role lands.
+    let again = write(serde_json::json!({ "kind": "board", "content": board }))
+        .await
+        .expect("write the board");
+    assert_eq!(again["ok"], true, "the board was refused: {again}");
+    let after = resolved_profile(&graph, "env").await.expect("profile");
+    assert!(
+        after.to_string().contains("sensing.pressure"),
+        "the role the addition named did not land: {after}"
+    );
+
+    // Leave the process as it was found: the embedded grammar, and nothing added.
+    spire_esp32::capability_vocabulary::install("").expect("restore the floor");
 }
 
-/// **A restart seed leaves an edited entry alone.** The graph is the catalogue: an entry it holds
-/// under the current schema is the record, so startup imports only what the graph does not have —
-/// the failure this replaces was a stale fixture put back over an edited board on every start.
-///
-/// The other half of the claim is in the same test: an explicit `platforms/reload` *is* the request
-/// to re-read the files, and it puts the fixture back.
+/// **An edit published in the graph survives a read-back.** `platforms/reload` reads what the graph
+/// holds — it has nothing to re-import and cannot put anything back over an edited entry, because
+/// there is no second copy of the catalogue to put back.
 #[tokio::test]
-async fn a_restart_seed_leaves_an_edited_entry_alone() {
-    let _lock = spire_esp32::PLATFORM_DIR_TEST_LOCK
+async fn an_edit_published_in_the_graph_survives_a_reload() {
+    let _lock = spire_esp32::PLATFORM_CATALOGUE_TEST_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    let tmp = tempfile::tempdir().unwrap();
-    let (boards, chips, platforms) = (
-        tmp.path().join("boards"),
-        tmp.path().join("chips"),
-        tmp.path().join("platforms"),
-    );
-    for dir in [&boards, &chips, &platforms] {
-        std::fs::create_dir_all(dir).unwrap();
-    }
-    let _env = StoreGuard::set(&[
-        ("SPIRE_BOARD_DIR", &boards),
-        ("SPIRE_CHIP_DIR", &chips),
-        ("SPIRE_PLATFORM_DIR", &platforms),
-    ]);
-
-    std::fs::write(
-        chips.join("esp32p4.yaml"),
-        "id: esp32p4\nname: ESP32-P4\nos: esp-idf\n",
-    )
-    .unwrap();
-    std::fs::write(
-        boards.join("m5.yaml"),
+    let graph = spawn_graph("restart").await;
+    let chip = entry("id: esp32p4\nname: ESP32-P4\nos: esp-idf\n");
+    let board = entry(
         "id: m5\nname: M5\nos: esp-idf\nchip: esp32p4\nrealized:\n  media:\n    \
          display: { interface: mipi-dsi, via: esp32p4 }\n",
-    )
-    .unwrap();
-
-    let graph = spawn_graph("restart").await;
-    seed_platforms(&graph, SeedMode::MissingOnly)
+    );
+    spire_esp32::platform_write::publish(&graph, &chip)
         .await
-        .expect("first start");
+        .expect("publish the chip");
+    spire_esp32::platform_write::publish(&graph, &board)
+        .await
+        .expect("publish the board");
 
-    // An edit made in the graph: the board gains `io.usb`. The fixture on disk knows nothing of it.
+    // An edit made in the graph: the board gains `io.usb`.
     let mut edited = spire_esp32::platform_catalogue::resolve(&graph, "m5")
         .await
         .expect("read the catalogue")
@@ -471,65 +398,38 @@ async fn a_restart_seed_leaves_an_edited_entry_alone() {
         .await
         .expect("publish the edit");
 
-    // A restart: the same seed, from the same stale fixture.
-    seed_platforms(&graph, SeedMode::MissingOnly)
+    let reloaded = reload_handler(graph.clone())(serde_json::json!({ "board": "m5" }))
         .await
-        .expect("second start");
+        .expect("reload");
+    assert_eq!(reloaded["ok"], true, "the reload failed: {reloaded}");
+    assert_eq!(reloaded["count"], 2, "one board and one chip");
+    assert!(
+        reloaded["profile"].to_string().contains("io.usb"),
+        "the read-back lost an edit the graph holds: {reloaded}"
+    );
     let profile = resolved_profile(&graph, "m5").await.expect("profile");
     assert!(
         profile.to_string().contains("io.usb"),
-        "the restart seed clobbered an edited entry: {profile}"
-    );
-    let fixture = std::fs::read_to_string(boards.join("m5.yaml")).unwrap();
-    assert!(
-        !fixture.contains("usb"),
-        "the fixture itself was rewritten by the seed: {fixture}"
-    );
-
-    // `platforms/reload` is the explicit re-import, and it does put the fixture back.
-    seed_platforms(&graph, SeedMode::Replace)
-        .await
-        .expect("reload");
-    let profile = resolved_profile(&graph, "m5").await.expect("profile");
-    assert!(
-        !profile.to_string().contains("io.usb"),
-        "a reload did not re-import the fixture: {profile}"
+        "the edit is not in the graph: {profile}"
     );
 }
 
-/// Whether a resolved profile carries `sensing.pressure` — as a device role or a capability, whichever
-/// the projection calls it, so the assertion is about the name being present and not about its key.
-fn mentions_pressure(profile: &serde_json::Value) -> bool {
-    profile.to_string().contains("sensing.pressure")
-}
-
-/// **A capture lands in the graph with no reload at all**, and the export it renders is itself a
-/// fixture a fresh graph seeds from. That is the whole `board/capture` claim now that the graph is
-/// the catalogue: `platform/write` publishes the entry (node, capability edges, a version) and the
-/// YAML beside it is a projection of that entry.
+/// **A capture lands in the graph with no reload at all, and writes no file.** That is the whole
+/// `board/capture` claim now that the graph is the catalogue: `platform/write` publishes the entry
+/// (node, capability edges, a version) and nothing else.
 #[tokio::test]
 async fn a_capture_lands_in_the_graph_without_a_reload() {
-    let _lock = spire_esp32::PLATFORM_DIR_TEST_LOCK
+    let _lock = spire_esp32::PLATFORM_CATALOGUE_TEST_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let tmp = tempfile::tempdir().unwrap();
-    let (boards, chips, platforms) = (
-        tmp.path().join("boards"),
-        tmp.path().join("chips"),
-        tmp.path().join("platforms"),
-    );
-    for dir in [&boards, &chips, &platforms] {
-        std::fs::create_dir_all(dir).unwrap();
-    }
-    let _env = StoreGuard::set(&[
-        ("SPIRE_BOARD_DIR", &boards),
-        ("SPIRE_CHIP_DIR", &chips),
-        ("SPIRE_PLATFORM_DIR", &platforms),
-    ]);
+    let boards = tmp.path().join("boards");
+    std::fs::create_dir_all(&boards).unwrap();
+    let _env = EnvGuard::set(&[("SPIRE_BOARD_DIR", &boards)]);
 
     let graph = spawn_graph("capture-direct").await;
-    let write = spire_esp32::actors::platform_tools::write_handler(graph.clone());
+    let write = write_handler(graph.clone());
 
     let chip = "id: esp32p4\nname: ESP32-P4\nos: esp-idf\nfamily: esp32\n\
                 library_hints:\n  - text: IDF target esp32p4\n    \
@@ -563,14 +463,12 @@ async fn a_capture_lands_in_the_graph_without_a_reload() {
         "the written entry does not resolve as intended: {profile}"
     );
 
-    // And the export is a fixture a fresh graph seeds from: the same board, its capability intact.
-    let fresh = spawn_graph("capture-direct-fresh").await;
-    seed_platforms(&fresh, SeedMode::MissingOnly)
-        .await
-        .expect("seed from the exports");
-    let profile = resolved_profile(&fresh, "m5").await.expect("profile");
+    // Nothing was written to disk: the picture directory is empty, so the entry exists only in the
+    // graph that wrote it.
     assert!(
-        profile.to_string().contains("media.display"),
-        "the export is not a document a fresh graph can seed from: {profile}"
+        std::fs::read_dir(&boards).unwrap().next().is_none(),
+        "the capture wrote a file into {}: {:?}",
+        boards.display(),
+        std::fs::read_dir(&boards).unwrap().collect::<Vec<_>>()
     );
 }

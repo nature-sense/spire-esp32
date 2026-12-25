@@ -5446,19 +5446,15 @@ impl CoordinatorActor {
                 // the read is one derivation (`platform_catalogue::load_catalogue` deduplicates by
                 // id and decodes each node once).
                 match crate::platform_catalogue::load_catalogue(&self.memory_graph_tx).await {
-                    Ok(platforms) if !platforms.is_empty() => {
+                    Ok(platforms) => {
                         // A listing is a graph answer, so it is also the process's latest one: the
                         // synchronous lookup a wizard or a build reaches for next
-                        // (`Platform::from_registry`) then answers as this screen did.
+                        // (`Platform::from_registry`) then answers as this screen did. An empty
+                        // graph lists nothing: there is no file to fall back to and none to
+                        // pretend about.
                         crate::platform::Platform::publish_catalogue(platforms.clone());
                         platforms_listing(platforms)
                     }
-                    // The startup phase chain may not have seeded the graph yet (or a fresh DB
-                    // cleared it). The YAML stores are still the import fixtures, so fall back to
-                    // reading them directly rather than showing an empty list.
-                    Ok(_) => platforms_listing(
-                        crate::platform::Platform::load_registry().unwrap_or_default(),
-                    ),
                     Err(e) => serde_json::json!({"error": e}),
                 }
             }
@@ -5487,33 +5483,33 @@ impl CoordinatorActor {
                 }
             }
 
-            // ── Re-seed the platform catalogue ──
-            // After a capture writes YAML the graph still holds the previous catalogue until
-            // `BootstrapPlatforms` runs again. Re-seed the **same** graph the startup phase seeded —
-            // the app's shared knowledge store, the CLI's project graph — which is what makes an
-            // in-app capture visible without a restart.
+            // ── Re-read the platform catalogue ──
+            // The graph is the catalogue, so there is nothing to re-import: this reads what the
+            // graph holds — and the capability overlay over the embedded grammar — back into the
+            // process. Read from the **same** graph the startup phase read: the app's shared
+            // knowledge store, the CLI's project graph.
             "platforms/reload" => {
                 let graph = self
                     .ffi
                     .as_ref()
                     .map(|d| d.knowledge_graph_tx.clone())
                     .unwrap_or_else(|| self.memory_graph_tx.clone());
-                match crate::actors::platform_codec::seed_platforms(
-                    &graph,
-                    crate::actors::platform_codec::SeedMode::Replace,
-                )
-                .await
-                {
-                    Ok(count) => serde_json::json!({ "ok": true, "count": count }),
+                let _ = crate::capability_overlay::install_and_report(&graph).await;
+                match crate::platform_catalogue::load_catalogue(&graph).await {
+                    Ok(catalogue) => {
+                        let count = catalogue.len();
+                        crate::platform::Platform::publish_catalogue(catalogue);
+                        serde_json::json!({ "ok": true, "count": count })
+                    }
                     Err(e) => serde_json::json!({ "ok": false, "error": e }),
                 }
             }
 
             // ── Attach a picture to a board ──
-            // The configuration screen's **Add Picture…**: copy the chosen image beside the board
-            // YAML, record its bare filename as `image:`, and re-seed so the resolved absolute path
-            // reaches `platforms/config` — which is what lets the screen draw the picture the moment
-            // the choice is made, without a restart. No model in the loop: the file is the request.
+            // The configuration screen's **Add Picture…**: copy the chosen image into the board
+            // picture directory and publish the entry with its absolute path, so `platforms/config`
+            // carries it — which is what lets the screen draw the picture the moment the choice is
+            // made, without a restart. No model in the loop: the file is the request.
             "platform/set_image" => {
                 let graph = self
                     .ffi

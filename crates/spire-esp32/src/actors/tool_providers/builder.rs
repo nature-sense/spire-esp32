@@ -233,11 +233,11 @@ pub fn register_platform_write(
     )
 }
 
-/// Register `platforms/reload` — the tool that re-imports the catalogue graph from `boards/` and
-/// `chips/`.
+/// Register `platforms/reload` — the tool that reads the catalogue and the capability overlay back
+/// out of the graph.
 ///
 /// Kept out of [`build_default_registry`] because it must be bound to the **same** graph the
-/// startup phase seeded: the app's shared knowledge store (`ffi.rs`), the CLI's project graph
+/// catalogue lives in: the app's shared knowledge store (`ffi.rs`), the CLI's project graph
 /// (`main.rs`). A composer with no graph simply does not register it, rather than registering a
 /// tool that can only fail.
 pub fn register_platform_reload(
@@ -247,6 +247,23 @@ pub fn register_platform_reload(
     registry.register(
         platform_tools::reload_tool_definition(),
         platform_tools::reload_handler(memory_graph_tx),
+    )
+}
+
+/// Register `capabilities/add` — the tool that adds a name, an `enum[...]` option or a category to
+/// the capability vocabulary.
+///
+/// The vocabulary's embedded grammar is the floor and a person's additions live on a graph node, so
+/// this is the add path and it needs the graph: the app's shared knowledge store (`ffi.rs`), the
+/// CLI's project graph (`main.rs`). Kept out of [`build_default_registry`] for the same reason
+/// [`register_platform_write`] is — a composer with no graph cannot write the overlay.
+pub fn register_capability_add(
+    registry: &ToolRegistry,
+    memory_graph_tx: mpsc::Sender<MemoryGraphMessage>,
+) -> Result<(), String> {
+    registry.register(
+        platform_tools::add_tool_definition(),
+        platform_tools::add_handler(memory_graph_tx),
     )
 }
 

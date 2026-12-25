@@ -3648,33 +3648,26 @@ mod tests {
         assert_eq!(plain[0]["level"], "error");
     }
 
-    // Serializes tests that mutate the PROCESS-GLOBAL `SPIRE_PLATFORM_DIR`
-    // env var (the platform registry seed). Cargo runs tests in parallel, so
-    // two registry-dependent tests must never set it concurrently — the last
-    // writer would break the other's `Platform::from_registry` lookup.
-    // Shared across the crate via `crate::PLATFORM_DIR_TEST_LOCK` so the
-    // cargo/meson scaffold tests (readers) serialize against these writers.
-
-    /// Sets `SPIRE_PLATFORM_DIR` for a fixture and restores the ambient value
-    /// on drop — a stale var pointing at a deleted fixture dir would break any
-    /// registry-reading test that runs later in this process.
-    struct SpirePlatformDirGuard {
-        previous: Option<String>,
-    }
-    impl SpirePlatformDirGuard {
-        fn set(dir: impl AsRef<std::path::Path>) -> Self {
-            let previous = std::env::var("SPIRE_PLATFORM_DIR").ok();
-            std::env::set_var("SPIRE_PLATFORM_DIR", dir.as_ref());
-            Self { previous }
-        }
-    }
-    impl Drop for SpirePlatformDirGuard {
-        fn drop(&mut self) {
-            match &self.previous {
-                Some(prev) => std::env::set_var("SPIRE_PLATFORM_DIR", prev),
-                None => std::env::remove_var("SPIRE_PLATFORM_DIR"),
-            }
-        }
+    /// Routing reads `Platform::from_registry(id).os` out of the process's **catalogue**, which is
+    /// the graph's answer, so a routing test publishes the entries it names instead of writing
+    /// files. `crate::CatalogueGuard` puts back what was there when the test ends, and the caller
+    /// holds `crate::PLATFORM_CATALOGUE_TEST_LOCK` so two publishing tests never interleave.
+    fn publish_catalogue(ids: &[&str]) -> crate::CatalogueGuard {
+        let entries: Vec<crate::platform::Platform> = ids
+            .iter()
+            .map(|id| {
+                let os = match *id {
+                    "rpi5" => "linux",
+                    "rp2040" => "rp2040",
+                    _ => "esp-idf",
+                };
+                crate::platform::Platform::parse_catalogue_yaml(&format!(
+                    "id: {id}\nname: {id}\nos: {os}\n"
+                ))
+                .expect("the fixture parses")
+            })
+            .collect();
+        crate::CatalogueGuard::publish(entries)
     }
 
     /// The capability the ESP32 module advertises: it claims **no** config file (routing is by
@@ -3739,32 +3732,10 @@ mod tests {
     /// failure this whole mechanism exists to avoid, so it is asserted, not assumed.
     #[test]
     fn a_build_routes_by_platform_only_when_a_platform_module_exists() {
-        let _guard = crate::PLATFORM_DIR_TEST_LOCK
+        let _guard = crate::PLATFORM_CATALOGUE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let dir = tempfile::tempdir().expect("platform dir");
-        std::fs::write(
-            dir.path().join("esp32c6.yaml"),
-            "id: esp32c6\nname: ESP32-C6\nos: esp-idf\narchitecture:\n  \
-             cpu_family: riscv\n  cpu: esp32c6\n  endian: little\n  \
-             target_triple: riscv32imac-esp-espidf\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("rp2040.yaml"),
-            "id: rp2040\nname: Raspberry Pi Pico\nos: rp2040\nfamily: rp2040\narchitecture:\n  \
-             cpu_family: arm\n  cpu: rp2040\n  endian: little\n  \
-             target_triple: thumbv6m-none-eabi\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("rpi5.yaml"),
-            "id: rpi5\nname: Raspberry Pi 5\nos: linux\narchitecture:\n  \
-             cpu_family: aarch64\n  cpu: armv8-a\n  endian: little\n  \
-             target_triple: aarch64-linux-gnu\n",
-        )
-        .unwrap();
-        let _env = SpirePlatformDirGuard::set(dir.path());
+        let _catalogue = publish_catalogue(&["esp32c6", "rp2040", "rpi5"]);
 
         let mut manager = BuildManagerActor::new(mpsc::channel(1).0);
         // The platform modules (as the ESP32 and rp2040 ones register themselves) — and note
@@ -3836,18 +3807,10 @@ mod tests {
     /// registered module answers for leaves the options exactly as they were.
     #[test]
     fn a_builds_chip_is_read_back_from_the_tree_when_no_platform_is_named() {
-        let _guard = crate::PLATFORM_DIR_TEST_LOCK
+        let _guard = crate::PLATFORM_CATALOGUE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let dir = tempfile::tempdir().expect("platform dir");
-        std::fs::write(
-            dir.path().join("esp32s3.yaml"),
-            "id: esp32s3\nname: ESP32-S3\nos: esp-idf\narchitecture:\n  \
-             cpu_family: xtensa\n  cpu: esp32s3\n  endian: little\n  \
-             target_triple: xtensa-esp32s3-espidf\n",
-        )
-        .unwrap();
-        let _env = SpirePlatformDirGuard::set(dir.path());
+        let _catalogue = publish_catalogue(&["esp32s3"]);
 
         let mut manager = BuildManagerActor::new(mpsc::channel(1).0);
         manager.add_platform_module(
@@ -3906,32 +3869,10 @@ mod tests {
     /// reads as a crash rather than as "this board has no USB flash step".
     #[test]
     fn flash_routes_only_to_a_module_that_declares_it() {
-        let _guard = crate::PLATFORM_DIR_TEST_LOCK
+        let _guard = crate::PLATFORM_CATALOGUE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let dir = tempfile::tempdir().expect("platform dir");
-        std::fs::write(
-            dir.path().join("esp32c6.yaml"),
-            "id: esp32c6\nname: ESP32-C6\nos: esp-idf\narchitecture:\n  \
-             cpu_family: riscv\n  cpu: esp32c6\n  endian: little\n  \
-             target_triple: riscv32imac-esp-espidf\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("rp2040.yaml"),
-            "id: rp2040\nname: Raspberry Pi Pico\nos: rp2040\nfamily: rp2040\narchitecture:\n  \
-             cpu_family: arm\n  cpu: rp2040\n  endian: little\n  \
-             target_triple: thumbv6m-none-eabi\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("rpi5.yaml"),
-            "id: rpi5\nname: Raspberry Pi 5\nos: linux\narchitecture:\n  \
-             cpu_family: aarch64\n  cpu: armv8-a\n  endian: little\n  \
-             target_triple: aarch64-linux-gnu\n",
-        )
-        .unwrap();
-        let _env = SpirePlatformDirGuard::set(dir.path());
+        let _catalogue = publish_catalogue(&["esp32c6", "rp2040", "rpi5"]);
 
         let mut manager = BuildManagerActor::new(mpsc::channel(1).0);
         manager.add_platform_module(
@@ -3996,18 +3937,10 @@ mod tests {
     /// board.
     #[tokio::test]
     async fn build_build_routes_by_platform_not_to_the_config_owners_module() {
-        let _guard = crate::PLATFORM_DIR_TEST_LOCK
+        let _guard = crate::PLATFORM_CATALOGUE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let reg = tempfile::tempdir().unwrap();
-        std::fs::write(
-            reg.path().join("esp32c6.yaml"),
-            "id: esp32c6\nname: ESP32-C6\nos: esp-idf\narchitecture:\n  \
-             cpu_family: riscv\n  cpu: esp32c6\n  endian: little\n  \
-             target_triple: riscv32imac-esp-espidf\n",
-        )
-        .unwrap();
-        let _env = SpirePlatformDirGuard::set(reg.path());
+        let _catalogue = publish_catalogue(&["esp32c6"]);
 
         let project = tempfile::tempdir().unwrap();
         let root = project.path().to_string_lossy().to_string();

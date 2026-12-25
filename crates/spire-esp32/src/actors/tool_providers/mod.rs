@@ -5,4 +5,7 @@
 //! live in `spire-core::actors::tool_providers`).
 
 pub mod builder;
-pub use builder::{build_default_registry, register_platform_reload, register_platform_write};
+pub use builder::{
+    build_default_registry, register_capability_add, register_platform_reload,
+    register_platform_write,
+};

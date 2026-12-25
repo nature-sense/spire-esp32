@@ -11,7 +11,7 @@
 //! are legible to the query a codegen step will call.
 
 use spire_core::actors::{Actor, MemoryGraphActor, MemoryGraphMessage};
-use spire_esp32::actors::platform_codec::platform_seed_payload_in;
+use spire_esp32::actors::platform_codec::platform_seed_payload;
 use spire_esp32::capabilities::resolved_profile;
 use spire_esp32::platform::Platform;
 use tokio::sync::{mpsc, oneshot};
@@ -38,74 +38,50 @@ async fn spawn_graph() -> mpsc::Sender<MemoryGraphMessage> {
 
 #[tokio::test]
 async fn the_resolved_profile_reads_the_seeded_capability_graph() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (boards, chips, platforms) = (
-        tmp.path().join("boards"),
-        tmp.path().join("chips"),
-        tmp.path().join("platforms"),
-    );
-    for dir in [&boards, &chips, &platforms] {
-        std::fs::create_dir_all(dir).unwrap();
-    }
+    let graph = spawn_graph().await;
 
-    // A chip that declares what its silicon does — the `provides` side, the RTC included: a
-    // chip-native `timekeeping.rtc` is the silicon's own low-power clock, not an external part.
-    std::fs::write(
-        chips.join("esp32p4.yaml"),
+    // The catalogue entries, as the YAML a capture writes. Nothing is read from disk: each is
+    // parsed and handed to the writer, which is the same path a capture's `platform/write` takes.
+    let entries = [
+        // A chip that declares what its silicon does — the `provides` side, the RTC included: a
+        // chip-native `timekeeping.rtc` is the silicon's own low-power clock, not an external part.
         "id: esp32p4\nname: ESP32-P4\nos: esp-idf\ncapabilities:\n  media:\n    display: \
          { interface: mipi-dsi }\n  timekeeping:\n    rtc: { source: xtal32k }\n",
-    )
-    .unwrap();
-    // A companion chip the board carries.
-    std::fs::write(
-        chips.join("esp32c5.yaml"),
+        // A companion chip the board carries.
         "id: esp32c5\nname: ESP32-C5\nos: esp-hal\ncapabilities:\n  radio:\n    wifi: \
          { standard: \"802.11ax\", bands: [2.4g, 5g] }\n",
-    )
-    .unwrap();
-    // A second companion, with a radio the first cannot claim — so the two are told apart by what
-    // their `provides` edges say, not only by their ids.
-    std::fs::write(
-        chips.join("esp32c6.yaml"),
+        // A second companion, with a radio the first cannot claim — so the two are told apart by
+        // what their `provides` edges say, not only by their ids.
         "id: esp32c6\nname: ESP32-C6\nos: esp-hal\ncapabilities:\n  radio:\n    wifi: \
          { standard: \"802.11ax\", bands: [2.4g] }\n",
-    )
-    .unwrap();
-    // The board: a display and an RTC realized through its host chip (`via`), a battery it
-    // realizes itself, its wiring, the companion silicon it carries, and the parts it declares
-    // (`devices:`) — each named, roled, and given its own values.
-    std::fs::write(
-        boards.join("m5.yaml"),
+        // The board: a display and an RTC realized through its host chip (`via`), a battery it
+        // realizes itself, its wiring, the companion silicon it carries, and the parts it declares
+        // (`devices:`) — each named, roled, and given its own values.
         "id: m5\nname: M5\nos: esp-idf\nchip: esp32p4\nrealized:\n  media:\n    display: \
-         { interface: mipi-dsi, via: esp32p4 }\n  power:\n    battery: { charger: true }\n  timekeeping:\n    rtc: { via: esp32p4, backup: true }\n  radio:\n    wifi: { via: esp32c5 }\n\
+         { interface: mipi-dsi, via: esp32p4 }\n  power:\n    battery: { charger: true }\n  \
+         timekeeping:\n    rtc: { via: esp32p4, backup: true }\n  radio:\n    wifi: { via: esp32c5 }\n\
          pins:\n  led: { pin: GPIO8, addressable: true }\n  grove:\n    a: { i2c: [GPIO2, GPIO1] }\n\
          companions:\n  - chip: esp32c5\n    role: radio\n\
-         devices:\n  touch: { role: media.touch, part: FT6336, bus: i2c_internal, address: \"0x38\" }\n  sht20: { roles: [sensing.temperature, sensing.humidity], part: SHT20, bus: i2c_internal, address: \"0x40\" }\n",
-    )
-    .unwrap();
-
-    // A second board on the same host chip, taking its radio from a **different** companion: the
-    // real structure of the family, where the P4-Nano carries a C5 and the P4-WIFI6 a C6. Both boards
-    // realize `radio.wifi`, and the seeder stores `via` on the capability rather than on the board,
-    // so this is what makes two `via` edges sit on one node.
-    std::fs::write(
-        boards.join("m5c6.yaml"),
+         devices:\n  touch: { role: media.touch, part: FT6336, bus: i2c_internal, address: \"0x38\" }\n  \
+         sht20: { roles: [sensing.temperature, sensing.humidity], part: SHT20, \
+         bus: i2c_internal, address: \"0x40\" }\n",
+        // A second board on the same host chip, taking its radio from a **different** companion:
+        // the real structure of the family, where the P4-Nano carries a C5 and the P4-WIFI6 a C6.
+        // Both boards realize `radio.wifi`, and the writer stores `via` on the capability rather
+        // than on the board, so this is what makes two `via` edges sit on one node.
         "id: m5c6\nname: M5 C6\nos: esp-idf\nchip: esp32p4\n\
          realized:\n  radio:\n    wifi: { via: esp32c6 }\n\
          companions:\n  - chip: esp32c6\n    role: radio\n",
-    )
-    .unwrap();
+    ];
 
-    let previous = std::env::var("SPIRE_PLATFORM_DIR").ok();
-    std::env::set_var("SPIRE_PLATFORM_DIR", &platforms);
-
-    // Seed through the real writer: the same payload the app and the CLI send.
-    let graph = spawn_graph().await;
-    let stores = Platform::stores();
-    let payload: Vec<serde_json::Value> = Platform::load_registry_in(&stores)
-        .unwrap()
+    // Write through the real path: the payload `platform/write` sends, handed to the graph's
+    // platform writer.
+    let payload: Vec<serde_json::Value> = entries
         .iter()
-        .map(|p| platform_seed_payload_in(p, &stores))
+        .map(|yaml| {
+            let platform = Platform::parse_catalogue_yaml(yaml).expect("the fixture parses");
+            platform_seed_payload(&platform)
+        })
         .collect();
     let (t, r) = oneshot::channel();
     graph
@@ -241,10 +217,5 @@ async fn the_resolved_profile_reads_the_seeded_capability_graph() {
             wifi["provides"]["bands"], bands,
             "{board} reads its own companion's values: {wifi}"
         );
-    }
-
-    match previous {
-        Some(p) => std::env::set_var("SPIRE_PLATFORM_DIR", p),
-        None => std::env::remove_var("SPIRE_PLATFORM_DIR"),
     }
 }
