@@ -194,9 +194,9 @@ pub async fn build_default_registry(
         web_search_handler(name)
     })?;
 
-    // Board authoring — validation plus a store-scoped write. Graph-free, so they belong here;
-    // `platforms/reload` needs the graph the startup phase seeded and is registered separately
-    // by [`register_platform_reload`].
+    // Board authoring — validation. Graph-free, so it belongs here; `platform/write` and
+    // `platforms/reload` both write the graph the startup phase seeded and are registered
+    // separately ([`register_platform_write`], [`register_platform_reload`]).
     register_static(
         &registry,
         platform_tools::static_tool_definitions(),
@@ -217,8 +217,24 @@ pub async fn build_default_registry(
     Ok(registry)
 }
 
-/// Register `platforms/reload` — the tool that re-seeds the catalogue graph after a capture has
-/// written new YAML.
+/// Register `platform/write` — the tool a capture (or a person) writes a board or chip with.
+///
+/// Kept out of [`build_default_registry`] because the entry it writes **is** a graph node: it must
+/// be bound to the same graph the startup phase seeded — the app's shared knowledge store
+/// (`ffi.rs`), the CLI's project graph (`main.rs`). A composer with no graph does not register it,
+/// rather than registering a tool that can only fail.
+pub fn register_platform_write(
+    registry: &ToolRegistry,
+    memory_graph_tx: mpsc::Sender<MemoryGraphMessage>,
+) -> Result<(), String> {
+    registry.register(
+        platform_tools::write_tool_definition(),
+        platform_tools::write_handler(memory_graph_tx),
+    )
+}
+
+/// Register `platforms/reload` — the tool that re-imports the catalogue graph from `boards/` and
+/// `chips/`.
 ///
 /// Kept out of [`build_default_registry`] because it must be bound to the **same** graph the
 /// startup phase seeded: the app's shared knowledge store (`ffi.rs`), the CLI's project graph

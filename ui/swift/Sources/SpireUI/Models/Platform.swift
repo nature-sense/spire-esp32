@@ -13,12 +13,13 @@ struct Platform: Identifiable, Codable, Hashable {
     /// Grouping only: one backend crate serves a whole family, while the unit of compilation stays
     /// the variant (the triple differs between chips).
     let family: String?
-    /// Free-text notes about this platform's SDKs, drivers and constraints.
+    /// Notes about this platform's SDKs, drivers and constraints, one record per statement and each
+    /// carrying the origin the core recorded for it.
     ///
     /// Shown while a board is chosen — "how to reach the LED on this chip" is exactly what makes a
     /// board choice informed — and injected into the implementation fill prompt so a generated
     /// implementation uses that board's peripherals.
-    let libraryHints: String?
+    let libraryHints: LibraryHints?
     /// True for a board a firmware project targets; false for a host or a Linux cross-target.
     ///
     /// **Sent by `platforms/list`, not derived here.** The rule is `os`, which is what the build
@@ -68,6 +69,55 @@ struct Platform: Identifiable, Codable, Hashable {
         case bsp, image
         case libraryHints = "library_hints"
         case capabilityBlocks = "capability_blocks"
+    }
+}
+
+/// One `library_hints:` statement, with the origin the core recorded for it.
+///
+/// The prose is what the implementation prompt reads **as authoritative**, so the core keeps where
+/// it came from on the same record (`LibraryHint` in the Rust model). A hint with a `source` and
+/// `confirmed == false` is one the capture saw but could not confirm — the screen says so rather
+/// than showing it as a plain fact.
+struct LibraryHint: Codable, Hashable {
+    /// The prose itself.
+    let text: String
+    /// Where it came from — a URL, a datasheet page, a schematic reference.
+    let source: String?
+    /// Whether that origin is confirmed.
+    let confirmed: Bool
+}
+
+/// `library_hints:` as the core sends it: records now, one prose block from an older core.
+///
+/// A block scalar is read as its non-empty lines with no origin claimed — the same rule the core's
+/// own reader applies (`LibraryHint::from_value`), so a payload from either side renders the same
+/// hints instead of failing to decode the whole platform.
+struct LibraryHints: Codable, Hashable {
+    let hints: [LibraryHint]
+
+    /// Encoded as the records it holds — the spelling the core writes, never the prose block.
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(hints)
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let records = try? container.decode([LibraryHint].self) {
+            hints = records
+            return
+        }
+        let prose = try container.decode(String.self)
+        hints = prose
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .map {
+                LibraryHint(
+                    text: $0.trimmingCharacters(in: .whitespaces),
+                    source: nil,
+                    confirmed: false
+                )
+            }
+            .filter { !$0.text.isEmpty }
     }
 }
 

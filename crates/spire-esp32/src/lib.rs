@@ -28,6 +28,9 @@ pub(crate) mod graph_io;
 pub mod library;
 pub mod modify;
 pub mod platform;
+pub mod platform_catalogue;
+pub mod platform_history;
+pub mod platform_write;
 pub mod subsystems;
 
 /// The generic actor trait comes from `spire-actor`; tool metadata and the

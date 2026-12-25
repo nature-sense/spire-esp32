@@ -21,10 +21,10 @@ use spire_esp32::actors::platform_tools::{
 };
 use spire_esp32::actors::startup_phases::seed_intents;
 use spire_esp32::actors::{
-    build_default_registry, register_platform_reload, BuildManagerActor, BuildManagerMessage,
-    ChatActor, CoordinatorActor, CoordinatorFfiDeps, CoordinatorMessage, FfiSharedState, LlmActor,
-    LlmConfig, LlmRoleConfigs, McpClientActor, ProjectAnalyzerActor, SystemActor, ToolRouterActor,
-    ToolsActor,
+    build_default_registry, register_platform_reload, register_platform_write, BuildManagerActor,
+    BuildManagerMessage, ChatActor, CoordinatorActor, CoordinatorFfiDeps, CoordinatorMessage,
+    FfiSharedState, LlmActor, LlmConfig, LlmRoleConfigs, McpClientActor, ProjectAnalyzerActor,
+    SystemActor, ToolRouterActor, ToolsActor,
 };
 use spire_esp32::build::{BuildModuleMessage, CmakeBuildModule, IdfBuildModule};
 use spire_esp32::subsystems::planning::IntentRouterActor;
@@ -214,9 +214,11 @@ async fn system_with_llm(configs: LlmRoleConfigs, capture_intent: bool) -> Syste
     )
     .await
     .expect("build the tool registry");
-    // `platforms/reload` is registered against the graph, not inside `build_default_registry`
-    // (`ffi.rs:649` does the same). Without it the capture loop's last step is missing from the
-    // harness — and from what the model is offered.
+    // `platform/write` and `platforms/reload` are registered against the graph, not inside
+    // `build_default_registry` (`ffi.rs` does the same). Without them the capture loop's write and
+    // its re-import are missing from the harness — and from what the model is offered.
+    register_platform_write(&tool_registry, memory_graph_tx.clone())
+        .expect("register platform/write");
     register_platform_reload(&tool_registry, memory_graph_tx.clone())
         .expect("register platforms/reload");
 

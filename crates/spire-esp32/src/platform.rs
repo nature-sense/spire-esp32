@@ -10,11 +10,18 @@
 //! - YAML seed loading (`~/.spire/platforms/*.yaml`, `$SPIRE_PLATFORM_DIR` override)
 //! - The MCP config for a platform's board (`device.mcp`)
 //!
-//! The **catalogue on disk** is the store: the union of `boards/`, `platforms/` and
-//! `chips/` under the application directory. The graph is seeded from that same union,
-//! so its nodes can carry the capability trees a build does not need, and
-//! [`Platform::from_registry`] — the build path's lookup — resolves an id straight out of
-//! the stores. One source, so a build cannot disagree with what an authoring tool wrote.
+//! **The graph is the record; the YAML is a projection.** The catalogue on disk — the union of
+//! `boards/`, `platforms/` and `chips/` under the application directory — is retired as the source
+//! and kept as the seed/export form: an entry's whole content (its typed fields **and** its
+//! capability `blocks`, plus the `provenance` of each fact) lives on its graph node and in that
+//! node's version history (`crate::platform_history`). See
+//! `docs/platform-graph-source-of-truth.md` for the phases and the invariants.
+//!
+//! [`Platform::load_registry`] answers from the **last catalogue the graph gave an async reader**
+//! ([`Platform::publish_catalogue`]), which is what a synchronous lookup with no graph handle can
+//! know; it falls back to the stores only while the graph has not answered for this process's store
+//! list. The stores are the import fixture (`crate::actors::platform_codec::seed_platforms`) and the
+//! export (`crate::platform_write`), never the record.
 //! The generic MCP client stays in `spire-core` — this module just builds a
 //! [`spire_core::mcp::client::McpServerConfig`] from it.
 //!
@@ -24,8 +31,10 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 // ============================================================================
 // Platform definitions — cross-compilation targets (rpi5, rock3c, …)
@@ -106,25 +115,175 @@ pub struct Platform {
     /// draws nothing — the generated pinout is always there as the fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
-    /// Free-text notes about this platform's SDKs, drivers and constraints, used to **focus**
-    /// a generated implementation.
+    /// Notes about this platform's SDKs, drivers and constraints, used to **focus** a generated
+    /// implementation — one [`LibraryHint`] per statement, each carrying the origin it came from.
     ///
     /// Already present in the registry YAML (`library_hints:`) and already fed to the C++ HAL
-    /// implementation prompt. Typed here because the other consumer needs it *from the
-    /// platform* rather than from a second parse of the YAML: the create-project wizard shows
-    /// it while a platform is chosen. Free-form on purpose — it is guidance for a model,
-    /// not a schema, and pinning prose to a structure would only make it worse to write.
+    /// implementation prompt. Typed here because the other consumer needs it *from the platform*
+    /// rather than from a second parse of the YAML: the create-project wizard shows it while a
+    /// platform is chosen.
     ///
-    /// **Provenance is a convention, not a field.** A factual line carries the YAML comment
-    /// `# Source: <url | document>` above it when the origin is confirmed, and
-    /// `# CONFIRM from <source>` when it is not; a line with neither is an unsourced assertion and
-    /// is the weakest kind of hint. The markers are file comments — the YAML parse drops them
-    /// before [`Self::validate_doc`] ever sees the document — so the loader neither checks nor
-    /// refuses them, and a missing marker cannot break a load. The rule is kept at authoring time
-    /// instead: the capture guidance states it (`platform_tools::BOARD_CAPTURE_PROSE`), because
-    /// this is prose a model reads *as authoritative* and no schema can say whether it is true.
+    /// **A record, not prose in a comment.** These are the statements a model reads *as
+    /// authoritative* and no schema can falsify, so the origin rides on the hint itself
+    /// ([`LibraryHint::source`], [`LibraryHint::confirmed`]) instead of on a `# Source:` comment the
+    /// YAML parse dropped — which is what makes the rule in [`Self::validate_doc`] checkable. A
+    /// block scalar is still read ([`LibraryHint::from_value`]) so a seed written before the hint
+    /// carried an origin loads unchanged.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_library_hints"
+    )]
+    pub library_hints: Option<Vec<LibraryHint>>,
+    /// **Structured provenance** for the facts this entry states — the record the `# Source:` /
+    /// `# CONFIRM from` YAML comments used to carry, which the parse dropped.
+    ///
+    /// A map from a dotted fact path (`pins.i2c.sda`, `devices.display.address`,
+    /// `realized.media.camera`) to where that fact came from and whether the origin is confirmed.
+    /// Structured rather than a comment so it survives the graph round-trip and the version
+    /// history: a comment cannot live on a node, and a fact whose origin is lost is an assertion a
+    /// model reads as authoritative. A hint states its own origin on the record, so the paths here
+    /// index the **capability blocks** only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub library_hints: Option<String>,
+    pub provenance: Option<Provenance>,
+    /// The **capability blocks** this entry declares — `capabilities`, `realized`, `pins`,
+    /// `companions`, `devices` — as the raw trees they were written as.
+    ///
+    /// Carried on the model rather than re-read from the YAML on demand, so the whole entry
+    /// persists as one graph node and one version record. Skipped by the YAML parse/serialize
+    /// because a catalogue document keeps these at top level, not under a `blocks:` key;
+    /// [`Self::to_catalogue_doc`] splices them back and [`Self::blocks_from_doc`] pulls them out.
+    #[serde(skip)]
+    pub blocks: Option<serde_json::Value>,
+}
+
+/// Where one fact in a catalogue entry came from (`provenance:` in the platform YAML).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProvenanceEntry {
+    /// The origin — a URL, a datasheet page, a schematic reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Whether that origin is confirmed. `false` is an unverified assertion — the honest state a
+    /// `# CONFIRM from` comment used to mark.
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
+/// A platform's structured provenance: dotted fact paths → the origin recorded for each.
+///
+/// `BTreeMap` so iteration and rendering are ordered, which keeps a rendered entry's bytes (and so
+/// its history fingerprint and line diff) stable.
+pub type Provenance = std::collections::BTreeMap<String, ProvenanceEntry>;
+
+/// One statement of a platform's `library_hints:` — prose the implementation prompt reads **as
+/// authoritative**, with the origin it came from riding on the same record.
+///
+/// The origin used to be a `# Source:` / `# CONFIRM from` YAML comment, which the parse dropped and
+/// no reader could check. A record is the same discipline the block facts keep in
+/// [`Platform::provenance`] — `confirmed: true` needs a `source` ([`Platform::validate_doc`]
+/// refuses one without) — and it cannot be renumbered out from under its statement the way an index
+/// into a block scalar can.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LibraryHint {
+    /// The prose itself — bus sharing, a strapping pin, an API trap.
+    pub text: String,
+    /// Where it came from: a URL, a datasheet page, a schematic reference. `None` is an assertion
+    /// with no origin stated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Whether that origin is confirmed. `false` beside a `source` is the honest "confirm from
+    /// this" state a `# CONFIRM from` comment used to mark, and is reported rather than refused.
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
+/// The two spellings `library_hints:` is written in.
+///
+/// `Records` is what this crate writes — the hint and its origin are one value. `Prose` is the
+/// block scalar the seeds on disk were written in before a hint carried an origin
+/// (`library_hints: |-` with one statement per line); it is still read so an existing seed loads,
+/// and it states what it always stated: one hint per non-empty line, no origin recorded. Rendering
+/// always writes the records, so a seed converts the first time the entry is exported.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum HintSpellings {
+    Records(Vec<LibraryHint>),
+    Prose(String),
+}
+
+impl LibraryHint {
+    /// The hints a catalogue value states, in either spelling — `None` when the value is neither
+    /// (a list of bare strings, a mapping, a number).
+    ///
+    /// Used by the YAML parse (through [`deserialize_library_hints`]) and by the graph codec, so a
+    /// node written before the hint was a record reads back exactly as the file it came from does.
+    pub fn from_value(value: &serde_json::Value) -> Option<Vec<LibraryHint>> {
+        match serde_json::from_value::<HintSpellings>(value.clone()).ok()? {
+            HintSpellings::Records(records) => Some(records),
+            HintSpellings::Prose(prose) => Some(Self::from_prose(&prose)),
+        }
+    }
+
+    /// A prose block scalar read as one hint per non-empty line.
+    ///
+    /// The line is kept **as written** (trimmed of surrounding whitespace, bullet included): it is
+    /// the author's prose, and rewriting it would be the second interpretation of the same text
+    /// that the record form exists to avoid.
+    fn from_prose(prose: &str) -> Vec<LibraryHint> {
+        prose
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| LibraryHint {
+                text: line.to_string(),
+                source: None,
+                confirmed: false,
+            })
+            .collect()
+    }
+
+    /// The `library_hints:` refusals a document earns, labelled by index.
+    ///
+    /// Two rules over the records: a hint states text, and a hint marked `confirmed` names the
+    /// origin it was confirmed from.
+    pub(crate) fn refusals(hints: &[LibraryHint]) -> Vec<String> {
+        let mut out = Vec::new();
+        for (i, hint) in hints.iter().enumerate() {
+            if hint.text.trim().is_empty() {
+                out.push(format!("library_hints[{i}]: states no text"));
+            }
+            if hint.confirmed && hint.source.as_deref().unwrap_or("").trim().is_empty() {
+                out.push(format!(
+                    "library_hints[{i}]: is marked `confirmed` but names no `source` — a \
+                     confirmation has to say what it was confirmed from"
+                ));
+            }
+        }
+        out
+    }
+}
+
+/// Read `library_hints:` as either spelling, refusing a value that is neither.
+///
+/// A malformed hint is a *schema error* rather than a silently dropped hint: prose a model reads as
+/// authoritative is the last thing that should vanish without a word.
+fn deserialize_library_hints<'de, D>(deserializer: D) -> Result<Option<Vec<LibraryHint>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    let raw: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    match raw {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => LibraryHint::from_value(&value).map(Some).ok_or_else(|| {
+            D::Error::custom(
+                "library_hints: expected a list of `{ text, source?, confirmed }` records or a \
+                 prose block",
+            )
+        }),
+    }
 }
 
 /// How Spire reaches a board to run things on it (`device:` in the platform
@@ -280,7 +439,7 @@ const ESP_IDF_OS: &str = "esp-idf";
 ///
 /// `capabilities` is the silicon's own; the block's names are checked against the vocabulary
 /// separately (by the capture tool), not here.
-const TARGET_FIELDS: [&str; 10] = [
+const TARGET_FIELDS: [&str; 11] = [
     "id",
     "name",
     "os",
@@ -291,6 +450,7 @@ const TARGET_FIELDS: [&str; 10] = [
     "device",
     "capabilities",
     "library_hints",
+    "provenance",
 ];
 
 /// The top-level fields a **board** may carry: what it makes of its silicon.
@@ -298,7 +458,7 @@ const TARGET_FIELDS: [&str; 10] = [
 /// Deliberately without `architecture`, `toolchain`, `sysroot` or `capabilities`: those are the
 /// chip's, and a board resolves them through `chip:`. A board whose `os` is not `esp-idf` is also
 /// its own target (a Linux SBC) and adds the three build-fact blocks — see [`EntryShape`].
-const BOARD_FIELDS: [&str; 13] = [
+const BOARD_FIELDS: [&str; 14] = [
     "id",
     "name",
     "os",
@@ -312,6 +472,7 @@ const BOARD_FIELDS: [&str; 13] = [
     "pins",
     "companions",
     "library_hints",
+    "provenance",
 ];
 
 /// Fields a board may state that a chip may never carry — the drift that once let a `bsp:` land on
@@ -440,6 +601,18 @@ fn esp_idf_triple_refusal(cpu: &str, cpu_family: &str, triple: &str) -> Option<S
     }
 }
 
+/// The catalogue the graph last answered, keyed by the store list it is about.
+///
+/// [`Platform::load_registry`] and [`Platform::from_registry`] are synchronous and hold no graph
+/// handle, so what they can answer is the last catalogue the graph gave an async caller. It is kept
+/// here **under the stores it was read for**: [`Platform::stores`] is the environment's answer, so
+/// a snapshot published for one catalogue cannot answer a lookup about another. That is what keeps
+/// two tests that scope `SPIRE_PLATFORM_DIR` differently from reading each other's seeds, and what
+/// makes a snapshot left over from another catalogue a *miss* — a file read — rather than a wrong
+/// entry.
+static CATALOGUE_SNAPSHOTS: Mutex<BTreeMap<Vec<PathBuf>, Vec<Platform>>> =
+    Mutex::new(BTreeMap::new());
+
 impl Platform {
     /// True for a board a firmware project targets; false for a host or a Linux cross-target.
     ///
@@ -521,12 +694,101 @@ impl Platform {
         let Some(chip) = Self::chip_facts(self.chip_id()) else {
             return self.clone();
         };
+        self.adopting(&chip)
+    }
+
+    /// This entry with `chip`'s build facts — the one place the resolution is written.
+    ///
+    /// Read by both doors: [`Self::build_facts`] (the chip from the store) and
+    /// [`Self::from_catalogue`] (the chip from the catalogue). The board keeps its identity — `id`,
+    /// `name`, its own hints — and takes only what a compiler needs.
+    fn adopting(&self, chip: &Platform) -> Platform {
         Platform {
-            architecture: chip.architecture,
-            toolchain: chip.toolchain,
-            sysroot: chip.sysroot,
+            architecture: chip.architecture.clone(),
+            toolchain: chip.toolchain.clone(),
+            sysroot: chip.sysroot.clone(),
             ..self.clone()
         }
+    }
+
+    /// The five top-level blocks a catalogue document carries that are not typed fields — the
+    /// capability trees a build does not read but the graph must keep.
+    const BLOCK_KEYS: [&'static str; 5] =
+        ["capabilities", "realized", "pins", "companions", "devices"];
+
+    /// Pull the raw capability blocks out of a catalogue document, when it declares any.
+    ///
+    /// The inverse of the splice [`Self::to_catalogue_doc`] does: the same five keys, kept as the
+    /// trees they were written as. An entry that declares none answers `None` — "declares nothing"
+    /// stays distinguishable from "declares something empty".
+    pub fn blocks_from_doc(doc: &serde_json::Value) -> Option<serde_json::Value> {
+        let obj = doc.as_object()?;
+        let mut out = serde_json::Map::new();
+        for key in Self::BLOCK_KEYS {
+            if let Some(block) = obj.get(key) {
+                out.insert(key.to_string(), block.clone());
+            }
+        }
+        (!out.is_empty()).then(|| serde_json::Value::Object(out))
+    }
+
+    /// The catalogue document this entry renders to: the typed fields with its capability blocks
+    /// spliced back at top level, as an author writes the YAML.
+    ///
+    /// **A build-fact block the entry does not state is left out.** The model always holds
+    /// `architecture`, `toolchain` and `sysroot` (empty or defaulted), so rendering them for a board
+    /// would produce a document no author wrote and [`Self::validate_doc`] refuses — an ESP-IDF
+    /// board's build facts are its chip's and must not be restated. A block that is exactly its
+    /// default is therefore dropped, and one that differs is a fact the entry states (a Linux SBC,
+    /// a target of its own, a chip) and stays.
+    pub fn to_catalogue_doc(&self) -> serde_json::Value {
+        let mut doc = serde_json::to_value(self).unwrap_or(serde_json::Value::Null);
+        if let Some(obj) = doc.as_object_mut() {
+            for (key, default) in [
+                (
+                    "architecture",
+                    serde_json::to_value(PlatformArchitecture::default()),
+                ),
+                (
+                    "toolchain",
+                    serde_json::to_value(PlatformToolchain::default()),
+                ),
+                ("sysroot", serde_json::to_value(PlatformSysroot::default())),
+            ] {
+                // Compare through the serialized form: the blocks are not `PartialEq`, and the
+                // document is what a reader sees, so "the same document" is the same value.
+                if let Ok(default) = default {
+                    if obj.get(key) == Some(&default) {
+                        obj.remove(key);
+                    }
+                }
+            }
+            if let Some(blocks) = self.blocks.as_ref().and_then(|b| b.as_object()) {
+                for (key, value) in blocks {
+                    obj.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        doc
+    }
+
+    /// The entry rendered as its canonical catalogue YAML — the form the version history stores and
+    /// diffs, so a diff reads like a diff of the file an author would have edited.
+    pub fn render_catalogue_yaml(&self) -> String {
+        serde_yaml::to_string(&self.to_catalogue_doc()).unwrap_or_default()
+    }
+
+    /// Parse a catalogue YAML document into a `Platform`, carrying its capability blocks — the
+    /// inverse of [`Self::render_catalogue_yaml`], and the parse a graph or history read uses.
+    pub fn parse_catalogue_yaml(yaml: &str) -> Result<Platform> {
+        let doc: serde_json::Value =
+            serde_yaml::from_str(yaml).context("failed to parse platform YAML")?;
+        let mut platform: Platform =
+            serde_yaml::from_str(yaml).context("failed to parse platform YAML")?;
+        if platform.blocks.is_none() {
+            platform.blocks = Self::blocks_from_doc(&doc);
+        }
+        Ok(platform)
     }
 
     /// Load a platform definition from a YAML file.
@@ -704,9 +966,89 @@ impl Platform {
             }
         }
 
+        // The provenance rule, applied by the loader and by `platform/validate` alike: a fact
+        // marked confirmed names the origin it was confirmed from.
+        refusals.extend(Self::provenance_refusals(doc));
+
         refusals.sort();
         refusals.dedup();
         refusals
+    }
+
+    /// The provenance refusals a catalogue document earns.
+    ///
+    /// **A fact marked confirmed must name its origin.** `confirmed: true` with no `source` is a
+    /// claim no reader can trace and no source can be checked against — the one thing the record
+    /// exists to make impossible. `source` present with `confirmed: false` is the honest
+    /// "confirm from this" state and is *not* refused; `platform/validate` reports those as
+    /// `unconfirmed` instead, because a fact whose origin is still to be confirmed is a state to
+    /// see, not an error to fix.
+    ///
+    /// Two anachronisms are refused by name, so a seed written against the old convention is told
+    /// what replaced it rather than quietly kept: a `provenance:` key under `library_hints.` (a hint
+    /// carries its own `source`/`confirmed` now) and a `provenance:` value that is not a mapping.
+    fn provenance_refusals(doc: &serde_json::Value) -> Vec<String> {
+        let mut refusals = Vec::new();
+        if let Some(provenance) = doc.get("provenance") {
+            let Some(entries) = provenance.as_object() else {
+                refusals.push("`provenance` must be a mapping of fact path to origin".to_string());
+                return refusals;
+            };
+            for (path, entry) in entries {
+                if path.starts_with("library_hints") {
+                    refusals.push(format!(
+                        "provenance `{path}`: a hint states its own `source` and `confirmed` — put \
+                         them on the `library_hints:` record and drop this entry"
+                    ));
+                    continue;
+                }
+                let Some(entry) = entry.as_object() else {
+                    refusals.push(format!(
+                        "provenance `{path}` must be a mapping with `source` and `confirmed`"
+                    ));
+                    continue;
+                };
+                let confirmed = entry.get("confirmed").and_then(|v| v.as_bool()) == Some(true);
+                let sourced = entry
+                    .get("source")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty());
+                if confirmed && !sourced {
+                    refusals.push(format!(
+                        "provenance `{path}` is marked `confirmed` but names no `source` — a \
+                         confirmation has to say what it was confirmed from"
+                    ));
+                }
+            }
+        }
+        if let Some(hints) = doc.get("library_hints") {
+            if let Some(hints) = LibraryHint::from_value(hints) {
+                refusals.extend(LibraryHint::refusals(&hints));
+            }
+        }
+        refusals
+    }
+
+    /// Every fact whose origin is stated but **not** confirmed, as the paths a person reads:
+    /// `pins.i2c.sda`, `library_hints[2]`.
+    ///
+    /// Reported by `platform/validate` beside `refusals`, never as one: an unconfirmed fact is an
+    /// honest state, and refusing it would push a capture towards inventing a confirmation.
+    pub fn unconfirmed_facts(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .provenance
+            .iter()
+            .flatten()
+            .filter(|(_, entry)| !entry.confirmed && entry.source.is_some())
+            .map(|(path, _)| path.clone())
+            .collect();
+        for (i, hint) in self.library_hints.iter().flatten().enumerate() {
+            if !hint.confirmed && hint.source.is_some() {
+                out.push(format!("library_hints[{i}]"));
+            }
+        }
+        out.sort();
+        out
     }
 
     /// True/OK when no cross-compilation is needed (empty sysroot root = native
@@ -807,12 +1149,12 @@ impl Platform {
         spire_core::config::config_dir().join("platforms")
     }
 
-    /// Load a single platform by id from the catalogue stores.
+    /// Load a single platform by id from the catalogue.
     ///
-    /// The catalogue is the union of `boards/`, `platforms/` and `chips/` (see
-    /// [`Self::load_registry`]) — the same union the graph is seeded from — so this
-    /// answers out of the files an authoring tool wrote. There is no second copy to keep
-    /// in sync, which is what removes the drift a cache reintroduces.
+    /// The catalogue is whatever [`Self::load_registry`] answers: the graph's last answer for this
+    /// process's stores, or the stores themselves while the graph has not answered. Resolving is
+    /// [`Self::from_catalogue`], so a board is compiled with the build facts of the chip **in that
+    /// same catalogue** — one derivation, read once.
     pub fn from_registry(id: &str) -> Option<Platform> {
         Self::from_catalogue(id, &Self::load_registry().ok()?)
     }
@@ -825,11 +1167,23 @@ impl Platform {
     /// board's build facts are its chip's. The listing reads the catalogue raw — that is
     /// a different question ("what is there") from this one ("what do I compile this
     /// with"). An id the catalogue does not hold is `None`, never a guess.
+    ///
+    /// The chip is looked up **in `catalogue`**, not in the chip store: a catalogue resolves against
+    /// itself. [`Self::build_facts`] is the same rule for an entry handed its own way, and it reads
+    /// the store — a second source a catalogue read must not reach for, and one that answers `None`
+    /// for a chip that lives only in the graph (a captured chip has an export, but the record is the
+    /// node). A board whose chip the catalogue does not hold keeps its own facts, which is what
+    /// `build_facts` does for a chip nobody has described.
     pub fn from_catalogue(id: &str, catalogue: &[Platform]) -> Option<Platform> {
-        catalogue
-            .iter()
-            .find(|p| p.id == id)
-            .map(Platform::build_facts)
+        let entry = catalogue.iter().find(|p| p.id == id)?;
+        let chip = entry
+            .chip
+            .as_deref()
+            .and_then(|chip_id| catalogue.iter().find(|p| p.id == chip_id));
+        Some(match chip {
+            Some(chip) => entry.adopting(chip),
+            None => entry.clone(),
+        })
     }
 
     /// The three stores, in resolution order — the most specific thing an id can name first.
@@ -842,6 +1196,36 @@ impl Platform {
             Self::default_platform_dir(),
             Self::default_chip_dir(),
         ]
+    }
+
+    /// Publish the catalogue the graph just answered, for the stores this process is scoped to.
+    ///
+    /// The publishing points are the ones that hold a graph and have an answer from it: the seed
+    /// ([`crate::actors::platform_codec::seed_platforms`], which is also `platforms/reload`), every
+    /// write ([`crate::platform_write::publish`]) and the listing (`platforms/list`). Each hands
+    /// over the catalogue **the graph** answered — never one derived from the files, or the
+    /// snapshot would be the second source this migration removes.
+    pub fn publish_catalogue(catalogue: Vec<Platform>) {
+        let mut snapshots = Self::catalogue_snapshots();
+        snapshots.insert(Self::stores().to_vec(), catalogue);
+    }
+
+    /// The last catalogue the graph answered for `stores`, or `None` when it has not answered for
+    /// exactly these stores.
+    ///
+    /// `None` is a miss, not an empty catalogue: the caller reads the files instead, which is the
+    /// pre-graph answer and still right for a process whose graph has not been read yet.
+    pub fn catalogue_snapshot_in(stores: &[PathBuf]) -> Option<Vec<Platform>> {
+        Self::catalogue_snapshots().get(stores).cloned()
+    }
+
+    /// The snapshot map, with a poisoned lock treated as "whatever was published": a test that
+    /// panicked mid-publish must not take the catalogue down for the rest of the process.
+    fn catalogue_snapshots() -> std::sync::MutexGuard<'static, BTreeMap<Vec<PathBuf>, Vec<Platform>>>
+    {
+        CATALOGUE_SNAPSHOTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Every entry the catalogue holds — the boards, the Linux SBCs and the chips — as one
@@ -859,8 +1243,18 @@ impl Platform {
     /// there is something in them — while a store that is present and unreadable is an error
     /// rather than an empty list. That is the distinction [`Self::load_boards`] draws, and it
     /// matters: "I have no chips" and "I could not read my chips" are different answers.
+    ///
+    /// **The graph's answer wins over the files.** When the graph has answered for these stores
+    /// ([`Self::publish_catalogue`]), that answer *is* the catalogue and no file is read: the files
+    /// are the seed and the export, and reading them behind the record is what the migration
+    /// removes. A process whose graph has not answered yet falls back to
+    /// [`Self::load_registry_in`], which is the import reader and reads only files.
     pub fn load_registry() -> Result<Vec<Platform>> {
-        Self::load_registry_in(&Self::stores())
+        let stores = Self::stores();
+        if let Some(catalogue) = Self::catalogue_snapshot_in(&stores) {
+            return Ok(catalogue);
+        }
+        Self::load_registry_in(&stores)
     }
 
     /// [`Self::load_registry`] against a store list the caller has **already derived**.
@@ -1340,6 +1734,100 @@ mod tests {
         );
     }
 
+    /// The catalogue the graph answered is what the synchronous lookup reads — and a board's build
+    /// facts come from the chip **in that catalogue**, so the lookup needs no file at all.
+    ///
+    /// The exports are deleted before the lookup: a snapshot that still reached for the chip store
+    /// would answer with the board's own (empty) facts, which is exactly the second source this
+    /// removes.
+    #[test]
+    fn a_published_catalogue_answers_the_synchronous_lookup_without_a_file() {
+        let _lock = crate::PLATFORM_DIR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let (platforms, chips, boards) = (
+            tmp.path().join("platforms"),
+            tmp.path().join("chips"),
+            tmp.path().join("boards"),
+        );
+        let _env = crate::platform::PlatformDirGuard::set(&platforms);
+        write_yaml(
+            &chips,
+            "esp32s3.yaml",
+            "id: esp32s3\nname: ESP32-S3\nos: esp-idf\narchitecture:\n  cpu_family: xtensa\n  \
+             cpu: esp32s3\n  endian: little\n  target_triple: xtensa-esp32s3-espidf\n",
+        );
+        write_yaml(
+            &boards,
+            "m5stack-core-s3.yaml",
+            "id: m5stack-core-s3\nname: M5Stack Core S3\nos: esp-idf\nchip: esp32s3\n",
+        );
+
+        // Before the graph has answered, the lookup reads the stores — the import fixture.
+        let catalogue = Platform::load_registry().expect("the stores read");
+        assert_eq!(catalogue.len(), 2, "the fixture is one board and its chip");
+
+        // Then the graph answers, and the answer is what a synchronous lookup gets.
+        Platform::publish_catalogue(catalogue);
+        std::fs::remove_dir_all(&boards).unwrap();
+        std::fs::remove_dir_all(&chips).unwrap();
+
+        let board = Platform::from_registry("m5stack-core-s3")
+            .expect("the graph's board resolves with its exports gone");
+        assert_eq!(
+            board.architecture.target_triple, "xtensa-esp32s3-espidf",
+            "the chip's facts came from the catalogue, not the chip store"
+        );
+        assert_eq!(
+            board.name, "M5Stack Core S3",
+            "and the board keeps its name"
+        );
+        assert_eq!(
+            Platform::load_registry().expect("the graph answers").len(),
+            2,
+            "the listing is the snapshot, not the deleted files"
+        );
+    }
+
+    /// A snapshot answers only for the store list it was published under: two catalogues in one
+    /// process never answer each other's lookups, and a store list nobody published for reads its
+    /// files.
+    #[test]
+    fn a_catalogue_published_for_one_store_list_does_not_answer_another() {
+        let _lock = crate::PLATFORM_DIR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+
+        {
+            let _env = crate::platform::PlatformDirGuard::set(first.path().join("platforms"));
+            write_yaml(
+                &first.path().join("boards"),
+                "first-board.yaml",
+                "id: first-board\nname: First\nos: esp-idf\nchip: first-chip\n",
+            );
+            Platform::publish_catalogue(Platform::load_registry().expect("the stores read"));
+        }
+
+        let _env = crate::platform::PlatformDirGuard::set(second.path().join("platforms"));
+        write_yaml(
+            &second.path().join("boards"),
+            "second-board.yaml",
+            "id: second-board\nname: Second\nos: esp-idf\nchip: second-chip\n",
+        );
+        assert!(
+            Platform::from_registry("first-board").is_none(),
+            "the first catalogue's snapshot does not answer for the second store list"
+        );
+        assert_eq!(
+            Platform::from_registry("second-board").map(|p| p.name),
+            Some("Second".to_string()),
+            "the second store list has no snapshot, so its files answer"
+        );
+    }
+
     /// `load_registry_in` reads only the store list it is handed — the environment is not consulted
     /// again, which is what lets a lookup and its blocks come from one derivation.
     #[test]
@@ -1530,10 +2018,18 @@ architecture:
         assert_eq!(c6.os, "esp-idf");
         assert_eq!(c6.family.as_deref(), Some("esp32"));
         assert_eq!(c6.architecture.target_triple, "riscv32imac-esp-espidf");
+        let hints = c6
+            .library_hints
+            .as_deref()
+            .expect("the hints come from the YAML");
         assert_eq!(
-            c6.library_hints.as_deref(),
-            Some("RISC-V RV32IMAC; no std-vs-no_std choice on this family."),
-            "the hints the wizard shows and the fill prompt injects come from the YAML"
+            hints.iter().map(|h| h.text.as_str()).collect::<Vec<_>>(),
+            vec!["RISC-V RV32IMAC; no std-vs-no_std choice on this family."],
+            "the prose the wizard shows and the fill prompt injects comes from the YAML"
+        );
+        assert!(
+            hints[0].source.is_none() && !hints[0].confirmed,
+            "a block scalar states no origin, so none is claimed for it"
         );
 
         // One family, two compilation targets.
@@ -1590,6 +2086,8 @@ architecture:
             image: None,
             device: None,
             library_hints: None,
+            provenance: None,
+            blocks: None,
         };
         let (ok, reason) = missing.sysroot_ok();
         assert!(!ok, "missing root must be blocked");
@@ -1622,6 +2120,8 @@ architecture:
             image: None,
             device: None,
             library_hints: None,
+            provenance: None,
+            blocks: None,
         };
         let (ok, reason) = placeholder.sysroot_ok();
         assert!(!ok, "empty root must be blocked");
@@ -1654,6 +2154,8 @@ architecture:
             image: None,
             device: None,
             library_hints: None,
+            provenance: None,
+            blocks: None,
         };
         assert!(populated.sysroot_ok().0, "populated root must pass");
 
@@ -1678,6 +2180,8 @@ architecture:
             image: None,
             device: None,
             library_hints: None,
+            provenance: None,
+            blocks: None,
         };
         assert!(host.sysroot_ok().0, "host must pass");
     }
@@ -1863,6 +2367,8 @@ sysroot:
             image: None,
             device: None,
             library_hints: None,
+            provenance: None,
+            blocks: None,
         };
 
         platform.device = Some(PlatformDevice {
@@ -2162,7 +2668,7 @@ sysroot:
                  `realized`"
                     .to_string(),
                 "unknown field `flash_size` on a board; allowed: id, name, os, family, chip, bsp, \
-                 image, device, realized, devices, pins, companions, library_hints"
+                 image, device, realized, devices, pins, companions, library_hints, provenance"
                     .to_string(),
             ]
         );
@@ -2261,5 +2767,198 @@ sysroot:
             err.contains("esp32s3.yaml") && err.contains("`target_triple` is `xtensa-esp-elf`"),
             "the failure names the file and the field: {err}"
         );
+    }
+
+    /// A catalogue entry renders and parses back with its **capability blocks** at top level and its
+    /// **structured provenance** — the two things the old reader recovered by re-parsing the file.
+    /// The render is the version history's canonical form, so this round-trip is what makes a
+    /// rollback faithful.
+    #[test]
+    fn a_catalogue_entry_renders_and_parses_back_with_its_blocks_and_provenance() {
+        let yaml = "id: m5stack-core-s3\n\
+                    name: M5Stack Core S3\n\
+                    os: esp-idf\n\
+                    chip: esp32s3\n\
+                    library_hints:\n  - text: the Grove port shares I2C with the internal bus\n    \
+                    source: https://example.com/pinout\n    confirmed: true\n  \
+                    - text: GPIO0 is a strapping pin\n    source: schematic p.2\n    \
+                    confirmed: false\n\
+                    pins:\n  i2c: { sda: GPIO7, scl: GPIO8 }\n\
+                    realized:\n  media:\n    camera: { interface: mipi-csi }\n\
+                    provenance:\n  pins.i2c.sda:\n    source: https://example.com/pinout\n    \
+                    confirmed: true\n";
+        let board = Platform::parse_catalogue_yaml(yaml).expect("parse");
+        assert_eq!(board.chip.as_deref(), Some("esp32s3"));
+
+        let blocks = board.blocks.as_ref().expect("the entry declares blocks");
+        assert_eq!(blocks["pins"]["i2c"]["sda"], "GPIO7");
+        assert_eq!(
+            blocks["realized"]["media"]["camera"]["interface"],
+            "mipi-csi"
+        );
+
+        let prov = board.provenance.as_ref().expect("provenance parsed");
+        assert!(prov["pins.i2c.sda"].confirmed);
+        assert_eq!(
+            prov["pins.i2c.sda"].source.as_deref(),
+            Some("https://example.com/pinout")
+        );
+
+        // A hint carries its own origin, so it is not a `provenance:` path.
+        let hints = board.library_hints.as_deref().expect("hints parsed");
+        assert_eq!(hints.len(), 2, "{hints:?}");
+        assert!(hints[0].confirmed);
+        assert_eq!(
+            hints[0].source.as_deref(),
+            Some("https://example.com/pinout")
+        );
+        assert!(
+            !hints[1].confirmed && hints[1].source.is_some(),
+            "an origin that is stated but not confirmed is kept as it was written"
+        );
+
+        // The rendered form keeps the blocks at top level, never under a `blocks:` wrapper.
+        let rendered = board.render_catalogue_yaml();
+        assert!(
+            !rendered.contains("\nblocks:"),
+            "no `blocks:` wrapper in the catalogue YAML: {rendered}"
+        );
+        assert!(rendered.contains("pins:"), "{rendered}");
+        assert!(
+            rendered.contains("text: the Grove port shares I2C with the internal bus")
+                && rendered.contains("source: https://example.com/pinout")
+                && rendered.contains("confirmed: true"),
+            "the hints render as records, so a seed converts the first time it is exported: \
+             {rendered}"
+        );
+
+        // Parse back: the whole entry survives the render → parse round-trip.
+        let again = Platform::parse_catalogue_yaml(&rendered).expect("re-parse");
+        assert_eq!(again.blocks, board.blocks);
+        assert_eq!(again.provenance, board.provenance);
+        assert_eq!(again.library_hints, board.library_hints);
+        assert_eq!(again.id, board.id);
+        assert_eq!(again.chip, board.chip);
+    }
+
+    /// A seed written in the block-scalar spelling still loads: one hint per non-empty line, no
+    /// origin claimed for any of them — and the export writes the record form.
+    #[test]
+    fn a_prose_hint_block_scalar_loads_as_lines_with_no_origin() {
+        let yaml = "id: esp32c6\nname: ESP32-C6\nos: esp-idf\nfamily: esp32\n\
+                    library_hints: |\n  - RISC-V RV32IMAC\n  - Wi-Fi 6 via ESP-IDF 5.x\n";
+        let chip = Platform::parse_catalogue_yaml(yaml).expect("parse");
+        let hints = chip.library_hints.as_deref().expect("hints parsed");
+        assert_eq!(
+            hints.iter().map(|h| h.text.as_str()).collect::<Vec<_>>(),
+            vec!["- RISC-V RV32IMAC", "- Wi-Fi 6 via ESP-IDF 5.x"],
+            "one hint per non-empty line, kept as written"
+        );
+        assert!(
+            hints.iter().all(|h| h.source.is_none() && !h.confirmed),
+            "a block scalar names no origin, so none is invented for it"
+        );
+        let rendered = chip.render_catalogue_yaml();
+        assert!(
+            rendered.contains("text:") && rendered.contains("confirmed: false"),
+            "the export writes the record form: {rendered}"
+        );
+        assert!(
+            !rendered.contains("library_hints: |"),
+            "the block-scalar spelling is read, never written back: {rendered}"
+        );
+    }
+
+    /// The provenance rule, at the loader: a fact marked confirmed names its origin, and a hint that
+    /// puts its origin in the `provenance:` map is refused by name (that was the pre-record
+    /// spelling). An origin that is stated but unconfirmed is honest and is not refused.
+    #[test]
+    fn a_confirmed_fact_needs_a_source_and_a_hint_keeps_its_own() {
+        fn refused(yaml: &str) -> Vec<String> {
+            let doc: serde_json::Value = serde_yaml::from_str(yaml).expect("the fixture is YAML");
+            Platform::validate_doc(&doc)
+        }
+
+        let unsourced = refused(
+            "id: b\nname: B\nos: esp-idf\nchip: c\npins:\n  i2c: { sda: GPIO7 }\n\
+             provenance:\n  pins.i2c.sda:\n    confirmed: true\n",
+        );
+        assert!(
+            unsourced
+                .iter()
+                .any(|r| r.contains("`pins.i2c.sda`") && r.contains("names no `source`")),
+            "{unsourced:?}"
+        );
+
+        let hint_key = refused(
+            "id: b\nname: B\nos: esp-idf\nchip: c\n\
+             provenance:\n  library_hints.0:\n    source: x\n    confirmed: true\n",
+        );
+        assert!(
+            hint_key
+                .iter()
+                .any(|r| r.contains("library_hints.0") && r.contains("its own `source`")),
+            "the pre-record spelling is refused by name: {hint_key:?}"
+        );
+
+        let hint_confirmed = refused(
+            "id: b\nname: B\nos: esp-idf\nchip: c\n\
+             library_hints:\n  - text: a strapping pin\n    confirmed: true\n",
+        );
+        assert!(
+            hint_confirmed
+                .iter()
+                .any(|r| r.contains("library_hints[0]") && r.contains("names no `source`")),
+            "{hint_confirmed:?}"
+        );
+
+        let honest = refused(
+            "id: b\nname: B\nos: esp-idf\nchip: c\n\
+             library_hints:\n  - text: a strapping pin\n    source: schematic\n    confirmed: false\n\
+             provenance:\n  pins.i2c.sda:\n    source: schematic\n    confirmed: true\n",
+        );
+        assert!(
+            honest.is_empty(),
+            "an unconfirmed origin is honest: {honest:?}"
+        );
+    }
+
+    /// **A rendered board is a document the loader accepts.** The render is what `platform/write`
+    /// exports and what a fresh graph is seeded from, so a board whose render restated its chip's
+    /// build facts — the model always holds `architecture`, `toolchain` and `sysroot`, empty or
+    /// defaulted — would export a file `validate_doc` refuses, and the next startup would refuse the
+    /// whole catalogue.
+    #[test]
+    fn a_rendered_board_is_a_catalogue_document_the_loader_accepts() {
+        let yaml = "id: m5stack-core-s3\nname: M5Stack Core S3\nos: esp-idf\nchip: esp32s3\n\
+                    pins:\n  i2c: { sda: GPIO7, scl: GPIO8 }\n";
+        let board = Platform::parse_catalogue_yaml(yaml).expect("parse");
+        let rendered = board.render_catalogue_yaml();
+        let doc: serde_json::Value = serde_yaml::from_str(&rendered).expect("the render parses");
+        assert_eq!(
+            Platform::validate_doc(&doc),
+            Vec::<String>::new(),
+            "the rendered board is refused by the loader: {rendered}"
+        );
+        for absent in ["architecture", "toolchain", "sysroot"] {
+            assert!(
+                doc.get(absent).is_none(),
+                "a board does not state `{absent}` — it is its chip's: {rendered}"
+            );
+        }
+
+        // A target of its own keeps them: dropping a *stated* block would lose a fact.
+        let chip = Platform::parse_catalogue_yaml(
+            "id: esp32s3\nname: ESP32-S3\nos: esp-idf\narchitecture:\n  cpu_family: xtensa\n  \
+             cpu: esp32s3\n  endian: little\n  target_triple: xtensa-esp32s3-espidf\n",
+        )
+        .expect("parse chip");
+        let doc: serde_json::Value =
+            serde_yaml::from_str(&chip.render_catalogue_yaml()).expect("the render parses");
+        assert_eq!(
+            doc["architecture"]["target_triple"], "xtensa-esp32s3-espidf",
+            "a chip states its own build facts and keeps them in its render"
+        );
+        assert_eq!(Platform::validate_doc(&doc), Vec::<String>::new());
     }
 }

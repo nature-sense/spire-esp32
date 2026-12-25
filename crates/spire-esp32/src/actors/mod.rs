@@ -22,7 +22,9 @@ pub mod system;
 pub use system::{SystemActor, SystemMessage};
 
 pub mod tool_providers;
-pub use tool_providers::{build_default_registry, register_platform_reload};
+pub use tool_providers::{
+    build_default_registry, register_platform_reload, register_platform_write,
+};
 
 pub mod vscode_tools;
 pub use vscode_tools::vscode_tool_definitions;

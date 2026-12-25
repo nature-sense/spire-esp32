@@ -115,32 +115,6 @@ pub struct BoardFacts {
     capabilities: Value,
 }
 
-/// **One catalogue entry, looked up in a store list the caller already derived.**
-///
-/// [`Platform::load_registry`](crate::platform::Platform::load_registry) walks [`Platform::stores`]
-/// and derives it from the environment on every call. [`BoardFacts::load`] derives it once and hands
-/// it here, because the lookup and the reads that follow it are one catalogue: entry and blocks have
-/// to come from the same list, or an entry the lookup found is asked for again in a store it is not
-/// in. The walk is the registry's — stores in resolution order, an absent store contributes nothing,
-/// a store that is present and unreadable is an error — and the first entry with the id is the one
-/// the registry's own dedup would keep.
-fn board_in(
-    stores: &[std::path::PathBuf],
-    id: &str,
-) -> Result<Option<crate::platform::Platform>, String> {
-    let mut entries = Vec::new();
-    for dir in stores {
-        if !dir.is_dir() {
-            continue;
-        }
-        entries.extend(
-            crate::platform::Platform::load_directory(dir)
-                .map_err(|e| format!("the board catalogue could not be read: {e}"))?,
-        );
-    }
-    Ok(entries.into_iter().find(|platform| platform.id == id))
-}
-
 impl BoardFacts {
     /// The facts an entry's capability blocks carry, with the board's own derived answers.
     ///
@@ -171,41 +145,45 @@ impl BoardFacts {
         }
     }
 
-    /// Read a board out of **the catalogue** — `boards/<id>.yaml`, through the same reader the seeder
-    /// uses, so the facts a design is checked against are the facts the graph holds.
+    /// Read a board out of **the catalogue** — the graph's last answer when the graph has one, the
+    /// `boards/` store only while it has none (`Platform::load_registry`), so the facts a design is
+    /// checked against are the facts the graph holds and a board captured into the graph is checked
+    /// against what it says now, not against an older export.
     ///
-    /// The three stores are derived **once** for the whole load. They are the environment's answer
-    /// (`$SPIRE_BOARD_DIR`, `$SPIRE_PLATFORM_DIR`, `$SPIRE_CHIP_DIR`), and this load reads them three
-    /// times — to find the entry, to read its blocks, to fold in its chip. Derived afresh for each
-    /// read, a store that moved under the process between two of them is seen by the lookup and
-    /// missed by the blocks read: the board is *found* and comes back with no `pins` at all, and the
-    /// design is then refused for hardware the board does have ("it declares no wiring at all").
+    /// One read of the catalogue serves the entry, its blocks and its chip: the chip is looked up in
+    /// the same slice ([`crate::platform_catalogue::entry_in`]), never in a second store read, so a
+    /// store that moved under the process cannot make a board that was *found* come back with no
+    /// `pins` at all — the design then refused for hardware the board does have ("it declares no
+    /// wiring at all").
     pub fn load(board_id: &str) -> Result<BoardFacts, String> {
         let id = board_id.trim();
         if id.is_empty() {
             return Err("the design names no board".to_string());
         }
         let stores = crate::platform::Platform::stores();
-        let platform = board_in(&stores, id)?.ok_or_else(|| {
+        let catalogue = crate::platform::Platform::load_registry()
+            .map_err(|e| format!("the board catalogue could not be read: {e}"))?;
+        let platform = crate::platform_catalogue::entry_in(&catalogue, id).ok_or_else(|| {
             format!(
                 "'{id}' is not a board in this machine's catalogue — a board is \
                  `boards/<id>.yaml`, and its `id:` is the name a design states"
             )
         })?;
+        // A graph entry carries its blocks; a file-derived one does not (`Platform::blocks` is the
+        // node's field), so `capability_blocks_in` falls back to reading the same store list.
         let mut blocks = crate::actors::platform_codec::capability_blocks_in(&platform, &stores)
             .unwrap_or(Value::Null);
         // **A board declares what it realizes; its chip declares what the silicon *is*.** Most boards
         // do not restate the chip's radio, and one that did would be a second source for a fact the
         // chip already states. So the chip's `capabilities:` is folded into the block here — with the
         // board's own taking precedence if it somehow states one — and a board that names no chip
-        // simply contributes nothing. The chip is read from the same store list as the board: the
-        // last entry is `chips/`, the one `Platform::chip_facts` reads.
+        // simply contributes nothing. The chip is the catalogue's own entry for that id.
         let chip_capabilities = platform
             .chip
             .as_deref()
             .map(str::trim)
             .filter(|chip| !chip.is_empty())
-            .and_then(|chip| crate::platform::Platform::chip_facts_in(&stores[2], chip))
+            .and_then(|chip| crate::platform_catalogue::entry_in(&catalogue, chip))
             .and_then(|chip| crate::actors::platform_codec::capability_blocks_in(&chip, &stores))
             .and_then(|chip_blocks| chip_blocks.get("capabilities").cloned());
         if let Some(chip_capabilities) = chip_capabilities {

@@ -27,7 +27,13 @@ func platformListingDecodes() throws {
       },
       "sysroot": { "root": "", "lib_dirs": [], "include_dirs": [], "pkg_config_libdir": [] },
       "family": "esp32",
-      "library_hints": "RISC-V RV32IMAC via ESP-IDF; the BSP brings up the display.",
+      "library_hints": [
+        {
+          "text": "RISC-V RV32IMAC via ESP-IDF; the BSP brings up the display.",
+          "source": "https://docs.espressif.com/esp32c6",
+          "confirmed": true
+        }
+      ],
       "embedded": true
     }, {
       "id": "rpi5",
@@ -55,12 +61,49 @@ func platformListingDecodes() throws {
     #expect(board.embedded, "a firmware board is what the embedded picker offers")
     #expect(board.family == "esp32")
     #expect(board.architecture.targetTriple == "riscv32imac-esp-espidf")
-    #expect(board.libraryHints?.contains("RV32IMAC") == true)
+    #expect(board.libraryHints?.hints.first?.text.contains("RV32IMAC") == true)
+    #expect(
+        board.libraryHints?.hints.first?.source == "https://docs.espressif.com/esp32c6",
+        "a hint keeps the origin the core recorded for it"
+    )
+    #expect(board.libraryHints?.hints.first?.confirmed == true)
 
     let host = platforms[1]
     #expect(!host.embedded, "a Linux cross-target has no backend crate to fill")
     #expect(host.family == nil, "family is absent, not empty, for a C platform")
     #expect(host.libraryHints == nil)
+}
+
+/// A core that predates the record form sent `library_hints` as one prose block. It still decodes —
+/// as the lines it stated, with no origin claimed — so an older payload renders the same hints
+/// instead of failing the whole platform.
+@Test("A prose library_hints block still decodes")
+func proseLibraryHintsDecode() throws {
+    let json = """
+    [{
+      "id": "esp32c6",
+      "name": "ESP32-C6",
+      "os": "esp-idf",
+      "architecture": {
+        "cpu_family": "riscv", "cpu": "esp32c6", "endian": "little",
+        "target_triple": "riscv32imac-esp-espidf"
+      },
+      "toolchain": {
+        "c": "clang", "cpp": "clang++", "ar": "llvm-ar", "strip": "llvm-strip",
+        "c_args_extra": [], "cpp_args_extra": [], "linker_args_extra": [],
+        "needs_exe_wrapper": false
+      },
+      "sysroot": { "root": "", "lib_dirs": [], "include_dirs": [], "pkg_config_libdir": [] },
+      "library_hints": "- RISC-V RV32IMAC\\n- Wi-Fi 6 via ESP-IDF 5.x\\n",
+      "embedded": true
+    }]
+    """
+
+    let platforms: [Platform] = try MessageSerializer.decode(Data(json.utf8))
+    let hints = platforms[0].libraryHints?.hints ?? []
+    #expect(hints.count == 2, "one hint per non-empty line")
+    #expect(hints[1].text == "- Wi-Fi 6 via ESP-IDF 5.x")
+    #expect(hints.allSatisfy { $0.source == nil && !$0.confirmed })
 }
 
 /// The `bsp:` block, as the configuration screen consumes it.

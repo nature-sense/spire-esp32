@@ -20,6 +20,10 @@ pub fn platform_to_registry_json(p: &Platform) -> serde_json::Value {
     let str_list = |v: &[String]| v.iter().map(|s| serde_json::json!(s)).collect::<Vec<_>>();
 
     props.insert("os".into(), serde_json::json!(p.os));
+    // The display name. The store keeps the node's own `name` as the entry's id — that is what a
+    // lookup and a relationship key on — so the label a person reads rides as a property of its
+    // own; without it a graph-sourced entry would come back named `m5stack-core-s3`.
+    props.insert("display_name".into(), serde_json::json!(p.name));
     props.insert(
         "cpu_family".into(),
         serde_json::json!(p.architecture.cpu_family),
@@ -92,8 +96,9 @@ pub fn platform_to_registry_json(p: &Platform) -> serde_json::Value {
         props.insert("family".into(), serde_json::json!(family));
     }
 
-    // The wizard reads this from the platform, so it is persisted like any other field
-    // rather than left to a second parse of the YAML.
+    // The hints the implementation prompt reads, each carrying the origin it came from: a list of
+    // `{ text, source?, confirmed }` records. The wizard reads them from the platform, so they are
+    // persisted like any other field rather than left to a second parse of the YAML.
     if let Some(hints) = &p.library_hints {
         props.insert("library_hints".into(), serde_json::json!(hints));
     }
@@ -111,6 +116,18 @@ pub fn platform_to_registry_json(p: &Platform) -> serde_json::Value {
     // Board-scoped, like the BSP: it is this board's face, not the chip's.
     if let Some(image) = &p.image {
         props.insert("image".into(), serde_json::json!(image));
+    }
+    // The capability blocks — the trees `capability_blocks_in` used to re-read from the YAML.
+    // Carried on the node so the graph is the record, not a projection of the file.
+    if let Some(blocks) = &p.blocks {
+        props.insert("blocks".into(), blocks.clone());
+    }
+    // Structured provenance — where each fact was captured from.
+    if let Some(provenance) = &p.provenance {
+        props.insert(
+            "provenance".into(),
+            serde_json::to_value(provenance).unwrap_or(serde_json::Value::Null),
+        );
     }
 
     serde_json::json!({
@@ -149,52 +166,117 @@ pub fn platform_seed_payload_in(p: &Platform, stores: &[std::path::PathBuf]) -> 
     node
 }
 
-/// Re-seed the platform catalogue into `graph` from the YAML stores. Returns the number of
-/// entries seeded.
+/// How a seed treats an entry the graph already holds.
+///
+/// The difference is a *policy*, not a mechanism: the graph is the catalogue, so an entry it holds
+/// under the current schema is the record. Startup must never overwrite it — the files are the
+/// import fixture that used to be the master, and clobbering an edited board with a stale fixture is
+/// the failure this whole migration removes. An explicit `platforms/reload` is the opposite request:
+/// "re-read the fixtures now", which replaces what the graph holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeedMode {
+    /// Write only the entries the graph does not hold yet — the startup path.
+    MissingOnly,
+    /// Replace every entry from the catalogue files — `platforms/reload`.
+    Replace,
+}
+
+/// Import the catalogue from the YAML stores into `graph`. Returns the number of entries the files
+/// hold.
 ///
 /// The **same** graph the startup phase seeded must be passed: the app seeds its shared knowledge
-/// store, the CLI its project graph. `BootstrapPlatforms` deletes the platform, capability, pin and
-/// device nodes it wrote last time before rewriting them, so this is idempotent — the property that
-/// makes it safe to call after every capture instead of restarting.
-pub async fn seed_platforms(graph: &mpsc::Sender<MemoryGraphMessage>) -> Result<usize, String> {
+/// store, the CLI its project graph.
+///
+/// [`SeedMode::MissingOnly`] leaves every entry the graph already holds under the current catalogue
+/// schema exactly as it is (the graph-side writer in `spire-core` decides that, entry by entry), so
+/// re-running startup is a no-op for an edited catalogue; [`SeedMode::Replace`] publishes each entry
+/// through [`crate::platform_write::publish`], which replaces the node, its edges and the `via` edges
+/// it no longer declares.
+///
+/// Each entry's blocks are attached once, before both the payload and the history read them; the
+/// seeded entries are then recorded as catalogue versions ([`crate::platform_history`]), so the
+/// chain reflects every change the seed imports and an unchanged entry appends nothing.
+pub async fn seed_platforms(
+    graph: &mpsc::Sender<MemoryGraphMessage>,
+    mode: SeedMode,
+) -> Result<usize, String> {
     // One derivation of the three stores, handed to both the lookup and the block read: a second
     // `stores()` read can be answered by a different list, and an entry the lookup found would
     // then seed with no capability blocks. See `Platform::load_registry_in`.
     let stores = crate::platform::Platform::stores();
-    let platforms = crate::platform::Platform::load_registry_in(&stores)
+    let mut platforms = crate::platform::Platform::load_registry_in(&stores)
         .map_err(|e| format!("cannot read the platform stores: {e}"))?;
-    let payload: Vec<serde_json::Value> = platforms
-        .iter()
-        .map(|p| platform_seed_payload_in(p, &stores))
-        .collect();
-    let count = payload.len();
+    // Attach each entry's blocks **once**, here: the seed payload, the version render and the
+    // fingerprint then all read the same trees, instead of the payload re-reading the file behind
+    // the entry's back.
+    for platform in &mut platforms {
+        platform.blocks = capability_blocks_in(platform, &stores);
+    }
+    let count = platforms.len();
 
-    let (tx, rx) = oneshot::channel();
-    graph
-        .send(MemoryGraphMessage::BootstrapPlatforms {
-            platforms: payload,
-            reply_to: tx,
-        })
-        .await
-        .map_err(|_| "memory graph unavailable".to_string())?;
-    match rx.await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return Err(format!("platform bootstrap failed: {e}")),
-        Err(e) => return Err(format!("platform bootstrap response error: {e}")),
+    match mode {
+        SeedMode::MissingOnly => {
+            let payload: Vec<serde_json::Value> = platforms
+                .iter()
+                .map(|p| platform_seed_payload_in(p, &stores))
+                .collect();
+            let (tx, rx) = oneshot::channel();
+            graph
+                .send(MemoryGraphMessage::BootstrapPlatforms {
+                    platforms: payload,
+                    reply_to: tx,
+                })
+                .await
+                .map_err(|_| "memory graph unavailable".to_string())?;
+            match rx.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(format!("platform bootstrap failed: {e}")),
+                Err(e) => return Err(format!("platform bootstrap response error: {e}")),
+            }
+        }
+        // One entry at a time through the same door a capture writes through, so a reload and an
+        // edit cannot disagree about what an entry's write does.
+        SeedMode::Replace => {
+            for platform in &platforms {
+                crate::platform_write::publish(graph, platform).await?;
+            }
+        }
+    }
+
+    // Append a catalogue version for any entry whose content moved. The seed has already landed, so
+    // a history write that fails is logged and the seed still answers: the chain is the record, not
+    // a gate on the catalogue being seeded. Recording an unchanged entry is a no-op, so a
+    // regenerate that changes nothing cannot grow the chain.
+    for platform in &platforms {
+        if let Err(e) = crate::platform_history::record_platform_version(graph, platform).await {
+            tracing::warn!(
+                "[PlatformCodec] could not record a version of '{}': {e}",
+                platform.id
+            );
+        }
+    }
+
+    // **Read the graph back and publish it as the process's catalogue.** Not the list above: under
+    // `MissingOnly` the graph kept every entry it already held, which is not what the files say — an
+    // edited board the files do not carry is in the graph and must be in the snapshot too. This is
+    // the one read that makes `Platform::load_registry` / `from_registry` answer as the graph does
+    // for the rest of the process, and it is why the reload is a read-back rather than a second
+    // write. A failed read-back is logged, not returned: the catalogue is seeded either way, and the
+    // next reader that reaches the graph publishes again.
+    match crate::platform_catalogue::load_catalogue(graph).await {
+        Ok(catalogue) => crate::platform::Platform::publish_catalogue(catalogue),
+        Err(e) => tracing::warn!("[PlatformCodec] the catalogue was seeded but not read back: {e}"),
     }
     Ok(count)
 }
 
-/// Rebuild a `crate::platform::Platform` from the generic registry JSON node the
-/// knowledge crate returns for `Platform` nodes.
 /// The capability blocks an entry declares — `capabilities:`, `realized:`, `pins:`, `companions:`,
-/// `devices:` —
-/// read from its **YAML document**, not through the typed `Platform`.
+/// `devices:` — as the raw trees they were written as.
 ///
-/// Raw on purpose, and it is the same reading `generic_helpers` already does for `library_hints`.
-/// These are trees: the flat prop map a platform node carries cannot hold one, and the graph — not
-/// the entry, and not a struct that exists only to be serialised — is where they are meant to live.
-/// So they travel as they were written.
+/// A `Platform` decoded from a graph node carries them (`Platform::blocks`), and those answer
+/// directly — one derivation, not a second read. An entry loaded straight from YAML has them at the
+/// top level of its document instead, so those are read from the catalogue file. Raw on purpose:
+/// these are trees a flat prop map cannot hold, so they travel as they were written.
 ///
 /// `None` when the entry declares none of them, which is the common case: a board with no declared
 /// capabilities is not an error, it is a board with no declared capabilities.
@@ -216,6 +298,13 @@ pub fn capability_blocks_in(
     platform: &crate::platform::Platform,
     stores: &[std::path::PathBuf],
 ) -> Option<serde_json::Value> {
+    // If the entry already carries its blocks — a graph node decoded by the codec — use them rather
+    // than re-reading the file: one derivation, not a second source. A `Platform` loaded straight
+    // from YAML has `blocks == None` (the catalogue keeps them at top level), so this still falls
+    // through to the store read for the seed path.
+    if let Some(blocks) = &platform.blocks {
+        return Some(blocks.clone());
+    }
     let name = format!("{}.yaml", platform.id);
     let path = stores
         .iter()
@@ -402,16 +491,48 @@ mod capability_block_tests {
             "an empty list attaches no blocks — the environment is not read again"
         );
     }
+
+    /// A platform that already carries its blocks — decoded from a graph node — answers from the
+    /// model, not the file: the store list can be empty and the blocks still come back. The same
+    /// "one derivation" property, now that the blocks travel on the entry itself.
+    #[test]
+    fn a_platform_carrying_its_blocks_answers_from_the_model_not_the_file() {
+        let board = Platform {
+            id: "wired".into(),
+            name: "Wired".into(),
+            os: "esp-idf".into(),
+            architecture: PlatformArchitecture::default(),
+            toolchain: PlatformToolchain::default(),
+            sysroot: PlatformSysroot::default(),
+            device: None,
+            family: None,
+            chip: Some("esp32s3".into()),
+            bsp: None,
+            image: None,
+            library_hints: None,
+            provenance: None,
+            blocks: Some(serde_json::json!({ "pins": { "i2c": { "sda": "GPIO7" } } })),
+        };
+        let blocks = capability_blocks_in(&board, &[]).expect("the model's blocks are used");
+        assert_eq!(blocks["pins"]["i2c"]["sda"], "GPIO7");
+    }
 }
 
+/// Rebuild a `crate::platform::Platform` from the generic registry JSON node the knowledge crate
+/// returns for `Platform` nodes — the inverse of [`platform_to_registry_json`], carrying the
+/// capability blocks and the structured provenance back out of the node's properties.
 pub fn platform_json_to_spire(node: &serde_json::Value) -> Option<Platform> {
     let id = node.get("id")?.as_str()?.to_string();
-    let name = node
-        .get("name")
+    let props = node.get("properties").and_then(|v| v.as_object())?;
+    // The node's `name` is its id; the label a person reads rides `display_name` (written by
+    // `platform_to_registry_json`), falling back to the node name for a node stored before the
+    // label was a property.
+    let name = props
+        .get("display_name")
         .and_then(|v| v.as_str())
+        .or_else(|| node.get("name").and_then(|v| v.as_str()))
         .unwrap_or("")
         .to_string();
-    let props = node.get("properties").and_then(|v| v.as_object())?;
     let get_str = |k: &str| {
         props
             .get(k)
@@ -484,7 +605,18 @@ pub fn platform_json_to_spire(node: &serde_json::Value) -> Option<Platform> {
         // backend" case rather than an empty name.
         bsp: get_opt("bsp"),
         image: get_opt("image"),
-        library_hints: get_opt("library_hints"),
+        // The hints ride the node as a list of records; a node written before that (or a catalogue
+        // file in the block-scalar spelling) reads through the same door, so the graph and the file
+        // say the same thing (`LibraryHint::from_value`).
+        library_hints: props
+            .get("library_hints")
+            .and_then(crate::platform::LibraryHint::from_value),
+        // The capability blocks and structured provenance ride on the node's properties as JSON
+        // values, so the whole entry survives the graph boundary that used to drop the blocks.
+        blocks: props.get("blocks").cloned(),
+        provenance: props
+            .get("provenance")
+            .and_then(|v| serde_json::from_value::<crate::platform::Provenance>(v.clone()).ok()),
     })
 }
 
@@ -513,9 +645,13 @@ mod tests {
             chip: None,
             bsp: None,
             image: None,
-            library_hints: Some(
-                "Xtensa ESP32-C6 via ESP-IDF; the BSP brings up the display.".into(),
-            ),
+            library_hints: Some(vec![crate::platform::LibraryHint {
+                text: "Xtensa ESP32-C6 via ESP-IDF; the BSP brings up the display.".into(),
+                source: Some("https://docs.espressif.com/esp32c6".into()),
+                confirmed: true,
+            }]),
+            provenance: None,
+            blocks: None,
         }
     }
 
@@ -539,6 +675,8 @@ mod tests {
             bsp: None,
             image: None,
             library_hints: None,
+            provenance: None,
+            blocks: None,
         }
     }
 
@@ -560,7 +698,7 @@ mod tests {
             "individual typed properties, not a blob: {props}"
         );
         assert_eq!(
-            props.get("library_hints").expect("library hints"),
+            props.get("library_hints").expect("library hints")[0]["text"],
             "Xtensa ESP32-C6 via ESP-IDF; the BSP brings up the display."
         );
 
@@ -568,8 +706,24 @@ mod tests {
         assert_eq!(back.family.as_deref(), Some("esp32"));
         assert_eq!(
             back.library_hints.as_deref(),
-            Some("Xtensa ESP32-C6 via ESP-IDF; the BSP brings up the display."),
-            "the wizard reads the hint off the platform, so it must survive the graph"
+            esp32c6().library_hints.as_deref(),
+            "the hint travels with its origin, or the claim it makes cannot be traced"
+        );
+    }
+
+    /// A node written before the hint was a record — a bare prose string on the property — reads
+    /// back as the lines it stated, with no origin invented for it.
+    #[test]
+    fn a_prose_hint_property_reads_back_as_lines_with_no_origin() {
+        let mut json = platform_to_registry_json(&esp32c6());
+        json["properties"]["library_hints"] = serde_json::json!("- first line\n- second line\n");
+        let back = platform_json_to_spire(&json).expect("round trip");
+        let hints = back.library_hints.as_deref().expect("the hints read back");
+        assert_eq!(hints.len(), 2, "{hints:?}");
+        assert_eq!(hints[1].text, "- second line");
+        assert!(
+            hints.iter().all(|h| h.source.is_none() && !h.confirmed),
+            "a block scalar stated no origin, so none is claimed for it"
         );
     }
 
@@ -635,6 +789,72 @@ mod tests {
         assert_eq!(
             back.image.as_deref(),
             Some("/home/me/.spire/spire-esp32/boards/rpi5.png")
+        );
+    }
+
+    /// The store keeps a node's own `name` as the entry's id, so the label a person reads rides
+    /// `display_name`: a graph-sourced entry must come back named `Raspberry Pi 5`, never `rpi5`.
+    #[test]
+    fn the_display_name_round_trips_as_a_property_not_the_node_name() {
+        let board = rpi5();
+        let json = platform_to_registry_json(&board);
+        assert_eq!(
+            json["properties"]["display_name"], "Raspberry Pi 5",
+            "the label travels on the node"
+        );
+
+        // As `GetPlatforms` returns it: the node's own name is the id.
+        let node = serde_json::json!({
+            "id": json["id"],
+            "name": json["id"],
+            "properties": json["properties"],
+        });
+        let back = platform_json_to_spire(&node).expect("round trip");
+        assert_eq!(back.name, "Raspberry Pi 5");
+        assert_eq!(back.id, "rpi5");
+    }
+
+    /// The **capability blocks** and **structured provenance** are the two things the flat property
+    /// map could not carry and the old reader re-parsed out of the YAML. They must survive the graph
+    /// boundary in both directions now, or a persisted entry loses its wiring and its origins.
+    #[test]
+    fn capability_blocks_and_provenance_round_trip_through_the_registry_structure() {
+        let mut board = rpi5();
+        board.blocks = Some(serde_json::json!({
+            "pins": { "i2c": { "sda": "GPIO7", "scl": "GPIO8" } },
+            "realized": { "media": { "camera": { "interface": "mipi-csi" } } }
+        }));
+        board.provenance = Some(
+            [(
+                "pins.i2c.sda".to_string(),
+                crate::platform::ProvenanceEntry {
+                    source: Some("https://example.com/pinout".into()),
+                    confirmed: true,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+
+        let json = platform_to_registry_json(&board);
+        let props = json.get("properties").expect("properties");
+        assert_eq!(
+            props["blocks"]["pins"]["i2c"]["sda"], "GPIO7",
+            "the capability tree travels on the node"
+        );
+        assert_eq!(
+            props["provenance"]["pins.i2c.sda"]["confirmed"], true,
+            "the provenance travels on the node"
+        );
+
+        let back = platform_json_to_spire(&json).expect("round trip");
+        assert_eq!(
+            back.blocks, board.blocks,
+            "the capability blocks survive the graph boundary"
+        );
+        assert_eq!(
+            back.provenance, board.provenance,
+            "the structured provenance survives the graph boundary"
         );
     }
 }

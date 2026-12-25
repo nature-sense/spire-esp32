@@ -308,10 +308,28 @@ struct ConfigurationViewerView: View {
                 }
                 // Hints are prose, not facts: full width below the grid and rendered as markdown
                 // (bullets, bold, inline code) rather than squeezed into a half-width cell as one
-                // monospaced blob.
-                if let hints = p.libraryHints, !hints.isEmpty {
+                // monospaced blob. Each hint carries the origin the capture recorded, and a hint
+                // whose origin is not confirmed says so — the prompt reads them as authoritative,
+                // so a person reading them should see which ones are still open.
+                if let hints = p.libraryHints?.hints, !hints.isEmpty {
                     card("Library hints", "text.book.closed", fillsHeight: false, help: HelpContent.libraryHints) {
-                        MarkdownText(hints).textSelection(.enabled)
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(hints, id: \.self) { hint in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    MarkdownText(hint.text).textSelection(.enabled)
+                                    if let source = hint.source {
+                                        Text(
+                                            hint.confirmed
+                                                ? "Source: \(source)"
+                                                : "To confirm, from: \(source)"
+                                        )
+                                        .font(.appSmall)
+                                        .foregroundStyle(theme.textSecondary)
+                                        .textSelection(.enabled)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

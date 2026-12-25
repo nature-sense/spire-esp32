@@ -688,7 +688,16 @@ impl StartupPhase for PlatformBootstrapPhase {
         // boards, the Linux SBCs and chips, the flattened capability blocks the seeder consumes,
         // and the read-back that makes the graph the registry for the rest of the process. Sharing
         // it is what keeps an in-app capture and a restart from disagreeing about the catalogue.
-        match crate::actors::platform_codec::seed_platforms(&ctx.memory_graph_tx).await {
+        //
+        // **Startup imports only what the graph does not hold yet.** The graph is the catalogue: an
+        // entry it already holds under the current schema is the record, and a restart must not put
+        // a stale fixture back over an edited board. `platforms/reload` is the explicit re-import.
+        match crate::actors::platform_codec::seed_platforms(
+            &ctx.memory_graph_tx,
+            crate::actors::platform_codec::SeedMode::MissingOnly,
+        )
+        .await
+        {
             Ok(count) => {
                 info!("SystemActor: platform definitions bootstrapped into graph ({count})");
                 PhaseResult::Complete

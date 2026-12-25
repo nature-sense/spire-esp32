@@ -379,41 +379,22 @@ fn build_app_state() -> AppState {
         // and the capability seeder would be invisible here. `platform_seed_payload` flattens each
         // entry's capability blocks into the structure `spire-core`'s seeder consumes.
         {
-            use spire_core::actors::MemoryGraphMessage as MgMsg;
-
-            // A refused catalogue is not "no boards": the seed is **skipped**, not sent empty —
-            // an empty payload would clear the graph's platform nodes and read exactly like a
-            // catalogue with no entries. The FFI never sends `SystemMessage::Initialize`, so there
-            // is no phase chain to fail here (the CLI's `PlatformBootstrapPhase` returns `Fatal`);
-            // the refusal is logged and the graph left as it was.
-            // One derivation of the three stores, handed to both the lookup and the block read —
-            // see `Platform::load_registry_in`: a second `stores()` read can be answered by a
-            // different list, and an entry the lookup found would then seed with no blocks.
-            let stores = crate::platform::Platform::stores();
-            match crate::platform::Platform::load_registry_in(&stores) {
-                Ok(catalogue) => {
-                    let platforms: Vec<serde_json::Value> = catalogue
-                        .iter()
-                        .map(|p| crate::actors::platform_codec::platform_seed_payload_in(p, &stores))
-                        .collect();
-                    let count = platforms.len();
-                    let (t, r) = tokio::sync::oneshot::channel();
-                    let _ = knowledge_graph_tx
-                        .send(MgMsg::BootstrapPlatforms {
-                            platforms,
-                            reply_to: t,
-                        })
-                        .await;
-                    match r.await {
-                        Ok(Ok(())) => tracing::info!(
-                            "KnowledgeStore: platform + capability graph seeded ({count} entries)"
-                        ),
-                        Ok(Err(e)) => tracing::warn!("KnowledgeStore: platform seed failed: {e}"),
-                        Err(e) => {
-                            tracing::warn!("KnowledgeStore: platform seed response error: {e}")
-                        }
-                    }
-                }
+            // The **one** seed both entry points use (`PlatformBootstrapPhase` for the CLI, this
+            // one for the FFI): it imports what the graph does not hold yet, attaches each entry's
+            // capability blocks once, records a catalogue version, and publishes the graph's answer
+            // as the process's catalogue. A refused catalogue is not "no boards": `seed_platforms`
+            // returns the refusal before sending anything, so the graph is left as it was — the
+            // FFI never sends `SystemMessage::Initialize`, so there is no phase chain to fail here
+            // (the CLI's `PlatformBootstrapPhase` returns `Fatal`).
+            match crate::actors::platform_codec::seed_platforms(
+                &knowledge_graph_tx,
+                crate::actors::platform_codec::SeedMode::MissingOnly,
+            )
+            .await
+            {
+                Ok(count) => tracing::info!(
+                    "KnowledgeStore: platform + capability graph seeded ({count} entries)"
+                ),
                 Err(e) => tracing::error!(
                     "KnowledgeStore: platform catalogue refused, platform seed skipped: {e}"
                 ),
@@ -714,8 +695,11 @@ fn build_app_state() -> AppState {
         )
         .await
         .expect("build tool registry");
-        // `platforms/reload` must re-seed the **knowledge** store: that is where this composer
-        // seeds the catalogue (the project graph is not up until a project is opened).
+        // `platform/write` and `platforms/reload` must both write the **knowledge** store: that is
+        // where this composer seeds the catalogue (the project graph is not up until a project is
+        // opened).
+        crate::actors::register_platform_write(&tool_registry, knowledge_graph_tx.clone())
+            .expect("register platform write");
         crate::actors::register_platform_reload(&tool_registry, knowledge_graph_tx.clone())
             .expect("register platform reload");
         let (tool_router_tx, _) = system.spawn(ToolRouterActor::new(tool_registry, mcp_client_tx.clone()));

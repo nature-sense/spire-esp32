@@ -5310,44 +5310,25 @@ impl CoordinatorActor {
 
             // ── Platform methods ──
             "platforms/list" => {
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                if self
-                    .memory_graph_tx
-                    .send(MemoryGraphMessage::GetPlatforms { reply_to: tx })
-                    .await
-                    .is_err()
-                {
-                    return serde_json::json!({"error": "Memory graph actor not available"});
-                }
-                match rx.await {
-                    Ok(Ok(nodes)) => {
-                        // Rebuild the typed Platform view from the generic
-                        // registry JSON nodes the knowledge crate returned.
-                        let platforms: Vec<crate::platform::Platform> = nodes
-                            .iter()
-                            .filter_map(crate::actors::platform_codec::platform_json_to_spire)
-                            .collect();
-                        // The graph is seeded from the **union** of the stores, so it already
-                        // holds the boards as well as the chips. Nothing is appended here:
-                        // now that the seed carries the boards, appending would list each
-                        // one twice.
-                        if !platforms.is_empty() {
-                            platforms_listing(platforms)
-                        } else {
-                            // The startup phase chain may not have seeded the
-                            // graph yet (or a fresh DB cleared it). The YAML
-                            // stores are the source of truth for the toolchain —
-                            // fall back to reading them directly so the viewer
-                            // always shows every registered entry.
-                            platforms_listing(
-                                crate::platform::Platform::load_registry().unwrap_or_default(),
-                            )
-                        }
+                // The graph is the catalogue. It is seeded from the **union** of the stores, so it
+                // already holds the boards as well as the chips — nothing is appended here — and
+                // the read is one derivation (`platform_catalogue::load_catalogue` deduplicates by
+                // id and decodes each node once).
+                match crate::platform_catalogue::load_catalogue(&self.memory_graph_tx).await {
+                    Ok(platforms) if !platforms.is_empty() => {
+                        // A listing is a graph answer, so it is also the process's latest one: the
+                        // synchronous lookup a wizard or a build reaches for next
+                        // (`Platform::from_registry`) then answers as this screen did.
+                        crate::platform::Platform::publish_catalogue(platforms.clone());
+                        platforms_listing(platforms)
                     }
-                    Ok(Err(e)) => serde_json::json!({"error": e.to_string()}),
-                    Err(e) => {
-                        serde_json::json!({"error": format!("Memory graph response error: {}", e)})
-                    }
+                    // The startup phase chain may not have seeded the graph yet (or a fresh DB
+                    // cleared it). The YAML stores are still the import fixtures, so fall back to
+                    // reading them directly rather than showing an empty list.
+                    Ok(_) => platforms_listing(
+                        crate::platform::Platform::load_registry().unwrap_or_default(),
+                    ),
+                    Err(e) => serde_json::json!({"error": e}),
                 }
             }
 
@@ -5386,7 +5367,12 @@ impl CoordinatorActor {
                     .as_ref()
                     .map(|d| d.knowledge_graph_tx.clone())
                     .unwrap_or_else(|| self.memory_graph_tx.clone());
-                match crate::actors::platform_codec::seed_platforms(&graph).await {
+                match crate::actors::platform_codec::seed_platforms(
+                    &graph,
+                    crate::actors::platform_codec::SeedMode::Replace,
+                )
+                .await
+                {
                     Ok(count) => serde_json::json!({ "ok": true, "count": count }),
                     Err(e) => serde_json::json!({ "ok": false, "error": e }),
                 }
@@ -5451,6 +5437,11 @@ impl CoordinatorActor {
                 };
 
                 let mut out = Vec::new();
+                // The configuration screen is a reader of the record too: publish the catalogue it
+                // read, so the wizard and the build paths that follow answer as this screen does.
+                crate::platform::Platform::publish_catalogue(
+                    crate::platform_catalogue::catalogue_from_nodes(&nodes),
+                );
                 for node in &nodes {
                     let Some(platform) =
                         crate::actors::platform_codec::platform_json_to_spire(node)
@@ -11586,7 +11577,13 @@ mod platform_listing_tests {
             chip: None,
             bsp: None,
             image: None,
-            library_hints: Some("the board's own notes".into()),
+            library_hints: Some(vec![crate::platform::LibraryHint {
+                text: "the board's own notes".into(),
+                source: None,
+                confirmed: false,
+            }]),
+            provenance: None,
+            blocks: None,
         }
     }
 
@@ -11658,7 +11655,7 @@ mod platform_listing_tests {
             "the whole platform travels: {out}"
         );
         assert_eq!(
-            boards[0]["library_hints"], "the board's own notes",
+            boards[0]["library_hints"][0]["text"], "the board's own notes",
             "including the hints the wizard shows while a board is chosen: {out}"
         );
         assert_eq!(
