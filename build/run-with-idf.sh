@@ -58,6 +58,29 @@ fi
 
 say() { printf '%s\n' "$*"; }
 
+# Natural ("version") order, newest first: `v6.10` before `v6.2` — the same rule the app's resolver
+# (`crates/spire-esp32/src/build/idf_env.rs`) applies. Sorting the names as text puts `v6.10` before
+# `v6.2` and would pick the older install. `sort -V` is the version order this macOS ships; the
+# reverse-text fallback only keeps a much older `sort` from producing nothing at all.
+sort_newest_first() {
+    if printf 'x\n' | sort -V >/dev/null 2>&1; then
+        sort -Vr
+    else
+        sort -r
+    fi
+}
+
+# The basenames of the directories in `"$@"` (already glob-expanded by the caller), newest first by
+# numeric version. Passing the matches as arguments keeps a path with a space in it intact.
+newest_first_names() {
+    local dir
+    for dir in "$@"; do
+        [ -d "$dir" ] || continue
+        dir="${dir%/}"
+        printf '%s\n' "${dir##*/}"
+    done | sort_newest_first
+}
+
 # ── Where an ESP-IDF environment could be ────────────────────────────────────────────────────────────
 # An explicit `SPIRE_IDF_EXPORT` wins, then the IDF the shell already knows, then the two places an
 # install usually lands. `~/.espressif/esp-idf/<version>/export.sh` is the versioned layout the installer
@@ -76,11 +99,11 @@ if [ -n "${IDF_PATH:-}" ]; then
 fi
 add_candidate "$HOME/esp/esp-idf/export.sh"
 add_candidate "/opt/esp-idf/export.sh"
-for versioned in "$HOME"/.espressif/esp-idf/*/; do
-    if [ -d "$versioned" ]; then
-        add_candidate "${versioned}export.sh"
-    fi
-done
+# Newest install first — the order the app's resolver uses, so the shell and the app agree on which
+# install a machine with two of them means.
+while IFS= read -r version; do
+    [ -n "$version" ] && add_candidate "$HOME/.espressif/esp-idf/$version/export.sh"
+done <<< "$(newest_first_names "$HOME"/.espressif/esp-idf/*/)"
 
 used=""
 while IFS= read -r script; do
@@ -106,33 +129,57 @@ EOF
 if [ -z "$used" ]; then
     idf_path="${IDF_PATH:-}"
     if [ -z "$idf_path" ]; then
-        for versioned in "$HOME"/.espressif/esp-idf/*/; do
-            [ -d "$versioned" ] && idf_path="${versioned%/}" && break
-        done
+        while IFS= read -r version; do
+            [ -n "$version" ] || continue
+            idf_path="$HOME/.espressif/esp-idf/$version"
+            break
+        done <<< "$(newest_first_names "$HOME"/.espressif/esp-idf/*/)"
     fi
     if [ -n "$idf_path" ] && [ -f "$idf_path/tools/idf.py" ]; then
         export IDF_PATH="$idf_path"
+        # `ESP_IDF_VERSION` is what `export.sh` exports and what `idf-component-manager` reads: 6.1's
+        # coerces it and crashes on an unset value, so the synthesised env has to state it too.
+        if [ -z "${ESP_IDF_VERSION:-}" ] && [ -f "$idf_path/tools/cmake/version.cmake" ]; then
+            idf_major="$(sed -n 's/^set(IDF_VERSION_MAJOR \([0-9][0-9]*\))$/\1/p' "$idf_path/tools/cmake/version.cmake" | head -1)"
+            idf_minor="$(sed -n 's/^set(IDF_VERSION_MINOR \([0-9][0-9]*\))$/\1/p' "$idf_path/tools/cmake/version.cmake" | head -1)"
+            [ -n "$idf_major" ] && [ -n "$idf_minor" ] && export ESP_IDF_VERSION="${idf_major}.${idf_minor}"
+        fi
         export IDF_TOOLS_PATH="${IDF_TOOLS_PATH:-$HOME/.espressif}"
         if [ -z "${IDF_PYTHON_ENV_PATH:-}" ]; then
-            for env_dir in "$IDF_TOOLS_PATH"/python_env/idf*_py*_env; do
-                [ -d "$env_dir" ] && export IDF_PYTHON_ENV_PATH="$env_dir" && break
-            done
+            while IFS= read -r env_name; do
+                [ -n "$env_name" ] || continue
+                export IDF_PYTHON_ENV_PATH="$IDF_TOOLS_PATH/python_env/$env_name"
+                break
+            done <<< "$(newest_first_names "$IDF_TOOLS_PATH"/python_env/idf*_py*_env)"
         fi
-        for tool in \
-            xtensa-esp-elf/*/xtensa-esp-elf/bin \
-            riscv32-esp-elf/*/riscv32-esp-elf/bin \
-            esp-clang/*/esp-clang/bin \
-            ninja/* \
-            cmake/*/CMake.app/Contents/bin
+        # Each tool is `<name>` (its directory under `IDF_TOOLS_PATH/tools`) and the path inside a
+        # version directory that reaches `PATH` — `ninja` has none, the toolchains end in `/bin`.
+        # The installer can leave several versions of one tool; the version is the `*`, so each is
+        # put on `PATH` **newest first** (two versions of a tool means the newer one is the one
+        # meant). The whole segment is prepended once so the newest version is at the front.
+        for spec in \
+            xtensa-esp-elf:xtensa-esp-elf/bin \
+            riscv32-esp-elf:riscv32-esp-elf/bin \
+            esp-clang:esp-clang/bin \
+            ninja: \
+            cmake:CMake.app/Contents/bin
         do
-            for dir in $IDF_TOOLS_PATH/tools/$tool; do
-                [ -d "$dir" ] && PATH="$dir:$PATH"
-            done
+            tool="${spec%%:*}"
+            tail="${spec#*:}"
+            segment=""
+            while IFS= read -r version; do
+                [ -n "$version" ] || continue
+                dir="$IDF_TOOLS_PATH/tools/$tool/$version${tail:+/$tail}"
+                [ -d "$dir" ] && segment="${segment}${segment:+:}$dir"
+            done <<< "$(newest_first_names "$IDF_TOOLS_PATH/tools/$tool"/*/)"
+            [ -n "$segment" ] && PATH="$segment:$PATH"
         done
         # Without this every `idf.py` configure prints a gdbinit warning (esp_rom/gen_gdbinit.py).
-        for dir in "$IDF_TOOLS_PATH"/tools/esp-rom-elfs/*/; do
-            [ -d "$dir" ] && export ESP_ROM_ELF_DIR="${dir%/}" && break
-        done
+        while IFS= read -r rom_version; do
+            [ -n "$rom_version" ] || continue
+            export ESP_ROM_ELF_DIR="$IDF_TOOLS_PATH/tools/esp-rom-elfs/$rom_version"
+            break
+        done <<< "$(newest_first_names "$IDF_TOOLS_PATH"/tools/esp-rom-elfs/*/)"
         export PATH
         used="synthesised from IDF_PATH=$IDF_PATH and IDF_TOOLS_PATH=$IDF_TOOLS_PATH"
     fi

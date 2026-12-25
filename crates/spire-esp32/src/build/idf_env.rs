@@ -33,10 +33,12 @@
 //!   than referencing one.
 //!
 //! Nothing here sources a shell to *build the environment*: the environment is **synthesised** in
-//! Rust (the venv's python, the toolchain directories on `PATH`, `ESP_ROM_ELF_DIR`), the same
-//! fallback `run-with-idf.sh` uses. `export.sh` is only ever *asked* to activate, in its own
-//! subshell, because whether it activates is a fact worth reporting.
+//! Rust (the venv's python, the toolchain directories on `PATH`, `ESP_ROM_ELF_DIR`, and the
+//! `ESP_IDF_VERSION` the component manager reads), the same fallback `run-with-idf.sh` uses.
+//! `export.sh` is only ever *asked* to activate, in its own subshell, because whether it activates
+//! is a fact worth reporting.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -91,7 +93,8 @@ impl IdfInstall {
     /// The `esp-rom-elfs` directory `ESP_ROM_ELF_DIR` names — without it every `idf.py` configure
     /// prints a gdbinit warning (`esp_rom/gen_gdbinit.py`).
     pub fn esp_rom_elfs(&self) -> Option<PathBuf> {
-        expand(&self.tools_path.join("tools").join("esp-rom-elfs"), &["*"])
+        let pins = self.pinned_tool_versions();
+        self.expand_pinned(&pins, "esp-rom-elfs", &[])
             .into_iter()
             .next()
     }
@@ -99,25 +102,19 @@ impl IdfInstall {
     /// The toolchain directories to prepend to `PATH`, in the order `export.sh` would have set them.
     ///
     /// Only the dirs that *exist*: an install with no `esp-clang` must not put a dead path in front
-    /// of a working compiler.
+    /// of a working compiler. Each tool is resolved to the version **this install pins** in
+    /// `tools/tools.json`, not to every version sharing the tools directory — two installs on one
+    /// machine have two `xtensa-esp-elf` toolchains, and a v6.1 build that put the v5.5.5 compiler
+    /// first is refused by `tool_version_check.cmake`.
     pub fn tool_bin_dirs(&self) -> Vec<PathBuf> {
-        let tools = self.tools_path.join("tools");
+        let pins = self.pinned_tool_versions();
         let mut dirs = Vec::new();
-        dirs.extend(expand(
-            &tools.join("xtensa-esp-elf"),
-            &["*", "xtensa-esp-elf", "bin"],
-        ));
-        dirs.extend(expand(
-            &tools.join("riscv32-esp-elf"),
-            &["*", "riscv32-esp-elf", "bin"],
-        ));
-        dirs.extend(expand(&tools.join("esp-clang"), &["*", "esp-clang", "bin"]));
-        dirs.extend(expand(&tools.join("ninja"), &["*"]));
-        dirs.extend(expand(
-            &tools.join("cmake"),
-            &["*", "CMake.app", "Contents", "bin"],
-        ));
-        dirs.extend(expand(&tools.join("cmake"), &["*", "bin"]));
+        dirs.extend(self.expand_pinned(&pins, "xtensa-esp-elf", &["xtensa-esp-elf", "bin"]));
+        dirs.extend(self.expand_pinned(&pins, "riscv32-esp-elf", &["riscv32-esp-elf", "bin"]));
+        dirs.extend(self.expand_pinned(&pins, "esp-clang", &["esp-clang", "bin"]));
+        dirs.extend(self.expand_pinned(&pins, "ninja", &[]));
+        dirs.extend(self.expand_pinned(&pins, "cmake", &["CMake.app", "Contents", "bin"]));
+        dirs.extend(self.expand_pinned(&pins, "cmake", &["bin"]));
         // The venv's own `bin` — the parent of the interpreter `python()` found, so the macOS/unix
         // `bin` and the Windows `Scripts` case are one line rather than two that can disagree.
         if let Some(bin) = self
@@ -128,6 +125,70 @@ impl IdfInstall {
         }
         dirs.retain(|dir| dir.is_dir());
         dirs
+    }
+
+    /// The tool versions this install **requires**, as `tools.json` lists them — each tool's
+    /// `versions` array is a preference list (e.g. cmake `4.0.3` before `3.22.1`).
+    ///
+    /// Empty when the install has no readable `tools.json`, which [`Self::expand_pinned`] treats as
+    /// "no pins": a hand-made tree still resolves its toolchain rather than losing it.
+    fn pinned_tool_versions(&self) -> HashMap<String, Vec<String>> {
+        let source =
+            std::fs::read_to_string(self.idf_path.join("tools").join("tools.json"))
+                .unwrap_or_default();
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&source) else {
+            return HashMap::new();
+        };
+        let mut pins = HashMap::new();
+        for tool in json
+            .get("tools")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(name) = tool.get("name").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let versions: Vec<String> = tool
+                .get("versions")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|version| {
+                    version
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                })
+                .collect();
+            if !versions.is_empty() {
+                pins.insert(name.to_string(), versions);
+            }
+        }
+        pins
+    }
+
+    /// Expand one tool against the versions this install pins, in `tools.json`'s order, and fall
+    /// back to a glob when nothing pinned is installed (a tree without `tools.json`, or an install
+    /// whose pinned version is not the one on disk).
+    fn expand_pinned(
+        &self,
+        pins: &HashMap<String, Vec<String>>,
+        tool: &str,
+        tail: &[&str],
+    ) -> Vec<PathBuf> {
+        let root = self.tools_path.join("tools").join(tool);
+        if let Some(versions) = pins.get(tool) {
+            for version in versions {
+                let found = expand(&root.join(version), tail);
+                if !found.is_empty() {
+                    return found;
+                }
+            }
+        }
+        let mut pattern = vec!["*"];
+        pattern.extend_from_slice(tail);
+        expand(&root, &pattern)
     }
 
     /// The `PATH` a build needs: the toolchain dirs, then whatever this process already had.
@@ -152,7 +213,10 @@ impl IdfInstall {
     /// The environment additions that make `idf.py` runnable without `export.sh`.
     ///
     /// Exactly what `run-with-idf.sh` synthesises, in Rust: `IDF_PATH`, `IDF_TOOLS_PATH`, the venv,
-    /// `ESP_ROM_ELF_DIR`, and the toolchain on `PATH`.
+    /// `ESP_ROM_ELF_DIR`, `ESP_IDF_VERSION`, and the toolchain on `PATH`. `ESP_IDF_VERSION` is not
+    /// decoration: `export.sh` exports it, and ESP-IDF 6.1's `idf-component-manager` coerces
+    /// `os.getenv('ESP_IDF_VERSION')` and crashes on an unset value — without it `idf.py --version`
+    /// fails in the synthesised environment.
     pub fn env(&self) -> Vec<(String, String)> {
         let mut env = vec![
             (
@@ -175,6 +239,9 @@ impl IdfInstall {
                 "ESP_ROM_ELF_DIR".to_string(),
                 rom.to_string_lossy().to_string(),
             ));
+        }
+        if let Some(version) = esp_idf_version_of(&self.idf_path) {
+            env.push(("ESP_IDF_VERSION".to_string(), version));
         }
         if let Some(path) = self.composed_path() {
             env.push(("PATH".to_string(), path));
@@ -266,6 +333,83 @@ fn expand(root: &Path, pattern: &[&str]) -> Vec<PathBuf> {
     }
 }
 
+/// The numeric head of a version-named directory — `v6.10` → `[6, 10]`, `idf6.1_py3.14_env` →
+/// `[6, 1]` — so "newest" is compared as numbers rather than as text.
+///
+/// The installer names installs `v<major>.<minor>[.<patch>]` and venvs
+/// `idf<major>.<minor>_py<python>_env`. Sorted as strings, `v6.10` lands *before* `v6.2` (the `1`
+/// sorts before the `2`), so a lexicographic "newest last" picks the older install — a bug hidden
+/// only while the versions that coexist differ in the first digit. Reading the leading
+/// dot-separated run as integers keeps `6.10` after `6.2`. `None` when the name carries no leading
+/// numeric run, so a stray directory cannot outrank a real install.
+fn version_key(name: &str) -> Option<Vec<u64>> {
+    let rest = name
+        .strip_prefix('v')
+        .or_else(|| name.strip_prefix("idf"))
+        .unwrap_or(name);
+    let run: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let parts: Vec<u64> = run
+        .split('.')
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse().ok())
+        .collect::<Option<_>>()?;
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// Sort version-named directories **newest first** by [`version_key`]: numbers, not text, so
+/// `v6.10` beats `v6.2`; a name with no numeric run sorts last; equal keys fall back to the name
+/// itself so the order is deterministic.
+fn sort_newest_first(dirs: &mut [PathBuf]) {
+    dirs.sort_by(|a, b| {
+        let key = |path: &Path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(version_key)
+        };
+        match (key(a), key(b)) {
+            (Some(a_key), Some(b_key)) => b_key.cmp(&a_key).then_with(|| b.cmp(a)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => b.cmp(a),
+        }
+    });
+}
+
+/// The `ESP_IDF_VERSION` an activation exports: `MAJOR.MINOR`, out of `tools/cmake/version.cmake`,
+/// falling back to the version in the install directory's name (`v6.1` → `6.1`).
+///
+/// `export.sh` sets this (via `idf_tools.py get_idf_version`), and `idf-component-manager` reads it:
+/// ESP-IDF 6.1's `3.1.x` coerces `os.getenv('ESP_IDF_VERSION')` and crashes on `None`, so a process
+/// handed the synthesised environment must state it or `idf.py --version` fails.
+fn esp_idf_version_of(idf_path: &Path) -> Option<String> {
+    let cmake = std::fs::read_to_string(
+        idf_path
+            .join("tools")
+            .join("cmake")
+            .join("version.cmake"),
+    )
+    .unwrap_or_default();
+    let part = |name: &str| {
+        let prefix = format!("set({name} ");
+        cmake
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(prefix.as_str()))
+            .map(|rest| rest.trim_end_matches(')').trim().to_string())
+    };
+    if let (Some(major), Some(minor)) = (part("IDF_VERSION_MAJOR"), part("IDF_VERSION_MINOR")) {
+        return Some(format!("{major}.{minor}"));
+    }
+    // No `version.cmake`: read the version the installer named the directory (`v5.5.5` → `5.5`).
+    let name = idf_path.file_name()?.to_string_lossy().to_string();
+    let mut parts = name.trim_start_matches('v').split('.');
+    let (major, minor) = (parts.next()?, parts.next()?);
+    let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    (digits(major) && digits(minor)).then(|| format!("{major}.{minor}"))
+}
+
 /// Push `name` unless it is already there — the check output names a tool once per section and the
 /// error line names it again.
 fn push_unique(list: &mut Vec<String>, name: &str) {
@@ -352,10 +496,10 @@ pub fn resolve_idf_install_with(
     if let Some(path) = idf_path.and_then(non_empty) {
         candidates.push(PathBuf::from(path));
     }
-    // Newest first: version names sort, so `v5.5.5` beats `v5.4`.
+    // Newest first, compared as numbers so `v6.10` beats `v6.2` — sorting the names as text puts
+    // `v6.10` before `v6.2` and picks the older install.
     let mut installed = expand(&tools_path.join("esp-idf"), &["*"]);
-    installed.sort();
-    installed.reverse();
+    sort_newest_first(&mut installed);
     candidates.extend(installed);
 
     let idf_path = candidates
@@ -372,8 +516,7 @@ pub fn resolve_idf_install_with(
             let mut envs = matching_dirs(&tools_path.join("python_env"), |name| {
                 name.starts_with("idf") && name.ends_with("_env")
             });
-            envs.sort();
-            envs.reverse();
+            sort_newest_first(&mut envs);
             envs.into_iter().next()
         });
 
@@ -1128,6 +1271,106 @@ Not using an unsupported version of tool ninja found in PATH: 1.13.2. To use it,
         );
     }
 
+    /// `ESP_IDF_VERSION` is `MAJOR.MINOR`, from `version.cmake` when it is there and from the
+    /// install's directory name when it is not — the value `idf_tools.py get_idf_version` exports.
+    #[test]
+    fn esp_idf_version_is_major_minor_from_version_cmake_then_the_directory_name() {
+        let temp = TempDir::new().unwrap();
+
+        let from_cmake = temp.path().join("esp-idf").join("v6.1");
+        let cmake = from_cmake.join("tools").join("cmake");
+        std::fs::create_dir_all(&cmake).unwrap();
+        std::fs::write(
+            cmake.join("version.cmake"),
+            "set(IDF_VERSION_MAJOR 6)\nset(IDF_VERSION_MINOR 1)\nset(IDF_VERSION_PATCH 0)\n",
+        )
+        .unwrap();
+        assert_eq!(esp_idf_version_of(&from_cmake).as_deref(), Some("6.1"));
+
+        let named_only = temp.path().join("esp-idf").join("v5.5.5");
+        std::fs::create_dir_all(named_only.join("tools")).unwrap();
+        assert_eq!(esp_idf_version_of(&named_only).as_deref(), Some("5.5"));
+
+        let unversioned = temp.path().join("esp-idf").join("somewhere");
+        std::fs::create_dir_all(unversioned.join("tools")).unwrap();
+        assert_eq!(esp_idf_version_of(&unversioned), None);
+    }
+
+    /// A machine with two installs shares one `tools/` directory, so each install's synthesised
+    /// `PATH` must put **its own** toolchain version first — the one its `tools.json` pins, not the
+    /// other install's. v6.1 refuses the v5.5.5 compiler in `tool_version_check.cmake`.
+    #[test]
+    fn each_install_selects_the_toolchain_version_its_tools_json_pins() {
+        let temp = fake_install(
+            &["v5.5.5", "v6.1"],
+            &["idf5.5_py3.14_env", "idf6.1_py3.14_env"],
+        );
+        for (install_version, pinned) in [
+            ("v5.5.5", "esp-14.2.0_20260121"),
+            ("v6.1", "esp-15.2.0_20251204"),
+        ] {
+            std::fs::write(
+                temp.path()
+                    .join("esp-idf")
+                    .join(install_version)
+                    .join("tools")
+                    .join("tools.json"),
+                format!(
+                    "{{\"tools\":[{{\"name\":\"xtensa-esp-elf\",\"versions\":[{{\"name\":\"{pinned}\"}}]}}]}}"
+                ),
+            )
+            .unwrap();
+        }
+        // Both toolchains installed under the one shared tools directory.
+        for version in ["esp-14.2.0_20260121", "esp-15.2.0_20251204"] {
+            std::fs::create_dir_all(
+                temp.path()
+                    .join("tools/xtensa-esp-elf")
+                    .join(version)
+                    .join("xtensa-esp-elf/bin"),
+            )
+            .unwrap();
+        }
+
+        let newest = resolve_idf_install_with(
+            None,
+            Some(temp.path().to_string_lossy().to_string()),
+            None,
+            None,
+            None,
+        )
+        .expect("the newest install");
+        assert_eq!(newest.idf_path, temp.path().join("esp-idf").join("v6.1"));
+        let first = newest.tool_bin_dirs().into_iter().next().expect("a compiler");
+        assert!(
+            first.to_string_lossy().contains("esp-15.2.0_20251204"),
+            "v6.1 must select its pinned compiler first, got {}",
+            first.display()
+        );
+
+        let older = resolve_idf_install_with(
+            None,
+            Some(temp.path().to_string_lossy().to_string()),
+            None,
+            Some(
+                temp.path()
+                    .join("esp-idf")
+                    .join("v5.5.5")
+                    .join("export.sh")
+                    .to_string_lossy()
+                    .to_string(),
+            ),
+            None,
+        )
+        .expect("the hinted older install");
+        let first = older.tool_bin_dirs().into_iter().next().expect("a compiler");
+        assert!(
+            first.to_string_lossy().contains("esp-14.2.0_20260121"),
+            "v5.5.5 must select its own pinned compiler first, got {}",
+            first.display()
+        );
+    }
+
     /// Build the tree an ESP-IDF install leaves behind, with `versions` of `esp-idf` and `venvs`
     /// of `python_env`, so the search runs against something real rather than a mocked `read_dir`.
     fn fake_install(versions: &[&str], venvs: &[&str]) -> TempDir {
@@ -1137,6 +1380,23 @@ Not using an unsupported version of tool ninja found in PATH: 1.13.2. To use it,
             std::fs::create_dir_all(&tools).unwrap();
             std::fs::write(tools.join("idf.py"), "# idf.py\n").unwrap();
             std::fs::write(tools.join("idf_tools.py"), "# idf_tools.py\n").unwrap();
+            // The version a real install carries: `tools/cmake/version.cmake`, which is where the
+            // synthesised `ESP_IDF_VERSION` is read from.
+            let mut parts = version.trim_start_matches('v').split('.');
+            let major = parts.next().unwrap_or("0");
+            let minor = parts.next().unwrap_or("0");
+            let patch = parts.next().unwrap_or("0");
+            let cmake = tools.join("cmake");
+            std::fs::create_dir_all(&cmake).unwrap();
+            std::fs::write(
+                cmake.join("version.cmake"),
+                format!(
+                    "set(IDF_VERSION_MAJOR {major})\n\
+                     set(IDF_VERSION_MINOR {minor})\n\
+                     set(IDF_VERSION_PATCH {patch})\n"
+                ),
+            )
+            .unwrap();
             std::fs::write(
                 temp.path().join("esp-idf").join(version).join("export.sh"),
                 "export IDF_PATH=...\n",
@@ -1184,6 +1444,36 @@ Not using an unsupported version of tool ninja found in PATH: 1.13.2. To use it,
         assert!(
             install.python().is_some(),
             "the listed venv has an interpreter"
+        );
+    }
+
+    /// "Newest" is a **number**, not a string: `v6.10` is newer than `v6.2`, though sorting the
+    /// names as text puts `v6.10` first. The venv follows the same rule (`idf6.10_…` beats
+    /// `idf6.2_…`), so a minor version past nine is not silently treated as the older install.
+    #[test]
+    fn resolution_prefers_the_numerically_newest_install() {
+        let temp = fake_install(
+            &["v5.5.5", "v6.2", "v6.10"],
+            &["idf5.5_py3.14_env", "idf6.2_py3.14_env", "idf6.10_py3.14_env"],
+        );
+        let install = resolve_idf_install_with(
+            None,
+            Some(temp.path().to_string_lossy().to_string()),
+            None,
+            None,
+            None,
+        )
+        .expect("a temp tree with a tools/idf.py install must resolve");
+
+        assert_eq!(
+            install.idf_path,
+            temp.path().join("esp-idf").join("v6.10"),
+            "v6.10 is newer than v6.2 — text order would say otherwise"
+        );
+        assert_eq!(
+            install.python_env,
+            Some(temp.path().join("python_env").join("idf6.10_py3.14_env")),
+            "the venv is chosen by the same numeric order, not by string order"
         );
     }
 
@@ -1279,6 +1569,11 @@ Not using an unsupported version of tool ninja found in PATH: 1.13.2. To use it,
         assert_eq!(
             env.get("ESP_ROM_ELF_DIR").map(String::as_str),
             Some(rom.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env.get("ESP_IDF_VERSION").map(String::as_str),
+            Some("5.5"),
+            "the version an activation exports, so the component manager can read it"
         );
         let path = env.get("PATH").expect("the toolchain goes on PATH");
         assert!(
@@ -1462,6 +1757,7 @@ Not using an unsupported version of tool ninja found in PATH: 1.13.2. To use it,
             "IDF_TOOLS_PATH",
             "IDF_PYTHON_ENV_PATH",
             "ESP_ROM_ELF_DIR",
+            "ESP_IDF_VERSION",
         ] {
             assert!(
                 env.iter().any(|(stated, _)| stated == key),

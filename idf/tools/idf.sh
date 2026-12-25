@@ -4,8 +4,8 @@
 #
 # Run `idf.py` without activating ESP-IDF by hand.
 #
-# ESP-IDF **v5.5.5** is installed at `~/.espressif/esp-idf/v5.5.5` (toolchain in
-# `~/.espressif/tools`, Python env `~/.espressif/python_env/idf5.5_py3.14_env`), and **no shell rc
+# ESP-IDF **v6.1** is installed at `~/.espressif/esp-idf/v6.1` (toolchain in
+# `~/.espressif/tools`, Python env `~/.espressif/python_env/idf6.1_py3.14_env`), and **no shell rc
 # sources its `export.sh`**. That is the whole of the confusion this script exists to end: `idf.py`
 # is installed, it is simply not on `PATH` until `export.sh` has been sourced — and a non-login,
 # non-interactive shell (a build run by a tool, a CI step, an agent) never sources it.
@@ -16,7 +16,7 @@
 # `IDF_DIR` overrides the installation if it moves.
 set -euo pipefail
 
-IDF_DIR="${IDF_DIR:-$HOME/.espressif/esp-idf/v5.5.5}"
+IDF_DIR="${IDF_DIR:-$HOME/.espressif/esp-idf/v6.1}"
 
 if [ ! -f "$IDF_DIR/export.sh" ]; then
     echo "idf.sh: no ESP-IDF at $IDF_DIR (set IDF_DIR to the installation)" >&2

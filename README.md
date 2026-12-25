@@ -22,7 +22,7 @@ copied, what was removed, and the acceptance gates run in this tree.
 
 - Rust (stable) and Cargo
 - Xcode / Swift 5.10+
-- ESP-IDF **v5.5.5** at `~/.espressif/esp-idf/v5.5.5` (override with `IDF_DIR`)
+- ESP-IDF **v6.1** at `~/.espressif/esp-idf/v6.1` (override with `IDF_DIR`)
 
 ## Build and test
 
