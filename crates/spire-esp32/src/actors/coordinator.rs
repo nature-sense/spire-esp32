@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
+use crate::actors::capture_flow::{capture_active, capture_snapshot, CaptureFlow, CaptureSnapshot};
 use crate::actors::system::SystemMessage;
 use crate::subsystems::planning::intent_router::{IntentRouterMessage, RouteResult};
 use crate::subsystems::planning::plan_orchestrator::PlanOrchestratorMessage;
@@ -520,6 +521,18 @@ pub struct CoordinatorActor {
     /// (`chip_capture_guidance()` vs `board_capture_guidance()`) and ends on the right file — a chip
     /// write for a chip capture, a board write for a board capture.
     chip_capture_in_progress: bool,
+    /// The capture's stages as the last round left them — the flow the sheet draws as a stepper.
+    ///
+    /// Held here rather than inside the tool loop because a capture **spans turns**: the model asks
+    /// "which board?", the person answers, and the next turn's first round must still know the chip
+    /// was already validated. A per-turn local would restart the stepper at every question the model
+    /// asked, which is the one moment the person most wants to see where things stand.
+    ///
+    /// Opened with [`CaptureSnapshot::pending`] when a `board/capture` or `chip/capture` intent
+    /// starts, moved by [`capture_snapshot`] on each round's results, and dropped with
+    /// `capture_in_progress` when the capture completes, another intent claims the turn, or the
+    /// person cancels — see [`crate::actors::capture_flow`].
+    capture_snapshot: Option<crate::actors::capture_flow::CaptureSnapshot>,
     /// The `component/create` flow, when one is open — the sibling of `capture_in_progress` for the
     /// **component** authoring flow, and the reason it is not a `bool`: "Add component…" sends
     /// "create a component", the model asks what to build, and the answer names no intent pattern.
@@ -570,6 +583,7 @@ impl CoordinatorActor {
             activity_tx: None,
             capture_in_progress: false,
             chip_capture_in_progress: false,
+            capture_snapshot: None,
             component_flow: None,
             application_flow: None,
         }
@@ -696,6 +710,27 @@ impl CoordinatorActor {
         line: impl Into<String>,
         file: Option<&str>,
     ) {
+        self.activity_with_capture(source, phase, level, line, file, None);
+    }
+
+    /// [`Self::activity`], plus the capture's flow when the line has one.
+    ///
+    /// The `capture` field rides **beside** the line on the same record rather than as a second
+    /// event: one round, one record, and the reader (`CaptureProgressModel` on the Swift side)
+    /// already filters this stream by source. The snapshot is a full picture of the flow — see
+    /// [`crate::actors::capture_flow`] — so nothing on the reading side merges state.
+    ///
+    /// The trace line is unchanged: `spire-ui.log` and `tools/llm-tail.sh` read the same sentence
+    /// they always did, and the stages are there when the event is.
+    fn activity_with_capture(
+        &self,
+        source: &str,
+        phase: &str,
+        level: &str,
+        line: impl Into<String>,
+        file: Option<&str>,
+        capture: Option<&CaptureSnapshot>,
+    ) {
         let line = clip(&line.into(), 400);
         tracing::info!(
             target: "spire::activity",
@@ -716,6 +751,9 @@ impl CoordinatorActor {
         });
         if let Some(file) = file {
             event["file"] = serde_json::json!(file);
+        }
+        if let Some(capture) = capture {
+            event["capture"] = capture.to_json();
         }
         let _ = tx.try_send(BuildEventLogMessage::Record(event));
     }
@@ -4622,21 +4660,27 @@ impl CoordinatorActor {
                 if leaving_capture {
                     self.capture_in_progress = false;
                     self.chip_capture_in_progress = false;
+                    self.capture_snapshot = None;
                     self.component_flow = None;
                     self.application_flow = None;
                 } else if chat_intent.as_deref() == Some("board/capture") {
                     self.capture_in_progress = true;
                     self.chip_capture_in_progress = false;
+                    // A matched capture is the flow **starting**: every stage of it is `Pending`,
+                    // whatever an earlier capture left behind, so the stepper opens clean.
+                    self.capture_snapshot = Some(CaptureSnapshot::pending(CaptureFlow::Board));
                     self.component_flow = None;
                     self.application_flow = None;
                 } else if chat_intent.as_deref() == Some("chip/capture") {
                     self.capture_in_progress = true;
                     self.chip_capture_in_progress = true;
+                    self.capture_snapshot = Some(CaptureSnapshot::pending(CaptureFlow::Chip));
                     self.component_flow = None;
                     self.application_flow = None;
                 } else if chat_intent.as_deref() == Some("component/create") {
                     self.capture_in_progress = false;
                     self.chip_capture_in_progress = false;
+                    self.capture_snapshot = None;
                     // A matched create is the flow **starting**, so whatever an earlier one had
                     // filled is behind it: the stage goes back to `Adding` rather than staying
                     // `Filling` on a component this sentence did not name.
@@ -4645,6 +4689,7 @@ impl CoordinatorActor {
                 } else if chat_intent.as_deref() == Some("application/create") {
                     self.capture_in_progress = false;
                     self.chip_capture_in_progress = false;
+                    self.capture_snapshot = None;
                     self.component_flow = None;
                     // A matched application create is the flow **starting**: the description is what
                     // this turn is looking for, so the stage is `Describing` even if an earlier
@@ -4654,6 +4699,7 @@ impl CoordinatorActor {
                     // A different named intent is the user leaving the authoring flow.
                     self.capture_in_progress = false;
                     self.chip_capture_in_progress = false;
+                    self.capture_snapshot = None;
                     self.component_flow = None;
                     self.application_flow = None;
                 }
@@ -4976,7 +5022,18 @@ impl CoordinatorActor {
                             .iter()
                             .filter_map(|tc| tc["function"]["name"].as_str())
                             .collect();
-                        self.activity(
+                        let flow = if chip_capture {
+                            CaptureFlow::Chip
+                        } else {
+                            CaptureFlow::Board
+                        };
+                        // Which stage this round is **about to** work on, marked active before the
+                        // call goes out: the same reason the line goes out before the call, and the
+                        // same single stream. The stage comes from the tool name and its `kind`
+                        // argument because the results that would say it do not exist yet.
+                        let active =
+                            capture_active(flow, self.capture_snapshot.as_ref(), &tool_calls);
+                        self.activity_with_capture(
                             if chip_capture {
                                 "chip/capture"
                             } else {
@@ -4986,7 +5043,9 @@ impl CoordinatorActor {
                             "info",
                             format!("Step {}: {}", round + 1, names.join(", ")),
                             None,
+                            Some(&active),
                         );
+                        self.capture_snapshot = Some(active);
                     } else if application_turn {
                         let names: Vec<&str> = tool_calls
                             .iter()
@@ -5089,6 +5148,42 @@ impl CoordinatorActor {
                     // A composition the door wrote is the application flow's artifact — see
                     // `composition_written` for why it is read from `file.written`.
                     wrote_composition_this_turn |= composition_written(&tool_results);
+                    // The capture's stages move on what the tools **reported** — the same results
+                    // `wrote_board_this_turn` and `wrote_chip_this_turn` read, so the stepper cannot
+                    // claim more than the loop's own completion check. A round that moved a stage
+                    // gets one more line, worded from the snapshot (the captured entry, the stage
+                    // that refused with its refusal, or the stage that just finished) — and a round
+                    // that moved nothing stays silent, so a research round is not two lines.
+                    if capture_turn {
+                        let flow = if chip_capture {
+                            CaptureFlow::Chip
+                        } else {
+                            CaptureFlow::Board
+                        };
+                        let after =
+                            capture_snapshot(flow, self.capture_snapshot.as_ref(), &tool_results);
+                        let moved = self
+                            .capture_snapshot
+                            .as_ref()
+                            .map(|before| before.stages != after.stages)
+                            .unwrap_or(true);
+                        if moved {
+                            let summary = after.summary_after(self.capture_snapshot.as_ref());
+                            self.activity_with_capture(
+                                if chip_capture {
+                                    "chip/capture"
+                                } else {
+                                    "board/capture"
+                                },
+                                "capture",
+                                after.level(),
+                                summary,
+                                None,
+                                Some(&after),
+                            );
+                        }
+                        self.capture_snapshot = Some(after);
+                    }
                     let tool_results_text = serde_json::to_string_pretty(&tool_results)
                         .unwrap_or_else(|_| "[]".to_string());
                     messages.push(spire_core::subsystems::chat::chat::ChatMessageData {
@@ -5135,6 +5230,42 @@ impl CoordinatorActor {
                 if capture_turn && answered && capture_completed {
                     self.capture_in_progress = false;
                     self.chip_capture_in_progress = false;
+                    // The flow is closed, so the last round's snapshot is the record of it: the UI
+                    // keeps the one it was sent, and a new capture opens clean because the intent
+                    // match sets `pending` again.
+                    self.capture_snapshot = None;
+                }
+                // A capture that **stopped to ask** — "which board?", "is this the right chip?" —
+                // has neither failed nor finished: the model answered instead of calling a tool,
+                // and the next turn continues from the stages this one settled. Said out loud so
+                // the stepper reads as at rest rather than as a spinner nobody is driving; the
+                // stages are left exactly as they are, because nothing in the results says which
+                // stage a question is *about*. Emitted once per question (`!waiting`), not on every
+                // turn that repeats one.
+                if capture_turn
+                    && answered
+                    && !capture_completed
+                    && self
+                        .capture_snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| !snapshot.waiting)
+                {
+                    if let Some(settled) = self.capture_snapshot.take() {
+                        let at_rest = settled.waiting();
+                        self.activity_with_capture(
+                            if chip_capture {
+                                "chip/capture"
+                            } else {
+                                "board/capture"
+                            },
+                            "capture",
+                            "info",
+                            crate::actors::capture_flow::WAITING_LINE,
+                            None,
+                            Some(&at_rest),
+                        );
+                        self.capture_snapshot = Some(at_rest);
+                    }
                 }
                 // The component flow is **not** closed on the add: it moves to `Filling`, which is
                 // what keeps the fill's guidance and its narrowed surface in front of the model for

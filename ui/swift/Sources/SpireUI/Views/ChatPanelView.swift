@@ -53,17 +53,26 @@ struct ChatPanelView: View {
 
             composer
 
-            if bridge.isProcessing {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.small)
-                        Text("Working…")
-                            .font(.appMicro)
-                            .foregroundStyle(theme.textTertiary)
+            if bridge.isProcessing || captureProgress.snapshot != nil {
+                VStack(alignment: .leading, spacing: 4) {
+                    if bridge.isProcessing {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("Working…")
+                                .font(.appMicro)
+                                .foregroundStyle(theme.textTertiary)
+                        }
                     }
-                    // The capture's current step, when it has one: the difference between a wait
-                    // that reads as work and one that reads as a stall.
-                    if let step = captureProgress.latest {
+                    // The capture's flow, when the coordinator stamped one: the stages it ran, and —
+                    // when it stopped — the stage that refused with the refusal under it. Kept up
+                    // after the turn ends so the verdict stays readable, and cleared when the next
+                    // turn begins (`reset` below).
+                    if let snapshot = captureProgress.snapshot {
+                        CaptureFlowView(snapshot: snapshot, compact: compact)
+                    } else if let step = captureProgress.latest {
+                        // A component or application create emits a line and no flow: the current
+                        // step is the difference between a wait that reads as work and one that
+                        // reads as a stall.
                         Text(step)
                             .font(.appMicro)
                             .foregroundStyle(theme.textTertiary)

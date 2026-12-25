@@ -189,8 +189,19 @@ actor BuildService {
             message: d["message"] as? String,
             detail: d["detail"] as? String,
             source: d["source"] as? String,
-            phase: d["phase"] as? String
+            phase: d["phase"] as? String,
+            capture: Self.capture(d["capture"])
         )
+    }
+
+    /// The round's capture snapshot, decoded through `JSONDecoder` so the flow's shape is stated in
+    /// exactly one place (`CaptureFlowSnapshot`). A payload that will not decode is `nil` — the line
+    /// is still a line, and a stepper that refused to draw would be worse than one that draws
+    /// nothing.
+    private static func capture(_ value: Any?) -> CaptureFlowSnapshot? {
+        guard let object = value as? [String: Any],
+              let data = try? JSONSerialization.data(withJSONObject: object) else { return nil }
+        return try? JSONDecoder().decode(CaptureFlowSnapshot.self, from: data)
     }
 
     private func parseBuildEvents(_ value: Any?) -> [SpireBridge.BuildEventLine] {

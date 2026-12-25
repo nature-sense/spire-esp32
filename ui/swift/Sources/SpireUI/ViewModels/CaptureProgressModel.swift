@@ -1,16 +1,21 @@
 import Foundation
 import Observation
 
-/// The **authoring** progress line shown under the composer while a board capture, a chip capture
-/// or a component create runs.
+/// The **authoring** progress shown under the composer while a board capture, a chip capture or a
+/// component create runs.
 ///
 /// An authoring flow is one long request — research, validate, write, validate, write, reload (or,
 /// for a component, research and add) — and while it runs the transcript is silent. The coordinator
-/// emits one activity line per tool round, stamped with the flow that is running
+/// emits one activity record per tool round, stamped with the flow that is running
 /// (`board/capture`, `chip/capture` or `component/create`), onto the build-event log, so this reads
-/// the same stream the right pane's activity log reads, from the same `sharedBuildService`, and
-/// keeps only the newest such line. An ordinary chat emits none, so `latest` stays nil and the chat
-/// shows nothing extra.
+/// the same stream the right pane's activity log reads, from the same `sharedBuildService`. An
+/// ordinary chat emits none, so both values stay nil and the chat shows nothing extra.
+///
+/// Two things come off that record. `latest` is the round's line — the newest authoring line, which
+/// is all a component or application create has. `snapshot` is the **capture's flow**: the whole
+/// stepper, stamped beside the line on the same record, with each stage's state and the evidence a
+/// refusal carried. Only a capture stamps one, which is why the second filter is the snapshot
+/// itself.
 ///
 /// It is a subscriber like any other: the drain loop is single and every handler gets a copy, so
 /// attaching this never steals lines from the build or activity log.
@@ -19,6 +24,15 @@ import Observation
 final class CaptureProgressModel {
     /// The newest line from the capture's own activity source, or nil when none has arrived.
     private(set) var latest: String?
+
+    /// The newest **flow snapshot** the coordinator stamped on a capture round, or nil when none
+    /// has arrived — the whole stepper: which stages ran, which one refused and why.
+    ///
+    /// Read from the same stream and the same burst as `latest`. A capture record carries both (a
+    /// line for the log and the snapshot for the stepper); a component or application create
+    /// carries only a line, so `snapshot` stays nil there and the chat shows the one line it always
+    /// did.
+    private(set) var snapshot: CaptureFlowSnapshot?
 
     private var service: BuildService?
     private var token: UUID?
@@ -49,6 +63,21 @@ final class CaptureProgressModel {
             .line
     }
 
+    /// The newest flow snapshot in a burst, or nil when the burst carries none.
+    ///
+    /// The rule is the same one `latest` follows — an authoring source — with the snapshot itself
+    /// as the second condition, because only a **capture** stamps one: a component or application
+    /// create's line has `capture == nil`, and a build's line is not an authoring line at all. The
+    /// snapshot is a full picture of the flow rather than a delta, so the newest one is the whole
+    /// answer and nothing is merged.
+    nonisolated static func latestSnapshot(
+        in incoming: [SpireBridge.BuildEventLine]
+    ) -> CaptureFlowSnapshot? {
+        incoming.last(where: {
+            authoringSources.contains($0.source ?? "") && $0.capture != nil
+        })?.capture
+    }
+
     /// Subscribe to the shared build/activity stream. Idempotent: a re-appearing view does not
     /// attach a second handler.
     func start(using service: BuildService) {
@@ -63,13 +92,16 @@ final class CaptureProgressModel {
             let token = await service.startEventConsumer { [weak self] incoming in
                 // Only a capture's own rounds are progress worth showing here; a build's lines
                 // belong to the build log, not this one-line status.
-                guard let line = Self.latest(in: incoming) else {
+                let line = Self.latest(in: incoming)
+                let snapshot = Self.latestSnapshot(in: incoming)
+                guard line != nil || snapshot != nil else {
                     return
                 }
                 // `deliver` already hops to the MainActor; the hop is restated to satisfy the
                 // isolation checker on the @Sendable closure, as `ActivityLogViewModel` does.
                 Task { @MainActor [weak self] in
-                    self?.latest = line
+                    if let line { self?.latest = line }
+                    if let snapshot { self?.snapshot = snapshot }
                 }
             }
             if cancelling {
@@ -88,9 +120,14 @@ final class CaptureProgressModel {
         Task { await service.removeEventConsumer(token) }
     }
 
-    /// Forget the last run's line — called when a fresh turn begins, so a new capture never opens
-    /// showing the previous one's final step.
+    /// Forget the last run's line and flow — called when a fresh turn begins, so a new capture
+    /// never opens showing the previous one's final step.
+    ///
+    /// A continued capture (the model asked "which board?", the person answered) re-emits the whole
+    /// snapshot on its next round, because the coordinator holds the flow across turns: the clear
+    /// is for a *new* turn, and the next capture's first round repopulates the stepper.
     func reset() {
         latest = nil
+        snapshot = nil
     }
 }

@@ -1070,10 +1070,18 @@ final class SpireBridge {
         let source: String?
         /// The step within that source: `plan`, `generate`, `compile`, `test`, `verify`.
         let phase: String?
+        /// Where an authoring **capture** has got to, when this line carries one.
+        ///
+        /// The coordinator stamps the whole flow onto the round's line — a full snapshot of every
+        /// stage, not a delta — so the capture stepper reads it off the same stream as this line
+        /// and never merges state. `nil` on every line that is not a capture's, which is what
+        /// makes it the filter: a build's line and an ordinary chat's have no capture to draw.
+        let capture: CaptureFlowSnapshot?
 
         init(id: UUID = UUID(), line: String, level: String, target: String? = nil,
              file: String? = nil, lineNumber: Int? = nil, message: String? = nil,
-             detail: String? = nil, source: String? = nil, phase: String? = nil) {
+             detail: String? = nil, source: String? = nil, phase: String? = nil,
+             capture: CaptureFlowSnapshot? = nil) {
             self.id = id
             self.line = line
             self.level = level
@@ -1084,6 +1092,7 @@ final class SpireBridge {
             self.detail = detail
             self.source = source
             self.phase = phase
+            self.capture = capture
         }
     }
 

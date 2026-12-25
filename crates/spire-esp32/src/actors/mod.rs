@@ -7,6 +7,9 @@
 //! graph, …) and on this crate's build modules. The composer (the FFI / the
 //! standalone binary) wires them.
 
+/// Where a board or chip capture has got to — derived from tool results, drawn as a stepper.
+pub mod capture_flow;
+
 pub mod coordinator;
 pub use coordinator::{CoordinatorActor, CoordinatorFfiDeps, CoordinatorMessage, FfiSharedState};
 
